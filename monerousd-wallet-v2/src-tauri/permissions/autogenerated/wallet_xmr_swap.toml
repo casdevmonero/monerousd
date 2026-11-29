@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-xmr-swap"
+description = "Enables the wallet_xmr_swap command without any pre-configured scope."
+commands.allow = ["wallet_xmr_swap"]
+
+[[permission]]
+identifier = "deny-wallet-xmr-swap"
+description = "Denies the wallet_xmr_swap command without any pre-configured scope."
+commands.deny = ["wallet_xmr_swap"]

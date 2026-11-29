@@ -170,6 +170,24 @@ impl Node {
         self.da_record_reals(addr).is_some()
     }
 
+    /// ⭐ OLD-NOTE PATH (2026-11-29; the user's wallet held 7,872 notes "pending capture" for ever): a record whose notes this node
+    /// no longer stores still has its block in the on-disk block window, and the block keeps the record's 256 leaf COMMITMENTS
+    /// (`Block::note_commitments`, stored, unlike the ciphertexts). They are exactly what a wallet's spend path needs (levels 0–7),
+    /// so the wallet that missed a note's capture while it was offline rebuilds its path from them. Public data only (the
+    /// commitments every node holds); nothing believed: the wallet's book places the path only if it refolds to the node's own
+    /// ring root. Bounded by the window (every whole block above the DAG horizon, constant in height); one scan of the window's
+    /// index per ask, no new state. Returns the 8,192 commitment bytes (256 × 32) and the record's fold ordinal when known.
+    pub fn record_commitments_from_window(&self, addr: u64) -> Option<(Vec<u8>, Option<u64>)> {
+        let width = crate::cover::BLOCK_FIXED_NOTE_COUNT * 32;
+        self.block_window.ascending().into_iter().find_map(|(_, id)| {
+            if Self::da_record_id_for_block(&id, 0) != addr {
+                return None;
+            }
+            let b = self.block_window.get_whole(&id)?;
+            (b.note_commitments.len() == width).then(|| (b.note_commitments.clone(), self.da_record_ordinal(addr)))
+        })
+    }
+
     pub fn da_record_notes(&self, addr: u64) -> Option<Vec<u8>> {
         let reals = self.da_record_reals(addr)?;
         let mut concat: Vec<u8> = Vec::new();

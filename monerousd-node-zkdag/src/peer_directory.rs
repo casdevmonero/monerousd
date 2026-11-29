@@ -312,6 +312,12 @@ impl PeerDirectory {
     }
 
     /// Every known dialable peer record — the (re-)dial set for the auto-peer loop on boot + on each adopt.
+    /// The address the node with owner id `owner` attested (its self-signed record), if this node holds it. One map read.
+    #[must_use]
+    pub fn addr_of_owner(&self, owner: &[u8; 32]) -> Option<String> {
+        self.by_owner.get(owner).map(|g| g.record.addr.clone())
+    }
+
     pub fn peers(&self) -> Vec<PeerRecord> {
         self.by_owner.values().map(|g| g.record.clone()).collect()
     }

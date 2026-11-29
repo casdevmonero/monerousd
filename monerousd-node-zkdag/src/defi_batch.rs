@@ -50,7 +50,9 @@ pub const PAIRS: u8 = 2;
 /// The asset a pair's Y side is: its coin ledger's note.
 #[must_use]
 pub fn pair_y_tag(pair: u8) -> [u64; 3] {
-    usdm_decider::whir_rec_block::wrapped_asset_tag_u32(if pair == 0 { crate::peg::COIN_BTC_ASSET_ID } else { crate::peg::COIN_XMR_ASSET_ID })
+    // the table decides (audit BRIDGE-ETH-WIRING E5): the pool's coin is the row that names this pair, never "pair 0 or the other one";
+    // a pair no row names has no coin side (u32::MAX, a tag no note carries) and so trades nothing
+    usdm_decider::whir_rec_block::wrapped_asset_tag_u32(crate::bridge_assets::by_pair(pair).map_or(u32::MAX, |c| c.coin_ledger))
 }
 /// How long after it opens a batch may still be settled, on the CHAIN CLOCK (median-time-past of the carrying block,
 /// `Node::chain_time_ms_at`); past it, anyone expires it (every order refunds). It was 120 fold steps, "60 s at the

@@ -3460,10 +3460,12 @@ impl Node {
         d_blind: &crate::spend_frontier::Digest4,
         depositor_x: Option<&[u8; 32]>,
     ) -> bool {
-        if crate::bridge::is_monero_address(address) {
-            return self.xmr_reserve_address_is_ours(address, d_blind);
+        // the coin table decides which coin the address is (audit BRIDGE-ETH-WIRING B3-ROW): a new kind does not compile here
+        // until its ownership check exists, so a deposit address of a new coin is never judged as Bitcoin's
+        match crate::bridge_assets::by_address(address).address_kind {
+            crate::bridge_assets::AddressKind::Monero => self.xmr_reserve_address_is_ours(address, d_blind),
+            crate::bridge_assets::AddressKind::NativeRest => depositor_x.is_some_and(|d| self.deposit_leaf_for(address, d_blind, d).is_some()),
         }
-        depositor_x.is_some_and(|d| self.deposit_leaf_for(address, d_blind, d).is_some())
     }
 
     /// ⭐ SAFE AT SCALE — is `address` a deposit address of vault `vault`, for this blind? [`Self::reserve_address_is_ours`]
@@ -3480,11 +3482,11 @@ impl Node {
         if vault == self.vault_here() {
             return self.reserve_address_is_ours(address, d_blind, depositor_x);
         }
-        if crate::bridge::is_monero_address(address) {
+        match crate::bridge_assets::by_address(address).address_kind {
             // the one Monero door, for any vault: the chain's key record when it has one, the announced wallet before
-            return self.xmr_reserve_address_is_vaults_own(vault, address, d_blind);
+            crate::bridge_assets::AddressKind::Monero => self.xmr_reserve_address_is_vaults_own(vault, address, d_blind),
+            crate::bridge_assets::AddressKind::NativeRest => depositor_x.is_some_and(|d| self.deposit_leaf_in(vault, address, d_blind, d).is_some()),
         }
-        depositor_x.is_some_and(|d| self.deposit_leaf_in(vault, address, d_blind, d).is_some())
     }
 
     /// §BR-2 — the custody leaf (the live set's, or one of the recent ring) under which `address` is the co-signed deposit

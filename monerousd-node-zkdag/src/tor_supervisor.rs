@@ -92,6 +92,33 @@ pub fn onion_listen_port(rpc_port: u16) -> u16 {
     35000u16.wrapping_add(rpc_port.wrapping_sub(27780))
 }
 
+/// The RPC port a node whose onion listens at `listen_port` serves on the same onion (`HiddenServicePort {rpcp}` above): the
+/// inverse of [`onion_listen_port`].
+#[must_use]
+pub fn rpc_port_of_listen(listen_port: u16) -> u16 {
+    27780u16.wrapping_add(listen_port.wrapping_sub(35000))
+}
+
+/// ⭐ H5a — the well-known onion port at which a ZEC-vault custodian serves its own zebrad's light-wallet endpoint (zebrad ≥ 7.0.0
+/// `rpc.lightwalletd_listen_addr`, lightwalletd's `CompactTxStreamer`; read in Zebra v7.1.0 `zebra-rpc/src/config/rpc.rs:55-76`).
+/// lightwalletd's own conventional port, so a wallet needs no per-custodian negotiation.
+pub const ZEC_LWD_ONION_PORT: u16 = 9067;
+
+/// The local zebrad light-wallet endpoint this node's onion forwards [`ZEC_LWD_ONION_PORT`] to: `MONEROUSD_ZEC_LWD_ADDR`, accepted
+/// only as a LOOPBACK `ip:port` (the onion never forwards to another machine). `None`: this node serves no Zcash reads.
+/// DIGITAL-CASH-PRIVACY-REVIEWED: a local port of this machine; nothing of any person.
+#[must_use]
+pub fn zec_lwd_local_addr() -> Option<std::net::SocketAddr> {
+    zec_lwd_addr_of(&std::env::var("MONEROUSD_ZEC_LWD_ADDR").ok()?)
+}
+
+/// [`zec_lwd_local_addr`]'s rule on a given value: a loopback `ip:port`, nothing else.
+#[must_use]
+pub fn zec_lwd_addr_of(v: &str) -> Option<std::net::SocketAddr> {
+    let a: std::net::SocketAddr = v.trim().parse().ok()?;
+    a.ip().is_loopback().then_some(a)
+}
+
 /// This node's OWN v3 `.onion` hostname, auto-created by the HiddenService in the node-owned torrc and read
 /// from `<data_dir>/tor/hs/hostname`. `None` until tor has generated + published the descriptor (first
 /// bootstrap, usually seconds). Stable across restarts (the HS keys persist on disk), so a published seed
@@ -145,6 +172,11 @@ fn write_torrc(
         rpcp = rpc_port,
         cellp = crate::net::ONION_CELL_PORT,
     );
+    // ⭐ H5a — a custodian running zebrad's light-wallet endpoint serves it on the well-known port (and only then)
+    let body = match zec_lwd_local_addr() {
+        Some(a) => format!("{body}# H5a: this custodian's zebrad light-wallet endpoint, for wallets that hold Zcash with no node of their own\nHiddenServicePort {} {a}\n", ZEC_LWD_ONION_PORT),
+        None => body,
+    };
     let mut f = std::fs::File::create(&torrc).ok()?;
     f.write_all(body.as_bytes()).ok()?;
     Some(torrc)
@@ -329,6 +361,17 @@ pub fn ensure_tor_socks(rpc_port: u16, data_dir: &Path) -> Option<String> {
 #[cfg(all(test, feature = "pins-core"))]
 mod tests {
     use super::*;
+
+    /// ⭐ H5a PIN — the onion forwards the Zcash light-wallet port only to THIS machine: a loopback address is taken; a LAN or public
+    /// address, a hostname and garbage are refused (the onion never becomes a relay to another machine).
+    #[test]
+    fn h5a_the_zcash_endpoint_is_forwarded_only_to_loopback() {
+        assert_eq!(zec_lwd_addr_of("127.0.0.1:9067"), Some("127.0.0.1:9067".parse().expect("addr")));
+        assert_eq!(zec_lwd_addr_of(" [::1]:9067 "), Some("[::1]:9067".parse().expect("addr")));
+        for bad in ["192.168.1.5:9067", "8.8.8.8:9067", "localhost:9067", "zebra.example:9067", "", "9067"] {
+            assert_eq!(zec_lwd_addr_of(bad), None, "⛔ {bad} was forwarded");
+        }
+    }
 
     #[test]
     fn default_socks_port_is_collision_free_per_node() {

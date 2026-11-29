@@ -487,6 +487,12 @@ pub enum WireMsg {
     /// DIGITAL-CASH-PRIVACY-REVIEWED: the burns' nullifiers and the payout txid, which the release object itself publishes
     /// once it rides a block; a custodian of the paying vault already holds that pair in its own payout record.
     ReleaseSig(Vec<u8>),
+    /// ⭐ B3-E4 — AN ETHER PAYOUT ROUND (`crate::eth_payout::Round`): the burns it pays (nullifiers), the vault's epoch,
+    /// Ethereum's chain id, the refund cap and the custodians' signatures so far. No destination and no amount rides in it
+    /// (DB-110): each custodian rebuilds the payouts from its own book. Appended after every earlier variant, so each
+    /// keeps its tag (a node without it drops the frame, `transport.rs` `from_wire`).
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: the burns' nullifiers, as the Monero round already carries them; never an address or amount.
+    EthPayout(Vec<u8>),
 }
 
 /// ⭐ §14 — the bundles one [`WireMsg::BundleInv`] names at most (one cell: `1 + 64 × 33 = 2,113` payload bytes).
@@ -614,6 +620,7 @@ mod tests {
             WireMsg::TxInv(vec![1u8; 33]),
             WireMsg::BundleInv(vec![1u8; 34]),
             WireMsg::ClueDigest(vec![2u8; 2048]),
+            WireMsg::EthPayout(vec![3u8; 64]),
         ] {
             let bytes = m.to_wire();
             assert!(!bytes.is_empty());

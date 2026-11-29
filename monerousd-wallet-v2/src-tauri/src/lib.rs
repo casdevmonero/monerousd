@@ -20,6 +20,9 @@ pub mod note_store; // Oblivious cold-restore PERSISTENCE — encrypted, chain-s
 pub use usdmd_node::omr;
 mod network_descriptor; // Canonical self-maintaining network descriptor — auto-join the ONE chain, no chain split
 mod updater; // ⭐ the one-click wallet update: a signed release found, verified and installed only when the person presses Install
+mod chain_proxy; // H3/H4-SOURCE: Ethereum and Solana read through the vault's custodians, three agreeing, over Tor
+mod holdings; // ⭐⭐ native holdings: coins of other chains held self-custodially (H1 Bitcoin), AGENTS.md §1 TRUE NORTH STAR
+mod actions; // ⛔ in-flight actions: every value-moving action seen from the tap to its block (Activity and the tray read it)
 pub mod pq;
 pub mod letter; // Letter — self-custodial PQ-sealed authenticated private messaging (seal/open with seed-derived keys)
 pub mod pq_book;
@@ -164,6 +167,11 @@ fn update_check_body() -> Result<serde_json::Value, String> {
     updater::check()
 }
 off_ui_thread!(update_check => update_check_body());
+/// ⛔ UPDATE-PROGRESS — the running install's phase and bytes, polled by the banner every second while it installs.
+fn update_progress_body() -> Result<serde_json::Value, String> {
+    Ok(updater::progress())
+}
+off_ui_thread!(update_progress => update_progress_body());
 /// The running app's handle, kept at setup so the update can close the wallet through Tauri's normal exit.
 static UPDATE_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 fn update_install_body() -> Result<serde_json::Value, String> {
@@ -669,6 +677,13 @@ static PHONE_CONSOLE: AtomicBool = AtomicBool::new(false);
 // SLOW to answer three probes in a row gets a redundant (idempotent, port-guarded) spawn attempt.
 static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// ⛔ A NAMED NODE IS THE OPERATOR'S (lane livediag, 2026-11-28): `MONEROUSD_NODE_URL` set names the node this wallet uses, and then
+/// no path of this wallet starts, replaces or redefines a node — `ensure_node` fails closed, the watchdog keeps reading, and the
+/// service reconcile leaves it alone. The one test every lifecycle path asks.
+fn node_is_named() -> bool {
+    std::env::var("MONEROUSD_NODE_URL").ok().is_some_and(|s| !s.trim().is_empty())
+}
+
 fn spawn_node_watchdog() {
     // ⛔⛔⛔ ATTACH-ONLY PROCESSES NEVER MANAGE NODE LIFECYCLE. MEASURED 2026-08-19: harness one-shots
     // (drives, balance polls) attached to a live mesh node; under fold load the node missed three 1.5s
@@ -700,6 +715,15 @@ fn spawn_node_watchdog() {
                     continue;
                 }
                 misses = 0;
+                // ⛔ A NAMED NODE IS NEVER REPLACED (lane livediag, 2026-11-28) — the same rule `ensure_node` keeps when the
+                // operator names the node (`MONEROUSD_NODE_URL`): it fails closed rather than start a competitor. MEASURED why:
+                // on the livediag rig node 0 (:29600) died; 60 s later this watchdog in a wallet under test (attached to :29600 by
+                // name) installed `org.monerousd.node-29600` into the user's real launchd from its temporary HOME, and that node
+                // joined the LIVE testnet on the rig's port (it answered height 22,056) — every flow after it read another chain.
+                if node_is_named() {
+                    eprintln!("[node-watchdog] the node this wallet was told to use ({}) has not answered for ~60s — it is named, so no other node is started in its place; reading again", node_url());
+                    continue;
+                }
                 eprintln!("[node-watchdog] node unreachable for 12 consecutive probes (~60s) — respawning via the ensure_node spawn path");
                 if SPAWNING.swap(true, Ordering::SeqCst) {
                     continue; // an ensure_node call is already mid-spawn; let it finish
@@ -4640,9 +4664,18 @@ fn oli_quick_restore(
     *LAST_SLOT_SWEEP.lock().unwrap_or_else(|e| e.into_inner()) = first_absent;
     // ⭐ SATOSHI §8.4 (c): once per wallet session, after the `"sat"` mark is derived from the chain, make this wallet's node
     // reward THIS wallet (provisioning it if it rewards nobody or someone else). Non-fatal: a refusal is logged and shown.
-    if !REWARD_RECIPIENT_CHECKED.swap(true, Ordering::SeqCst) {
-        if let Err(why) = ensure_node_receives_my_rewards() {
-            eprintln!("[sat-reward] the node does not reward this wallet yet: {why}");
+    // ⛔ REWARD-RECIPIENT RETRY (2026-11-29; AGENTS.md §2 RELIABLE "every wait ends in the work"): the flag is set only once the
+    // node answers that it rewards THIS wallet. MEASURED (pass on main d2602a34, operator0 wallet.log:11): the one ask timed out
+    // under load ("cannot read who the node rewards … timed out"), the flag was already set, nothing asked again, the node never
+    // rewarded this wallet and it held 0 SAT for the whole run, so governance and send-sat could not start. A failed ask is
+    // asked again on the next pass; a node that already rewards this wallet answers with one read.
+    if !REWARD_RECIPIENT_CHECKED.load(Ordering::SeqCst) {
+        match ensure_node_receives_my_rewards() {
+            Ok(v) if v.get("mine").and_then(|m| m.as_bool()).unwrap_or(false) || v.get("provisioned").and_then(|m| m.as_bool()).unwrap_or(false) => {
+                REWARD_RECIPIENT_CHECKED.store(true, Ordering::SeqCst);
+            }
+            Ok(v) => eprintln!("[sat-reward] the node does not reward this wallet yet ({v}); asked again next pass"),
+            Err(why) => eprintln!("[sat-reward] the node does not reward this wallet yet: {why}; asked again next pass"),
         }
     }
     // ⭐ O(NEW) PER PASS (`located_needing_fetch`): the marks below still read EVERY located `(domain, j)`; the fetch and
@@ -6376,21 +6409,33 @@ fn member_book_refresh_for(agent: &ureq::Agent, book_key: &[u8; 32], cm: &[u8; 3
 /// one only if none ran meanwhile — passes never stack (`DETECT_RUNNING`, the same guard the background kick uses).
 fn detect_delta_now() {
     use std::sync::atomic::Ordering;
+    // ⛔ BOUNDED, AND NAMED (docs/WALLET-E2E-DEEP-AUDIT-20261128.md W-STAKE): a pass in flight (MEASURED in the user's log: 23 s and 66 s
+    // each) is waited for at most DETECT_WAIT_MAX, and the action in flight says so; past it the leg is judged with what the book holds
+    // (the expiry does the work: the spend answers, never waits on another pass for good).
+    const DETECT_WAIT_MAX: Duration = Duration::from_secs(120);
     let t = Instant::now();
     let mut waited = false;
     while DETECT_RUNNING.load(Ordering::SeqCst) {
+        if !waited {
+            actions::step("reading your newest notes from the chain first");
+        }
         waited = true;
+        if t.elapsed() > DETECT_WAIT_MAX {
+            eprintln!("[member-leg] a detection pass held the scan past {} s — judging the leg with what the book holds", DETECT_WAIT_MAX.as_secs());
+            return;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     if waited {
         eprintln!("[member-leg] a detection pass was in flight — waited {} ms for it before judging the leg", t.elapsed().as_millis());
         return;
     }
-    if DETECT_RUNNING.swap(true, Ordering::SeqCst) {
+    let Some(held) = DetectRun::try_take() else {
         return; // another caller took it this instant; its pass is the refresh
-    }
+    };
+    actions::step("reading your newest notes from the chain first");
     let r = wallet_detect_impl();
-    DETECT_RUNNING.store(false, Ordering::SeqCst);
+    drop(held);
     match r {
         Ok(_) => eprintln!("[member-leg] ran one detection pass before judging the leg ({} ms)", t.elapsed().as_millis()),
         Err(e) => eprintln!("[member-leg] the detection pass before the leg failed: {e}"),
@@ -6573,6 +6618,10 @@ fn arrivals_for_book(
     let cms: std::collections::BTreeSet<[u8; 32]> = found.into_iter().chain(owned).collect();
     cms.into_iter().filter_map(|cm| arrivals.leaves_of(&cm).map(|leaves| (cm, leaves))).collect()
 }
+
+/// N2b — the most records a balance pass asks by address, and where the next pass's window starts (see the fetch loop).
+const BOOK_FETCH_PER_PASS: usize = 64;
+static BOOK_FETCH_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// ⭐ THE MEMBER BOOK'S SCOPE — a note whose spend carries the member leg: a USDm note. `spend_one_note_to` is the one caller
 /// of `MemberWitnessBook::carrier_for`, and the balance mask reads `path_ready` for USDm notes only; SAT and every created
@@ -7758,6 +7807,41 @@ async fn node_rpc(path: String, body: String) -> Result<serde_json::Value, Strin
 /// This install's resource folder (Tauri `resource_dir`), recorded at app setup. (wallet audit W22)
 static RESOURCE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// ⛔ NODE-FOLLOWS-THE-APP (2026-11-28). MEASURED on this machine: the wallet window ran 0.3.8 from /Applications while its node
+/// service (`org.monerousd.node-27780.plist`) still started the 0.3.4 node from the build folder that first installed it, because a
+/// node that already answers is REUSED (`ensure_node` step 1) and never reaches `start_node_service`'s replace-on-mismatch (W6), and
+/// the updater's helper only restarts the service under its old definition. So an update replaced the app and not its node. Now a
+/// reused node's OWN per-port service is reconciled: when its plist exists and names another binary than this app's node, the
+/// definition is replaced and the service restarted on this app's node (`start_node_service`, the one rule). The origin's classic
+/// label is never touched (`start_node_service` leaves it), and nothing runs when this wallet has no service of its own.
+/// SCALE: one file read a wallet start. AI RESISTANT (b): the binary is this app's own bundled node, found by `find_node_binary`.
+#[cfg(target_os = "macos")]
+fn reconcile_own_node_service() {
+    if node_is_named() {
+        return; // a node the operator named is theirs: this wallet never redefines its service (the watchdog's rule too)
+    }
+    let Some(bin) = find_node_binary() else { return };
+    let port = node_url().rsplit(':').next().and_then(|p| p.trim_end_matches('/').parse::<u16>().ok()).unwrap_or(27780);
+    let Ok(home) = std::env::var("HOME") else { return };
+    let plist = std::path::Path::new(&home).join(format!("Library/LaunchAgents/org.monerousd.node-{port}.plist"));
+    let Ok(cur) = std::fs::read_to_string(&plist) else { return };
+    let uid = nix::unistd::getuid().as_raw();
+    let classic = std::process::Command::new("launchctl").arg("print").arg(format!("gui/{uid}/org.monerousd.node")).output().map(|o| o.status.success()).unwrap_or(false);
+    if classic && port == 27780 {
+        return; // this port is the origin's classic service: never redefined from a wallet
+    }
+    let ours = format!("<string>{}</string><string>serve</string>", bin.display());
+    if cur.contains(&ours) {
+        return;
+    }
+    eprintln!("[ensure_node] this wallet's node service starts another node binary than this app's — moving it to {}", bin.display());
+    if let Err(e) = start_node_service(&bin, &node_data_dir()) {
+        eprintln!("[ensure_node] ⛔ the node service could not be moved to this app's node: {e}");
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn reconcile_own_node_service() {}
+
 fn find_node_binary() -> Option<PathBuf> {
     // 1. Explicit dev/ops override — the standalone default (below) stands on its own without it.
     if let Ok(p) = std::env::var("MONEROUSD_NODE_BIN") {
@@ -7773,7 +7857,15 @@ fn find_node_binary() -> Option<PathBuf> {
     //    held only macOS shapes and the bare name `usdmd-node`, so the Windows installer's `<install dir>\sidecar\
     //    usdmd-node.exe` and the .deb's `/usr/lib/<app>/sidecar/usdmd-node` were never found and those wallets had no
     //    node. Tauri's own resource folder comes first, with the platform's file name.
-    let name = if cfg!(windows) { "usdmd-node.exe" } else { "usdmd-node" };
+    find_bundled_binary("usdmd-node")
+}
+
+/// ⭐ ONE LOOKUP FOR EVERY PROGRAM THE APP SHIPS IN ITS SIDECAR (the node; NATIVE HOLDINGS H2-bundle: Monero's own
+/// `monero-wallet-rpc`): Tauri's resource folder, then beside the executable, then macOS's Contents/Resources — with the
+/// platform's file name. A program shipped in `sidecar/` and found by no lookup is the W22 class (installed, never run).
+pub(crate) fn find_bundled_binary(stem: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() };
+    let name = name.as_str();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(res) = RESOURCE_DIR.get() {
         candidates.push(res.join("sidecar").join(name));
@@ -8721,6 +8813,7 @@ async fn ensure_node() -> Result<serde_json::Value, String> {
         let blk = info.get("blocks").and_then(|b| b.as_u64()).unwrap_or(0);
         spawn_node_watchdog(); // the attach path must be supervised too — a reused node can die like any other
         eprintln!("[ensure_node] reused running node in {}ms (block {})", t_call.elapsed().as_millis(), blk);
+        reconcile_own_node_service();
         return Ok(serde_json::json!({ "running": true, "spawned": false, "reused": true, "info": info }));
     }
     // FAIL CLOSED when the operator NAMED a node and it did not answer. Forking a competing node behind the
@@ -10138,9 +10231,9 @@ pub mod harness {
         // and spawns detection in the background, so the CLI never saw a NEW note once it held one (the
         // buyer polled 150× for 300 s with 16 received notes on its own node). The app keeps the thread
         // alive; the harness runs the same detection pass here, synchronously, before it answers.
-        super::DETECT_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let held = super::DetectRun::take();
         let d = super::wallet_detect_impl();
-        super::DETECT_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
         if let Err(e) = d {
             eprintln!("[refresh] detection pass failed: {e}");
         }
@@ -12125,6 +12218,29 @@ fn wallet_rss_mib() -> Option<u64> {
 /// cons: the first poll after a receive can be one detection-latency behind (the next poll shows it —
 /// the frontend already polls); no other cost — same calls, same order, just off the render path.
 static DETECT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// ⛔ DETECT-FLAG-ALWAYS-CLEARS (2026-11-28, docs/WALLET-E2E-DEEP-AUDIT-20261128.md W-STAKE): a detection pass HOLDS `DETECT_RUNNING`
+/// only through this guard, which clears it when the pass ends by any path — a return, an error or a panic. Five sites set and cleared
+/// the flag by hand around `wallet_detect_impl`; a panic between the two would leave it set for the process's life, and every later
+/// member leg (`detect_delta_now`: a stake, a send, an object) would wait on it with no line logged. Taken only by `try_take`, so passes
+/// never stack. SCALE: one atomic.
+struct DetectRun;
+impl DetectRun {
+    /// Take the flag if no pass holds it.
+    fn try_take() -> Option<DetectRun> {
+        (!DETECT_RUNNING.swap(true, Ordering::SeqCst)).then_some(DetectRun)
+    }
+    /// Take the flag whether or not a pass holds it (the one-time restore pass and the CLI's synchronous pass, as before).
+    fn take() -> DetectRun {
+        DETECT_RUNNING.store(true, Ordering::SeqCst);
+        DetectRun
+    }
+}
+impl Drop for DetectRun {
+    fn drop(&mut self) {
+        DETECT_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 /// The wallet key the one-time synchronous restore-detection last ran for — reruns only when a different
 /// wallet opens, so "first paint carries the restored balance" holds per wallet-open, not per poll.
 static SYNC_RESTORED_KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
@@ -12192,10 +12308,10 @@ fn wallet_balance_impl() -> Result<serde_json::Value, String> {
             // locate inside is the flat cold-restore path) and only then paint. Every later poll takes the
             // instant path. cons: the single restore-time call blocks for one detection pass — the
             // OLI-indexed bound, not a chain walk; zero cost on every call after.
-            DETECT_RUNNING.store(true, Ordering::SeqCst);
+            let held = DetectRun::take();
             let t = Instant::now();
             let r = wallet_detect_impl();
-            DETECT_RUNNING.store(false, Ordering::SeqCst);
+            drop(held);
             match r {
                 Ok(_) => eprintln!(
                     "[instant-balance] restore detection completed in {}ms — first paint carries the                      full restored balance",
@@ -12206,7 +12322,7 @@ fn wallet_balance_impl() -> Result<serde_json::Value, String> {
         }
     }
     // Kick ONE background detection pass (the full existing scan, unchanged); dedup so polls never stack.
-    if !DETECT_RUNNING.swap(true, Ordering::SeqCst) {
+    if let Some(held) = DetectRun::try_take() {
         std::thread::Builder::new()
             .name("wallet-detect".into())
             .spawn(move || {
@@ -12214,7 +12330,8 @@ fn wallet_balance_impl() -> Result<serde_json::Value, String> {
                 if let Err(e) = r {
                     eprintln!("[wallet-detect] background detection pass failed: {e}");
                 }
-                DETECT_RUNNING.store(false, Ordering::SeqCst);
+                drop(held);
+                bond_pending_step(); // BOND-ACCUMULATE: a pending bond's next piece (or its re-send) goes from here too
                 let _ = bond_rewards_step(); // §BR-11: "Bond my rewards", when the holder switched it on
                 if keep_awake_on() {
                     let _ = push_keep_awake(); // §22 7: a restarted node re-learns the operator's keep-awake consent
@@ -12521,13 +12638,29 @@ fn wallet_balance_summary(key_id: [u8; 32], view: &pq::NoteView) -> Result<serde
     // `member_book_poll`, then `carrier_for`'s checks without the proof) — the cached `paths_ready` of a book the UI process
     // never refreshed read "confirming" long after the spend path could prove (brb32). One poll, one frontier parse.
     let book_agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
-    let book_ready: Vec<bool> = {
+    // ⛔⛔ REWARD-UNFOUND (docs/WALLET-NODE-MEMORY-DEEP-AUDIT-20261128.md): UNDER THE CONSTANT CHAIN NO SPEND READS THE MEMBER BOOK.
+    // `spend_one_note_to` builds no member leg when `canon_live()` (its absence wrapper is its membership, A-F114 B′) and
+    // `membership_bind_for` returns an empty leg for every object; so the book's readiness decides nothing a spend does. It still
+    // decided the MASK: every note the book could not capture read 'f' (confirming) for good. MEASURED (2026-11-28): the user's
+    // wallet owned 18,473 SAT reward notes, none spendable, and a 700-1,092 s book phase; main 1d358e68 `ui-live-send-sat` and the
+    // bridge rig's operator bond both failed "the largest spendable SAT note here is 0 SAT". Under the switch the dry run is not
+    // run (all ready) and the mask below keeps the presence verdict. AI RESISTANT (b): the mask is the wallet's own display and
+    // note pick; the node's doors verify every spend's wrapper, so a note shown spendable that cannot spend is refused there,
+    // never paid. SCALE: removes the O(owned) per-pass work under the switch. cons: none measured — the book stays whole for a
+    // pre-switch chain.
+    let canon = usdmd_node::canon_chain::canon_live();
+    let book_ready: Vec<bool> = if canon {
+        vec![true; owned_cms.len()]
+    } else {
         let legs = member_legs_ready(&book_agent, &owned_cms);
         with_member_book(&key_id, |b| {
             for ((cm, r), (_, _, asset, _, _)) in owned_cms.iter().zip(legs.iter()).zip(owned_snapshot.iter()) {
                 if let Err(why) = r {
                     if book_witnesses(asset) {
-                        eprintln!("[member-book] a note is not spendable yet ({why}): {}", b.explain_unready(cm));
+                        // ⛔ LEGS-MEMO (WALLET-IDLE-CPU): once a note's inputs move, never once a poll
+                        if let Some(why_more) = b.explain_unready_once(cm) {
+                            eprintln!("[member-book] a note is not spendable yet ({why}): {why_more}");
+                        }
                     }
                 }
             }
@@ -13704,7 +13837,18 @@ fn wallet_detect_impl() -> Result<serde_json::Value, String> {
         // own 22.0 change never reached the book and read "confirming" after the restart.
         let mut fetched_addrs: std::collections::HashMap<u64, Option<(Option<u64>, Vec<u8>)>> = std::collections::HashMap::new();
         let mut fetched = 0usize;
-        for (cm, addr, _slot) in book_fetch_plan(&book_candidates, &pos_by_cm, &offered) {
+        // ⛔ N2b (docs/WALLET-NODE-MEMORY-DEEP-AUDIT-20261128.md) — AT MOST `BOOK_FETCH_PER_PASS` ASKS A PASS, ROTATING. MEASURED why (the
+        // user's wallet, 2026-11-28): 18,473 uncaptured SAT reward notes were each asked by address on EVERY pass while the node
+        // answered `[record-miss] … the store does not` (985 lines in 3 MB of its log), so a pass cost O(owned) node asks for ever. The
+        // cap that once stood here starved the notes behind the first 64 (the comment above); a ROTATING window gives every note its
+        // turn, each pass starting where the last stopped, so the per-pass cost is a constant and no note waits more than
+        // owned / BOOK_FETCH_PER_PASS passes. cons: an owned note the stream no longer carries reaches the book up to that many passes
+        // later (one pass for a wallet of ≤ 64 such notes, today's every wallet but a producer's).
+        // REWARD-UNFOUND: the by-address fetch only feeds the member book, which no spend reads under the constant chain
+        let plan = if usdmd_node::canon_chain::canon_live() { Vec::new() } else { book_fetch_plan(&book_candidates, &pos_by_cm, &offered) };
+        let start = if plan.is_empty() { 0 } else { BOOK_FETCH_NEXT.fetch_add(BOOK_FETCH_PER_PASS, std::sync::atomic::Ordering::Relaxed) % plan.len() };
+        let rotated: Vec<_> = plan.iter().cycle().skip(start).take(plan.len().min(BOOK_FETCH_PER_PASS)).cloned().collect();
+        for (cm, addr, _slot) in rotated {
             let cm = &cm;
             let entry = fetched_addrs.entry(addr).or_insert_with(|| {
                 fetched += 1;
@@ -13738,7 +13882,32 @@ fn wallet_detect_impl() -> Result<serde_json::Value, String> {
                 Some((None, _)) => eprintln!(
                     "[member-book] the record at address {addr} has not folded on the node yet — the stream captures it at its fold"
                 ),
-                None => eprintln!("[member-book] the node served no record at address {addr} (slot {_slot})"),
+                None => {
+                    // ⭐ OLD-NOTE PATH (2026-11-29; the user's wallet held 7,872 notes "pending capture" for ever): the node no longer
+                    // stores this record's notes, but its block in the node's on-disk window keeps the record's 256 leaf commitments
+                    // (`/record_commitments`), exactly the leaves a spend path needs. Nothing is believed: the book places the path
+                    // only if it refolds to the node's own ring root (`carrier_for`).
+                    let got = agent
+                        .post(&format!("{}/record_commitments", node_url()))
+                        .send_json(serde_json::json!({ "addr": addr }))
+                        .ok()
+                        .and_then(|r| r.into_json::<serde_json::Value>().ok());
+                    let from_window = got.as_ref().and_then(|v| {
+                        let cms = hex::decode(v.get("commitments_hex")?.as_str()?).ok()?;
+                        let ord = v.get("ordinal").and_then(serde_json::Value::as_u64)?;
+                        (cms.len() == usdmd_node::cover::BLOCK_FIXED_NOTE_COUNT * 32).then(|| {
+                            let leaves: Vec<usdmd_node::spend_frontier::Digest4> = cms
+                                .chunks_exact(32)
+                                .map(|c| usdmd_node::spend_frontier::note_leaf_of(&<[u8; 32]>::try_from(c).unwrap_or([0u8; 32])))
+                                .collect();
+                            (leaves, ord)
+                        })
+                    });
+                    match from_window {
+                        Some((leaves, ord)) => restored.push((*cm, leaves, ord)),
+                        None => eprintln!("[member-book] the node served no record at address {addr} (slot {_slot}), and no window block holds its commitments"),
+                    }
+                }
             }
         }
         if fetched > 0 {
@@ -14743,6 +14912,28 @@ async fn wallet_activity() -> Result<serde_json::Value, String> {
             "from_asset": from_asset,
             "to_asset": to_asset,
             "swap_status": s.status,
+        }));
+    }
+    // ⛔ IN-FLIGHT ACTIONS (actions.rs): a stake (and every action that registers) is a row from the moment it is confirmed —
+    // "pending" with its phase while the wallet works or the network has it, "confirmed" once its note is in a block, "failed"
+    // with the reason when it stopped (nothing moved). A pending row sorts at the live tip, so it leads the list.
+    for a in actions::list(&landed_note_fps()) {
+        let (status, height) = match a.outcome.as_str() {
+            "landed" => ("confirmed", node_tip_height.saturating_sub(1)),
+            "refused" | "failed" => ("failed", 0),
+            _ => ("pending", node_tip_height),
+        };
+        entries.push(serde_json::json!({
+            "kind": a.kind,
+            "direction": "out",
+            "amount": (a.usdm * 1e8).round() as u64,
+            "usdm": a.usdm,
+            "height": height,
+            "status": status,
+            "label": a.label,
+            "phase": a.phase,
+            "why": a.why,
+            "time_ms": a.started_ms,
         }));
     }
     entries.sort_by(|a, b| {
@@ -17012,12 +17203,72 @@ off_ui_thread!(wallet_send_status => wallet_send_status_blocking(nullifier_hex: 
 #[tauri::command]
 async fn wallet_stake(amount_usdm: f64, lock_tier: Option<u8>) -> Result<serde_json::Value, String> {
     // DB-304: off the UI thread (see `wallet_send`); the stake itself is `wallet_stake_blocking`.
-    tauri::async_runtime::spawn_blocking(move || {
-        require_user_approval(format!("Stake {amount_usdm} USDm"))?; // DB-373
-        wallet_stake_blocking(amount_usdm, lock_tier)
+    // ⛔ IN-FLIGHT ACTIONS (actions.rs): the stake is registered the moment it is confirmed and named at every step, so the
+    // tray and Activity show it across page switches and a wait always says what it waits on
+    let id = actions::begin("stake", &format!("Stake {amount_usdm} USDm"), amount_usdm, "waiting for your approval (Touch ID or password)");
+    let r = tauri::async_runtime::spawn_blocking(move || {
+        actions::set_current(id);
+        let r = require_user_approval(format!("Stake {amount_usdm} USDm")).and_then(|()| { // DB-373
+            actions::step("choosing the note to stake");
+            wallet_stake_blocking(amount_usdm, lock_tier)
+        });
+        actions::set_current(0);
+        r
     })
         .await
-        .map_err(|e| format!("wallet_stake task failed: {e}"))?
+        .map_err(|e| format!("wallet_stake task failed: {e}"))
+        .and_then(|r| r);
+    match &r {
+        Ok(v) if v.get("published").and_then(|p| p.as_bool()) == Some(true) => actions::end(id, "published", ""),
+        Ok(v) => actions::end(id, "refused", &format!("the network did not take it ({})", v.get("outcome").and_then(|o| o.as_str()).unwrap_or("no reason given"))),
+        Err(e) => actions::end(id, "failed", e),
+    }
+    r.map(|mut v| {
+        v["action_id"] = serde_json::json!(id);
+        v
+    })
+}
+
+/// ⛔ IN-FLIGHT ACTIONS — this wallet's actions (kind, amount, phase, outcome), newest first: the tray and Activity read them.
+fn wallet_actions_body() -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({ "actions": actions::list(&landed_note_fps()) }))
+}
+off_ui_thread!(wallet_actions => wallet_actions_body());
+// ⭐⭐ NATIVE HOLDINGS H1 (AGENTS.md §1 TRUE NORTH STAR, user 2026-11-28): the Bitcoin this wallet holds in its own vault keys —
+// its balance and dollars, a receive address, and a send on Bitcoin; no mint, no collateral (`holdings.rs`)
+use holdings::{btc_holding_blocking, btc_send_blocking, btc_send_quote_blocking, btc_swap_blocking, btc_swap_quote_blocking, xmr_holding_blocking, xmr_send_blocking, xmr_send_quote_blocking, xmr_swap_blocking, xmr_swap_quote_blocking, eth_holding_blocking, eth_send_blocking, eth_send_quote_blocking, sol_holding_blocking, sol_send_blocking, sol_send_quote_blocking, zec_holding_blocking, zec_send_blocking, zec_send_quote_blocking};
+off_ui_thread!(wallet_btc_holding => btc_holding_blocking());
+off_ui_thread!(wallet_btc_send_quote => btc_send_quote_blocking(to: String, btc: f64));
+off_ui_thread_approved!(wallet_btc_send => btc_send_blocking(to: String, btc: f64) ; format!("Send {btc} BTC from your Bitcoin to {to}"));
+off_ui_thread!(wallet_btc_swap_quote => btc_swap_quote_blocking(to: String, btc: f64));
+off_ui_thread_approved!(wallet_btc_swap => btc_swap_blocking(to: String, btc: f64) ; format!("Swap {btc} BTC from your Bitcoin to {to} over the bridge"));
+off_ui_thread!(wallet_xmr_holding => xmr_holding_blocking());
+off_ui_thread!(wallet_xmr_send_quote => xmr_send_quote_blocking(to: String, xmr: f64));
+off_ui_thread_approved!(wallet_xmr_send => xmr_send_blocking(to: String, xmr: f64) ; format!("Send {xmr} XMR from your Monero to {to}"));
+off_ui_thread!(wallet_xmr_swap_quote => xmr_swap_quote_blocking(to: String, xmr: f64));
+off_ui_thread_approved!(wallet_xmr_swap => xmr_swap_blocking(to: String, xmr: f64) ; format!("Swap {xmr} XMR from your Monero to {to} through the SAT pools"));
+off_ui_thread!(wallet_eth_holding => eth_holding_blocking());
+off_ui_thread!(wallet_eth_send_quote => eth_send_quote_blocking(to: String, eth: f64));
+off_ui_thread_approved!(wallet_eth_send => eth_send_blocking(to: String, eth: f64) ; format!("Send {eth} ETH from your Ether to {to}"));
+off_ui_thread!(wallet_sol_holding => sol_holding_blocking());
+off_ui_thread!(wallet_sol_send_quote => sol_send_quote_blocking(to: String, sol: f64));
+off_ui_thread_approved!(wallet_sol_send => sol_send_blocking(to: String, sol: f64) ; format!("Send {sol} SOL from your SOL to {to}"));
+off_ui_thread!(wallet_zec_holding => zec_holding_blocking());
+off_ui_thread!(wallet_zec_send_quote => zec_send_quote_blocking(to: String, zec: f64));
+off_ui_thread_approved!(wallet_zec_send => zec_send_blocking(to: String, zec: f64) ; format!("Send {zec} ZEC from your Zcash to {to}"));
+
+/// The seed fingerprints of this wallet's scanned notes that have a block height (an action's created note has landed).
+fn landed_note_fps() -> std::collections::HashSet<String> {
+    let s = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    s.as_ref()
+        .map(|st| {
+            st.owned
+                .iter()
+                .filter(|n| n.height != u64::MAX)
+                .map(|n| hex::encode(blake3::hash(&leaf4_to_bytes(n.seed)).as_bytes()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// ⭐ §BR-3 17.6 / DB-237 — STAKE `amount_usdm` privately: the smallest USDm note covering it is spent into a staked note of
@@ -17190,6 +17441,7 @@ fn stake_submit(
         out1_opening,
         reward_blind,
     };
+    actions::step("proving the stake (a few seconds)");
     let (carrier, o) = prove_stake_carrier_bytes(&w, e_now, u64::from(rate)).ok_or("the stake carrier did not prove — nothing was sent")?;
     let (cm0, cm1) = (leaf4_to_bytes(o.out_cms[0]), leaf4_to_bytes(o.out_cms[1]));
     if out0_note[..32] != cm0[..] || out1_note[..32] != cm1[..] || leaf4_to_bytes(o.nullifier) != input_nf || o.reward != reward {
@@ -17197,10 +17449,13 @@ fn stake_submit(
     }
     let in_leaf = stake_input_leaf(&w);
     let cm_in = leaf4_to_bytes(in_leaf);
+    actions::step("proving the note you stake is unspent");
     let canon_absence_hex = object_canon_hex(&[(o.nullifier, in_leaf, lc_blind)], "stake")?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
+    actions::step("proving the note you stake is yours");
     let (membership_carrier_hex, membership_tip_hex) = membership_bind_for(&agent, &cm_in, o.nullifier, lc_blind)
         .ok_or("the note's membership cannot be proved yet (its member leg is not ready) — nothing was sent")?;
+    actions::step("sending to the network (it checks the proof before it answers)");
     let recs = self_note_clue_records(&loc_sk, &[cm0, cm1], &[Some(j0), j1]);
     // The node proves, admits and relays the stake before it answers; a loaded node can take past a minute (wallet audit
     // D1: at 60 s the wallet read "failed" while the node had accepted the stake, so the next press spent the same note).
@@ -17256,7 +17511,10 @@ fn stake_submit(
                     None => replace_input_with_remainder(&view, (value_in, in_seed), 0, &out1_note, in_seed),
                 }
                 match pq::scan_note_full(&out0_note, &dk, &keys.spk) {
-                    Some((_, s0)) => record_own_output(&view, out0_value, tag0, s0, &out0_note),
+                    Some((_, s0)) => {
+                        actions::note(actions::current(), &leaf4_to_bytes(s0)); // ⛔ its landing is read by this note
+                        record_own_output(&view, out0_value, tag0, s0, &out0_note)
+                    }
                     None => eprintln!("[stake] ⛔ the staked note this wallet just sealed does not open with its own key — not recorded; the scan must find it"),
                 }
             }
@@ -17315,8 +17573,9 @@ off_ui_thread_approved!(wallet_unstake => wallet_unstake_blocking() ; "Unstake y
 /// * Already running it: one read, nothing changes.
 /// * Otherwise: hand the node the DERIVED vote keypair over loopback (`/provision_validator`). The seed and every
 ///   decapsulation key stay in the wallet; the node derives its custody keys from the vote key itself. The node proves
-///   the pair, refuses to replace an identity that holds weight, installs, and restarts itself. This waits for it to
-///   come back on the derived id.
+///   the pair, refuses to replace an identity that holds weight, installs, and switches to it LIVE (BOND-REDESIGN
+///   2026-11-29: no exit, no supervisor — `/validator_id` answers the new id at once and every signer re-attaches within
+///   one voter tick). This reads the id back once more to confirm it.
 /// So a bond always sits on an identity the operator can re-derive, and a lost node machine is recovered by pointing
 /// the wallet at a fresh node: the same call re-provisions the same identity.
 fn ensure_node_runs_my_validator_identity() -> Result<[u8; 32], String> {
@@ -17363,20 +17622,21 @@ fn ensure_node_runs_my_validator_identity() -> Result<[u8; 32], String> {
     if resp.get("validator_id_hex").and_then(|v| v.as_str()) != Some(want_hex.as_str()) {
         return Err("the node installed a different validator identity than this wallet derives".into());
     }
-    // The node restarts onto the new identity (its supervisor brings it straight back). Poll until it answers with it.
-    // A UX wait with a legible end, never a consensus bound: nothing is refused on the chain when it expires.
-    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    // The node switches to the new identity live (no restart): its `/validator_id` answers the new id from the install on.
+    // A node built before BOND-REDESIGN still restarts itself onto it, so a short read-back covers both; a UX wait with a
+    // legible end, never a consensus bound: nothing is refused on the chain when it expires.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         if read_id().as_deref() == Some(want_hex.as_str()) {
             eprintln!("[validator] this node now validates under your seed-derived identity");
             return as_id(&want_hex);
         }
         if std::time::Instant::now() > deadline {
-            return Err("the node did not come back on your validator identity within 3 minutes; it keeps the \
-                        identity installed, so retrying needs no setup"
+            return Err("the node installed your validator identity but does not answer with it yet; nothing was spent, \
+                        and bonding again needs no setup"
                 .into());
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -18132,7 +18392,7 @@ fn wallet_my_bond_blocking() -> Result<serde_json::Value, String> {
         "earned_usdm": resp.get("own_yield_atomic").and_then(|b| b.as_u64()).map(|a| a as f64 / 1e8),
         "required_bond_sat": resp.get("required_bond_floor").and_then(|b| b.as_u64()).map(|a| a as f64 / 1e8),
         "keep_awake": keep_awake_on(),
-        "rebond": rebond_if_unseated(custody_sat),
+        "rebond": bond_progress(custody_sat),
     }))
 }
 off_ui_thread!(wallet_my_bond => wallet_my_bond_blocking());
@@ -18144,53 +18404,102 @@ off_ui_thread!(wallet_my_bond => wallet_my_bond_blocking());
 /// with a fresh anchor once it has waited past the anchor ring; the input note is the same, so a first send that did land makes the
 /// second a double spend every node refuses by its nullifier set. BORROWED: a wallet resending its own unconfirmed transaction
 /// (Bitcoin Core `ResendWalletTransactions`). cons: one more bond proof per rewound bond, at most `REBOND_ATTEMPTS_MAX`.
-fn rebond_if_unseated(custody_sat: u64) -> Option<String> {
-    let (weight, due, input_seed) = {
+///
+/// ⭐⭐ BOND-ACCUMULATE (2026-11-29) — and it is the ONE path a bond moves forward on: the last piece sent has seated when the seat
+/// reaches `expect`; then, below the target, the next piece is sent (a top-up of the seated locked note); a piece that did not seat
+/// within the anchor ring is sent again with its own note, exactly as before. Run by the status poll and by every detection pass
+/// ([`bond_pending_step`]), so a bond keeps moving with the page closed; [`BOND_SEND`] keeps two senders off one locked note.
+fn bond_progress(custody_sat: u64) -> Option<String> {
+    let _one = BOND_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, due) = {
         let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
         let p = pending_bond_get(&mut g)?;
-        if custody_sat > 0 {
-            // seated: done once the seat is final (no rewind reaches below finality); until then a rewind can take it back
-            if node_finalized_height() >= p.submitted_at.saturating_add(REBOND_AFTER_BLOCKS) {
-                pending_bond_set(&mut g, None);
+        let seated = custody_sat > 0 && custody_sat >= p.expect;
+        if seated {
+            if custody_sat >= p.target {
+                // the whole weight is seated: done once it is final (no rewind reaches below finality)
+                if node_finalized_height() >= p.submitted_at.saturating_add(REBOND_AFTER_BLOCKS) {
+                    pending_bond_set(&mut g, None);
+                }
+                return None;
             }
-            return None;
+            (p, None)
+        } else {
+            if p.attempts >= REBOND_ATTEMPTS_MAX {
+                return Some(format!("the bond did not seat after {} sends; bond again to retry", p.attempts + 1));
+            }
+            let due = node_tip_height().saturating_sub(p.submitted_at) >= REBOND_AFTER_BLOCKS;
+            (p.clone(), Some(due))
         }
-        if p.attempts >= REBOND_ATTEMPTS_MAX {
-            return Some(format!("the bond did not seat after {} sends; bond again to retry", p.attempts + 1));
-        }
-        (p.weight, node_tip_height().saturating_sub(p.submitted_at) >= REBOND_AFTER_BLOCKS, p.input_seed)
     };
-    if !due {
-        return Some("sent, waiting to seat".into());
+    match due {
+        // the last piece is seated, the target is not: the next piece tops the seat up
+        None => {
+            let left = p.target.saturating_sub(custody_sat);
+            match bond_sat_impl(left, None) {
+                Ok(r) => {
+                    let piece = r.get("piece").and_then(|v| v.as_u64()).unwrap_or(left);
+                    let expect = r.get("weight").and_then(|v| v.as_u64()).unwrap_or(custody_sat + piece);
+                    let input_seed = *LAST_BOND_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
+                    pending_bond_set(
+                        &mut g,
+                        Some(PendingBond { weight: piece, submitted_at: node_tip_height(), attempts: 0, input_seed, target: p.target, expect }),
+                    );
+                    eprintln!("[bond] the next piece of the bond is sent: the seat reaches {expect} of {} base units when it folds", p.target);
+                    Some(format!("bonding: {} of {} SAT seated, the next piece is on its way", custody_sat as f64 / 1e8, p.target as f64 / 1e8))
+                }
+                Err(e) => Some(format!("{} of {} SAT seated; the next piece waits: {e}", custody_sat as f64 / 1e8, p.target as f64 / 1e8)),
+            }
+        }
+        Some(false) => Some(if custody_sat > 0 {
+            format!("bonding: {} of {} SAT seated, the next piece is waiting to seat", custody_sat as f64 / 1e8, p.target.max(p.expect) as f64 / 1e8)
+        } else {
+            "sent, waiting to seat".into()
+        }),
+        Some(true) => {
+            {
+                let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mut q) = pending_bond_get(&mut g) {
+                    q.attempts += 1;
+                    pending_bond_set(&mut g, Some(q));
+                }
+            }
+            eprintln!("[bond] the bond piece this wallet sent has not seated {REBOND_AFTER_BLOCKS} blocks on (its anchor can have left the chain in a fold rewind) — proving it again with a fresh anchor");
+            // ⛔⛔ B7 (lane speed5, 2026-11-17, docs/BOND-FLOOR-DEEP-AUDIT-20261117.md) — THE RESEND SPENDS THE FIRST SEND'S NOTE, AND ONLY
+            // IT: the first send landed → its note is spent → no note matches → nothing is spent; it was rewound away → the same note is
+            // spendable → the piece is proven again with a fresh anchor. (MEASURED before: a resend locked a second note, main 7344a2c8.)
+            let Some(seed) = p.input_seed else {
+                return Some("the pending bond names no input note (an older record); bond again to retry".into());
+            };
+            match bond_sat_impl(p.weight, Some(seed)) {
+                Ok(_) => {
+                    let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(mut q) = pending_bond_get(&mut g) {
+                        q.submitted_at = node_tip_height();
+                        pending_bond_set(&mut g, Some(q));
+                    }
+                    Some("sent again with a fresh anchor".into())
+                }
+                Err(e) => Some(format!("re-send not taken yet: {e}")),
+            }
+        }
     }
-    {
+}
+
+/// ⭐ BOND-ACCUMULATE — the bond's background step (every detection pass): while a bond is pending, read the seat and move it on
+/// through [`bond_progress`]. One read of this node's validator seat a pass, and only while a bond is pending.
+fn bond_pending_step() {
+    let pending = {
         let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut p) = pending_bond_get(&mut g) {
-            p.attempts += 1;
-            pending_bond_set(&mut g, Some(p));
-        }
-    }
-    eprintln!("[bond] the bond this wallet sent has not seated {REBOND_AFTER_BLOCKS} blocks on (its anchor can have left the chain in a fold rewind) — proving it again with a fresh anchor");
-    // ⛔⛔ B7 (lane speed5, 2026-11-17, docs/BOND-FLOOR-DEEP-AUDIT-20261117.md) — THE RESEND SPENDS THE FIRST SEND'S NOTE, AND ONLY IT. This
-    // function's own doc says so ("the input note is the same, so a first send that did land makes the second a double spend every node
-    // refuses"); the code called a fresh bond, which takes ANY covering note. MEASURED (real 3-node bond-floor, main 7344a2c8): operator0
-    // published 3,000,000 base units, its node read no seat, the resend locked a second note ("published: 6000000"), both seated, and
-    // custody read 9,000,000 for two founders' 0.03 SAT bonds. Now: the first send landed → its note is spent → no note matches → nothing
-    // is spent; the first send was rewound away → the same note is spendable → the bond is proven again with a fresh anchor.
-    // cons: a record written before this field (no input) is not re-sent; the app shows "bond again to retry", as after the attempts cap.
-    let Some(seed) = input_seed else {
-        return Some("the pending bond names no input note (an older record); bond again to retry".into());
+        pending_bond_get(&mut g).is_some()
     };
-    match bond_sat_impl(weight, Some(seed)) {
-        Ok(_) => {
-            let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut p) = pending_bond_get(&mut g) {
-                p.submitted_at = node_tip_height();
-                pending_bond_set(&mut g, Some(p));
+    if pending {
+        if let Ok(v) = wallet_my_bond_blocking() {
+            if let Some(st) = v.get("rebond").and_then(|r| r.as_str()) {
+                eprintln!("[bond] {st}");
             }
-            Some("sent again with a fresh anchor".into())
         }
-        Err(e) => Some(format!("re-send not taken yet: {e}")),
     }
 }
 
@@ -18308,16 +18617,53 @@ off_ui_thread!(wallet_sat_status => wallet_sat_status_blocking());
 /// record roots like every spend; the statement is signed by this wallet's seed-derived validator identity, which the node
 /// runs (`ensure_node_runs_my_validator_identity`); and the object is posted to `/submit_sat_bond`. Nothing here is a local
 /// mutation: the weight seats and the change is credited when a block carrying the bond folds on every node.
+///
+/// ⭐⭐ BOND-ACCUMULATE (lane speed5-b4, 2026-11-29; AGENTS.md §2 RELIABLE) — A BOND IS A TARGET, NOT ONE NOTE. Every spend on this
+/// chain is single-input, and SAT arrives as many small notes (one a mined block), so "lock ONE note that covers the weight" refused
+/// any bond above the largest single reward (MEASURED 2026-11-28, bridge proof: "no single note >= 0.03 SAT"). The borrowed shape
+/// is Ethereum's deposit contract: deposits ACCUMULATE onto one validator. This chain already proves the accumulation — the
+/// re-bond (`AssetRebondWitness`: the seated locked note + one fresh note → one locked note of the sum). So the press sends the
+/// first piece (the largest spendable SAT note, or a part of it when it covers the rest), records the target, and each detection
+/// pass sends the next piece once the chain shows the last one seated ([`bond_progress`], the one general path; it also re-sends a
+/// piece a fold rewind took back). The person waits on nothing they can see stall: the status names the SAT bonded so far.
+/// Long-term: one record on this device (`pending-bond.json`), cleared once the full weight is final; one spend per note bonded,
+/// the same as a payment from many notes. AI RESISTANT (a): every piece is a proven bond or re-bond the door checks; nothing here
+/// is a local mutation.
 fn wallet_bond_sat_blocking(amount_sat: f64) -> Result<serde_json::Value, String> {
     let weight = usdm_to_atomic(amount_sat)?; // DB-319: the one 8-dp conversion (SAT has the same base unit)
-    let r = bond_sat_impl(weight, None);
-    if r.is_ok() {
-        let input_seed = *LAST_BOND_INPUT.lock().unwrap_or_else(|e| e.into_inner());
-        let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
-        let attempts = pending_bond_get(&mut g).filter(|p| p.weight == weight).map_or(0, |p| p.attempts);
-        pending_bond_set(&mut g, Some(PendingBond { weight, submitted_at: node_tip_height(), attempts, input_seed }));
+    let total = spendable_sat_total()?;
+    if weight > total {
+        return Err(format!(
+            "you can bond up to {} SAT (all the SAT this wallet can spend now) — nothing was spent",
+            total as f64 / 1e8
+        ));
     }
-    r
+    let _one = BOND_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    let r = bond_sat_impl(weight, None)?;
+    let piece = r.get("piece").and_then(|v| v.as_u64()).unwrap_or(weight);
+    let expect = r.get("weight").and_then(|v| v.as_u64()).unwrap_or(piece);
+    // the seat held `expect - piece` before this piece; the person asked for `weight` more than that
+    let target = expect.saturating_sub(piece).saturating_add(weight);
+    let input_seed = *LAST_BOND_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner());
+    pending_bond_set(&mut g, Some(PendingBond { weight: piece, submitted_at: node_tip_height(), attempts: 0, input_seed, target, expect }));
+    let mut r = r;
+    r["target_sat"] = serde_json::json!(target as f64 / 1e8);
+    r["pieces_left"] = serde_json::json!(target > expect);
+    Ok(r)
+}
+
+/// All the SAT this wallet can spend now, in base units (what a bond can reach, piece by piece).
+fn spendable_sat_total() -> Result<u64, String> {
+    let sat_tag = usdmd_node::satoshi::asset_tag();
+    let held = PROVEN_SPENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let s = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    let st = s.as_ref().ok_or("no wallet open")?;
+    Ok(st
+        .owned
+        .iter()
+        .filter(|n| n.asset == sat_tag && spendable_now(&st.spent, &st.pending_change, &held, n.amount, n.seed, &n.nf))
+        .fold(0u64, |t, n| t.saturating_add(n.amount)))
 }
 
 /// A bond this wallet sent whose seat is not FINAL yet: what the status poll needs to send it again (`wallet_my_bond_blocking`).
@@ -18333,7 +18679,18 @@ struct PendingBond {
     /// it. `None` on a record written before this field (then the resend refuses rather than lock another note).
     #[serde(default)]
     input_seed: Option<Digest4>,
+    /// ⭐ BOND-ACCUMULATE (2026-11-29): the custody weight the person asked for in all (0 on an older record: one piece only).
+    #[serde(default)]
+    target: u64,
+    /// ⭐ BOND-ACCUMULATE: the seat's custody weight once the LAST piece sent seats (`bond_sat_impl`'s `total`); the next piece
+    /// goes once the chain shows it (0 on an older record: any seat counts).
+    #[serde(default)]
+    expect: u64,
 }
+/// ⭐ BOND-ACCUMULATE: one bond send at a time on this device — the Bond button, "Become a validator", the background step and
+/// "Bond my rewards" each build a piece on the seat's CURRENT locked note, so two at once would both consume it (the second is
+/// refused by the nullifier set, its proof wasted). Held for the length of one piece's build and send.
+static BOND_SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// B7: the input note `bond_sat_impl` chose for the bond it is building, read back by the caller that records the pending bond.
 static LAST_BOND_INPUT: std::sync::Mutex<Option<Digest4>> = std::sync::Mutex::new(None);
 static PENDING_BOND: std::sync::Mutex<Option<PendingBond>> = std::sync::Mutex::new(None);
@@ -18396,26 +18753,27 @@ fn bond_sat_impl(weight: u64, only_seed: Option<Digest4>) -> Result<serde_json::
         (w.scan_ek.clone(), w.loc_sk, w.validator_root, w.note_keys())
     };
     let view = keys.view();
-    // the input: this wallet's smallest spendable SAT note that covers the weight
+    // the input: this wallet's smallest spendable SAT note that covers the weight; ⭐ BOND-ACCUMULATE: when none does, the
+    // LARGEST spendable SAT note is this PIECE (all of it), and the caller's target brings the rest piece by piece (top-ups)
     let (value_in, in_seed) = {
         let held = PROVEN_SPENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let s = SCAN.lock().unwrap_or_else(|e| e.into_inner());
         let st = s.as_ref().ok_or_else(|| "no wallet open".to_string())?;
-        st.owned
-            .iter()
-            .filter(|n| n.asset == sat_tag && n.amount >= weight && spendable_now(&st.spent, &st.pending_change, &held, n.amount, n.seed, &n.nf))
-            .filter(|n| only_seed.map_or(true, |s| n.seed == s))
+        let candidates = || {
+            st.owned
+                .iter()
+                .filter(|n| n.asset == sat_tag && n.amount > 0 && spendable_now(&st.spent, &st.pending_change, &held, n.amount, n.seed, &n.nf))
+                .filter(|n| only_seed.map_or(true, |s| n.seed == s))
+        };
+        candidates()
+            .filter(|n| n.amount >= weight)
             .min_by_key(|n| n.amount)
+            .or_else(|| if only_seed.is_none() { candidates().max_by_key(|n| n.amount) } else { None })
             .map(|n| (n.amount, n.seed))
-            .ok_or_else(|| {
-                let largest = st.owned.iter().filter(|n| n.asset == sat_tag).map(|n| n.amount).max().unwrap_or(0);
-                format!(
-                    "no single SAT note covers {amount_sat} SAT (the largest spendable SAT note here is {} SAT). A custody bond locks ONE \
-                     note; bond up to that amount. Nothing was spent.",
-                    largest as f64 / 1e8
-                )
-            })?
+            .ok_or_else(|| format!("no spendable SAT note can go into the bond of {amount_sat} SAT now. Nothing was spent."))?
     };
+    let weight = weight.min(value_in); // this piece's weight: all the note when it is a piece, else the asked weight
+    let piece = weight;
     *LAST_BOND_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_seed); // B7: the caller records the note this bond spends
     let in_owner = keys.owner(in_seed);
     let input_nf = pq_spend::note_nullifier_asset(value_in, &in_owner, sat_tag);
@@ -18565,6 +18923,7 @@ fn bond_sat_impl(weight: u64, only_seed: Option<Digest4>) -> Result<serde_json::
         "verdict": reply.get("verdict").cloned().unwrap_or("UNKNOWN".into()),
         "rebond": rebond_leg.is_some(),
         "weight": weight,
+        "piece": piece,
         "sat": weight as f64 / 1e8,
         "detail": reply.get("detail").cloned().unwrap_or("".into()),
     }))
@@ -18580,32 +18939,12 @@ fn validator_platform_refusal(os: &str) -> Option<&'static str> {
     )
 }
 
-/// The largest single SAT note this wallet can spend now (the bond takes one note), in base units.
-fn largest_spendable_sat() -> Result<u64, String> {
-    let sat_tag = usdmd_node::satoshi::asset_tag();
-    // a poisoned lock still holds this wallet's own last write: it is read as it stands
-    let held = match PROVEN_SPENT.lock() {
-        Ok(g) => g.clone(),
-        Err(p) => p.into_inner().clone(),
-    };
-    let s = match SCAN.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    let st = s.as_ref().ok_or("no wallet open")?;
-    Ok(st
-        .owned
-        .iter()
-        .filter(|n| n.asset == sat_tag && spendable_now(&st.spent, &st.pending_change, &held, n.amount, n.seed, &n.nf))
-        .fold(0, |m, n| m.max(n.amount)))
-}
-
 /// The one-screen terms of "Become a validator", shown before anything moves: the SAT bonded and its dollar cost, what the
 /// machine must do, what it earns, the 21-day exit and what each slash costs — in plain words.
 fn become_validator_terms() -> String {
-    let bond = match largest_spendable_sat() {
-        Ok(w) => format!("{} SAT (your largest SAT note)", w as f64 / 1e8),
-        Err(why) => format!("your largest SAT note ({why})"),
+    let bond = match spendable_sat_total() {
+        Ok(w) => format!("{} SAT (all the SAT you can spend now)", w as f64 / 1e8),
+        Err(why) => format!("all the SAT you can spend now ({why})"),
     };
     format!(
         "Become a validator: bond {bond} as custody weight. Network fee $0.00; SAT has no dollar \
@@ -18623,7 +18962,7 @@ fn wallet_become_validator_blocking() -> Result<serde_json::Value, String> {
     if let Some(why) = validator_platform_refusal(std::env::consts::OS) {
         return Err(why.to_string());
     }
-    let weight = largest_spendable_sat()?;
+    let weight = spendable_sat_total()?;
     if weight == 0 {
         return Err("You hold no SAT yet. Mine or buy SAT first — nothing was spent.".into());
     }
@@ -18635,12 +18974,12 @@ fn wallet_become_validator_blocking() -> Result<serde_json::Value, String> {
         .ok_or("the node did not say the chain's required bond — nothing was spent")?;
     if weight < floor {
         return Err(format!(
-            "The chain asks validators for at least {} SAT right now and your largest SAT note holds {} — nothing was spent.",
+            "The chain asks validators for at least {} SAT right now and you can spend {} SAT — nothing was spent.",
             floor as f64 / 1e8,
             weight as f64 / 1e8
         ));
     }
-    let mut r = bond_sat_impl(weight, None)?;
+    let mut r = wallet_bond_sat_blocking(weight as f64 / 1e8)?;
     r["became_validator"] = serde_json::Value::Bool(true);
     Ok(r)
 }
@@ -19663,8 +20002,15 @@ off_ui_thread!(wallet_register_clue => wallet_register_clue_blocking());
 fn wallet_asset_price_blocking(asset: String) -> Result<serde_json::Value, String> {
     let asset = asset.trim().to_uppercase();
     // which coins the bridge holds, and how many atoms make one, is the chain's one table (never a list kept here)
-    let coin = usdmd_node::bridge_assets::by_ticker(&asset).ok_or_else(|| format!("{asset} is not a coin the bridge holds"))?;
-    let units_per_coin = coin.atoms_per_coin() as f64;
+    // a bridged coin, or a coin the relays price before the bridge holds it (P1: Ether, Zcash) — the node's tables, never a list here
+    let (name, units_per_coin) = match usdmd_node::bridge_assets::by_ticker(&asset) {
+        Some(c) => (c.name, c.atoms_per_coin() as f64),
+        None => usdmd_node::bridge_assets::PRICED_ONLY
+            .iter()
+            .find(|p| p.ticker == asset)
+            .map(|p| (p.name, 10f64.powi(p.decimals as i32)))
+            .ok_or_else(|| format!("{asset} has no price on this chain (no two relay networks price it)"))?,
+    };
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).build();
     let v: serde_json::Value = agent
         .get(&format!("{}/price_marks", node_url()))
@@ -19684,7 +20030,7 @@ fn wallet_asset_price_blocking(asset: String) -> Result<serde_json::Value, Strin
     if !(usd > 0.0) {
         return Err(format!("the chain's {asset} price mark is zero — no quote"));
     }
-    Ok(serde_json::json!({ "asset": asset, "name": coin.name, "usd": usd, "epoch": epoch, "source": format!("chain price mark (epoch {epoch})") }))
+    Ok(serde_json::json!({ "asset": asset, "name": name, "usd": usd, "epoch": epoch, "source": format!("chain price mark (epoch {epoch})") }))
 }
 off_ui_thread!(wallet_asset_price => wallet_asset_price_blocking(asset: String));
 
@@ -20464,7 +20810,8 @@ fn vault_next_index(plans: &[CashOutPlan]) -> u32 {
     let from_reclaims = read_swaps().iter().filter_map(|s| s.reclaim.as_ref().map(|r| r.0)).max();
     let from_mix = mix_client::max_vault_index(); // §BR-6: the entry mix's receive and change addresses share the index line
     let from_sells = defi_buy::max_vault_index(); // a sell's Bitcoin rungs paid to the vault (Auto-OPSEC) share it too
-    from_plans.max(from_reclaims).max(from_mix).max(from_sells).map_or(0, |i| i + 1)
+    let from_holding = holdings::max_issued(); // NATIVE HOLDINGS H1: the receive and change addresses the Bitcoin holding issued
+    from_plans.max(from_reclaims).max(from_mix).max(from_sells).max(from_holding).map_or(0, |i| i + 1)
 }
 
 /// §BR-6 — the vault key at `index`: the BIP-86 key-path secret (what a vault coin signs with) and the output script.
@@ -20729,6 +21076,12 @@ fn bond_rewards_step() -> Option<serde_json::Value> {
     if !bond_rewards_on() || BOND_REWARDS_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return None;
     }
+    // BOND-ACCUMULATE: while a bond's pieces are in flight they own the seat's locked note; a reward joins after
+    if pending_bond_get(&mut PENDING_BOND.lock().unwrap_or_else(|e| e.into_inner())).is_some() {
+        BOND_REWARDS_IN_FLIGHT.store(false, Ordering::SeqCst);
+        return None;
+    }
+    let _one = BOND_SEND.lock().unwrap_or_else(|e| e.into_inner());
     let pick = {
         let rewards_known = REWARD_POSITIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let rewards = match &rewards_known {
@@ -28729,9 +29082,9 @@ fn canon_ready_for(agent: &ureq::Agent, legs: &[(Digest4, Digest4)]) -> Result<(
     let began = Instant::now();
     let mut first = true;
     loop {
-        if !first && !DETECT_RUNNING.swap(true, Ordering::SeqCst) {
+        if let Some(held) = (!first).then(DetectRun::try_take).flatten() {
             let r = wallet_detect_impl();
-            DETECT_RUNNING.store(false, Ordering::SeqCst);
+            drop(held);
             if let Err(e) = r {
                 eprintln!("[canon] the delta detection pass in the send's wait did not run ({e})");
             }
@@ -29142,6 +29495,27 @@ macro_rules! wallet_invoke_handler {
             // the one-click wallet update (updater.rs)
             update_check,
             update_install,
+            update_progress,
+            wallet_actions,
+            wallet_btc_holding,
+            wallet_btc_send_quote,
+            wallet_btc_send,
+            wallet_btc_swap_quote,
+            wallet_btc_swap,
+            wallet_xmr_holding,
+            wallet_xmr_send_quote,
+            wallet_xmr_send,
+            wallet_xmr_swap_quote,
+            wallet_xmr_swap,
+            wallet_eth_holding,
+            wallet_eth_send_quote,
+            wallet_eth_send,
+            wallet_sol_holding,
+            wallet_sol_send_quote,
+            wallet_sol_send,
+            wallet_zec_holding,
+            wallet_zec_send_quote,
+            wallet_zec_send,
             // goods spec: protected purchases (the vault handshake, the handover code, the refund, the deadline)
             vault_ops::purchase_request,
             vault_ops::purchase_accept,
@@ -29412,8 +29786,11 @@ pub fn run() {
             let _ = usdmd_node::log_cap::rotate_path_if_over(&path, usdmd_node::log_cap::STDERR_CAP_BYTES);
             if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 if usdmd_node::oscall::replace_stderr_with(&f).is_ok() {
+                    // N3 (docs/WALLET-NODE-MEMORY-DEEP-AUDIT-20261128.md): checked every 60 s, not 600 s. MEASURED why: the user's wallet
+                    // log reached 527 MB + 677 MB between checks while a per-note line flooded it (N2 removes the flood; this bounds any
+                    // other). One file-size read a minute.
                     std::thread::spawn(|| loop {
-                        std::thread::sleep(std::time::Duration::from_secs(600));
+                        std::thread::sleep(std::time::Duration::from_secs(60));
                         let _ = usdmd_node::log_cap::rotate_stderr_if_over(usdmd_node::log_cap::STDERR_CAP_BYTES);
                     });
                 }

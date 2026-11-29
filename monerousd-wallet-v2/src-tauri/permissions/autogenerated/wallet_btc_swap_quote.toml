@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-btc-swap-quote"
+description = "Enables the wallet_btc_swap_quote command without any pre-configured scope."
+commands.allow = ["wallet_btc_swap_quote"]
+
+[[permission]]
+identifier = "deny-wallet-btc-swap-quote"
+description = "Denies the wallet_btc_swap_quote command without any pre-configured scope."
+commands.deny = ["wallet_btc_swap_quote"]

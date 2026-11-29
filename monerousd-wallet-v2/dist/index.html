@@ -162,8 +162,14 @@
           <div class="balance-label">Total balance</div>
           <div class="balance-amount" id="homeBalance">—</div>
           <div class="balance-sub" id="homeBalanceSub">USDm · read live from your node</div>
+          <!-- TEST USDm IN ONE TAP (testnet only): its own pill under the balance, never a chip squeezed into the action row, so its
+               status line wraps inside it and can never overlap Send and Receive (user 2026-11-28) -->
+          <button type="button" class="test-tap hidden" id="btnTestTap" title="Free test USDm from the testnet tap, paid to this wallet">
+            <span class="tt-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5c3 3.6 6 7 6 10.2A6 6 0 0 1 6 13.7C6 10.5 9 7.1 12 3.5z"/></svg></span>
+            <span class="tt-text" id="btnTestTapText">Get free test USDm</span>
+            <span class="tt-tag">Testnet</span>
+          </button>
           <div class="balance-actions">
-            <button class="chip chip-primary hidden" id="btnTestTap" title="Free test USDm from the testnet tap, paid to this wallet">Get free test USDm</button>
             <button class="chip chip-primary" id="btnAddMoney" title="One private Bitcoin address — the wallet mixes and deposits whatever arrives">Add money with Bitcoin</button>
             <button class="chip chip-primary" data-goto="send">Send</button>
             <button class="chip" data-goto="receive">Receive</button>
@@ -178,6 +184,46 @@
         <section class="card held-assets" id="heldAssetsCard" hidden>
           <div class="mx-side-head"><div class="field-label">Your assets</div><span class="mx-live"><i></i>live</span></div>
           <div id="heldAssets" class="held-assets-list"></div>
+        </section>
+        <!-- ⭐⭐ NATIVE HOLDINGS H1 (AGENTS.md §1 TRUE NORTH STAR): the Bitcoin this wallet holds under the keys of its own 24 words, on
+             Bitcoin itself — no mint, no collateral, nothing to pay to hold it. Its logo, its amount, its dollars, Receive and Send. -->
+        <section class="card coin-holdings" id="coinHoldingsCard">
+          <div class="mx-side-head"><div class="field-label">Your coins</div><span class="mx-live"><i></i>live</span></div>
+          <div class="coin-row" id="btcHoldingRow">
+            <img class="coin-logo" src="assets/coins/BTC.svg" alt="Bitcoin" width="32" height="32">
+            <div class="coin-main"><div class="coin-name">Bitcoin <span class="coin-tag">your own keys</span></div><div class="coin-sub" id="btcHoldingSub">Reading your node…</div></div>
+            <div class="coin-amt"><div id="btcHoldingAmt">—</div><div class="coin-sub" id="btcHoldingUsd"></div></div>
+          </div>
+          <div class="coin-actions"><button class="chip chip-primary" id="btnBtcReceive">Receive</button><button class="chip" id="btnBtcSend">Send</button><button class="chip" id="btnBtcSwap">Swap</button></div>
+          <div id="btcHoldingPanel"></div>
+          <div class="coin-row coin-row-next" id="xmrHoldingRow">
+            <img class="coin-logo" src="assets/coins/XMR.svg" alt="Monero" width="32" height="32">
+            <div class="coin-main"><div class="coin-name">Monero <span class="coin-tag">your own keys</span></div><div class="coin-sub" id="xmrHoldingSub">Reading your node…</div></div>
+            <div class="coin-amt"><div id="xmrHoldingAmt">—</div><div class="coin-sub" id="xmrHoldingUsd"></div></div>
+          </div>
+          <div class="coin-actions"><button class="chip chip-primary" id="btnXmrReceive">Receive</button><button class="chip" id="btnXmrSend">Send</button><button class="chip" id="btnXmrSwap">Swap</button></div>
+          <div id="xmrHoldingPanel"></div>
+          <div class="coin-row coin-row-next" id="ethHoldingRow">
+            <img class="coin-logo" src="assets/coins/ETH.svg" alt="Ether" width="32" height="32">
+            <div class="coin-main"><div class="coin-name">Ether <span class="coin-tag">your own key</span></div><div class="coin-sub" id="ethSub">Reading your source…</div></div>
+            <div class="coin-amt"><div id="ethAmt">—</div><div class="coin-sub" id="ethUsd"></div></div>
+          </div>
+          <div class="coin-actions coin-actions-2"><button class="chip chip-primary" id="ethReceive">Receive</button><button class="chip" id="ethSend">Send</button></div>
+          <div id="ethPanel"></div>
+          <div class="coin-row coin-row-next" id="solHoldingRow">
+            <img class="coin-logo" src="assets/coins/SOL.svg" alt="SOL" width="32" height="32">
+            <div class="coin-main"><div class="coin-name">SOL <span class="coin-tag">your own key</span></div><div class="coin-sub" id="solSub">Reading your source…</div></div>
+            <div class="coin-amt"><div id="solAmt">—</div><div class="coin-sub" id="solUsd"></div></div>
+          </div>
+          <div class="coin-actions coin-actions-2"><button class="chip chip-primary" id="solReceive">Receive</button><button class="chip" id="solSend">Send</button></div>
+          <div id="solPanel"></div>
+          <div class="coin-row coin-row-next" id="zecHoldingRow">
+            <img class="coin-logo" src="assets/coins/ZEC.svg" alt="ZEC" width="32" height="32">
+            <div class="coin-main"><div class="coin-name">Zcash <span class="coin-tag">your own key · shielded</span></div><div class="coin-sub" id="zecSub">Reading your source…</div></div>
+            <div class="coin-amt"><div id="zecAmt">—</div><div class="coin-sub" id="zecUsd"></div></div>
+          </div>
+          <div class="coin-actions coin-actions-2"><button class="chip chip-primary" id="zecReceive">Receive</button><button class="chip" id="zecSend">Send</button></div>
+          <div id="zecPanel"></div>
         </section>
         <!-- Money set aside for something this wallet is buying: one row each, with its one action. Hidden when
              there is none. -->
@@ -547,6 +593,34 @@
           <div class="card-note">Your stake is private: nobody sees how much you stake, when you started, or which claim is
             yours. Rewards are paid from the network fees the stakers' pool collects — never newly minted. Unstake any time.</div>
         </section>
+        <!-- ⭐⭐ E1 (AGENTS.md §1 TRUE NORTH STAR, 2026-11-28: "The liquidity design that is supposed to encourage liquidity providers to join
+             monerousd isnt built into the wallets earn page yet and needs to be"): the coin pools' liquidity, on the Earn page itself.
+             A provider deposits SAT into the SAT/BTC or SAT/XMR pool, earns its share of every trade's fee, and withdraws any time. -->
+        <section class="card action-card lp-card" id="lpCard">
+          <div class="ac-head"><span class="ac-title">Provide liquidity</span><span class="send-avail">earns every trade's fee</span></div>
+          <!-- ⭐ EARN: deposit SAT into a pool and earn its trading fees; withdraw your share and your income at any Earn batch. -->
+          <div id="earnForm">
+            <div class="seg buy-seg" id="earnCoinSeg" role="group" aria-label="Which pool">
+              <button class="seg-btn active" data-coin="BTC"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="16" height="16"><img class="seg-coin" src="assets/coins/BTC.svg" alt="" width="16" height="16"> SAT / Bitcoin</button>
+              <button class="seg-btn" data-coin="XMR"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="16" height="16"><img class="seg-coin" src="assets/coins/XMR.svg" alt="" width="16" height="16"> SAT / Monero</button>
+            </div>
+            <div class="buy-amount-field">
+              <span class="buy-amount-label">You deposit</span>
+              <input class="buy-amount-input" id="earnAmount" type="number" min="0" step="0.0001" placeholder="0.00" />
+              <span class="buy-amount-unit">SAT</span>
+            </div>
+            <div class="buy-receive" id="earnReceive">Enter how much SAT to deposit to see what it earns.</div>
+            <button class="btn btn-primary full buy-go" id="btnEarnGo">Deposit SAT</button>
+            <div class="settings-rows buy-rows" id="earnRows"></div>
+            <div class="field-label earn-head">Your positions</div>
+            <div class="settings-rows buy-rows" id="earnPositionRows"><div class="settings-empty">No positions yet. A deposit becomes one once its batch clears.</div></div>
+            <div class="card-note buy-note">Half of a deposit is sold for the pool's coin in the next batch; the rest joins the pool with it, so your share earns every trade's fee. Withdraw any time: it pays out at the pool's next Earn batch (one in every eight), your share in SAT and the coin plus the income it earned. The chain shows only each batch's price — never who deposited, how much, or when.</div>
+            <!-- ⭐⭐ E1b: the token pools (IonSwap), each with its size in dollars and the person's own share; Add and Remove through the
+                 wallet's own first-person dialogs (the same ones a website's request uses, in its own words) -->
+            <div class="field-label earn-head">Token pools</div>
+            <div class="settings-rows buy-rows" id="lpTokenPools"><div class="settings-empty">Reading the pools…</div></div>
+          </div>
+        </section>
         <div class="cta-link" data-goto="governance" role="button" tabindex="0">
           <div class="cta-ic">🛡</div>
           <div class="cta-txt"><b>Secure the network &amp; earn a vote</b><span>Bond USDm to become a validator — now in Governance →</span></div>
@@ -719,24 +793,6 @@
             <button class="seg-btn" data-mode="sell">Sell</button>
             <button class="seg-btn" data-mode="sat">Trade SAT</button>
             <button class="seg-btn" data-mode="earn">Earn</button>
-          </div>
-          <!-- ⭐ EARN: deposit SAT into a pool and earn its trading fees; withdraw your share and your income at any Earn batch. -->
-          <div id="earnForm" class="hidden">
-            <div class="seg buy-seg" id="earnCoinSeg" role="group" aria-label="Which pool">
-              <button class="seg-btn active" data-coin="BTC"><span class="buy-asset-mark">₿</span> SAT / Bitcoin</button>
-              <button class="seg-btn" data-coin="XMR"><span class="buy-asset-mark">ɱ</span> SAT / Monero</button>
-            </div>
-            <div class="buy-amount-field">
-              <span class="buy-amount-label">You deposit</span>
-              <input class="buy-amount-input" id="earnAmount" type="number" min="0" step="0.0001" placeholder="0.00" />
-              <span class="buy-amount-unit">SAT</span>
-            </div>
-            <div class="buy-receive" id="earnReceive">Enter how much SAT to deposit to see what it earns.</div>
-            <button class="btn btn-primary full buy-go" id="btnEarnGo">Deposit SAT</button>
-            <div class="settings-rows buy-rows" id="earnRows"></div>
-            <div class="field-label earn-head">Your positions</div>
-            <div class="settings-rows buy-rows" id="earnPositionRows"><div class="settings-empty">No positions yet. A deposit becomes one once its batch clears.</div></div>
-            <div class="card-note buy-note">Half of a deposit is sold for the pool's coin in the next batch; the rest joins the pool with it, so your share earns every trade's fee. Withdraw any time: it pays out at the pool's next Earn batch (one in every eight), your share in SAT and the coin plus the income it earned. The chain shows only each batch's price — never who deposited, how much, or when.</div>
           </div>
           <div id="satForm" class="hidden">
             <div class="seg buy-seg" id="satCoinSeg" role="group" aria-label="Which pool">

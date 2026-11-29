@@ -3755,12 +3755,6 @@ impl PegLedger {
         self.release_sats_for_burn(Self::peg_out_asset_for(redeem_to), burn_atomic).filter(|r| *r > 0 && u64::try_from(*r).is_ok())
     }
 
-    /// Is `redeem_to` a Monero destination — a Monero address, or the §BR-5 `KIND_XMR` a ticketed leg names in its place?
-    /// The ONE spelling every peg-out door reads to pick the ledger a cash-out pays from.
-    #[must_use]
-    pub fn is_monero_destination(redeem_to: &str) -> bool {
-        crate::bridge::is_monero_address(redeem_to) || redeem_to.starts_with(crate::cashout_ticket::KIND_XMR) || redeem_to == crate::cashout_ticket::KIND_COIN_XMR
-    }
 
     /// Is `asset_id` a ledger the bridge funds from a foreign chain's deposit address — the native (Bitcoin) ledger or
     /// Monero's? (Other registered ledgers are minted by their own attested doors.)
@@ -3821,11 +3815,15 @@ impl PegLedger {
     /// ledger, any other address only on the native one; a ledger the bridge does not fund is not judged here.
     #[must_use]
     pub fn deposit_unit_matches(asset_id: u32, reserve_address: &str) -> bool {
+        // ⭐ THE TABLE DECIDES WHICH COIN AN ADDRESS IS (audit BRIDGE-ETH-WIRING E3): the row that claims the address names both of
+        // its ledgers; a deposit belongs on a ledger only when that ledger is its coin's. Same answer as the two-way choice for
+        // Bitcoin and Monero; a third coin's address is its own row's, never "the native one".
         let asset = ledger_asset(asset_id);
+        let coin = crate::bridge_assets::by_address(reserve_address);
         if Self::is_coin_ledger(asset_id) {
-            return (asset == COIN_XMR_ASSET_ID) == crate::bridge::is_monero_address(reserve_address);
+            return asset == coin.coin_ledger;
         }
-        !Self::is_bridge_ledger(asset_id) || (asset == XMR_PEG_ASSET_ID) == crate::bridge::is_monero_address(reserve_address)
+        !Self::is_bridge_ledger(asset_id) || asset == coin.psm_ledger
     }
 
     /// ⭐ §19.5b — the bridge ledger a deposit at `reserve_address` mints on: Monero's own for a Monero address, the native one
@@ -3833,11 +3831,8 @@ impl PegLedger {
     /// both, so no relaying node learns which coin is coming in).
     #[must_use]
     pub fn bridge_ledger_of(reserve_address: &str) -> u32 {
-        if crate::bridge::is_monero_address(reserve_address) {
-            XMR_PEG_ASSET_ID
-        } else {
-            NATIVE_PEG_ASSET_ID
-        }
+        // the table decides (E3): the coin that claims the address, its stablecoin ledger
+        crate::bridge_assets::by_address(reserve_address).psm_ledger
     }
 
     /// The ledger a cash-out to `redeem_to` pays from: Monero's own for a Monero destination, the native one otherwise.
@@ -3846,11 +3841,11 @@ impl PegLedger {
         if let Some(coin) = crate::cashout_ticket::coin_ledger_of(redeem_to) {
             return coin;
         }
-        if Self::is_monero_destination(redeem_to) {
-            XMR_PEG_ASSET_ID
-        } else {
-            NATIVE_PEG_ASSET_ID
+        // a Monero cash-out TICKET (not an address) names its own ledger; an address is the table's (audit BRIDGE-ETH-WIRING E3)
+        if redeem_to.starts_with(crate::cashout_ticket::KIND_XMR) || redeem_to == crate::cashout_ticket::KIND_COIN_XMR {
+            return XMR_PEG_ASSET_ID;
         }
+        crate::bridge_assets::by_address(redeem_to).psm_ledger
     }
 
     /// ⭐ THE PRICED VALUE OF A DEPOSIT — `units * price / PRICE_SCALE`, the ONE conversion from an external
@@ -10284,6 +10279,12 @@ mod supply_turnstile_tests {
 /// SAT's price-mark asset id: custody quotes SAT/USDm like any priced asset (`price_quote`), and its 7-day TWAP and 30-day low
 /// (`price_history`) value the repayment pot. `"SAT\0"` read as a little-endian u32, far from the registered PSM ids.
 pub const SAT_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"SAT\0");
+/// ⭐ P1 (lane livediag 2026-11-28; `docs/BRIDGE-MORE-COINS-SPEC-20261110.md` §5): the price-mark ids of the coins the relays price
+/// before the bridge holds them (Ether, Zcash) — the same shape as SAT's: an id no ledger uses, quoted by each bonded validator from
+/// its own relays and marked by the same strictly-over-two-thirds tally. A mark here mints nothing (no ledger reads it); it is the
+/// dollar figure a person holding the coin sees, and the price the coin's bridge row will read the day it is added (B3/B5).
+pub const ETH_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"ETH\0");
+pub const ZEC_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"ZEC\0");
 /// The repayment pot's haircut at launch (spec §2 item 5: ≥ 50 %, governed only tighter): the pot is valued at half the
 /// floor price, so a thin SAT market cannot overstate what the slashed bond repays.
 pub const REPAYMENT_HAIRCUT_BPS: u128 = 5_000;

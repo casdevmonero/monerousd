@@ -49,6 +49,10 @@ use usdmd_node::defi_batch as db;
 /// One order this wallet placed and has not yet claimed.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DefiOrder {
+    /// ⭐⭐ S1d (2026-11-28): a coin-to-coin swap's second leg — once this buy's SAT is claimed, sell exactly that SAT in pair `.0`
+    /// with the payout to `.1` (the person's own address on the target coin's chain). `None`: a plain order.
+    #[serde(default)]
+    pub then_sell: Option<(u8, String)>,
     /// ⭐ §18.14 — the pool: 0 SAT/BTC, 1 SAT/XMR
     #[serde(default)]
     pub pair: u8,
@@ -158,6 +162,10 @@ fn default_bucket() -> usize {
 /// A buy waiting on a coin deposit: the order is placed once the swap's coin note mints.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SatIntent {
+    /// ⭐⭐ S1d (2026-11-28): a coin-to-coin swap's second leg — once this buy's SAT is claimed, sell exactly that SAT in pair `.0`
+    /// with the payout to `.1` (the person's own address on the target coin's chain). `None`: a plain order.
+    #[serde(default)]
+    pub then_sell: Option<(u8, String)>,
     pub swap_id: String,
     pub pair: u8,
     /// the coin the deposit mints, atomic
@@ -248,6 +256,10 @@ pub(crate) fn max_vault_index() -> Option<u32> {
 /// An order waiting for a note of exactly its amount (spec §18.12: an order spends a note of exactly its amount).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ExactOrder {
+    /// ⭐⭐ S1d (2026-11-28): a coin-to-coin swap's second leg — once this buy's SAT is claimed, sell exactly that SAT in pair `.0`
+    /// with the payout to `.1` (the person's own address on the target coin's chain). `None`: a plain order.
+    #[serde(default)]
+    pub then_sell: Option<(u8, String)>,
     pub pair: u8,
     pub sell: bool,
     #[serde(default)]
@@ -333,6 +345,7 @@ pub(crate) fn clear_order_inputs() {
 pub(crate) fn file_open_order_for_tests(input_nf: [u8; 32], x: u64) -> Result<(), String> {
     let mut f = read_defi();
     f.orders.push(DefiOrder {
+        then_sell: None,
         pair: 1,
         sell: true,
         payout: None,
@@ -388,22 +401,26 @@ fn post(path: &str, body: serde_json::Value, secs: u64) -> Result<serde_json::Va
 
 /// The pool of a coin's name.
 fn pair_of(coin: &str) -> Result<u8, String> {
-    match coin.trim().to_uppercase().as_str() {
-        "BTC" => Ok(0),
-        "XMR" => Ok(1),
-        _ => Err("SAT trades against Bitcoin or Monero".into()),
-    }
+    // the coin table decides (audit BRIDGE-ETH-WIRING B3-POOL): every coin with a SAT pool, by its row's ticker
+    usdmd_node::bridge_assets::by_ticker(coin.trim().to_uppercase().as_str()).map(|c| c.pair).ok_or_else(|| {
+        let pooled: Vec<&str> = usdmd_node::bridge_assets::COINS.iter().map(|c| c.ticker).collect();
+        format!("SAT trades against {}", pooled.join(", "))
+    })
+}
+/// The coin a pool trades. Every pair the chain keeps has a row (`bridge_assets` pins); a pair with none names no coin.
+fn pool_coin(pair: u8) -> Option<&'static usdmd_node::bridge_assets::BridgeCoin> {
+    usdmd_node::bridge_assets::by_pair(pair)
 }
 fn coin_name(pair: u8) -> &'static str {
-    if pair == 0 { "BTC" } else { "XMR" }
+    pool_coin(pair).map_or("?", |c| c.ticker)
 }
-/// The coin's ledger on this chain.
+/// The coin's ledger on this chain (`u32::MAX`, no ledger at all, for a pair with no row: nothing is found under it).
 fn coin_ledger(pair: u8) -> u32 {
-    if pair == 0 { usdmd_node::peg::COIN_BTC_ASSET_ID } else { usdmd_node::peg::COIN_XMR_ASSET_ID }
+    pool_coin(pair).map_or(u32::MAX, |c| c.coin_ledger)
 }
 /// The coin's atoms per whole coin.
 fn coin_unit(pair: u8) -> f64 {
-    if pair == 0 { 1e8 } else { 1e12 }
+    pool_coin(pair).map_or(f64::NAN, |c| 10f64.powi(c.decimals as i32))
 }
 const SAT_UNIT: f64 = 1e8;
 
@@ -662,6 +679,7 @@ fn deal_order(pair: u8, sell: bool, payout: Option<String>, x: u64, bucket: usiz
     }
     // the batch is the one whose slots carry it (learned from the book: `u64::MAX` until then)
     let o = DefiOrder {
+        then_sell: None,
         pair,
         sell,
         payout,
@@ -712,7 +730,7 @@ fn place_or_prepare_kind(pair: u8, sell: bool, payout: Option<String>, x: u64, b
             let me = wallet_address()?["address"].as_str().map(str::to_string).ok_or("this wallet has no address")?;
             wallet_send_asset_atomic_blocking(&me, spend_tag(pair, sell), x, if sell { "SAT" } else { coin_name(pair) })?;
             let mut f = read_defi();
-            f.exact.push(ExactOrder { pair, sell, payout, amount: x, bucket, created_ms: now_ms(), prepared: true, deposit });
+            f.exact.push(ExactOrder { then_sell: None, pair, sell, payout, amount: x, bucket, created_ms: now_ms(), prepared: true, deposit });
             write_defi(&f)?;
             Ok(serde_json::json!({ "placed": false, "preparing": true }))
         }
@@ -726,7 +744,7 @@ fn place_or_prepare_kind(pair: u8, sell: bool, payout: Option<String>, x: u64, b
                 || why.contains("next deposit batch") =>
         {
             let mut f = read_defi();
-            f.exact.push(ExactOrder { pair, sell, payout, amount: x, bucket, created_ms: now_ms(), prepared: false, deposit });
+            f.exact.push(ExactOrder { then_sell: None, pair, sell, payout, amount: x, bucket, created_ms: now_ms(), prepared: false, deposit });
             write_defi(&f)?;
             // ⭐ EARN STEP 3 — a deposit waiting for the pool's hourly deposit batch says so (the screen names the wait, not a note)
             let waiting = if why.contains("next deposit batch") { "deposit_batch" } else { "moment" };
@@ -747,6 +765,26 @@ pub(crate) fn buy_sat_blocking(coin: String, amount: f64, max_bucket: usize) -> 
 }
 
 /// ⭐ §18.14 BUY SAT WITH BITCOIN OR MONERO: a deposit of `amount` whole coin that mints a coin note atom for atom (no backing ratio, no price read); the order is placed the moment it does (`defi_progress_blocking`).
+/// ⭐⭐ S1d — A COIN-TO-COIN SWAP THROUGH THE SAT POOLS (docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md N14/S1d; BORROWED:
+/// THORChain's continuous-liquidity swap with SAT in RUNE's place): a deposit of `coin` buys SAT in its batch (as
+/// `buy_sat_deposit_blocking`), and once that SAT is claimed it is sold in `to_coin`'s batch with the payout to `payout_to` — no USDm
+/// is minted, so no backing share is held. Each leg is a sealed batch order at that batch's clearing price; a batch that does not
+/// fill refunds that leg's input to this wallet (the SAT, or the coin), never loses it.
+pub(crate) fn swap_via_sat_deposit_blocking(coin: String, amount: f64, max_bucket: usize, to_coin: String, payout_to: String) -> Result<serde_json::Value, String> {
+    let pair2 = pair_of(&to_coin)?;
+    if pair_of(&coin)? == pair2 {
+        return Err("a swap needs two different coins".into());
+    }
+    let r = buy_sat_deposit_blocking(coin, amount, max_bucket)?;
+    let swap_id = r["swap_id"].as_str().ok_or("the deposit has no id")?.to_string();
+    let mut f = read_defi();
+    if let Some(it) = f.intents.iter_mut().find(|it| it.swap_id == swap_id) {
+        it.then_sell = Some((pair2, payout_to.trim().to_string()));
+    }
+    write_defi(&f)?;
+    Ok(r)
+}
+
 pub(crate) fn buy_sat_deposit_blocking(coin: String, amount: f64, max_bucket: usize) -> Result<serde_json::Value, String> {
     let pair = pair_of(&coin)?;
     if max_bucket >= ba::ORDER_BUCKETS {
@@ -756,7 +794,7 @@ pub(crate) fn buy_sat_deposit_blocking(coin: String, amount: f64, max_bucket: us
     let r = coin_deposit_start(coin_name(pair), atomic)?;
     let swap_id = r["swap_id"].as_str().ok_or("the deposit has no id")?.to_string();
     let mut f = read_defi();
-    f.intents.push(SatIntent { swap_id, pair, amount: atomic, bucket: max_bucket, created_ms: now_ms(), status: "waiting".into() });
+    f.intents.push(SatIntent { then_sell: None, swap_id, pair, amount: atomic, bucket: max_bucket, created_ms: now_ms(), status: "waiting".into() });
     write_defi(&f)?;
     Ok(r)
 }
@@ -890,6 +928,7 @@ fn place_withdrawal_at(rec: &PositionRec, again: Option<u64>) -> Result<DefiOrde
         return Err(format!("the node refused the withdrawal (nothing was spent): {}", r["reason"].as_str().unwrap_or("no reason named")));
     }
     let o = DefiOrder {
+        then_sell: None,
         pair: rec.pair,
         sell: false,
         payout: None,
@@ -986,13 +1025,14 @@ pub(crate) fn sell_sat_blocking(coin: String, sat: f64, payout_to: String) -> Re
     let pair = pair_of(&coin)?;
     let to = payout_to.trim().to_string();
     // Bitcoin with no address given: this wallet's own vault, a fresh address for every piece (the private default)
-    let own_vault = pair == 0 && to.is_empty();
-    let payable = if own_vault {
-        crate::vault_address_at(0).is_ok()
-    } else if pair == 0 {
-        usdmd_node::btc_tx::script_pubkey_for_address(&to).is_some_and(|(net, _)| net == usdmd_node::bridge::btc_net())
-    } else {
-        usdmd_node::bridge::xmr_address_net(&to) == Some(usdmd_node::bridge::xmr_net_byte())
+    use usdmd_node::bridge_assets::AddressKind;
+    let row = pool_coin(pair).ok_or("that pool trades no coin")?;
+    let own_vault = row.address_kind == AddressKind::NativeRest && to.is_empty();
+    // the coin's own address kind decides what a payout address must be (the table, never "Bitcoin, else Monero")
+    let payable = match row.address_kind {
+        _ if own_vault => crate::vault_address_at(0).is_ok(),
+        AddressKind::NativeRest => usdmd_node::btc_tx::script_pubkey_for_address(&to).is_some_and(|(net, _)| net == usdmd_node::bridge::btc_net()),
+        AddressKind::Monero => usdmd_node::bridge::xmr_address_net(&to) == Some(usdmd_node::bridge::xmr_net_byte()),
     };
     if !payable {
         return Err(if own_vault {
@@ -1001,8 +1041,8 @@ pub(crate) fn sell_sat_blocking(coin: String, sat: f64, payout_to: String) -> Re
             format!("that is not a {} address on this network — nothing was spent", coin_name(pair))
         });
     }
-    if pair == 0 && !own_vault {
-        // Bitcoin is public: every piece paid to ONE outside address is one cluster worth the whole sale, which names the
+    if row.view == usdmd_node::bridge_assets::ChainView::Public && !own_vault {
+        // A public chain: every piece paid to ONE outside address is one cluster worth the whole sale, which names the
         // deposit behind it (measured: 90 to 100 of 100 pieces). Auto-OPSEC refuses it; switched off, the user was warned.
         if crate::auto_opsec_on() {
             return Err(SWAP_OPSEC_REFUSES_ONE_ADDRESS.into());
@@ -1035,7 +1075,7 @@ pub(crate) fn sat_buy_mix_tick() {
     for (plan, notes, bucket) in crate::mix_client::sat_buy_mix_ready() {
         let mut f = read_defi();
         for atomic in &notes {
-            f.exact.push(ExactOrder { pair: 0, sell: false, payout: None, amount: *atomic, bucket, created_ms: now_ms(), prepared: true, deposit: false });
+            f.exact.push(ExactOrder { then_sell: None, pair: 0, sell: false, payout: None, amount: *atomic, bucket, created_ms: now_ms(), prepared: true, deposit: false });
         }
         let done = write_defi(&f);
         crate::mix_client::sat_buy_mix_note(
@@ -1484,7 +1524,8 @@ fn advance_payouts(f: &mut DefiFile) {
 /// another piece of this wallet waits in); `Ok(None)` while the chain's clock is unknown (a paced rung is never sent
 /// without its delay). With it off: at once. Returns `(address, pay-after in chain ms, vault index)`.
 fn rung_route(pair: u8, to: &str, opsec: bool, chain_now: u64, taken: &[u64], next_vault: u32) -> Result<Option<(String, u64, Option<u32>)>, String> {
-    let (address, vault) = if pair == 0 && to.is_empty() { (crate::vault_address_at(next_vault)?, Some(next_vault)) } else { (to.to_string(), None) };
+    let own_btc_vault = pool_coin(pair).is_some_and(|c| c.address_kind == usdmd_node::bridge_assets::AddressKind::NativeRest);
+    let (address, vault) = if own_btc_vault && to.is_empty() { (crate::vault_address_at(next_vault)?, Some(next_vault)) } else { (to.to_string(), None) };
     if !opsec {
         return Ok(Some((address, 0, vault)));
     }
@@ -1517,7 +1558,7 @@ pub(crate) fn defi_progress_blocking() -> Result<serde_json::Value, String> {
             continue;
         }
         let it = f.intents.remove(i);
-        f.exact.push(ExactOrder { pair: it.pair, sell: false, payout: None, amount: it.amount, bucket: it.bucket, created_ms: it.created_ms, prepared: true, deposit: false });
+        f.exact.push(ExactOrder { then_sell: it.then_sell.clone(), pair: it.pair, sell: false, payout: None, amount: it.amount, bucket: it.bucket, created_ms: it.created_ms, prepared: true, deposit: false });
     }
     // ⭐ EARN — the positions waiting to be withdrawn: each placed the moment its pair's Earn batch takes orders
     let waiting_w: Vec<PositionRec> = f.positions.iter().filter(|p| p.status == "withdrawing").cloned().collect();
@@ -1538,7 +1579,16 @@ pub(crate) fn defi_progress_blocking() -> Result<serde_json::Value, String> {
     let mut still = Vec::new();
     for mut e in waiting {
         match place_order_kind(e.pair, e.sell, e.payout.clone(), e.amount, e.bucket, e.deposit) {
-            Ok(_) => {}
+            Ok(placed) => {
+                // S1d: the placed order carries its swap's second leg (deal_order filed it; this pass's file is re-read after the loop)
+                if let Some(ts) = e.then_sell.clone() {
+                    let mut g = read_defi();
+                    if let Some(x) = g.orders.iter_mut().find(|x| x.nonce == placed.nonce && x.pair == placed.pair) {
+                        x.then_sell = Some(ts);
+                    }
+                    write_defi(&g)?;
+                }
+            }
             Err(why) => {
                 if why != NEED_EXACT {
                     eprintln!("[defi] a prepared order was not taken yet: {why}");
@@ -1662,6 +1712,15 @@ pub(crate) fn defi_progress_blocking() -> Result<serde_json::Value, String> {
                 // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed line and the public batch number; no note, amount or key.
                 eprintln!("[defi] a claim landed: its note is this wallet's (built at batch {})", o.claim_batch);
                 claimed.push(serde_json::json!({ "coin": coin_name(o.pair), "sell": o.sell, "status": o.status, "paid": o.amount, "got": o.out, "got_coin": o.out as f64 / if pays_coin(&o) { coin_unit(o.pair) } else { SAT_UNIT }, "pays_coin": pays_coin(&o), "kind": if o.kind.is_empty() { "trade" } else { o.kind.as_str() } }));
+                // ⭐⭐ S1d — a coin-to-coin swap's second leg: this buy's SAT, claimed as one note of exactly `o.out`, is sold in the
+                // target pair with the payout to the person's own address there (the SAT/XMR batch pays Monero to their holding)
+                if let (false, "filled", Some((pair2, to2))) = (o.sell, o.status.as_str(), o.then_sell.clone()) {
+                    if o.out > 0 {
+                        f.exact.push(ExactOrder { then_sell: None, pair: pair2, sell: true, payout: Some(to2), amount: o.out, bucket: default_bucket(), created_ms: now_ms(), prepared: true, deposit: false });
+                        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed line; no amount, address or key.
+                        eprintln!("[defi] a swap's second leg is queued: its SAT is sold in the target pair, paid to the person's own address");
+                    }
+                }
                 if let (true, "filled", Some(to)) = (o.sell, o.status.as_str(), o.payout.clone()) {
                     f.payouts.push(CoinPayout {
                         pair: o.pair,
@@ -1855,7 +1914,7 @@ pub(crate) fn defi_progress_blocking() -> Result<serde_json::Value, String> {
             serde_json::json!({
                 "coin": coin_name(p.pair),
                 "to": p.to,
-                "to_vault": p.pair == 0 && p.to.is_empty(),
+                "to_vault": pool_coin(p.pair).is_some_and(|c| c.address_kind == usdmd_node::bridge_assets::AddressKind::NativeRest) && p.to.is_empty(),
                 "left": p.left as f64 / coin_unit(p.pair),
                 "sent": p.sent as f64 / coin_unit(p.pair),
                 "auto_opsec": p.opsec,

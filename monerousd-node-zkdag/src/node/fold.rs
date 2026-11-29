@@ -1944,6 +1944,17 @@ impl Node {
         let mut bodies: Vec<crate::block::BlockId> = Vec::new();
         for b in step {
             let seq = Self::da_record_id_for_block(b, 0);
+            // ⛔⛔ RESTART-FOLD (2026-11-29; AGENTS.md §2 RELIABLE): ONE SOURCE FOR A BODY, ON EVERY PATH. A body beyond the A-F63 reach
+            // waits in the block window (node.rs, the reach), and `holds_only_a_shell` then stops asking peers for it; so before any
+            // check here reads the unfolded copy, a shell whose whole body this node holds is refilled through the one refill door
+            // every arriving body uses (`fill_shell_body_preverified`; the window's copy passed its gates when it entered). Before,
+            // this ran under the constant chain only, so a pre-activation chain would have waited for good on a body it held.
+            // AI RESISTANT (b): only a body this node already verified and holds. SCALE: one window read per shell member of a step.
+            if self.unfolded_blocks.iter().any(|x| x.id() == *b && x.pow_proof.is_empty()) {
+                if let Some(whole) = self.block_window.get_whole(b) {
+                    let _ = self.fill_shell_body_preverified(whole);
+                }
+            }
             let idle = self.relay.dag().get(b).is_some_and(|n| n.header.output_notes_root == Hash32::hash(&[]));
             if !self.da_holds(seq) && !idle && genesis_seq != Some(seq) {
                 asks.push(seq);

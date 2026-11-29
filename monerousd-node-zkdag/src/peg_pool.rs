@@ -113,8 +113,10 @@ pub const COIN_XMR_DENOMS: [u64; 6] = [10_000_000_000, 100_000_000_000, 1_000_00
 
 /// The rungs of a coin ledger.
 #[must_use]
-pub fn coin_denoms(coin: u32) -> &'static [u64; 6] {
-    if coin == crate::peg::COIN_XMR_ASSET_ID { &COIN_XMR_DENOMS } else { &COIN_BTC_DENOMS }
+pub fn coin_denoms(coin: u32) -> &'static [u64] {
+    // the coin table decides (audit BRIDGE-ETH-WIRING B3-ROW; this was "Monero's, else Bitcoin's", so a third coin's notes
+    // would have been cut into satoshi rungs): no row, no rungs, so a burn on an unknown ledger matches none and is refused
+    crate::bridge_assets::by_coin_ledger(crate::peg::ledger_asset(coin)).map_or(&[], |c| &c.coin_denoms[..])
 }
 
 /// Split a coin amount into rungs, largest first; the remainder below the smallest stays a coin note.

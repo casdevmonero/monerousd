@@ -82,6 +82,24 @@ pub fn ensure_onion_rpc(onion: &str, remote_port: u16, local_port: u16) -> bool 
     *FORWARDER.get_or_init(|| start_forwarder(onion, remote_port, local_port))
 }
 
+/// ⭐⭐ NATIVE HOLDINGS H2-route (lane livediag, 2026-11-28): one more loopback forwarder, to `<onion>:<remote_port>` on
+/// `127.0.0.1:<local_port>`, for a program of the wallet's own that speaks plain HTTP to a daemon — the Monero holding's
+/// `monero-wallet-rpc`, which then follows an onion Monero daemon with no SOCKS port and no clearnet path. Each target is started
+/// once (a repeat ask for the same target answers at once). The same onion-only check and accept loop as `ensure_onion_rpc`.
+pub fn ensure_onion_forward(onion: &str, remote_port: u16, local_port: u16) -> bool {
+    static STARTED: std::sync::Mutex<Vec<(String, u16, u16)>> = std::sync::Mutex::new(Vec::new());
+    let key = (onion.to_string(), remote_port, local_port);
+    let mut s = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if s.contains(&key) {
+        return true;
+    }
+    let ok = start_forwarder(key.0.clone(), remote_port, local_port);
+    if ok {
+        s.push(key);
+    }
+    ok
+}
+
 fn start_forwarder(onion: String, remote_port: u16, local_port: u16) -> bool {
     // ONION-ONLY: refuse to forward to anything that is not a Tor v3 hidden service (Pillar 1, enforced here so
     // no misconfiguration can ever open a non-Tor path).
@@ -199,6 +217,10 @@ pub fn onion_forward(onion: &str, remote_port: u16) -> Option<u16> {
 /// PQ: the TLS here is GitHub's classical crypto on its own data (the 2026-11-09 exception); a release is trusted only by
 /// its ML-DSA-65 signature and the blake3 of each file (`updater.rs`), never by TLS.
 /// Bounded: at most `max_bytes` of body, `timeout_s` in all. Blocking: call it off the UI thread.
+/// ⛔ UPDATE-PROGRESS (2026-11-28) — the bytes the current `https_get` answer has delivered so far (reset at each request), read by
+/// the update banner's progress line (`updater::progress`). A count only: no URL, no content. CACHE-ONLY.
+pub static HTTPS_GET_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn https_get(url: &str, max_bytes: usize, timeout_s: u64) -> Result<Vec<u8>, String> {
     const RELEASE_HOSTS: [&str; 4] =
         ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "codeload.github.com"];
@@ -242,6 +264,7 @@ pub fn https_get(url: &str, max_bytes: usize, timeout_s: u64) -> Result<Vec<u8>,
                 tls.flush().await.map_err(|e| format!("send: {e}"))?;
                 let mut raw = Vec::new();
                 let mut buf = vec![0u8; 64 * 1024];
+                HTTPS_GET_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
                 loop {
                     let n = match tls.read(&mut buf).await {
                         Ok(n) => n,
@@ -254,6 +277,7 @@ pub fn https_get(url: &str, max_bytes: usize, timeout_s: u64) -> Result<Vec<u8>,
                         break;
                     }
                     raw.extend_from_slice(&buf[..n]);
+                    HTTPS_GET_BYTES.store(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     if raw.len() > max_bytes + 64 * 1024 {
                         return Err(format!("refused: the answer is larger than {max_bytes} bytes"));
                     }

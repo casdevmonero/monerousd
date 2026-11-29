@@ -77,10 +77,7 @@ pub const SWEEP_TAGS_MAX: usize = 64;
 /// `keccak256(type(Forwarder).creationCode)` of the contract as compiled by `contracts/eth/foundry.toml` (solc 0.8.26,
 /// optimizer 200 runs, no metadata hash, so only a change of the forwarder's CODE moves it). Every deposit address is a
 /// CREATE2 address over this hash; `the_values_the_contract_printed` holds it to the compiler's own output.
-pub const FORWARDER_CODE_HASH: [u8; 32] = [
-    0xf4, 0xcd, 0x84, 0xa2, 0x95, 0xdd, 0xef, 0xcc, 0xb0, 0x2b, 0x7b, 0x71, 0x05, 0x0e, 0xe4, 0x20, 0x8a, 0xc9, 0x10, 0x17, 0x6a, 0xae, 0x72, 0xb3, 0x1f, 0x33,
-    0xde, 0x87, 0x14, 0x29, 0x5e, 0x36,
-];
+pub const FORWARDER_CODE_HASH: [u8; 32] = hex32("39b6c1c1e92139c6c13533595d07dff7c4a5d9ec27b6411fab6d1bff3ab6c618");
 
 /// Sixty-four lower-case hex digits as thirty-two bytes, at compile time (a constant typed wrongly does not build).
 const fn hex32(s: &str) -> [u8; 32] {
@@ -107,12 +104,12 @@ const fn hex32(s: &str) -> [u8; 32] {
 /// differs only in the signer set its constructor stored. A custodian reads the code at a vault's address from its own
 /// source and compares its hash with this before it trusts a word that address says (`eth_rpc::code_hash_finalized`):
 /// a look-alike contract with one more way to move ether has another hash.
-pub const VAULT_RUNTIME_CODE_HASH: [u8; 32] = hex32("7dc75ca8edb09326bf2b5100dbd660f64a0760f8daf5e433584adad0182d8d32");
+pub const VAULT_RUNTIME_CODE_HASH: [u8; 32] = hex32("ac1c4fd6b0aa892554845aeebc47fed8b77ba12ab16ece427483bd74b7f8702b");
 /// `keccak256` of the vault's CREATION code ([`vault_creation_code`] is checked against it before it is ever sent).
-pub const VAULT_CREATION_CODE_HASH: [u8; 32] = hex32("300d008da0efcf85ae186a86e29cb761eeb9840432e2e4db70f5cd4c802c58e7");
+pub const VAULT_CREATION_CODE_HASH: [u8; 32] = hex32("51ed08209ff13fcc87a15f0e6a32b14ff3c3c833d5a3f79fd160b355fe34f8d3");
 
 /// ⭐ THE VAULT'S CREATION CODE: the bytes a deployment sends, as the pinned compiler produced them
-/// (`src/eth_vault/ionvault_creation.hex`, 7,474 bytes; `forge build` in `contracts/eth` reproduces them). `None` if the
+/// (`src/eth_vault/ionvault_creation.hex`, 8,019 bytes; `forge build` in `contracts/eth` reproduces them). `None` if the
 /// embedded bytes do not hash to [`VAULT_CREATION_CODE_HASH`]: a node never deploys code it cannot name.
 #[must_use]
 pub fn vault_creation_code() -> Option<Vec<u8>> {
@@ -371,6 +368,88 @@ pub fn deposit_address(vault: &Address, tag: &[u8; 32]) -> Address {
     let mut a = [0u8; 20];
     a.copy_from_slice(&h[12..]);
     a
+}
+
+/// The deterministic-deployment proxy (Arachnid's, EIP-1014 CREATE2): calldata `salt ‖ init code` deploys the init code
+/// at `CREATE2(proxy, salt, keccak(init code))` and returns the address. Read 2026-11-28 on a local anvil 1.8.1
+/// (`cast code 0x4e59…956c`), and present on Ethereum mainnet; a member's node reads its code from its OWN source and
+/// compares it with [`CREATE2_PROXY_CODE_HASH`] before it sends a deployment, so a chain where that address holds other
+/// code gets no vault from us.
+pub const CREATE2_PROXY: Address = [
+    0x4e, 0x59, 0xb4, 0x48, 0x47, 0xb3, 0x79, 0x57, 0x85, 0x88, 0x92, 0x0c, 0xa7, 0x8f, 0xbf, 0x26, 0xc0, 0xb4, 0x95, 0x6c,
+];
+/// `keccak256` of the proxy's runtime code as read above (`cast keccak` of the 69 bytes `cast code` returned).
+pub const CREATE2_PROXY_CODE_HASH: [u8; 32] = hex32("2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989");
+
+/// `CREATE2(deployer, salt, init_code_hash)`: the last twenty bytes of `keccak(0xff ‖ deployer ‖ salt ‖ init_code_hash)`.
+#[must_use]
+pub fn create2_address(deployer: &Address, salt: &[u8; 32], init_code_hash: &[u8; 32]) -> Address {
+    let mut pre = Vec::with_capacity(85);
+    pre.push(0xff);
+    pre.extend_from_slice(deployer);
+    pre.extend_from_slice(salt);
+    pre.extend_from_slice(init_code_hash);
+    let h = keccak(&pre);
+    let mut a = [0u8; 20];
+    a.copy_from_slice(&h[12..]);
+    a
+}
+
+/// The CREATE2 salt of vault `vault`'s contracts: the vault's number under this module's domain. The signer set is
+/// already in the init code, so two keys of one vault (two sets) never share an address.
+#[must_use]
+pub fn vault_salt(vault: u32) -> [u8; 32] {
+    let mut m = b"musdm.eth.vault.salt.v1".to_vec();
+    m.extend_from_slice(&vault.to_le_bytes());
+    keccak(&m)
+}
+
+/// ⭐ E2 (docs/BRIDGE-ETH-WIRING-DEEP-AUDIT-20261128.md) — A KEY'S ETHEREUM VAULT, DERIVED, NEVER STORED: the contract
+/// for custody set `set` of vault `vault` lives at `CREATE2(CREATE2_PROXY, vault_salt(vault), keccak(deploy_data(set)))`.
+/// Every node computes it from the chain's key record alone (`peg::VaultKeyRow::btc.members` → [`signer_set`]), so the
+/// chain stores no Ethereum address, no member attests one, and two nodes can never disagree on where a vault's ether
+/// is (ONE SOURCE OF TRUTH). Anyone may send the deployment ([`vault_deploy_calldata`]): the bytes are fixed by the
+/// address, so the only contract that can ever stand there is this vault with this set (the constructor reads no
+/// sender). BORROWED: the chain's own Bitcoin shape — each key take is a NEW deposit address (a new leaf), the replaced
+/// key stays alive until nothing is under it (R2, make before break), and the hand-over is a payout of the old vault to
+/// the new one signed by the old set; the contract's `rotate` is not used by the chain.
+/// LONG-TERM: nothing accumulates on our chain (0 bytes stored; at most `VAULT_KEYS_ALIVE_MAX` alive keys a vault, each
+/// one address computed on demand). On Ethereum a re-key is one deployment of this code plus one hand-over payout,
+/// paid from the bonders' own income like the Bitcoin re-key sweep (AGENTS.md §2: security is paid by the secured).
+/// `None` for a set the contract would refuse.
+#[must_use]
+pub fn vault_address(vault: u32, set: &SignerSet) -> Option<Address> {
+    let init = deploy_data(set)?;
+    Some(create2_address(&CREATE2_PROXY, &vault_salt(vault), &keccak(&init)))
+}
+
+/// The calldata of the vault's deployment through [`CREATE2_PROXY`]: `vault_salt(vault) ‖ deploy_data(set)`.
+#[must_use]
+pub fn vault_deploy_calldata(vault: u32, set: &SignerSet) -> Option<Vec<u8>> {
+    let init = deploy_data(set)?;
+    let mut data = vault_salt(vault).to_vec();
+    data.extend_from_slice(&init);
+    Some(data)
+}
+
+/// The Ethereum vault of one key row of the chain's record: its signer set and address, from the leaf inputs the
+/// record keeps (`(registered custody x, bond weight)` per member, the same list the Bitcoin leaf is built from).
+#[must_use]
+pub fn key_vault(vault: u32, leaf_members: &[([u8; 32], u128)]) -> Option<(SignerSet, Address)> {
+    let set = signer_set(leaf_members)?;
+    let address = vault_address(vault, &set)?;
+    Some((set, address))
+}
+
+/// ⭐ B3-ROW — A DEPOSIT'S TAG, from its sealed mint blind's lane bytes (the per-deposit nonce every custodian opens from the leg,
+/// as a Bitcoin deposit's tweak is): the deposit's one-time address is `deposit_address(vault, deposit_tag(nonce))`, so a custodian
+/// re-derives it and refuses any other address (the DB-123 rule: a deposit is the reserve's only at an address the custody set
+/// controls), and the sweep names it from the same nonce. Domain-separated, so no other use of the nonce yields a tag.
+#[must_use]
+pub fn deposit_tag(nonce: &[u8]) -> [u8; 32] {
+    let mut m = b"musdm.eth.deposit.tag.v1".to_vec();
+    m.extend_from_slice(nonce);
+    keccak(&m)
 }
 
 /// The bytes of `pay(payouts, sweepTags, refundCap, set, sigs)`. `None` past this module's bounds (a batch over
@@ -734,7 +813,7 @@ mod eth_vault_tests {
         assert!(set.well_formed());
         assert_eq!(tag, keccak(b"deposit tag one"));
         assert_eq!(set.hash(0), h32("1ae21fa9e57b12a70bb3ab9aeb9a99de849855940e555a97c3995ad80419d03c"), "signerSetHash");
-        assert_eq!(address_text(&deposit_address(&vault, &tag)), "0xB1B2b5514098C755b1Df8ed70da9f7EEd792DDC8", "depositAddress");
+        assert_eq!(address_text(&deposit_address(&vault, &tag)), "0x1b81526EC2fFB9940b47945ab5168229527ddA23", "depositAddress");
         // the payout batch
         let (pays, tags, cap) = (payouts(), vec![tag], 3_000_000_000_000_000u128);
         assert_eq!(payouts_hash(&pays), h32("cf2ea8e6b53e7c24b77838ce7a3d56b69a2a8937a1ab2f8f17d60b3820a69204"), "payoutsHash");
@@ -771,10 +850,10 @@ mod eth_vault_tests {
         ] {
             assert_eq!(sel, keccak(sig.as_bytes())[..4], "{sig}");
         }
-        assert_eq!(FORWARDER_CODE_HASH, h32("f4cd84a295ddefccb02b7b71050ee4208ac910176aae72b31f33de8714295e36"), "forwarderCodeHash");
+        assert_eq!(FORWARDER_CODE_HASH, h32("39b6c1c1e92139c6c13533595d07dff7c4a5d9ec27b6411fab6d1bff3ab6c618"), "forwarderCodeHash");
         // the code a deployment sends is the compiler's own, and a deployment for this set is that code and the set
         let code = vault_creation_code().expect("⛔ the embedded creation code does not hash to its constant");
-        assert_eq!(code.len(), 7_474, "the vault's creation code, as compiled");
+        assert_eq!(code.len(), 8_019, "the vault's creation code, as compiled");
         let data = deploy_data(&set).expect("a well-formed set deploys");
         assert_eq!((&data[..code.len()], data.len()), (&code[..], code.len() + 32 * (1 + 11)), "creation code, then abi.encode(set)");
         assert_eq!(&data[code.len()..code.len() + 32], &word_len(32)[..]);
@@ -962,5 +1041,42 @@ mod eth_vault_tests {
         assert_eq!(parse_address("5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"), None, "⛔ no 0x");
         assert_eq!(parse_address("0x0000000000000000000000000000000000000000"), None, "⛔ the zero address");
         assert_eq!(parse_address("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeg"), None, "⛔ not hex");
+    }
+    /// ⭐ E2 PIN — A KEY'S ETHEREUM VAULT IS A FUNCTION OF THE CHAIN'S KEY RECORD: the CREATE2 rule reproduces a vector
+    /// computed 2026-11-28 by Foundry's own `cast create2` and by a raw `cast keccak` (both gave 0x001c42…4068 for the
+    /// proxy, salt 7 and init code 0x6001600c60003960016000f300); the proxy's code hash is the one read from anvil;
+    /// one set's vault is the same address whatever the member order, and every change a re-key can make — a member
+    /// fewer, a weight that moves a slot, another vault number — is another address, so a replaced key's ether can
+    /// never be mistaken for the new key's.
+    #[test]
+    fn a_keys_ethereum_vault_is_derived_from_the_key_record_and_moves_with_every_re_key() {
+        let mut salt = [0u8; 32];
+        salt[31] = 7;
+        let init_hash = keccak(&[0x60, 0x01, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x01, 0x60, 0x00, 0xf3, 0x00]);
+        assert_eq!(address_text(&create2_address(&CREATE2_PROXY, &salt, &init_hash)).to_lowercase(), "0x001c424ad5f9aee0f9fe2bc9a80bc54ef1134068");
+        let proxy_code = [
+            0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe0, 0x36, 0x01, 0x60, 0x00, 0x81, 0x60, 0x20, 0x82, 0x37, 0x80, 0x35,
+            0x82, 0x82, 0x34, 0xf5, 0x80, 0x15, 0x15, 0x60, 0x39, 0x57, 0x81, 0x82, 0xfd, 0x5b, 0x80, 0x82, 0x52, 0x50, 0x50, 0x50, 0x60, 0x14,
+            0x60, 0x0c, 0xf3,
+        ];
+        assert_eq!(keccak(&proxy_code), CREATE2_PROXY_CODE_HASH, "the proxy code read from anvil");
+
+        let secrets: Vec<[u8; 32]> = (1u8..=5).map(|i| *blake3::hash(&[i; 8]).as_bytes()).collect();
+        let weights = [400u128, 250, 150, 120, 80];
+        let members: Vec<([u8; 32], u128)> = secrets.iter().zip(weights).map(|(s, w)| (crate::btc_tx::xonly_pubkey(s).unwrap(), w)).collect();
+        let (set, a) = key_vault(3, &members).expect("five bonded custodians have a vault");
+        let calldata = vault_deploy_calldata(3, &set).unwrap();
+        assert_eq!(create2_address(&CREATE2_PROXY, calldata[..32].try_into().unwrap(), &keccak(&calldata[32..])), a, "the deployment lands at the derived address");
+        let mut shuffled = members.clone();
+        shuffled.reverse();
+        assert_eq!(key_vault(3, &shuffled).map(|v| v.1), Some(a), "member order names no other vault");
+        assert_ne!(key_vault(4, &members).map(|v| v.1), Some(a), "⛔ another vault number is another address");
+        assert_ne!(key_vault(3, &members[..4]).map(|v| v.1), Some(a), "⛔ a member fewer is another key, another address");
+        let mut moved = members.clone();
+        moved[0].1 = 40;
+        assert_ne!(signer_set(&moved).map(|s| s.weights), Some(set.weights.clone()), "the weight change moves a slot");
+        assert_ne!(key_vault(3, &moved).map(|v| v.1), Some(a), "⛔ a weight that moves a slot is another address");
+        assert_eq!(key_vault(3, &[]), None, "no set, no vault");
     }
 }

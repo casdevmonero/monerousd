@@ -2649,6 +2649,8 @@ pub struct NodeRuntime<T: CellTransport> {
     /// Monero payout lane; both read Monero and the block-derived book, decide nothing for the chain.
     xmr_custody: crate::xmr_custody::CustodyLane,
     xmr_payout: crate::xmr_payout::XmrPayoutLane,
+    /// B3-E4: the ether payout lane (inert until the coin table holds an ether row and the node names an Ethereum source).
+    eth_payout: crate::eth_payout::EthPayoutLane,
     /// SAFE AT SCALE, stage three (A-F20) — the Monero sweep lane: a replaced key's wallet to the vault's current key.
     xmr_sweep: crate::xmr_sweep::SweepLane,
     /// ⭐⭐ §BR-10 — the ONE release this node keeps (the newest ≥ 3 builders attest), served to peers over the bulk lane
@@ -3153,6 +3155,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             defi_lanes: (0..crate::defi_batch::PAIRS).map(crate::defi_lane::DefiLane::for_node).chain(std::iter::once(crate::defi_lane::DefiLane::for_epoch())).collect(),
             xmr_custody: crate::xmr_custody::CustodyLane::new(),
             xmr_payout: crate::xmr_payout::XmrPayoutLane::new(),
+            eth_payout: crate::eth_payout::EthPayoutLane::new(),
             xmr_sweep: crate::xmr_sweep::SweepLane::new(),
             release_store: crate::release::ReleaseStore::open(&crate::persist::state_dir().join(format!("release-{}", crate::persist::serving_port()))),
             release_wants: std::collections::BTreeSet::new(),
@@ -4069,8 +4072,24 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.entry_mix_tick(now_ms);
         // DB-121x — burns the Bitcoin lane opened whose destination is a Monero address belong to the Monero
         // lane; the same block event, handed across. CHAIN-OBJECT: Class::PegOut, the event's own source.
+        // B3-SWEEP: minted deposits of other coins, to the lane of each coin by the coin table (Monero's wallet sweeps its own; a
+        // new kind does not compile here until its lane takes them)
+        for (address, d_blind) in self.payout_lane.take_foreign_coins() {
+            match crate::bridge_assets::by_address(&address).address_kind {
+                crate::bridge_assets::AddressKind::Monero | crate::bridge_assets::AddressKind::NativeRest => {}
+            }
+            let _ = d_blind;
+        }
+        // ONE LANE PER ADDRESS KIND, chosen by the coin table (audit BRIDGE-ETH-WIRING E4): a new kind does not compile here
+        // until its payout lane takes its obligations, so a coin is never listed with no lane that can pay it.
         for (nf, ob) in self.payout_lane.take_foreign_obligations() {
-            self.xmr_payout.book_obligation(&self.node, nf, ob.release_sats, ob.redeem_to, ob.burn_height, ob.pay_after);
+            match crate::bridge_assets::by_address(&ob.redeem_to).address_kind {
+                crate::bridge_assets::AddressKind::Monero => {
+                    self.xmr_payout.book_obligation(&self.node, nf, ob.release_sats, ob.redeem_to, ob.burn_height, ob.pay_after);
+                }
+                // the Bitcoin lane keeps its own and never hands one across
+                crate::bridge_assets::AddressKind::NativeRest => {}
+            }
         }
         // CACHE-ONLY: the Monero custody and payout lanes read this node's own wallet-rpc and the block-derived
         // book; what they record back (`set_xmr_custody_address`, `settle_reserve_release_observed`) mirrors the
@@ -4082,6 +4101,11 @@ impl<T: CellTransport> NodeRuntime<T> {
             let _ = self.channel.queue_message(&m);
         }
         for m in self.xmr_payout.tick(&mut self.node, &self.xmr_custody, signer_ref, now_ms) {
+            let _ = self.channel.queue_message(&m);
+        }
+        // B3-E4 — CACHE-ONLY: the ether lane reads this node's own Ethereum source and the block-derived book; the release
+        // it records rides `Class::ReleaseConfirm` (two thirds of the vault), never a local mutation of the ledger.
+        for m in self.eth_payout.tick(&mut self.node, now_ms) {
             let _ = self.channel.queue_message(&m);
         }
         // ⭐ SAFE AT SCALE, stage three (A-F20) — the sweep lane, after the lanes that use the CURRENT set's wallet: one
@@ -11904,6 +11928,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                 WireMsg::XmrPayoutSync(_) => "XmrPayoutSync",
                 WireMsg::XmrSweep(_) => "XmrSweep",
                 WireMsg::XmrPayoutRound(_) => "XmrPayoutRound",
+                WireMsg::EthPayout(_) => "EthPayout",
                 WireMsg::BandInv(_) => "BandInv",
                 WireMsg::BandReq(_) => "BandReq",
                 WireMsg::NfAsk(_) => "NfAsk",
@@ -13329,6 +13354,16 @@ impl<T: CellTransport> NodeRuntime<T> {
                     // DB-121x — a member's exported multisig state; a custodian imports it into its own wallet.
                     if self.xmr_payout.on_sync(&bytes, &self.node, &self.xmr_custody) {
                         let _ = self.channel.queue_message(&WireMsg::XmrPayoutSync(bytes));
+                    }
+                }
+                WireMsg::EthPayout(bytes) => {
+                    // B3-E4 — an ether payout round: judged on this node's own book, chain and Ethereum source, co-signed when it
+                    // agrees, relayed while its signatures grow. No destination rides in it (DB-110).
+                    let (grew, out) = self.eth_payout.on_round(&bytes, &self.node);
+                    if grew {
+                        for m in out {
+                            let _ = self.channel.queue_message(&m);
+                        }
                     }
                 }
                 WireMsg::XmrPayoutRound(bytes) => {

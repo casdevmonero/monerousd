@@ -535,6 +535,27 @@ fn xmr_point_from_seed(seed: &[u8]) -> [u8; 32] {
     XmrPoint::mul_base(&s).compress().to_bytes()
 }
 
+/// ⭐⭐ NATIVE HOLDINGS H2 (AGENTS.md §1 TRUE NORTH STAR, lane livediag 2026-11-28) — A PERSON'S OWN MONERO WALLET from 32 bytes their
+/// wallet derives from its 24 words: Monero's standard deterministic wallet, so any Monero wallet restores the same coins from the
+/// same spend key (BORROWED: Monero `account_base::generate(recovery_key)` — spend = sc_reduce32(key); view = sc_reduce32(Keccak-256
+/// (spend)); public keys = secret·G; the standard address). Returns (spend secret, view secret, standard address on `net_byte`).
+/// The wallet hands the two secrets to the Monero project's own `monero-wallet-rpc` (`generate_from_keys`), which does every scan,
+/// signature and proof of the Monero chain; nothing of MonerousD's base layer touches these keys.
+/// CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Monero's own Ed25519 keys for a coin held ON MONERO (an outside chain admits
+/// only its own primitive); the base layer stays post-quantum.
+#[must_use]
+pub fn monero_wallet_from_key(key: &[u8; 32], net_byte: u8) -> ([u8; 32], [u8; 32], String) {
+    let spend = XmrScalar::from_bytes_mod_order(*key); // CLASSICAL-CRYPTO-EXEMPT: Monero spend secret (outside chain)
+    let mut k = sha3::Keccak256::new();
+    k.update(spend.to_bytes());
+    let mut hv = [0u8; 32];
+    hv.copy_from_slice(&k.finalize());
+    let view = XmrScalar::from_bytes_mod_order(hv); // CLASSICAL-CRYPTO-EXEMPT: Monero view secret = H_s(spend) (outside chain)
+    let spend_pub = XmrPoint::mul_base(&spend).compress().to_bytes(); // CLASSICAL-CRYPTO-EXEMPT: Monero public spend key (outside chain)
+    let view_pub = XmrPoint::mul_base(&view).compress().to_bytes(); // CLASSICAL-CRYPTO-EXEMPT: Monero public view key (outside chain)
+    (spend.to_bytes(), view.to_bytes(), encode_monero_address(net_byte, &spend_pub, &view_pub))
+}
+
 /// The Monero network the node's Monero leg is on, as its STANDARD-address prefix byte: `MONEROUSD_XMR_NET` =
 /// `mainnet` | `regtest` (a regtest daemon uses mainnet address bytes) → 18 ("4…"), `stagenet` → 24 ("5…"),
 /// `testnet` → 53 ("9…"); unset, it follows `MONEROUSD_NET` (testnet → 53, else 18).

@@ -1292,6 +1292,28 @@ impl DefiLane {
 
     fn absorb(&mut self, events: Vec<DefiEvent>, book: &DefiBook, me: u32) {
         let mut dirty = false;
+        // ⭐⭐ THE CHAIN'S BOOK DECIDES WHICH BATCH IS OPEN; THE FILE ONLY CACHES IT (S1c, lane livediag 2026-11-28; docs/NATIVE-ASSETS-
+        // CEX-OBSOLETE-DEEP-AUDIT-20261128.md N15). The batch-monotone rule below ("an event for a batch this file has moved past is a
+        // replay") holds only while the file and the book count batches of ONE chain. MEASURED on the live testnet origin
+        // (~/.monerousd-v2/node.err.log, 2026-11-28): "[defi-lane] ⛔ batch 43: this custodian holds no share of 8 of the book's orders —
+        // its file names batch 102 (0 filed)" — a file left by an earlier chain at batch 102 made every order of this chain's batches
+        // 1..101 a "replay", so the founding custodian captured no share, and every SAT batch expired and refunded: the SAT market
+        // could never settle. The book's batch only rises on one chain, so a file AHEAD of it caches another history: it is reset to
+        // the book's open batch (the orders it holds are another chain's) and the chain's own events fill it from here. What a reset
+        // costs: the orders of the batch open at that moment are not held by this custodian (they refund as the complaint set, no value
+        // moves); every later batch is captured. Long-term: nothing accumulates, a regenesis or restored folder heals at its first tick.
+        if self.file.batch > book.batch {
+            eprintln!(
+                "[defi-lane] ⛔ pair {}: this custodian's file names batch {} but the chain's book is at batch {} — a cache of another \
+                 history; it follows the chain's book from batch {} (that batch's orders refund; every later batch settles)",
+                self.pair, self.file.batch, book.batch, book.batch
+            );
+            self.file.batch = book.batch;
+            self.file.orders.clear();
+            self.file.queued.clear();
+            self.file.next = None;
+            dirty = true;
+        }
         if self.file.me.is_none() {
             // the genesis launch: this custodian's pool shares, sealed to its key in the canonical bytes
             let launch = crate::defi_launch::canonical_bytes().and_then(|b| crate::defi_launch::DefiLaunch::decode(&b));
@@ -2386,7 +2408,8 @@ mod tests {
     #[test]
     fn a_replayed_close_or_order_never_drops_or_doubles_a_filed_order() {
         let mut lane = DefiLane::new(None, None);
-        let book = DefiBook::default();
+        // the book a lane reads is the chain's AFTER the blocks that carried these events: its open batch is never behind them
+        let book = DefiBook { batch: 12, ..DefiBook::default() };
         let order = |batch: u64, index: u32, tag: u8| DefiEvent::Order { batch, index, epoch: 7, epoch_ct: vec![tag; 4], sealed: vec![vec![tag; 8]] };
         lane.absorb(vec![DefiEvent::Closed { batch: 7 }], &book, 0);
         assert_eq!(lane.file.batch, 8, "CALIBRATION: a close opens the next batch");
@@ -2406,6 +2429,29 @@ mod tests {
         assert_eq!((lane.file.batch, lane.file.orders.len()), (12, 1), "a lane that missed closes files the batch the chain names");
         lane.absorb(vec![DefiEvent::Closed { batch: 11 }], &book, 0);
         assert_eq!((lane.file.batch, lane.file.orders.len()), (12, 1), "⛔ a late close of an older batch dropped the open batch's order");
+    }
+
+    /// ⭐⭐ S1c (MEASURED 2026-11-28, the live testnet origin): a custodian's file left by an earlier chain at batch 102 made every
+    /// order of this chain's batches 1..101 a "replay"; the founding custodian held no share of any order and the SAT market never
+    /// settled. A file ahead of the chain's book follows the book, and the book's own orders are filed from then on. RED before the
+    /// fix: the order of batch 43 was dropped as a replay (0 filed).
+    /// TWO-PARTY-REVIEWED: the two sides here are this custodian's FILE (a cache) and the CHAIN'S BOOK (the source) on one node;
+    /// the cross-custodian settlement this unblocks is pinned by `br15_four_custodian_lanes_settle_a_batch_over_gossip_and_a_forger_is_ignored`
+    /// and proven on real nodes by the SAT-market checks.
+    #[test]
+    fn a_file_left_by_another_chain_follows_the_books_batch_and_files_its_orders() {
+        let mut lane = DefiLane::new(None, None);
+        lane.file.batch = 102;
+        lane.file.orders.push((0, 7, vec![0xEE; 4], vec![0xEE; 8])); // another chain's order
+        let book = DefiBook { batch: 43, ..DefiBook::default() };
+        let order = DefiEvent::Order { batch: 43, index: 2, epoch: 7, epoch_ct: vec![0xA1; 4], sealed: vec![vec![0xA1; 8]] };
+        lane.absorb(vec![order], &book, 0);
+        assert_eq!(lane.file.batch, 43, "⛔ the file kept another chain's batch number");
+        assert_eq!(lane.file.orders.len(), 1, "⛔ the book's order was dropped as a replay, or another chain's order was kept");
+        assert_eq!(lane.file.orders[0].0, 2, "the filed order is the book's own");
+        // and the next close moves it on as on any chain
+        lane.absorb(vec![DefiEvent::Closed { batch: 43 }], &DefiBook { batch: 44, ..DefiBook::default() }, 0);
+        assert_eq!(lane.file.batch, 44, "a close after the reset opens the next batch");
     }
 
     /// A lane whose run is past its handshake with custodian 1 (pair key `k`), and its engine's outbox — the send path alone.

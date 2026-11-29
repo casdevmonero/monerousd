@@ -264,4 +264,34 @@ contract IonVaultTest {
         vm.expectRevert("bad signature");
         vault.pay(q, noTags(), cap * 100, set, h);
     }
+    /// E3e: a second plain transfer to a one-time address after its sweep is refused, so the payer keeps it.
+    function test_a_second_transfer_to_a_used_address_is_refused_and_stays_with_its_payer() public {
+        bytes32 tag = keccak256("deposit-again");
+        address at = vault.depositAddress(tag);
+        bytes32[] memory tags = new bytes32[](1);
+        tags[0] = tag;
+        vm.deal(at, 1 ether);
+        vault.sweep(tags);
+        address payer = address(0xA11CE);
+        vm.deal(payer, 2 ether);
+        vm.prank(payer);
+        (bool ok, ) = at.call{value: 2 ether}("");
+        require(!ok, "a second transfer to a used deposit address was taken");
+        require(payer.balance == 2 ether && at.balance == 0, "the refused ether did not stay with its payer");
+    }
+
+    /// E3d: ether forced onto a used address (no call: a self-destruct, a block reward) is never stranded; a sweep flushes it in.
+    /// MEASURED first (2026-11-28): with the old forwarder the second balance never reached the vault.
+    function test_ether_forced_onto_a_used_address_is_swept_too() public {
+        bytes32 tag = keccak256("deposit-forced");
+        address at = vault.depositAddress(tag);
+        bytes32[] memory tags = new bytes32[](1);
+        tags[0] = tag;
+        vm.deal(at, 1 ether);
+        vault.sweep(tags);
+        uint256 before = address(vault).balance;
+        vm.deal(at, 2 ether); // set without a call, as a self-destruct would
+        vault.sweep(tags);
+        require(address(vault).balance == before + 2 ether && at.balance == 0, "forced ether did not reach the vault");
+    }
 }

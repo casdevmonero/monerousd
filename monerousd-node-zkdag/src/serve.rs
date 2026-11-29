@@ -653,8 +653,7 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                 }
             }
             let f = crate::persist::state_dir().join(format!("shutdown-{port}"));
-            // A provisioned seed-derived identity restarts the node exactly as a shutdown file does.
-            let by_file = f.exists() || crate::validator::identity_restart_requested();
+            let by_file = f.exists();
             if by_file {
                 let _ = std::fs::remove_file(&f);
             }
@@ -1244,6 +1243,10 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                 // live jobs (measured 2026-08-22). Same statics, same stores, one truth.
                 let cyc_t0 = std::time::Instant::now();
                 let wait_a_t0 = std::time::Instant::now();
+                // ⛔ PACE-STAMP (lane livediag, 2026-11-28; docs/MODEL-NODE-GAP-DEEP-AUDIT-20261128.md PACE-AUDIT): on the Solstice rig
+                // the cycle ran 35-48 s while template + prove + grind + lock waits summed to ~15-21 s; ~20 s was measured by no stamp.
+                // Each of the cycle's three calls is now timed whole, so `[produce-time]` splits the entire cycle.
+                let begin_t0 = std::time::Instant::now();
                 let job = {
                     let mut r = rt.lock().unwrap_or_else(|e| e.into_inner());
                     crate::node_runtime::PRODUCE_LOCK_WAIT_MS.store(
@@ -1252,7 +1255,9 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                     );
                     r.begin_produce(now, Hash32::ZERO, Hash32::ZERO)
                 };
+                let begin_ms = begin_t0.elapsed().as_millis();
                 // DB-105: the note transition proves HERE, off the lock; a refused one evicts its spends
+                let complete_t0 = std::time::Instant::now();
                 let job = job.and_then(|j| match crate::node_runtime::complete_produce_job(j) {
                     Ok(j) => Some(j),
                     Err(ids) => {
@@ -1261,10 +1266,13 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                         None
                     }
                 });
+                let complete_ms = complete_t0.elapsed().as_millis();
+                let rebind_t0 = std::time::Instant::now();
                 let job = job.map(|mut j| {
                     rt.lock().unwrap_or_else(|e| e.into_inner()).rebind_parents(&mut j);
                     j
                 });
+                let rebind_ms = rebind_t0.elapsed().as_millis();
                 match job {
                     Some(mut job) => {
                         let grind_t0 = std::time::Instant::now();
@@ -1290,7 +1298,8 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                             // DIGITAL-CASH-PRIVACY-REVIEWED: this node's own timers, in its own log; no note, amount or peer.
                             let ld = |s: &std::sync::atomic::AtomicU64| s.load(std::sync::atomic::Ordering::Relaxed);
                             eprintln!(
-                                "[produce-time] template {} ms, prove {} ms, grind {} ms, lock waits {} ms — {} ms from the cycle's start",
+                                "[produce-time] template {} ms, prove {} ms, grind {} ms, lock waits {} ms — {} ms from the cycle's start \
+                                 (PACE-STAMP whole calls: begin {begin_ms} ms, complete {complete_ms} ms, rebind {rebind_ms} ms)",
                                 ld(&crate::node_runtime::TEMPLATE_MS),
                                 ld(&crate::node_runtime::PRODUCE_TRANSITION_MS),
                                 ld(&crate::node_runtime::PRODUCE_GRIND_MS),
@@ -1319,7 +1328,7 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
     //     construction: an unbonded voter carries weight 0 (never counted, never a halt).
     {
         let rt = Arc::clone(&rt);
-        let (pk, sk) = load_or_create_node_identity_key(port);
+        crate::persist::set_serving_port(port); // the identity is read from this port's key file (DB-341), now and at every switch
         // USER TARGET (2026-09-18): sub-2 s finality. Every block is a checkpoint (stride 1) one block
         // below the tip (settle 1), polled every 200 ms — a bonded node votes within a block time of
         // seeing a block. BFT-safe at any depth: one vote per height per validator (an equivocation is
@@ -1359,6 +1368,8 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
             // first build wired the tick only into `main.rs`'s other serve path, and real nodes signed no lock
             // (MEASURED 2026-11-10 04:53, `locks.py`: 0 of the stake locked a payment that sat in the pool for 60 s).
             // cons: at most 9,437,192 B on disk for the table at any height (65,536 rows of 72 B, compacted), f(fixed constants).
+            // ⭐⭐ BOND-REDESIGN: this thread owns every worker that signs with the identity; a provision is attached live below.
+            let mut id = crate::validator::LiveIdentity::current();
             let mut lock_guard = crate::spend_lock::LockGuard::for_node_vote_key();
             // ⛔⛔ LIVE-FIN F1 (lane selfheal, 2026-11-25; docs/LIVE-FOLD-WEDGE-DEEP-AUDIT-20261125.md F1) — THE SEAT REQUEST IS
             // RE-SIGNED ON THIS PATH TOO. Under the constant chain a seat request expires (`SEAT_REQUEST_TTL_MS`, 600 s) and a node
@@ -1373,13 +1384,19 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
             let bonds = std::env::var("MONEROUSD_VALIDATOR_BOND").ok().and_then(|s| s.trim().parse::<u128>().ok()).is_some_and(|b| b > 0);
             loop {
                 std::thread::sleep(Duration::from_millis(200));
-                let _ = crate::vote_guard::vote_tick(&rt, &mut guard, &pk, &sk);
-                let _ = crate::spend_lock::lock_tick(&rt, &mut lock_guard, &pk, &sk);
+                if id.moved() {
+                    id = crate::validator::LiveIdentity::current();
+                    lock_guard = crate::spend_lock::LockGuard::for_node_vote_key();
+                    rt.lock().unwrap_or_else(|e| e.into_inner()).node_mut().set_own_validator_id(crate::pqauth::pubkey_id(&id.pk));
+                    eprintln!("[validator] the provisioned identity is live on this node (no restart)");
+                }
+                let _ = crate::vote_guard::vote_tick(&rt, &mut guard, &id.pk, &id.sk);
+                let _ = crate::spend_lock::lock_tick(&rt, &mut lock_guard, &id.pk, &id.sk);
                 if bonds && crate::params::canon_live() && last_seat_check.elapsed() >= Duration::from_secs(60) {
                     last_seat_check = std::time::Instant::now();
                     let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.node().own_seat_request_stale(&pk) {
-                        let seat = g.node_mut().request_own_seat_at_boot(&pk, &sk);
+                    if g.node().own_seat_request_stale(&id.pk) {
+                        let seat = g.node_mut().request_own_seat_at_boot(&id.pk, &id.sk);
                         eprintln!("[validator] the seat request expired; signed again: {seat}"); // status only, no key bytes
                     }
                 }

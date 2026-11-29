@@ -1539,6 +1539,8 @@ pub struct NetSim {
     incarnations: Vec<u64>,
     /// Each node's ML-DSA identity key (pk, sk) — the daemon's key file, kept across a restart as the file is.
     keys: Vec<(Vec<u8>, Vec<u8>)>,
+    /// BOND-REDESIGN: the identity generation (`validator::identity_generation`) this simulation last attached its nodes' keys at.
+    id_gen: u64,
     /// ⭐ DB-437 — booted with `MONEROUSD_VALIDATOR_BOND` set, as the live pair's plists and the real journey's seated
     /// daemons are, so every boot asks the chain for its seat (`Node::request_own_seat_at_boot`). Every node
     /// [`NetSim::boot_from_disk`] boots has it, and a [`NetSim::join_fresh`] reinstall keeps its plist.
@@ -1717,7 +1719,6 @@ impl NetSim {
         self.entropy[i] = None; // a new process draws a new stream
         let port = SIM_FILE_PORT_BASE + i as u16;
         let key = crate::persist::with_thread_node_files_for_test(Some((dir.to_path_buf(), port)), || {
-            crate::validator::forget_identity_restart(); // a new process: no restart pending
             crate::rpc_http::letter_new_process_for_test(); // a new process: its own empty Letter ring
             crate::validator::load_or_create_node_vote_key()
         });
@@ -2331,6 +2332,7 @@ impl NetSim {
             seed,
             incarnations: vec![0; n],
             keys: (0..n).map(|_| crate::pqauth::ml_dsa_keypair()).collect(),
+            id_gen: crate::validator::identity_generation(),
             validator_bond_env: vec![false; n],
             vote_guards: (0..n).map(|_| None).collect(),
             next_vote: vec![0; n],
@@ -2909,20 +2911,23 @@ impl NetSim {
                 }
             }
         }
-        // ⭐ THE SUPERVISOR (DB-406). A `/provision_validator` installs a seed-derived identity and asks for a restart
-        // (`validator::identity_restart_requested`); the daemon's shutdown watcher sees it on its next 200 ms tick, writes the
-        // shutdown snapshot and exits, and launchd's KeepAlive respawns it at once (a job that ran longer than the
-        // ThrottleInterval is not throttled) onto the new key file. This loop is that watcher + launchd for every simulated
-        // node: MEASURED sim-20261007-002601 T3 — nothing acted on the request, so the node never came back on the
-        // wallet's identity and the bond waited out its 3 minutes.
-        for i in 0..self.rts.len() {
-            if self.is_down(i) || self.dirs[i].is_none() {
-                continue;
-            }
-            if crate::persist::with_thread_node_files_for_test(self.node_files(i), crate::validator::identity_restart_requested) {
-                eprintln!("[netsim] node {i}: a provisioned validator identity asks for a restart — the supervisor restarts it");
-                if let Err(e) = self.restart(i, SHUTDOWN_WATCHER_TICK_MS) {
-                    eprintln!("[netsim] node {i}: the identity restart failed to boot: {e}");
+        // ⭐⭐ BOND-REDESIGN (2026-11-29) — A PROVISION IS LIVE, AS ON A DAEMON. A `/provision_validator` installs a seed-derived
+        // identity and moves the identity generation; the daemon's voter thread re-reads its key file and re-attaches its signers
+        // (`validator::LiveIdentity`). This loop is that voter thread for every simulated node: each up node re-reads ITS OWN
+        // key file (a node whose file did not change reads the identity it already runs). Before, it restarted the node (DB-406).
+        let gen_now = crate::validator::identity_generation();
+        if gen_now != self.id_gen {
+            self.id_gen = gen_now;
+            for i in 0..self.rts.len() {
+                if self.is_down(i) || self.dirs[i].is_none() {
+                    continue;
+                }
+                let key = crate::persist::with_thread_node_files_for_test(self.node_files(i), crate::validator::load_or_create_node_vote_key);
+                if key.0 != self.keys[i].0 {
+                    let id = crate::pqauth::pubkey_id(&key.0);
+                    self.rts[i].lock().unwrap_or_else(|e| e.into_inner()).node_mut().set_own_validator_id(id);
+                    self.keys[i] = key;
+                    eprintln!("[netsim] node {i}: the provisioned validator identity is live (no restart)");
                 }
             }
         }

@@ -132,7 +132,12 @@ pub mod xmr_sim; // §NETSIM-LAUNCH — the SIMULATED Monero (k-of-n custody wal
 pub mod btc_regtest; // DB-121 — a real Bitcoin Core (regtest) a test raises to judge both external legs; absent from a release daemon
 #[cfg(any(test, feature = "bridge-test-oracle"))]
 pub use usdm_ledger::test_ports; // 2026-10-27 — per-instance loopback port blocks for the external processes a test raises (Bitcoin Core test_framework shape)
+pub mod sol; // ⭐⭐ NATIVE HOLDINGS H4: SOLANA, THE OUTSIDE-CHAIN ENDPOINT (a key's address, one signed transfer, a private source) — external-chain endpoint
 pub mod eth_rpc; // THE CUSTODIAN'S OWN ETHEREUM SOURCE over JSON-RPC (this machine or a .onion): finalized reads and raw sends (external-chain endpoint)
+pub mod eth_watch; // B3-E3c: THE ETHEREUM DEPOSIT WATCHER — each custodian's own source read at Ethereum's finalized block (external-chain endpoint)
+pub mod sol_watch; // B4-ROW: THE SOLANA DEPOSIT WATCHER — each custodian's own source read at Solana's finalized commitment (external-chain endpoint)
+pub mod eth_payout; // B3-E4: THE ETHER PAYOUT LANE — rounds of burns, each custodian's own signature, release at Ethereum's finalized block (external-chain endpoint)
+pub mod frost_sol; // B4: THE THRESHOLD ENGINE FOR THE SOLANA VAULT — dealerless key generation, two-round signing, one-time deposit accounts (external-chain endpoint)
 pub mod xmr_rpc; // DB-121x — the custodian's own monero-wallet-rpc / monerod over JSON-RPC (external-chain endpoint)
 pub mod xmr_custody; // DB-121x — the bonded set's k-of-n Monero multisig wallet, formed over the mesh; the address any node serves
 pub mod xmr_payout; // DB-121x — the Monero payout lane: sync, proposal, sequential signatures, submit, observed settlement

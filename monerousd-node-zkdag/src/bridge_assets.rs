@@ -65,6 +65,31 @@ pub enum DepositOpsec {
     OwnChainShielded,
 }
 
+/// ⭐ HOW A COIN'S OWN ADDRESSES ARE RECOGNISED (audit `docs/BRIDGE-ETH-WIRING-DEEP-AUDIT-20261128.md` E3/E5): every door that asks
+/// "which coin is this deposit?" asks the table, never a two-way choice. MEASURED why: `peg::bridge_ledger_of` and
+/// `deposit_unit_matches` read "a Monero address is Monero's, any other address is the native (Bitcoin) one", and
+/// `defi_batch::pair_y_tag` read "pair 0 is Bitcoin, any other pair is Monero" — a third coin added at the table would have had its
+/// `0x…` deposits minted as Bitcoin and its pool read as Monero's. The kinds are tried in the table's order, most specific first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressKind {
+    /// A Monero address (`bridge::is_monero_address`).
+    Monero,
+    /// The native reserve's address: what no more specific kind claims (today's rule for Bitcoin, unchanged; a row with a
+    /// kind of its own — an Ethereum `0x…`, a Solana key — claims its addresses first).
+    NativeRest,
+}
+
+impl AddressKind {
+    /// Whether `addr` is this kind's (the native kind is decided by the table: what no other row claims).
+    #[must_use]
+    pub fn claims(self, addr: &str) -> bool {
+        match self {
+            AddressKind::Monero => crate::bridge::is_monero_address(addr),
+            AddressKind::NativeRest => false,
+        }
+    }
+}
+
 /// One coin the bridge holds on its own chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BridgeCoin {
@@ -85,6 +110,14 @@ pub struct BridgeCoin {
     pub pair: u8,
     /// What auto-OPSEC (on by default) does with a deposit of it ([`DepositOpsec`]).
     pub deposit_opsec: DepositOpsec,
+    /// How its own addresses are recognised ([`AddressKind`]).
+    pub address_kind: AddressKind,
+    /// Its coin note's cash-out kind (`cashout_ticket`'s request slot: the kind alone rides the request, the address is in the
+    /// ticket).
+    pub coin_kind: &'static str,
+    /// Its coin note's cash-out rungs in its own atoms: powers of ten from a few dollars, so every piece of one rung pays the
+    /// same amount and joins the same crowd on its chain (`peg_pool::coin_denoms` reads them here and nowhere else).
+    pub coin_denoms: [u64; 6],
 }
 
 /// ⭐ THE TABLE, in ledger order. Bitcoin and Monero are the coins whose vault, watcher and payout lane run on real nodes
@@ -99,6 +132,9 @@ pub const COINS: &[BridgeCoin] = &[
         coin_ledger: crate::peg::COIN_BTC_ASSET_ID,
         pair: 0,
         deposit_opsec: DepositOpsec::EntryMix,
+        address_kind: AddressKind::NativeRest,
+        coin_kind: crate::cashout_ticket::KIND_COIN_BTC,
+        coin_denoms: crate::peg_pool::COIN_BTC_DENOMS,
     },
     BridgeCoin {
         ticker: "XMR",
@@ -109,8 +145,49 @@ pub const COINS: &[BridgeCoin] = &[
         coin_ledger: crate::peg::COIN_XMR_ASSET_ID,
         pair: 1,
         deposit_opsec: DepositOpsec::OwnChainShielded,
+        address_kind: AddressKind::Monero,
+        coin_kind: crate::cashout_ticket::KIND_COIN_XMR,
+        coin_denoms: crate::peg_pool::COIN_XMR_DENOMS,
     },
 ];
+
+/// ⭐ THE COIN A DEPOSIT ADDRESS BELONGS TO: the first row whose kind claims it, else the native row (what no kind claims — today's
+/// Bitcoin rule, unchanged). The ONE answer `peg::bridge_ledger_of` and `peg::deposit_unit_matches` read.
+#[must_use]
+pub fn by_address(addr: &str) -> &'static BridgeCoin {
+    COINS.iter().find(|c| c.address_kind.claims(addr)).or_else(|| COINS.iter().find(|c| c.address_kind == AddressKind::NativeRest)).unwrap_or(&COINS[0])
+}
+
+/// ⭐ P1 — A COIN THE RELAYS PRICE BEFORE THE BRIDGE HOLDS IT: its ticker, name, the atoms its mark counts in, and its price-mark id.
+/// A coin moves from here to [`COINS`] the day its vault, watcher and payout lane exist (its mark id then names its ledger's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PricedCoin {
+    pub ticker: &'static str,
+    pub name: &'static str,
+    /// Atoms per coin as a power of ten — the unit its mark counts: Ether in gwei (9, the bridge's ledger atom, spec §3.6), Zcash in zatoshi (8).
+    pub decimals: u32,
+    pub price_asset: u32,
+}
+
+/// The coins priced and not yet bridged (spec §5: Ether and Zcash are priced by two relay networks; SOL by one, so it is not here).
+pub const PRICED_ONLY: &[PricedCoin] = &[
+    PricedCoin { ticker: "ETH", name: "Ether", decimals: 9, price_asset: crate::peg::ETH_PRICE_ASSET_ID },
+    PricedCoin { ticker: "ZEC", name: "Zcash", decimals: 8, price_asset: crate::peg::ZEC_PRICE_ASSET_ID },
+];
+
+/// The ticker, name and atoms-per-coin power of whatever a price-mark id prices: a bridged coin's ledger, or a priced-only coin.
+/// The ONE label every route that shows a mark reads.
+#[must_use]
+pub fn priced_label(asset_id: u32) -> Option<(&'static str, &'static str, u32)> {
+    by_psm_ledger(asset_id).map(|c| (c.ticker, c.name, c.decimals)).or_else(|| PRICED_ONLY.iter().find(|p| p.price_asset == asset_id).map(|p| (p.ticker, p.name, p.decimals)))
+}
+
+/// A mark in millionths of a dollar per coin for a coin of `decimals` (the same exact integer rule as [`BridgeCoin::micro_dollars_per_coin`]).
+#[must_use]
+pub fn micro_dollars(decimals: u32, mark: u128) -> Option<u128> {
+    let per_dollar = u128::from(crate::peg_pool::USDM_ATOMIC_PER_DOLLAR);
+    mark.checked_mul(10u128.pow(decimals))?.checked_mul(1_000_000)?.checked_div(crate::liquidation::PRICE_SCALE.checked_mul(per_dollar)?)
+}
 
 /// The coin with this ticker (exact, upper case).
 #[must_use]

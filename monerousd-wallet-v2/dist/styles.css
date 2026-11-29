@@ -325,6 +325,26 @@ a { color: inherit; text-decoration: none; }
 .balance-sub { font-size: 12.5px; color: var(--text-2); }
 .balance-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
 .balance-actions .chip { white-space: nowrap; }
+.test-tap {
+  display: flex; align-items: center; gap: 10px; width: 100%; max-width: 440px; margin: 14px 0 0; padding: 10px 12px 10px 10px;
+  border-radius: 12px; border: 1px solid rgba(255, 106, 0, 0.32); background: rgba(255, 106, 0, 0.09); color: var(--text-1);
+  font: inherit; font-size: 13.5px; font-weight: 600; text-align: left; cursor: pointer;
+  transition: background .16s var(--ease), border-color .16s var(--ease), transform .1s var(--ease);
+}
+.test-tap.hidden { display: none; }
+.test-tap:hover { background: rgba(255, 106, 0, 0.14); border-color: rgba(255, 106, 0, 0.5); }
+.test-tap:active { transform: translateY(1px); }
+.test-tap:disabled { cursor: default; }
+.test-tap .tt-icon { flex: 0 0 auto; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; color: #fff; background: linear-gradient(150deg, var(--orange), var(--orange-deep)); }
+.test-tap .tt-icon svg { width: 16px; height: 16px; }
+.test-tap .tt-text { flex: 1 1 auto; min-width: 0; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
+.test-tap .tt-tag { flex: 0 0 auto; padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; color: var(--orange-2); background: rgba(255, 106, 0, 0.14); }
+.test-tap.tt-busy .tt-icon { animation: tt-pulse 1s var(--ease) infinite; }
+.test-tap.tt-ok { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.10); }
+.test-tap.tt-ok .tt-icon { background: var(--good); }
+.test-tap.tt-err { border-color: rgba(229, 72, 77, 0.45); background: rgba(229, 72, 77, 0.10); }
+@keyframes tt-pulse { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .test-tap.tt-busy .tt-icon { animation: none; } }
 .chip {
   padding: 10px 20px; border-radius: 10px; cursor: pointer;
   background: var(--bg-3); border: 1px solid var(--stroke); color: var(--text-1);
@@ -1641,6 +1661,7 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
 
   /* WALLET: the balance, then the four things done with money as round buttons, as MetaMask and Phantom lay them out */
   html.m-phone .view[data-view="wallet"] .balance-card { text-align: center; align-items: stretch; }
+  html.m-phone .view[data-view="wallet"] .test-tap { max-width: none; margin: 4px 0 14px; }
   html.m-phone .view[data-view="wallet"] .balance-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 8px; margin-top: 6px; }
   html.m-phone .view[data-view="wallet"] .balance-actions > [data-goto] {
     order: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: transparent; box-shadow: none;
@@ -1655,7 +1676,7 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
   html.m-phone .view[data-view="wallet"] .balance-actions > [data-buymode="buy"]::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f5f5f7' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M12 6v12M6 12h12'/%3E%3C/svg%3E"); }
   html.m-phone .view[data-view="wallet"] .balance-actions > [data-buymode="sell"]::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f5f5f7' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M6 12h12'/%3E%3C/svg%3E"); }
   html.m-phone .view[data-view="wallet"] #btnAddMoney { order: 2; grid-column: 1 / span 3; justify-content: center; text-align: center; padding: 13px; }
-  html.m-phone .view[data-view="wallet"] #btnRefresh { order: 3; grid-column: 4; padding: 13px 4px; text-align: center; justify-content: center; }
+  html.m-phone .view[data-view="wallet"] #btnRefresh { order: 3; grid-column: 4; padding: 13px 2px; font-size: 12px; text-align: center; justify-content: center; }
 
   /* NO DEAD SPACE: on a page shorter than the screen the last block runs to the bottom bar, its main button at its
      foot (mobile.js marks them; a page longer than the screen simply scrolls) */
@@ -1943,6 +1964,13 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
   font: inherit; font-size: 13.5px; font-weight: 600; color: var(--text-0); border-radius: var(--radius);
   background: linear-gradient(90deg, rgba(52,211,153,.10), rgba(52,211,153,.03)); border: 1px solid rgba(52,211,153,.32); }
 .update-banner[hidden] { display: none; }
+/* UPDATE-PROGRESS: while an install runs the banner is a status line, never a button that looks like it does nothing */
+.update-banner.ub-busy { cursor: progress; }
+.update-banner.ub-busy:hover { border-color: rgba(52,211,153,.32); }
+.update-banner.ub-busy .ub-go { display: none; }
+.update-banner.ub-busy .ub-text::after { content: ''; display: inline-block; width: 10px; height: 10px; margin-left: 8px; border-radius: 50%;
+  border: 2px solid var(--good, #34d399); border-right-color: transparent; vertical-align: -1px; animation: ub-spin .8s linear infinite; }
+@keyframes ub-spin { to { transform: rotate(360deg); } }
 .update-banner:hover { border-color: rgba(52,211,153,.6); }
 .ub-dot { width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: var(--good, #34d399); box-shadow: 0 0 0 0 rgba(52,211,153,.5); animation: mxPulse 2s infinite; }
 .ub-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
@@ -1983,3 +2011,27 @@ html.m-phone .update-banner { margin: 0; }
 .pt-pending { border-color: rgba(245,166,35,.45); }
 .pt-landed { border-color: rgba(52,211,153,.55); color: var(--good, #34d399); }
 .pt-refused { border-color: rgba(229,72,77,.6); color: var(--bad, #e5484d); }
+
+/* ⭐⭐ NATIVE HOLDINGS H1 — each coin held under the person's own keys: its logo, name, amount and dollars on one row */
+.coin-holdings .coin-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
+.coin-holdings .coin-logo { width: 32px; height: 32px; flex: 0 0 32px; border-radius: 50%; }
+.coin-holdings .coin-main { flex: 1 1 auto; min-width: 0; }
+.coin-holdings .coin-name { font-weight: 600; }
+.coin-holdings .coin-tag { font-size: 11px; font-weight: 500; opacity: .7; margin-left: 6px; }
+.coin-holdings .coin-sub { font-size: 12px; opacity: .75; overflow-wrap: anywhere; }
+.coin-holdings .coin-amt { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.coin-holdings .seg-coin { width: 16px; height: 16px; vertical-align: -3px; margin-right: 4px; border-radius: 50%; }
+.coin-holdings .addr-input { width: 100%; }
+.coin-holdings .coin-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0 4px; }
+.coin-holdings .coin-actions .chip { width: 100%; justify-content: center; text-align: center; }
+.coin-holdings .coin-row-next { border-top: 1px solid #22222a; margin-top: 10px; padding-top: 14px; }
+.coin-holdings .coin-actions-2 { grid-template-columns: repeat(2, 1fr); }
+.lp-card .seg-coin { width: 16px; height: 16px; vertical-align: -3px; margin-right: 2px; border-radius: 50%; }
+.lp-card .seg-coin + .seg-coin { margin-left: -6px; margin-right: 4px; box-shadow: 0 0 0 2px var(--bg-1); }
+.lp-card .lp-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.lp-card .lp-main { flex: 1 1 180px; min-width: 0; }
+.lp-card .lp-sym { font-weight: 600; }
+.lp-card .lp-sub { font-size: 12px; opacity: .75; }
+.lp-card .lp-acts { display: flex; gap: 6px; }
+.lp-card .lp-form { flex: 1 1 100%; }

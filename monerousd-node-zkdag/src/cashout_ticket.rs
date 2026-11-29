@@ -130,20 +130,18 @@ pub fn request_slot(monero: bool) -> String {
 /// The coin ledger a request slot burns from, if it is a coin note's burn.
 #[must_use]
 pub fn coin_ledger_of(slot: &str) -> Option<u32> {
-    match slot {
-        KIND_COIN_BTC => Some(crate::peg::COIN_BTC_ASSET_ID),
-        KIND_COIN_XMR => Some(crate::peg::COIN_XMR_ASSET_ID),
-        _ => None,
-    }
+    // the coin table decides (audit BRIDGE-ETH-WIRING B3-ROW): each row names its coin note's cash-out kind
+    crate::bridge_assets::COINS.iter().find(|c| c.coin_kind == slot).map(|c| c.coin_ledger)
 }
 
 /// The reader paired with [`request_slot`]: is the piece owed in Monero?
 #[must_use]
 pub fn parse_request_slot(slot: &str) -> Option<bool> {
     match slot {
-        KIND_BTC | KIND_COIN_BTC => Some(false),
-        KIND_XMR | KIND_COIN_XMR => Some(true),
-        _ => None,
+        KIND_BTC => Some(false),
+        KIND_XMR => Some(true),
+        // a coin note's kind is its row's (the table decides): owed in Monero only for Monero's row
+        _ => crate::bridge_assets::COINS.iter().find(|c| c.coin_kind == slot).map(|c| c.address_kind == crate::bridge_assets::AddressKind::Monero),
     }
 }
 

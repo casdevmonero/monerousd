@@ -38,10 +38,30 @@ pragma solidity 0.8.26;
 // Ethereum contract can check; this is the foreign chain's endpoint, never the MoneroUSD base layer.
 
 /// The one-time deposit forwarder: created by the vault at a deposit's own address, it hands everything it holds to
-/// the vault in its constructor and leaves no callable code behind.
+/// the vault in its constructor, and STAYS, so the address is never a dead end. E3d (audit
+/// docs/BRIDGE-ETH-WIRING-DEEP-AUDIT-20261128.md, MEASURED 2026-11-28): a forwarder that left no code stranded every
+/// transfer that reached its address after the sweep, for ever. E3e: the address was the deposit's one time, and the chain
+/// credits one deposit per address, so a SECOND transfer is REFUSED here: the payer's transaction fails and the ether stays
+/// with the payer, instead of reaching the vault as surplus nobody is credited for. Ether that arrives without a call (a
+/// self-destruct, a block reward) cannot be refused by any contract; `flush` hands it to the vault, and anyone may call it.
+/// BORROWED: the deposit forwarders exchanges run (a fixed parent, a `flush` anyone may call).
 contract Forwarder {
+    address payable public immutable vault;
+
     constructor() payable {
+        vault = payable(msg.sender);
         (bool ok, ) = msg.sender.call{value: address(this).balance}("");
+        require(ok, "forward failed");
+    }
+
+    /// A transfer after the sweep: refused, so it stays with its payer (this address was a deposit's, once).
+    receive() external payable {
+        revert("this deposit address was already used: nothing was taken");
+    }
+
+    /// Hand everything held here to the vault.
+    function flush() external {
+        (bool ok, ) = vault.call{value: address(this).balance}("");
         require(ok, "forward failed");
     }
 }
@@ -200,8 +220,12 @@ contract IonVault {
         for (uint256 i = 0; i < tags.length; i++) {
             address from = depositAddress(tags[i]);
             uint256 waiting = from.balance;
-            if (waiting == 0 || from.code.length != 0) continue;
-            new Forwarder{salt: tags[i]}();
+            if (waiting == 0) continue;
+            if (from.code.length == 0) {
+                new Forwarder{salt: tags[i]}();
+            } else {
+                Forwarder(payable(from)).flush(); // the address was swept before: its forwarder stays and hands the rest over
+            }
             emit Swept(tags[i], from, waiting);
         }
     }

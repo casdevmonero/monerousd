@@ -78,20 +78,67 @@ pub fn serve<T: CellTransport + Send + 'static>(
     // SO_REUSEADDR bind: a restart reclaims its own port from a stale TIME_WAIT socket instead of drifting to a
     // new port + snapshot + onion (the self-inflicted restart fork). See `reusable_tcp_listener`.
     let listener = reusable_tcp_listener(RPC_LOOPBACK_HOST, port)?;
+    let pool = rpc_pool(rt);
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => {
-                let rt = Arc::clone(&rt);
-                // One thread per connection: the wallet fires an infrequent large POST after a
-                // multi-second prove; a blocked reader must not stall other local callers.
-                std::thread::spawn(move || {
-                    let _ = handle_conn(s, &rt);
-                });
-            }
+            Ok(s) => hand_to_pool(&pool, s),
             Err(_) => continue,
         }
     }
     Ok(())
+}
+
+/// ⛔ RPC-POOL — THE RPC SERVER'S WORK IS BOUNDED (lane livediag, 2026-11-28). BORROWED: Bitcoin Core's HTTP server
+/// (`httpserver.cpp`, `-rpcthreads` / `-rpcworkqueue`): a fixed set of worker threads takes connections from a bounded queue, and
+/// a connection past the queue's depth is answered `503` at once ("Work queue depth exceeded").
+/// MEASURED why: the livediag rig's node 0 died with `failed to spawn thread: Os { code: 35, kind: WouldBlock }` (thread 'main'
+/// panicked, `~/.usdmd-net-livediag/n0/node.log:539`) while seven shipped wallets polled it: the server spawned one thread per
+/// connection (`std::thread::spawn` in the accept loop), each waiting on the one runtime lock, until the process reached macOS's
+/// 4,096 threads a task (`kern.num_taskthreads`) — and a failed spawn panics, so the node stopped and every wallet read a 0 balance.
+/// §9.6 (5) bound: [`RPC_WORKERS`] threads and [`RPC_QUEUE`] waiting connections, constants in the nodes, the users and the height;
+/// a connection that sends nothing is closed after [`RPC_IO_TIMEOUT`] (before: it held its thread for ever). NOTHING HALTS: a full
+/// queue refuses the one connection with `503`, which every caller already reads as a transient refusal, and the node keeps going.
+/// Long-term (a year of restarts and joins): nothing accumulates — the pool is built once per server and holds no state of its own.
+/// A wallet fires an infrequent large POST after a multi-second prove: one slow reader holds one worker of [`RPC_WORKERS`], never
+/// the others, as before.
+const RPC_WORKERS: usize = 32;
+const RPC_QUEUE: usize = 512;
+const RPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn rpc_pool<T: CellTransport + Send + 'static>(rt: Arc<Mutex<NodeRuntime<T>>>) -> std::sync::mpsc::SyncSender<TcpStream> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(RPC_QUEUE);
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..RPC_WORKERS {
+        let (rx, rt) = (Arc::clone(&rx), Arc::clone(&rt));
+        let spawned = std::thread::Builder::new().name(format!("rpc-{i}")).spawn(move || loop {
+            let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            match next {
+                Ok(s) => {
+                    if let Err(e) = handle_conn(s, &rt) {
+                        if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut {
+                            eprintln!("[rpc-pool] a connection ended with {e}");
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("[rpc-pool] ⛔ worker {i} of {RPC_WORKERS} did not start ({e}); the server runs with the workers it has");
+        }
+    }
+    tx
+}
+
+/// One accepted connection to the pool, with its read and write bounded; past the queue's depth it is answered `503` and closed.
+fn hand_to_pool(pool: &std::sync::mpsc::SyncSender<TcpStream>, s: TcpStream) {
+    s.set_read_timeout(Some(RPC_IO_TIMEOUT)).ok();
+    s.set_write_timeout(Some(RPC_IO_TIMEOUT)).ok();
+    if let Err(std::sync::mpsc::TrySendError::Full(mut s) | std::sync::mpsc::TrySendError::Disconnected(mut s)) = pool.try_send(s) {
+        let body = "{\"status\":\"BUSY\",\"reason\":\"RPC_QUEUE_FULL\"}";
+        eprintln!("[rpc-pool] the queue holds {RPC_QUEUE} connections: one more answered 503");
+        write!(s, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok();
+    }
 }
 
 /// ⭐ DB-273 §19 L1 — THE ONE READ OF AN OWNER-NAMED DOOR'S OWNER: `note_clue_hex`, the credited (or change) note's OLI
@@ -170,14 +217,12 @@ pub fn serve_listener_for_harness<T: CellTransport + Send + 'static>(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let _ = listener.set_nonblocking(true);
+    let pool = rpc_pool(rt); // RPC-POOL: the harness serves through the same bounded pool as the node
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         match listener.accept() {
             Ok((s, _)) => {
                 let _ = s.set_nonblocking(false);
-                let rt = Arc::clone(&rt);
-                std::thread::spawn(move || {
-                    let _ = handle_conn(s, &rt);
-                });
+                hand_to_pool(&pool, s);
             }
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
         }
@@ -4870,7 +4915,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // ⭐⭐⭐ THE AUTOMATIC VALIDATOR (user 2026-09-28: bonded nodes "should simply work after bonding not require
             // any extra setup or passwords"). The operator's wallet derives this node's validator identity from its
             // SEED and hands over only the DERIVED keys; the node proves both pairs, never replaces an identity that
-            // holds weight, installs, and restarts itself onto it (`validator::provision_identity`, its §9.6 answers).
+            // holds weight, installs, and switches to it LIVE (`validator::provision_identity`, its §9.6 answers; BOND-REDESIGN
+            // 2026-11-29: the node's own id is set here under the lock, and the voter thread re-attaches every signer within a tick).
             // Loopback-only like every route here. DIGITAL-CASH-PRIVACY-REVIEWED: key bytes are never logged; the
             // answer carries the PUBLIC id only.
             let hex = |k: &str| json_str_field(body, k).and_then(|h| hex_decode(&h));
@@ -4879,22 +4925,28 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             };
             let outcome = {
                 // A poisoned runtime lock is still the node's own state: read through it, as every route here does.
-                let guard = match rt.lock() {
+                let mut guard = match rt.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                let n = guard.node();
-                crate::validator::provision_identity(&vote_pk, &vote_sk, |vid| {
-                    n.validators().bond_of(vid) > 0 || n.validators().is_slashed(vid) || n.pool_holds_bond_onto(vid)
-                })
+                let outcome = {
+                    let n = guard.node();
+                    crate::validator::provision_identity(&vote_pk, &vote_sk, |vid| {
+                        n.validators().bond_of(vid) > 0 || n.validators().is_slashed(vid) || n.pool_holds_bond_onto(vid)
+                    })
+                };
+                if outcome.is_ok() {
+                    // the one id `/validator_id` answers, live at once (the key file the provision just wrote is its source)
+                    guard.node_mut().set_own_validator_id(crate::pqauth::pubkey_id(&vote_pk));
+                }
+                outcome
             };
             match outcome {
-                Ok(p) => (
+                Ok(_) => (
                     200,
                     format!(
-                        "{{\"status\":\"OK\",\"validator_id_hex\":\"{}\",\"restarting\":{}}}",
-                        hex_encode(&crate::pqauth::pubkey_id(&vote_pk)),
-                        p == crate::validator::Provision::Installed
+                        "{{\"status\":\"OK\",\"validator_id_hex\":\"{}\",\"restarting\":false}}",
+                        hex_encode(&crate::pqauth::pubkey_id(&vote_pk))
                     ),
                 ),
                 Err(why) => (422, err_json(why)),
@@ -5285,8 +5337,9 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 if i > 0 {
                     items.push(',');
                 }
-                let coin = crate::bridge_assets::by_psm_ledger(*asset_id);
-                let ticker = coin.map_or("", |c| c.ticker);
+                // a bridged coin's ledger or a priced-only coin (P1): the one label (`bridge_assets::priced_label`)
+                let label = crate::bridge_assets::priced_label(*asset_id);
+                let ticker = label.map_or("", |l| l.0);
                 // §BR-4: the reference price mints and redemptions are judged at (the 7-day TWAP) and the 30-day low, beside
                 // the live mark — public figures of the public marks.
                 let peg = rt.node().peg();
@@ -5294,8 +5347,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 let low = peg.low30(*asset_id).unwrap_or(*price);
                 // The same mark in dollars per coin, formed here by the one table's decimals (`bridge_assets`) in integer
                 // arithmetic, so no wallet or page carries its own "atoms per coin" and none can be off by a power of ten.
-                let usd = coin.and_then(|c| c.micro_dollars_per_coin(*price)).map_or(String::new(), crate::bridge_assets::micro_to_decimal);
-                let name = coin.map_or("", |c| c.name);
+                let usd = label.and_then(|l| crate::bridge_assets::micro_dollars(l.2, *price)).map_or(String::new(), crate::bridge_assets::micro_to_decimal);
+                let name = label.map_or("", |l| l.1);
                 items.push_str(&format!("{{\"asset_id\":{asset_id},\"asset\":\"{ticker}\",\"name\":\"{name}\",\"price\":\"{price}\",\"usd\":\"{usd}\",\"epoch\":{epoch},\"reference\":\"{reference}\",\"low30\":\"{low}\"}}"));
             }
             (200, format!("{{\"status\":\"OK\",\"scale\":{},\"marks\":[{}]}}", crate::liquidation::PRICE_SCALE, items))
@@ -5926,6 +5979,26 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     ),
                 ),
                 None => (200, format!("{{\"status\":\"OK\",\"notes_hex\":\"\"}}")),
+            }
+        }
+        ("POST", "/record_commitments") | ("GET", "/record_commitments") => {
+            // ⭐ OLD-NOTE PATH (2026-11-29): an old record's 256 leaf commitments, from the block window, by record address — public
+            // chain data every node holds (`Node::record_commitments_from_window`). DIGITAL-CASH-PRIVACY-REVIEWED: the ask names a
+            // public record address, as `/da_record` does; the answer is the same for every asker.
+            let Some(addr) = json_num_field(body, "addr") else {
+                return (400, err_json("RECORD_COMMITMENTS_NAMES_NO_RECORD"));
+            };
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            match rt.node().record_commitments_from_window(addr) {
+                Some((cms, ord)) => (
+                    200,
+                    format!(
+                        "{{\"status\":\"OK\",\"record_addr\":{addr},\"ordinal\":{},\"commitments_hex\":\"{}\"}}",
+                        ord.map_or("null".to_string(), |o| o.to_string()),
+                        hex_encode(&cms)
+                    ),
+                ),
+                None => (200, "{\"status\":\"OK\",\"commitments_hex\":\"\"}".to_string()),
             }
         }
         ("POST", "/note_copath") | ("GET", "/note_copath") => {
@@ -6964,6 +7037,41 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 None => (200, err_json("NOT_OUR_DEPOSIT")),
             }
         }
+        ("GET", "/chain_sources") | ("POST", "/chain_sources") => {
+            // ⭐ H3/H4-SOURCE: the onion RPC endpoints of this node's vault's custodians, for a wallet's cross-checked foreign reads.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: custodians' public onion addresses (the gossiped peer directory); nothing of the asker.
+            // ⭐ H5a: `{"chain": "zec"}` names the custodians' Zcash light-wallet endpoints instead (zebrad's CompactTxStreamer)
+            let zec = serde_json::from_str::<serde_json::Value>(body).ok().is_some_and(|v| v["chain"].as_str() == Some("zec"));
+            let node = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let srcs = if zec { node.node().custodian_zec_sources() } else { node.node().custodian_rpc_sources() };
+            (200, serde_json::json!({ "status": "OK", "sources": srcs }).to_string())
+        }
+        ("POST", "/chain_read") => {
+            // ⭐ H3/H4-SOURCE — A READ OF THIS NODE'S OWN ETHEREUM OR SOLANA SOURCE, for a wallet that runs none: only the methods
+            // below (balances, nonces, fees, blockhashes, statuses), and one relay of an already signed transaction. A custodian's
+            // source is this machine or a .onion (`EthRpc::at` / `SolRpc`), never a clearnet endpoint; the wallet asks three and
+            // counts an answer only when they agree, so one lying custodian misleads nobody.
+            // §9.6: (3) no value moves here (a send is the asker's own signed bytes, relayed); (5) bounded: a fixed method list and
+            // a 16 KiB body; (8) (b) a read is checked by the asker against two other custodians.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: the asker reaches this over Tor; it names a public account of a public chain.
+            const ETH_READS: &[&str] = &["eth_chainId", "eth_getBalance", "eth_getTransactionCount", "eth_getBlockByNumber", "eth_maxPriorityFeePerGas", "eth_estimateGas", "eth_getTransactionReceipt", "eth_sendRawTransaction"];
+            const SOL_READS: &[&str] = &["getBalance", "getLatestBlockhash", "getFeeForMessage", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "isBlockhashValid", "sendTransaction"];
+            if body.len() > 16 * 1024 {
+                return (200, err_json("TOO_LARGE"));
+            }
+            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let (chain, method, params) = (v["chain"].as_str().unwrap_or(""), v["method"].as_str().unwrap_or(""), v["params"].clone());
+            let answer = match chain {
+                "eth" if ETH_READS.contains(&method) => crate::eth_rpc::EthRpc::from_env().map(|r| r.call(method, params)),
+                "sol" if SOL_READS.contains(&method) => crate::sol::SolRpc::from_env().map(|r| r.call(method, params)),
+                _ => return (200, err_json("NOT_A_READ")),
+            };
+            match answer {
+                None => (200, err_json("NO_SOURCE")),
+                Some(Ok(result)) => (200, serde_json::json!({ "status": "OK", "result": result }).to_string()),
+                Some(Err(e)) => (200, serde_json::json!({ "status": "ERR", "error": e }).to_string()),
+            }
+        }
         ("POST", "/btc_deposit_coin") => {
             let address = json_str_field(body, "address").unwrap_or_default();
             let _ = crate::btc_watch::watch_issued_reserve(&address);
@@ -7013,13 +7121,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // DB-121x: a Monero (integrated) address reads this node's own custody-wallet cache instead — a node
             // that holds no custody wallet has never read it and answers 0 (the custodians confirm the mint from
             // their wallets; the wallet's poll here is informational on such a node).
-            let (confirmed_sats, pending_sats) = if crate::bridge::is_monero_address(&address) {
-                match crate::xmr_watch::confirmed_pending_cached(&address) {
-                    Some(v) => v,
-                    None => (0, 0),
-                }
-            } else {
-                crate::btc_watch::confirmed_pending_cached(&address)
+            // the table decides which watcher reads the address (E3): a new kind does not compile here until it has one
+            let (confirmed_sats, pending_sats) = match crate::bridge_assets::by_address(&address).address_kind {
+                crate::bridge_assets::AddressKind::Monero => crate::xmr_watch::confirmed_pending_cached(&address).unwrap_or((0, 0)),
+                crate::bridge_assets::AddressKind::NativeRest => crate::btc_watch::confirmed_pending_cached(&address),
             };
             let confirmed = min_sats > 0 && confirmed_sats >= min_sats;
             // Echo the address with JSON-punctuation stripped (a bech32 address is alphanumeric + length-bounded
@@ -7876,14 +7981,12 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             else {
                 return (200, err_json("TICKET"));
             };
-            let monero = crate::bridge::is_monero_address(&redeem_to);
+            // the table decides (E3): a coin note's burn names its own coin's kind
+            let row = crate::bridge_assets::by_address(&redeem_to);
+            let monero = row.address_kind == crate::bridge_assets::AddressKind::Monero;
             // ⭐ §18.14: a coin note's burn names its coin kind in the sealed slot; it pays from its own ledger
             let coin_burn = json_num_field(body, "coin").is_some_and(|c| c == 1);
-            let slot = match (coin_burn, monero) {
-                (true, true) => crate::cashout_ticket::KIND_COIN_XMR.to_string(),
-                (true, false) => crate::cashout_ticket::KIND_COIN_BTC.to_string(),
-                (false, _) => crate::cashout_ticket::request_slot(monero),
-            };
+            let slot = if coin_burn { row.coin_kind.to_string() } else { crate::cashout_ticket::request_slot(monero) };
             let mut envelopes = Vec::new();
             for (id, ek) in &custodians {
                 let secret = crate::peg_attest::RequestSecret {
@@ -7999,13 +8102,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // price (satoshis from the native ledger, piconero from Monero's) — refused HERE, before anything is burned
             // ⭐ §18.14: a coin note's burn is one rung of its own coin's ladder, atom for atom
             let coin_burn = json_num_field(body, "coin").is_some_and(|c| c == 1);
-            let coin_asset = if !coin_burn {
-                crate::peg::NATIVE_PEG_ASSET_ID
-            } else if crate::bridge::is_monero_address(&redeem_to) {
-                crate::peg::COIN_XMR_ASSET_ID
-            } else {
-                crate::peg::COIN_BTC_ASSET_ID
-            };
+            // the table decides (E3): a coin note's burn is its own coin's ledger, never "Monero's, else Bitcoin's"
+            let coin_asset = if !coin_burn { crate::peg::NATIVE_PEG_ASSET_ID } else { crate::bridge_assets::by_address(&redeem_to).coin_ledger };
             if coin_burn {
                 if !u64::try_from(burn_amount).is_ok_and(|b| crate::peg_pool::coin_denoms(coin_asset).contains(&b)) {
                     return (200, answer(false, false, "BAD_REQUEST:NOT_A_LADDER_PIECE", false, 0));

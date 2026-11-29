@@ -184,6 +184,11 @@ impl EthRpc {
         self.quantity("eth_getBalance", json!([hex0x(who), "finalized"]))
     }
 
+    /// What an address holds at the newest block (wei): shown as PENDING only, never a reading anything is minted on.
+    pub fn balance_latest(&self, who: &Address) -> Result<u128, String> {
+        self.quantity("eth_getBalance", json!([hex0x(who), "latest"]))
+    }
+
     /// The Keccak-256 of the code at `who` at the finalized block (`keccak("")` for an address with none): what a
     /// custodian compares with the vault's known runtime code before it trusts a word the contract says.
     pub fn code_hash_finalized(&self, who: &Address) -> Result<[u8; 32], String> {

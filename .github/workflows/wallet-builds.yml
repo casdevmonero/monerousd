@@ -30,9 +30,11 @@ jobs:
           - os: windows-latest
             bundles: msi,nsis
             node_bin: usdmd-node.exe
+            monero_platform: win-x64
           - os: ubuntu-22.04
             bundles: deb,appimage
             node_bin: usdmd-node
+            monero_platform: linux-x64
     runs-on: ${{ matrix.os }}
     # ⭐ QUICKER BUILDS (lane speed5, 2026-11-19; user: "make our builds quicker from now on"). MEASURED (run 44370792397):
     # Windows 968 s node + 1,378 s wallet installer, Linux 421 s + 708 s — the wallet step compiled the whole node again (the
@@ -86,6 +88,27 @@ jobs:
           cp -R monerousd-node-zkdag/sites monerousd-wallet-v2/src-tauri/sites
           find monerousd-wallet-v2/src-tauri/sites \( -name '*.mp4' -o -name '*.pre*' -o -name '*.md' -o -name '.canonical-restore-*' \) -prune -exec rm -rf {} +
           du -sh monerousd-wallet-v2/src-tauri/sites
+
+      # ⭐⭐ NATIVE HOLDINGS H2-bundle (2026-11-28): Monero's own monero-wallet-rpc goes into the sidecar beside the node, fetched from
+      # the Monero project's release and checked against its SIGNED hashes (the release key pinned by fingerprint), so a person
+      # holds Monero under keys from their 24 words with nothing else installed. The wallet finds it with find_bundled_binary.
+      - name: Bundle Monero's wallet program into the sidecar (signed release, verified)
+        shell: bash
+        run: |
+          bash monerousd-wallet-v2/scripts/fetch-monero-sidecar.sh ${{ matrix.monero_platform }} monerousd-wallet-v2/src-tauri/sidecar
+          ls -la monerousd-wallet-v2/src-tauri/sidecar
+
+      # ⭐⭐ NATIVE HOLDINGS H5c (2026-11-28): the Zcash light wallet `zec-light` (monerousd-zec-light/, Zcash's own librustzcash stack
+      # in a workspace of its own, so its SQLite never meets the node's) goes into the sidecar beside the node, so a person holds
+      # shielded Zcash under keys from their 24 words with nothing else installed. The wallet finds it with find_bundled_binary.
+      - name: Build the Zcash light wallet into the sidecar
+        shell: bash
+        working-directory: monerousd-zec-light
+        run: |
+          cargo build --release --locked
+          EXE=zec-light; case "${{ runner.os }}" in Windows) EXE=zec-light.exe ;; esac
+          install -m 0755 "target/release/$EXE" "../monerousd-wallet-v2/src-tauri/sidecar/$EXE"
+          ls -la ../monerousd-wallet-v2/src-tauri/sidecar
 
       - name: Build the wallet installer
         working-directory: monerousd-wallet-v2

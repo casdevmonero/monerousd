@@ -201,6 +201,19 @@ pub struct MemberWitnessBook {
     /// the "write it down, then look it up" shape. Bounded by the owned set ([`Self::retain_notes`]), never by history.
     #[serde(default)]
     wanted: BTreeSet<[u8; 32]>,
+    /// ⛔ LEGS-MEMO (WALLET-IDLE-CPU, 2026-11-28) — each note's last [`Self::legs_ready`] verdict, under the fingerprint of EVERYTHING
+    /// [`Self::leg_check`] reads for it ([`Self::leg_fingerprint`]: the note's witness, the newest ring root, the frontier's peaks).
+    /// A changed input changes the fingerprint, so a stale verdict is never read (correct by construction, no invalidation site to
+    /// miss). MEASURED why (`sample` of a 0.3.8-build wallet window open 2 h 46 min, 135 min of CPU): the balance read refolded every
+    /// owned note's depth-64 path on every poll (~570 samples a read, several reads at once, 1,407 samples waiting on the book), so an
+    /// idle wallet's CPU grew with its notes. NOT persisted (`serde(skip)`): a cache, rebuilt on the first read. SCALE: one entry
+    /// an owned note (pruned to the held notes), constant per poll once the inputs stand still.
+    #[serde(skip)]
+    leg_memo: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], ([u8; 32], Result<(), &'static str>)>>>,
+    /// ⛔ LEGS-MEMO — the fingerprint each not-ready note was last EXPLAINED at ([`Self::explain_unready_once`]), so the diagnosis
+    /// (a path refold) is built once its inputs move, never once a balance poll. A cache: not persisted, pruned with the memo.
+    #[serde(skip)]
+    explained: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], Option<[u8; 32]>>>>,
 }
 
 /// What one stream window NAMES ([`MemberWitnessBook::stream_names`]), built once per capture pass.
@@ -924,8 +937,65 @@ impl MemberWitnessBook {
     /// for every owned note on every poll; a mining wallet owns one note per reward).
     #[must_use]
     pub fn legs_ready(&self, cms: &[[u8; 32]]) -> Vec<Result<(), &'static str>> {
-        let current = self.current_frontier();
-        cms.iter().map(|cm| self.leg_check(cm, &current).map(|_| ())).collect()
+        // ⛔ LEGS-MEMO: a note whose inputs have not moved answers from its fingerprinted verdict; only a moved note refolds
+        let mut memo = self.leg_memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() > 2 * self.notes.len() + 16 {
+            memo.retain(|cm, _| self.notes.contains_key(cm));
+        }
+        // ⛔ N2 (docs/WALLET-NODE-MEMORY-DEEP-AUDIT-20261128.md) — the "explained once" marks are bounded by the notes the wallet ASKS
+        // about (this call's `cms`, every owned note each balance pass), never by the notes the book HOLDS. MEASURED why (the user's
+        // wallet, 2026-11-28): 18,473 owned SAT reward notes the book could not capture were never in `notes`, so the old trim in
+        // `explain_unready_once` wiped their marks every pass; every pass then re-explained each one (`explain_pending` walks the
+        // stream's 7,202 entries): ~130 M steps, the 700-1,092 s `book` phase, and 58,294 log lines per 20 MB of `wallet.err.log`.
+        {
+            let mut seen = self.explained.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() > 2 * cms.len() + 16 {
+                let asked: std::collections::HashSet<&[u8; 32]> = cms.iter().collect();
+                seen.retain(|c, _| asked.contains(c));
+            }
+        }
+        let mut current: Option<Result<PoseidonSpendFrontier, &'static str>> = None;
+        cms.iter()
+            .map(|cm| {
+                let key = self.leg_fingerprint(cm);
+                if let (Some(k), Some((mk, r))) = (key, memo.get(cm)) {
+                    if *mk == k {
+                        return *r;
+                    }
+                }
+                let cur = current.get_or_insert_with(|| self.current_frontier());
+                let r = self.leg_check(cm, cur).map(|_| ());
+                if let Some(k) = key {
+                    memo.insert(*cm, (k, r));
+                }
+                r
+            })
+            .collect()
+    }
+
+    /// ⛔ LEGS-MEMO — the fingerprint of every input [`Self::leg_check`] reads for `cm`: blake3 over the note's witness, the newest
+    /// ring root and the newest peaks. `None` for a note the book does not hold (its check refuses at once, with nothing to refold).
+    /// The wallet prints a not-ready note's diagnosis once a fingerprint, never once a poll.
+    /// [`Self::explain_unready`] for `cm` only when its inputs moved since it was last explained (`None` otherwise). Diagnostic
+    /// only: no decision reads it.
+    #[must_use]
+    pub fn explain_unready_once(&self, cm: &[u8; 32]) -> Option<String> {
+        let fp = self.leg_fingerprint(cm);
+        let mut seen = self.explained.lock().unwrap_or_else(|e| e.into_inner());
+        // N2: trimmed in `legs_ready` against the notes asked, never here against the notes held (see there)
+        if seen.get(cm) == Some(&fp) {
+            return None;
+        }
+        seen.insert(*cm, fp);
+        drop(seen);
+        Some(self.explain_unready(cm))
+    }
+
+    #[must_use]
+    pub fn leg_fingerprint(&self, cm: &[u8; 32]) -> Option<[u8; 32]> {
+        let (w, _) = self.notes.get(cm)?;
+        let bytes = postcard::to_allocvec(&(&self.newest, &self.peaks_hex, w)).ok()?;
+        Some(*blake3::hash(&bytes).as_bytes())
     }
 
     /// The member-path carrier for spending `cm` under nullifier `binder` into the outputs `out0_cm`, `out1_cm`: the

@@ -71,9 +71,10 @@ const valueInvokes = [];
 function step(name, ok, detail) { steps.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail) }); }
 
 // Click and report whether the confirmation dialog appeared (never throws: a missing dialog is a step verdict).
-async function dialogAfter(page, selector) {
+async function dialogAfter(page, selector, ms = 3000) {
   await page.click(selector);
-  return page.waitForSelector('[role="dialog"]', { timeout: 3000 }).then(() => true, () => false);
+  // `ms`: a confirmation that first asks the core a price (Monero builds the transaction to read its fee) opens later
+  return page.waitForSelector('[role="dialog"]', { timeout: ms }).then(() => true, () => false);
 }
 async function dialogText(page) { return page.$eval('[role="dialog"]', (d) => d.innerText).catch(() => ''); }
 async function answerDialog(page, yes) { if (await page.$('[role="dialog"]')) await page.click('[role="dialog"] [data-confirm="' + (yes ? 'yes' : 'no') + '"]'); }
@@ -554,6 +555,97 @@ const FLOWS = {
       emit({ created: tag });
     }
 
+    // 6b. ⛔ WALLET-FEATURES-E2E (2026-11-28): every other value-moving call a site can make, each asked from the site, shown by
+    // the wallet with its dollars, approved, and carried out by the core: send an asset, publish a profile, register an @name,
+    // create an NFT collection (and read the collection job until the NFT is made)
+    const fromSite = async (method, params, must) => {
+      const call = rpc(method, params, ARGS.call_wait_ms || 900000);
+      const ap = await approveInWallet(must);
+      return { ap, r: await call };
+    };
+    if (tag) {
+      const sa = await fromSite('sendAsset', { to: 'self', asset: tag, atomic: 100 * 1e8 }, [/set aside/, /\$\s?\d/]);
+      step('a site sends an asset: the wallet names it and its fee in dollars, and the core sends it', sa.ap.ok && !!sa.r.ok && !sa.r.err, sa.ap.text + ' | ' + JSON.stringify(sa.r).slice(0, 160));
+    }
+    const pr = await fromSite('profileSet', { display: 'Web3 Check', bio: 'a site set this profile', feeMicro: 0 }, [/Publish your profile/, /\$\s?\d/]);
+    step('a site publishes the profile: the wallet shows its chain fee in dollars, and the core publishes it', pr.ap.ok && !!pr.r.ok && !pr.r.err, pr.ap.text + ' | ' + JSON.stringify(pr.r).slice(0, 160));
+    const handle = 'w3c' + Date.now().toString(36);
+    const dr = await fromSite('dirRegister', { kindGroup: false, key: handle, display: 'Web3 Check', topic: '' }, ['@' + handle, /\$\s?\d/]);
+    step('a site registers an @name: the wallet names it and its fee in dollars, and the core publishes it', dr.ap.ok && !!dr.r.ok && !dr.r.err, dr.ap.text + ' | ' + JSON.stringify(dr.r).slice(0, 160));
+    // a 1×1 PNG, the smallest picture an NFT may carry
+    const artHex = '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf00000301010018dd8db00000000049454e44ae426082';
+    const nsym = 'W3N' + (Date.now() % 100000);
+    const cc = await fromSite('createCollection', { items: [{ symbol: nsym, name: 'Web3 Check NFT', artHex }] }, [/create 1 NFT/, /\$\s?\d/]);
+    step('a site asks for an NFT collection: the wallet prices it in dollars and the core starts it', cc.ap.ok && !!cc.r.ok && !cc.r.err, cc.ap.text + ' | ' + JSON.stringify(cc.r).slice(0, 160));
+    let job = {};
+    for (const t = Date.now(); Date.now() - t < (ARGS.call_wait_ms || 900000);) {
+      const p = await rpc('collectionProgress');
+      job = p.ok || {};
+      if (!job.running && ((job.made || []).length || (job.failed || []).length)) break;
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    step('the NFT the site asked for is made', (job.made || []).length === 1 && !(job.failed || []).length, JSON.stringify(job).slice(0, 200));
+
+    // 6c. ⛔ WALLET-FEATURES-E2E (user 2026-11-29: "get all the wallet features working e2e") — IONSWAP POOLS, from the site, on
+    // the token it just made: add liquidity, buy, sell, collect the creator fees the trades paid, lock part of the shares (unlock
+    // and the locked removal are owed a run one chain week later: a lock ends on a Monday the chain's own clock reaches), take
+    // the rest out, and swap the token for a second one through both pools. Every step waits for the PUBLISHED pool to show it.
+    const until = async (what, pred, ms) => {
+      let last = {};
+      for (const t = Date.now(); Date.now() - t < (ms || ARGS.call_wait_ms || 900000);) {
+        last = await rpc(what.method, what.params);
+        if (pred(last.ok || {})) return { ok: true, v: last.ok };
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      return { ok: false, v: last };
+    };
+    const ionPool = (t) => ({ method: 'ionPool', params: { token: t } });
+    const ionPos = (t) => ({ method: 'ionPosition', params: { token: t } });
+    if (tag) {
+      const add = await fromSite('ionAdd', { token: tag, tokenAtomic: String(1000 * 1e8), usdmAtomic: String(2 * 1e8) }, [/liquidity/, /\$\s?\d/]);
+      step('a site adds liquidity: the wallet shows both sides in dollars and the core sends it', add.ap.ok && !!add.r.ok && !add.r.err, add.ap.text + ' | ' + JSON.stringify(add.r).slice(0, 160));
+      const pooled = await until(ionPool(tag), (v) => Number((v.pool || {}).shares || 0) > 0);
+      step('the pool is published with the liquidity in it', pooled.ok, JSON.stringify(pooled.v).slice(0, 200));
+      if (pooled.ok) {
+        const buy = await fromSite('ionBuy', { token: tag, usdmAtomic: String(0.2 * 1e8), minOut: '1' }, [/buy/, /\$\s?\d/]);
+        step('a site buys from the pool: the wallet shows the dollars and the least it accepts, and the core sends it', buy.ap.ok && !!buy.r.ok && !buy.r.err, buy.ap.text + ' | ' + JSON.stringify(buy.r).slice(0, 160));
+        const sell = await fromSite('ionSell', { token: tag, tokenAtomic: String(10 * 1e8), minOut: '1' }, [/sell/, /\$\s?\d/]);
+        step('a site sells into the pool: the wallet shows the dollars and the core sends it', sell.ap.ok && !!sell.r.ok && !sell.r.err, sell.ap.text + ' | ' + JSON.stringify(sell.r).slice(0, 160));
+        const owed = await until(ionPool(tag), (v) => BigInt(String((v.pool || {}).creator_owed_usdm_atomic || '0')) > 0n || BigInt(String((v.pool || {}).creator_owed_token_atomic || '0')) > 0n);
+        step('the trades paid the creator a fee the pool publishes', owed.ok, JSON.stringify(owed.v).slice(0, 200));
+        if (owed.ok) {
+          const claim = await fromSite('ionClaim', { token: tag }, [/creator fees/, /\$\s?\d/]);
+          step('the creator collects its fees: the wallet shows them in dollars and the core sends the claim', claim.ap.ok && !!claim.r.ok && !claim.r.err, claim.ap.text + ' | ' + JSON.stringify(claim.r).slice(0, 160));
+        }
+        const pos = await until(ionPos(tag), (v) => BigInt(String(v.shares || '0')) > 0n);
+        step('this wallet holds shares of the pool', pos.ok, JSON.stringify(pos.v).slice(0, 200));
+        if (pos.ok) {
+          const shares = BigInt(String(pos.v.shares));
+          const nowWeek = Number((((await rpc('ionPool', { token: tag })).ok || {}).pool || {}).lock?.now_week);
+          const lock = await fromSite('ionLock', { token: tag, shares: String(shares / 4n), fromWeek: 0, untilWeek: nowWeek + 1 }, [/LOCK/, /Unlocks on/]);
+          step('a site locks liquidity: the wallet names the unlock day and that nobody can take it out before', lock.ap.ok && !!lock.r.ok && !lock.r.err, lock.ap.text + ' | ' + JSON.stringify(lock.r).slice(0, 160));
+          if (lock.r.ok) emit({ ion_lock: { token: tag, week: nowWeek + 1 } }); // the run a chain week later unlocks it
+          const rm = await fromSite('ionRemove', { token: tag, shares: String(shares / 2n) }, [/liquidity out/, /\$\s?\d/]);
+          step('a site takes liquidity out: the wallet shows both sides in dollars and the core sends it', rm.ap.ok && !!rm.r.ok && !rm.r.err, rm.ap.text + ' | ' + JSON.stringify(rm.r).slice(0, 160));
+        }
+        // a second token and pool, then a swap from one token to the other through both pools
+        const sym2 = 'W3S' + (Date.now() % 100000);
+        const make2 = await fromSite('createToken', { symbol: sym2, name: 'Web3 Swap Check', supply: String(1000000 * 1e8) }, [/\$\s?\d/]);
+        const tag2 = String((make2.r.ok && (make2.r.ok.asset_tag || make2.r.ok.tag)) || '');
+        step('a second token is created for the swap', make2.ap.ok && /^[0-9a-f]{48}$/.test(tag2), JSON.stringify(make2.r).slice(0, 160));
+        if (/^[0-9a-f]{48}$/.test(tag2)) {
+          await until({ method: 'holdings', params: {} }, () => true, 1); // one read, so the new token is known to the page
+          const add2 = await fromSite('ionAdd', { token: tag2, tokenAtomic: String(1000 * 1e8), usdmAtomic: String(2 * 1e8) }, [/liquidity/]);
+          const pooled2 = add2.r.ok ? await until(ionPool(tag2), (v) => Number((v.pool || {}).shares || 0) > 0) : { ok: false, v: add2.r };
+          step('the second pool is published', pooled2.ok, JSON.stringify(pooled2.v).slice(0, 160));
+          if (pooled2.ok) {
+            const sw = await fromSite('ionSwap', { from: tag, to: tag2, tokenAtomic: String(5 * 1e8), minUsdm: '1', minOut: '1' }, [/swap/, /\$\s?\d/]);
+            step('a site swaps one token for another through both pools: dollars shown, the core sends it', sw.ap.ok && !!sw.r.ok && !sw.r.err, sw.ap.text + ' | ' + JSON.stringify(sw.r).slice(0, 160));
+          }
+        }
+      }
+    }
+
     // 7. THE HOST GOES DOWN: the same pages, served by the node's own site host, connect and read the chain the same way
     await new Promise((r) => { server.close(r); if (server.closeAllConnections) server.closeAllConnections(); });
     const down = await site.goto(A + '/ionswap-monerousd-org/', { timeout: 6000 }).then(() => 'still up', () => 'down');
@@ -610,6 +702,179 @@ const FLOWS = {
     step('the payment is broadcast', broadcast, oneLine(await page.textContent('#sendStatus')));
     return { address };
   },
+  // ⭐⭐ NATIVE HOLDINGS H1 (AGENTS.md §1 TRUE NORTH STAR, 2026-11-28) — HOLD AND SEND BITCOIN under the wallet's own keys: Home
+  // shows Your coins with the Bitcoin logo; Receive BTC shows an address of the person's own with its QR; the rig's real Bitcoin
+  // Core pays it (`emit {btc_address}`); the holding shows the coin with its dollars; Send BTC opens ONE confirmation naming the
+  // dollars and Bitcoin's fee, and the payment is sent on Bitcoin. The rig script then asserts Bitcoin Core HOLDS what was sent.
+  async live_btc_holding(page) {
+    await createWallet(page);
+    await page.waitForSelector('#coinHoldingsCard');
+    const logo = await page.$eval('#btcHoldingRow img.coin-logo', (i) => i.complete && i.naturalWidth > 0 && /BTC\.svg$/.test(i.src)).catch(() => false);
+    step('Home shows Your coins with the Bitcoin logo', logo, await page.textContent('#btcHoldingRow').catch(() => ''));
+    await page.click('#btnBtcReceive');
+    const shown = await page.waitForSelector('#btcHoldingPanel .addr-box', { timeout: 120000 }).then(() => true, () => false);
+    const btcAddr = shown ? (await page.textContent('#btcHoldingPanel .addr-box')).trim() : '';
+    const qr = await page.waitForSelector('#btcHoldingPanel [data-dep-qr] svg', { timeout: 30000 }).then(() => true, () => false);
+    step('Receive BTC shows an address of the person\'s own, with its QR', shown && btcAddr.length > 20 && qr, btcAddr);
+    if (!btcAddr) return {};
+    emit({ btc_address: btcAddr });
+    const held = await page.waitForFunction(() => parseFloat(((document.getElementById('btcHoldingAmt') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0,
+      null, { timeout: ARGS.wait_ms || 600000, polling: 2000 }).then(() => true, () => false);
+    step('the Bitcoin received shows in the holding, with its dollars', held && /\$\s?\d/.test(await page.textContent('#btcHoldingUsd').catch(() => '')),
+      oneLine(await page.textContent('#btcHoldingRow').catch(() => '')));
+    if (!held) return {};
+    // spendable at its first confirmation (the rig mines on the emit): Send reads the spendable amount
+    await page.waitForFunction(() => !/arriving/.test((document.getElementById('btcHoldingSub') || {}).textContent || ''), null, { timeout: 300000, polling: 2000 }).catch(() => {});
+    await page.click('#btnBtcSend');
+    await page.waitForSelector('#btcSendTo');
+    await page.fill('#btcSendTo', String(ARGS.btc_to || ''));
+    await page.fill('#btcSendAmt', String(ARGS.btc_send || '0.004'));
+    const opened = await dialogAfter(page, '#btcSendGo', 60000);
+    const text = await dialogText(page);
+    step('Send BTC opens one confirmation naming the dollars and Bitcoin\'s fee', opened && /BTC/.test(text) && /Bitcoin network fee/.test(text) && /\$\s?\d/.test(text), oneLine(text));
+    await answerDialog(page, true);
+    const sent = await page.waitForFunction(() => /✓ .* BTC sent on Bitcoin/.test((document.getElementById('btcSendStatus') || {}).textContent || ''), null, { timeout: 180000, polling: 1000 })
+      .then(() => true, () => false);
+    step('the Bitcoin is sent on Bitcoin from the person\'s own keys', sent, oneLine(await page.textContent('#btcSendStatus').catch(() => '')));
+    emit({ btc_sent: sent });
+    return {};
+  },
+  // ⭐⭐ NATIVE HOLDINGS H2 (2026-11-28) — HOLD AND SEND MONERO under keys from the wallet's own 24 words, through Monero's own
+  // wallet program: the Monero row shows its logo; Receive shows the person's own Monero address and its QR; the rig's real
+  // monerod pays it and mines it unlocked (`emit {xmr_address}`); the row shows the coin and its dollars; Send opens ONE
+  // confirmation naming the dollars and Monero's own fee, and the payment is relayed on Monero. The rig script then asserts the
+  // receiving Monero wallet HOLDS it.
+  async live_xmr_holding(page) {
+    await createWallet(page);
+    await page.waitForSelector('#xmrHoldingRow');
+    const logo = await page.$eval('#xmrHoldingRow img.coin-logo', (i) => i.complete && i.naturalWidth > 0 && /XMR\.svg$/.test(i.src)).catch(() => false);
+    step('Home shows Your coins with the Monero logo', logo, await page.textContent('#xmrHoldingRow').catch(() => ''));
+    await page.click('#btnXmrReceive');
+    const shown = await page.waitForSelector('#xmrHoldingPanel .addr-box', { timeout: 180000 }).then(() => true, () => false);
+    const xmrAddr = shown ? (await page.textContent('#xmrHoldingPanel .addr-box')).trim() : '';
+    const qr = await page.waitForSelector('#xmrHoldingPanel [data-dep-qr] svg', { timeout: 30000 }).then(() => true, () => false);
+    step('Receive shows the person\'s own Monero address, with its QR', shown && xmrAddr.length > 90 && qr, xmrAddr.slice(0, 24) || oneLine(await page.textContent('#xmrHoldingSub').catch(() => '')));
+    if (!xmrAddr) return {};
+    emit({ xmr_address: xmrAddr });
+    const spendable = await page.waitForFunction(() => {
+      const sub = (document.getElementById('xmrHoldingSub') || {}).textContent || '';
+      return parseFloat(((document.getElementById('xmrHoldingAmt') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0 && !/unlocking/.test(sub);
+    }, null, { timeout: ARGS.wait_ms || 600000, polling: 3000 }).then(() => true, () => false);
+    step('the Monero received shows in the holding, unlocked, with its dollars', spendable && /\$\s?\d/.test(await page.textContent('#xmrHoldingUsd').catch(() => '')),
+      oneLine(await page.textContent('#xmrHoldingRow').catch(() => '')));
+    if (!spendable) return {};
+    await page.click('#btnXmrSend');
+    await page.waitForSelector('#xmrSendTo');
+    await page.fill('#xmrSendTo', String(ARGS.xmr_to || ''));
+    await page.fill('#xmrSendAmt', String(ARGS.xmr_send || '0.3'));
+    const opened = await dialogAfter(page, '#xmrSendGo', 120000);
+    const text = await dialogText(page);
+    step('Send opens one confirmation naming the dollars and Monero\'s own fee', opened && /XMR/.test(text) && /Monero network fee/.test(text) && /\$\s?\d/.test(text), oneLine(text));
+    await answerDialog(page, true);
+    const sent = await page.waitForFunction(() => /✓ .* XMR sent on Monero/.test((document.getElementById('xmrSendStatus') || {}).textContent || ''), null, { timeout: 180000, polling: 1000 })
+      .then(() => true, () => false);
+    step('the Monero is sent on Monero from the person\'s own keys', sent, oneLine(await page.textContent('#xmrSendStatus').catch(() => '')));
+    emit({ xmr_sent: sent });
+    return {};
+  },
+  // ⭐⭐ NATIVE HOLDINGS H3 (2026-11-28) — HOLD AND SEND ETHER under a key from the wallet's own 24 words: the Ether row shows its
+  // logo; Receive shows the person's own address (EIP-55) and its QR; the rig's local Ethereum chain pays it (`emit
+  // {eth_address}`); the row shows the coin; Send opens ONE confirmation naming the amount and Ethereum's fee, and the transfer is
+  // sent. The rig script then asserts the receiving address HOLDS it on that chain.
+  async live_eth_holding(page) {
+    await createWallet(page);
+    await page.waitForSelector('#ethHoldingRow');
+    const logo = await page.$eval('#ethHoldingRow img.coin-logo', (i) => i.complete && i.naturalWidth > 0 && /ETH\.svg$/.test(i.src)).catch(() => false);
+    step('Home shows Your coins with the Ether logo', logo, await page.textContent('#ethHoldingRow').catch(() => ''));
+    await page.click('#ethReceive');
+    const shown = await page.waitForSelector('#ethPanel .addr-box', { timeout: 120000 }).then(() => true, () => false);
+    const addr = shown ? (await page.textContent('#ethPanel .addr-box')).trim() : '';
+    const qr = await page.waitForSelector('#ethPanel [data-dep-qr] svg', { timeout: 30000 }).then(() => true, () => false);
+    step('Receive shows the person\'s own Ethereum address (checksummed), with its QR', /^0x[0-9a-fA-F]{40}$/.test(addr) && /[A-F]/.test(addr) && qr, addr || oneLine(await page.textContent('#ethSub').catch(() => '')));
+    if (!addr) return {};
+    emit({ eth_address: addr });
+    const held = await page.waitForFunction(() => parseFloat(((document.getElementById('ethAmt') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0
+      && !/arriving/.test((document.getElementById('ethSub') || {}).textContent || ''), null, { timeout: ARGS.wait_ms || 600000, polling: 3000 }).then(() => true, () => false);
+    step('the Ether received shows in the holding, spendable', held, oneLine(await page.textContent('#ethHoldingRow').catch(() => '')));
+    if (!held) return {};
+    await page.click('#ethSend');
+    await page.waitForSelector('#ethTo');
+    await page.fill('#ethTo', String(ARGS.eth_to || ''));
+    await page.fill('#ethSendAmt', String(ARGS.eth_send || '0.25'));
+    const opened = await dialogAfter(page, '#ethGo', 60000);
+    const text = await dialogText(page);
+    // the amount, Ethereum's fee line, and the dollars — or, while the chain has no ETH mark yet (row P1), the words that say so
+    step('Send opens one confirmation naming the amount and Ethereum\'s fee', opened && /ETH/.test(text) && /Ethereum network fee/.test(text) && (/\$\s?\d/.test(text) || /No dollar price available/.test(text)), oneLine(text));
+    await answerDialog(page, true);
+    const sent = await page.waitForFunction(() => /✓ .* ETH sent on Ethereum/.test((document.getElementById('ethStatus') || {}).textContent || ''), null, { timeout: 180000, polling: 1000 })
+      .then(() => true, () => false);
+    step('the Ether is sent from the person\'s own key', sent, oneLine(await page.textContent('#ethStatus').catch(() => '')));
+    emit({ eth_sent: sent });
+    return {};
+  },
+  // ⭐ NATIVE HOLDINGS H4 (2026-11-28) — HOLD AND SEND SOL under a key from the 24 words, against a local Solana chain
+  // (ui_live_sol_holding.py raises Agave's solana-test-validator): Home shows the SOL logo, Receive shows the person's own address
+  // (base58) and its QR, the faucet's 2 SOL shows spendable, Send opens ONE confirmation naming the amount and Solana's fee (and,
+  // with no SOL price mark, the words that say so), and the SOL is sent from the person's own key. The rig script then asserts the
+  // receiving address HOLDS it on the chain (the peer, never the reply).
+  async live_sol_holding(page) {
+    await createWallet(page);
+    await page.waitForSelector('#solHoldingRow');
+    const logo = await page.$eval('#solHoldingRow img.coin-logo', (i) => i.complete && i.naturalWidth > 0 && /SOL\.svg$/.test(i.src)).catch(() => false);
+    step('Home shows Your coins with the SOL logo', logo, await page.textContent('#solHoldingRow').catch(() => ''));
+    await page.click('#solReceive');
+    const shown = await page.waitForSelector('#solPanel .addr-box', { timeout: 120000 }).then(() => true, () => false);
+    const addr = shown ? (await page.textContent('#solPanel .addr-box')).trim() : '';
+    const qr = await page.waitForSelector('#solPanel [data-dep-qr] svg', { timeout: 30000 }).then(() => true, () => false);
+    step('Receive shows the person\'s own Solana address, with its QR', /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr) && qr, addr || oneLine(await page.textContent('#solSub').catch(() => '')));
+    if (!addr) return {};
+    emit({ sol_address: addr });
+    const held = await page.waitForFunction(() => parseFloat(((document.getElementById('solAmt') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0
+      && !/arriving/.test((document.getElementById('solSub') || {}).textContent || ''), null, { timeout: ARGS.wait_ms || 600000, polling: 3000 }).then(() => true, () => false);
+    step('the SOL received shows in the holding, spendable', held, oneLine(await page.textContent('#solHoldingRow').catch(() => '')));
+    if (!held) return {};
+    await page.click('#solSend');
+    await page.waitForSelector('#solTo');
+    await page.fill('#solTo', String(ARGS.sol_to || ''));
+    await page.fill('#solSendAmt', String(ARGS.sol_send || '0.25'));
+    const opened = await dialogAfter(page, '#solGo', 60000);
+    const text = await dialogText(page);
+    step('Send opens one confirmation naming the amount and Solana\'s fee', opened && /SOL/.test(text) && /Solana network fee/.test(text) && (/\$\s?\d/.test(text) || /No dollar price available/.test(text)), oneLine(text));
+    await answerDialog(page, true);
+    const sent = await page.waitForFunction(() => /✓ .* SOL sent on Solana/.test((document.getElementById('solStatus') || {}).textContent || ''), null, { timeout: 180000, polling: 1000 })
+      .then(() => true, () => false);
+    step('the SOL is sent from the person\'s own key', sent, oneLine(await page.textContent('#solStatus').catch(() => '')));
+    emit({ sol_sent: sent });
+    return {};
+  },
+  // ⛔ WALLET-FEATURES-E2E (2026-11-28) — SEND SAT from the shipped Send screen: the wallet is sent two SAT notes by the node's
+  // operator wallet (`want_sat`), the SAT shows as spendable, Send with the SAT asset opens ONE confirmation naming dollars
+  // (the SAT's price at the market's last price, or the words that say there is none, and the $0.00 network fee), and the
+  // transfer is published. The rig script then asserts node 1's wallet at ARGS.to HOLDS the SAT (the peer, never the reply).
+  async live_send_sat(page) {
+    await createWallet(page);
+    await page.click('.nav-item[data-view="receive"]');
+    await page.waitForFunction(() => /\S{40,}/.test((document.getElementById('homeAddress') || {}).textContent || ''), null, { timeout: 60000 });
+    const address = (await page.textContent('#homeAddress')).trim();
+    emit({ address, want_sat: 2 });
+    await page.click('.nav-item[data-view="governance"]');
+    const satIn = await page.waitForFunction(() => parseFloat(((document.getElementById('bondAvail') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0,
+      null, { timeout: ARGS.wait_ms || 600000, polling: 2000 }).then(() => true, () => false);
+    step('the SAT sent to this wallet shows as spendable', satIn, await page.textContent('#bondAvail').catch(() => ''));
+    if (!satIn) return { address };
+    await page.click('.nav-item[data-view="send"]');
+    await page.selectOption('#sendAsset', 'SAT');
+    await page.fill('#sendTo', String(ARGS.to || ''));
+    await page.fill('#sendAmount', String(ARGS.sat || '0.0005'));
+    const opened = await dialogAfter(page, '#btnSend');
+    const text = await dialogText(page);
+    step('Send SAT opens one confirmation naming the SAT and the dollars', opened && /SAT/.test(text) && /\$\s?\d/.test(text) && !/No dollar price available/.test(text.split('Network fee')[0] || '') || (opened && /no price yet/.test(text) && /\$\s?\d/.test(text)), oneLine(text));
+    await answerDialog(page, true);
+    const sent = await page.waitForFunction(() => /✓ .* SAT sent/.test((document.getElementById('sendStatus') || {}).textContent || ''), null, { timeout: 300000, polling: 1000 })
+      .then(() => true, () => false);
+    step('the SAT transfer is published', sent, oneLine(await page.textContent('#sendStatus').catch(() => '')));
+    return { address };
+  },
   // ⭐ R7 F9 LAYER 2 — stake USDm from the shipped Earn screen: the confirmation names the dollars staked, the Earn screen
   // shows the stake once a block applies it and the holder yield IN DOLLARS a year beside the live APR, and Unstake opens
   // its own confirmation and returns the principal. The flow reports its 24 words and address (the simulator funds it,
@@ -641,7 +906,20 @@ const FLOWS = {
     const text = await dialogText(page);
     step('Stake opens one confirmation naming the dollars staked', opened && /You stake/.test(text) && /\$\s?\d/.test(text), oneLine(text));
     await answerDialog(page, true);
-    const staked = await page.waitForFunction(() => /✓ Staked/.test((document.getElementById('stakeStatus') || {}).textContent || ''), null, { timeout: 300000, polling: 1000 })
+    // ⛔ IN-FLIGHT ACTIONS (user 2026-11-28: "If i sent out stake tx it should show in my activity as a pending stake not dissapear
+    // when swicthing pages"): while the stake runs, a page switch keeps it — Activity names it, and back on Earn its phase shows
+    await page.waitForTimeout(2500);
+    await page.click('.nav-item[data-view="wallet"]');
+    const inActivity = await page.waitForFunction(() => /Stake/.test(((document.querySelector('.activity-list, #homeActivity, .activity-peek') || {}).textContent) || ''),
+      null, { timeout: 60000, polling: 1000 }).then(() => true, () => false);
+    step('the stake shows in Activity while it is in flight (a page switch keeps it)', inActivity,
+      oneLine(await page.textContent('.activity-list, #homeActivity, .activity-peek').catch(() => '')));
+    await page.click('.nav-item[data-view="earn"]');
+    const phaseBack = await page.waitForFunction(() => ((document.getElementById('stakeStatus') || {}).textContent || '').trim().length > 0,
+      null, { timeout: 30000, polling: 500 }).then(() => true, () => false);
+    step('back on Earn the stake names what it is waiting on', phaseBack, oneLine(await page.textContent('#stakeStatus').catch(() => '')));
+    // published: the press's own "✓ Staked", or — when it finished while the page was away — the action record's "sent" phase
+    const staked = await page.waitForFunction(() => /✓ Staked|sent — waiting for its block|in a block/.test((document.getElementById('stakeStatus') || {}).textContent || ''), null, { timeout: 300000, polling: 1000 })
       .then(() => true, () => false);
     step('the stake is published', staked, oneLine(await page.textContent('#stakeStatus')));
     if (!staked) return { address };
@@ -660,6 +938,15 @@ const FLOWS = {
     const enabled = await page.waitForFunction(() => !(document.getElementById('btnUnstake') || { disabled: true }).disabled, null, { timeout: ARGS.wait_ms || 600000, polling: 1000 }).then(() => true, () => false);
     const pendingShown = (await page.textContent('#earnStakePending').catch(() => '')).trim();
     step('Unstake is enabled once the stake is ready to spend', enabled, 'after ' + Math.round((Date.now() - tEnable) / 1000) + ' s' + (pendingShown ? ' · pending line read: ' + oneLine(pendingShown) : ''));
+    // ⭐ HARVEST (`wallet_claim_stake_reward`, user 2026-11-29 "all wallet features need to work e2e"): its own button and one
+    // confirmation; the core answers with the reward it paid, or says plainly that none has accrued yet — never an error
+    const harvestOpened = await dialogAfter(page, '#btnClaimReward');
+    const harvestText = await dialogText(page);
+    step('Harvest opens one confirmation naming the network fee in dollars', harvestOpened && /Harvest/.test(harvestText) && /\$\s?\d/.test(harvestText), oneLine(harvestText));
+    await answerDialog(page, true);
+    const harvested = await page.waitForFunction(() => /✓ Harvested|No reward accrued yet|Failed:/.test((document.getElementById('claimStatus') || {}).textContent || ''), null, { timeout: 300000, polling: 1000 })
+      .then(() => page.textContent('#claimStatus').catch(() => ''), () => '');
+    step('the harvest answers with the reward it paid, or that none accrued yet (never a failure)', /✓ Harvested|No reward accrued yet/.test(harvested), oneLine(harvested));
     const unstakeOpened = await dialogAfter(page, '#btnUnstake');
     const unstakeText = await dialogText(page);
     step('Unstake opens its own confirmation', unstakeOpened && /Unstake/.test(unstakeText), oneLine(unstakeText));
@@ -1006,6 +1293,68 @@ const FLOWS = {
   },
   // ⭐ R7 F11 LAYER 2, the SENDER — claims @ARGS.name on the Pay screen through its one dollar confirmation (the yearly fee
   // and the published-forever warning), publishes a profile, and sends a private letter to ARGS.to.
+  // ⛔ WALLET-FEATURES-E2E (user 2026-11-28: "all wallet features should work e2e and never be switched off … all features in the wallet
+  // e2e is the testnet gate"): the Governance page pressed end to end on real nodes — become a validator, bond a chosen amount, the
+  // three reward / re-mix switches, propose a change, vote on it, unbond. The runner (net/ui_flow.py live_governance) pays this wallet
+  // USDm from the faucet and two SAT notes from the node's operator wallet once the flow names its address, and reads the seat from
+  // the PEER node after. Every press opens a confirmation naming the dollars (the common last step checks it) and ends in its ✓ line.
+  async live_governance(page) {
+    await createWallet(page);
+    await page.click('.nav-item[data-view="receive"]');
+    await page.waitForFunction(() => /\S{40,}/.test((document.getElementById('homeAddress') || {}).textContent || ''), null, { timeout: 60000 });
+    const address = (await page.textContent('#homeAddress')).trim();
+    emit({ address, want_sat: 2 });
+    await page.click('.nav-item[data-view="governance"]');
+    const satIn = await page.waitForFunction(() => parseFloat(((document.getElementById('bondAvail') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0,
+      null, { timeout: ARGS.wait_ms || 600000, polling: 2000 }).then(() => true, () => false);
+    step('the SAT sent to this wallet shows as spendable on Governance', satIn, await page.textContent('#bondAvail').catch(() => ''));
+    if (!satIn) return { address };
+    const ok = async (sel, statusSel, re, ms = 300000) => page.waitForFunction(([s, r]) => new RegExp(r).test((document.querySelector(s) || {}).textContent || ''),
+      [statusSel, re], { timeout: ms, polling: 1000 }).then(() => true, () => false);
+    // become a validator (the largest SAT note)
+    const bvOpened = await dialogAfter(page, '#btnBecomeValidator');
+    step('Become a validator opens one confirmation', bvOpened, oneLine(await dialogText(page)));
+    await answerDialog(page, true);
+    step('becoming a validator is published', await ok('#btnBecomeValidator', '#bvStatus', '✓ You are becoming a validator'), oneLine(await page.textContent('#bvStatus').catch(() => '')));
+    // the three switches: each flips, asks once, and reads back on
+    for (const [id, name] of [['bondRewardsToggle', 'bond my rewards'], ['rewardsBtcToggle', 'rewards in Bitcoin'], ['remixToggle', 're-mix']]) {
+      const before = (await page.textContent('#' + id).catch(() => '')).trim();
+      const asked = await dialogAfter(page, '#' + id);
+      if (asked) await answerDialog(page, true);
+      const flipped = await page.waitForFunction(([i, b]) => ((document.getElementById(i) || {}).textContent || '').trim() !== b, [id, before], { timeout: 60000, polling: 500 })
+        .then(() => true, () => false);
+      step(`the ${name} switch flips and stays flipped`, flipped, before + ' → ' + (await page.textContent('#' + id).catch(() => '')).trim());
+    }
+    // bond a chosen amount (the second SAT note)
+    await page.click('#becomeValidatorCard details.vx-more summary').catch(() => {});
+    await page.fill('#bondAmount', String(ARGS.bond_sat || '0.001'));
+    const bOpened = await dialogAfter(page, '#btnBond');
+    step('Bond this amount opens one confirmation', bOpened, oneLine(await dialogText(page)));
+    await answerDialog(page, true);
+    step('the chosen bond is published', await ok('#btnBond', '#bondStatus, #bvStatus', '✓'), oneLine(await page.textContent('#bondStatus').catch(() => '')));
+    // propose, then vote on the proposal it made
+    await page.click('#govProposeCard summary').catch(() => {});
+    await page.selectOption('#propKind', 'dag_width').catch(() => {});
+    await page.fill('#propValue', String(ARGS.prop_value || 64));
+    const pOpened = await dialogAfter(page, '#btnPropose');
+    step('Create proposal opens one confirmation', pOpened, oneLine(await dialogText(page)));
+    await answerDialog(page, true);
+    step('the proposal is created', await ok('#btnPropose', '#propStatus', '✓ Proposal'), oneLine(await page.textContent('#propStatus').catch(() => '')));
+    const voteBtn = await page.waitForSelector('#govRows .gov-vote', { timeout: 300000 }).then(() => true, () => false);
+    step('the new proposal offers a vote', voteBtn, oneLine(await page.textContent('#govRows').catch(() => '')));
+    if (voteBtn) {
+      const vOpened = await dialogAfter(page, '#govRows .gov-vote');
+      if (vOpened) await answerDialog(page, true);
+      step('the vote is signed and counted', await ok('#govRows', '#propStatus', '✓ Voted'), oneLine(await page.textContent('#propStatus').catch(() => '')));
+    }
+    emit({ bonded: true }); // the runner reads the seat from the PEER node now
+    // unbond
+    const uOpened = await dialogAfter(page, '#btnUnbond');
+    step('Unbond opens one confirmation', uOpened, oneLine(await dialogText(page)));
+    await answerDialog(page, true);
+    step('the unbond is published', await ok('#btnUnbond', '#bondStatus', '✓ Unbond published'), oneLine(await page.textContent('#bondStatus').catch(() => '')));
+    return { address };
+  },
   async live_names_and_letter(page) {
     await createWallet(page);
     await page.click('.nav-item[data-view="receive"]');

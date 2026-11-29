@@ -444,11 +444,6 @@ where
                 let _ = std::fs::remove_file(&shutdown_file);
                 term_requested.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // A seed-derived identity was just provisioned (`/provision_validator`): the same clean save + exit, and
-            // the supervisor (launchd KeepAlive, the wallet's watchdog) restarts the node onto the new identity.
-            if usdmd_node::validator::identity_restart_requested() {
-                term_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
             if term_requested.load(std::sync::atomic::Ordering::SeqCst) {
                 eprintln!("[term] signal received — writing the shutdown snapshot before exit");
                 match rt_term.lock() {
@@ -825,7 +820,6 @@ where
     //     never a halt); onion-only — the vote rides the same gossip mesh as blocks.
     {
         let rt = Arc::clone(&rt);
-        let (pk, sk) = load_or_create_validator_key();
         // ⛔ DB-437: this voter ran the superseded rule (stride 4, settle 2, the SELECTED-CHAIN block at a 1 s cadence) — the
         // shape runs 39/40 measured freezing finality at [1, 0], because under Tor latency each producer's selected chain is
         // its own blocks. It now runs the one tick every voter runs (`vote_guard::vote_tick`: the symmetric target, one DAG
@@ -837,11 +831,19 @@ where
             let mut guard = usdmd_node::vote_guard::VoteGuard::for_node_vote_key();
             // Payment locks (spec §11 stage 1): the same key signs them, under its own write-ahead table beside the vote
             // guard's record — what this key locked reaches the disk before the signature, and a restart reads it back.
+            // ⭐⭐ BOND-REDESIGN: this thread owns every worker that signs with the identity; a provision is attached live below.
+            let mut id = usdmd_node::validator::LiveIdentity::current();
             let mut lock_guard = usdmd_node::spend_lock::LockGuard::for_node_vote_key();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                let _ = usdmd_node::vote_guard::vote_tick(&rt, &mut guard, &pk, &sk);
-                let _ = usdmd_node::spend_lock::lock_tick(&rt, &mut lock_guard, &pk, &sk);
+                if id.moved() {
+                    id = usdmd_node::validator::LiveIdentity::current();
+                    lock_guard = usdmd_node::spend_lock::LockGuard::for_node_vote_key();
+                    rt.lock().unwrap_or_else(|e| e.into_inner()).node_mut().set_own_validator_id(usdmd_node::pqauth::pubkey_id(&id.pk));
+                    eprintln!("[validator] the provisioned identity is live on this node (no restart)");
+                }
+                let _ = usdmd_node::vote_guard::vote_tick(&rt, &mut guard, &id.pk, &id.sk);
+                let _ = usdmd_node::spend_lock::lock_tick(&rt, &mut lock_guard, &id.pk, &id.sk);
             }
         });
     }
@@ -852,9 +854,10 @@ where
         && std::env::var("MONEROUSD_VALIDATOR_BOND").ok().and_then(|s| s.trim().parse::<u128>().ok()).is_some_and(|b| b > 0)
     {
         let rt = Arc::clone(&rt);
-        let (pk, sk) = load_or_create_validator_key();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
+            // the identity as the key file holds it now (a provision switches it live; one fixed-size file a minute)
+            let (pk, sk) = load_or_create_validator_key();
             let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
             if g.node().own_seat_request_stale(&pk) {
                 let seat = g.node_mut().request_own_seat_at_boot(&pk, &sk);

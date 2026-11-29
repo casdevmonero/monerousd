@@ -91,6 +91,12 @@ pub struct Answer {
     pub network: Network,
     pub usd_per_btc: f64,
     pub usd_per_xmr: f64,
+    /// ⭐ P1 (lane livediag 2026-11-28, `docs/BRIDGE-MORE-COINS-SPEC-20261110.md` §5): dollars per ETH and per ZEC where the relay
+    /// prices them (Bisq in BTC, Haveno against XMR; measured on the relays 2026-11-10), NaN where it does not — a coin a relay does
+    /// not price never voids that relay's answer for the coins it does. SOL is priced by one network only (Haveno), so it has no
+    /// field: the two-network rule is not relaxed for one coin.
+    pub usd_per_eth: f64,
+    pub usd_per_zec: f64,
     pub timestamp_ms: u64,
 }
 
@@ -106,10 +112,10 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
     if network == Network::Mempool {
         let usd_per_btc = positive(v.get("USD"))?;
         let ts = v.get("time")?.as_u64()?;
-        return Some(Answer { network, usd_per_btc, usd_per_xmr: f64::NAN, timestamp_ms: ts.saturating_mul(1000) });
+        return Some(Answer { network, usd_per_btc, usd_per_xmr: f64::NAN, usd_per_eth: f64::NAN, usd_per_zec: f64::NAN, timestamp_ms: ts.saturating_mul(1000) });
     }
     let data = v.get("data")?.as_array()?;
-    let (usd_per_btc, usd_per_xmr, timestamp_ms) = match network {
+    let (usd_per_btc, usd_per_xmr, usd_per_eth, usd_per_zec, timestamp_ms) = match network {
         Network::Mempool => return None, // answered above
         // Bisq: a fiat entry is fiat per BTC; a crypto entry is BTC per coin
         Network::Bisq => {
@@ -118,11 +124,14 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
             let usd_per_btc = positive(usd.get("price"))?;
             let btc_per_xmr = positive(xmr.get("price"))?;
             let ts = usd.get("timestampSec")?.as_u64()?.min(xmr.get("timestampSec")?.as_u64()?);
-            (usd_per_btc, usd_per_btc * btc_per_xmr, ts.saturating_mul(1000))
+            // a crypto entry is BTC per coin: dollars per coin = dollars per BTC x BTC per coin (NaN when the relay lists none)
+            let in_usd = |code: &str| entry(code).and_then(|e| positive(e.get("price"))).map_or(f64::NAN, |btc_per| usd_per_btc * btc_per);
+            (usd_per_btc, usd_per_btc * btc_per_xmr, in_usd("ETH"), in_usd("ZEC"), ts.saturating_mul(1000))
         }
         // Haveno: counter per base, inverted to XMR as the base when it is not
         Network::Haveno => {
             let (mut usd_per_xmr, mut btc_per_xmr, mut ts) = (None, None, u64::MAX);
+            let (mut eth_per_xmr, mut zec_per_xmr) = (None, None);
             for e in data {
                 let (Some(base), Some(counter), Some(price)) = (
                     e.get("baseCurrencyCode").and_then(Value::as_str),
@@ -136,15 +145,19 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
                 match counter {
                     "USD" => usd_per_xmr = Some(price),
                     "BTC" => btc_per_xmr = Some(price),
+                    "ETH" => eth_per_xmr = Some(price),
+                    "ZEC" => zec_per_xmr = Some(price),
                     _ => continue,
                 }
                 ts = ts.min(at?);
             }
             let (usd_per_xmr, btc_per_xmr) = (usd_per_xmr?, btc_per_xmr?);
-            (usd_per_xmr / btc_per_xmr, usd_per_xmr, ts)
+            // a market quoted as coin per XMR: dollars per coin = dollars per XMR / coins per XMR (NaN when the relay lists none)
+            let per = |c: Option<f64>| c.map_or(f64::NAN, |coin_per_xmr| usd_per_xmr / coin_per_xmr);
+            (usd_per_xmr / btc_per_xmr, usd_per_xmr, per(eth_per_xmr), per(zec_per_xmr), ts)
         }
     };
-    (usd_per_btc.is_finite() && usd_per_xmr.is_finite()).then_some(Answer { network, usd_per_btc, usd_per_xmr, timestamp_ms })
+    (usd_per_btc.is_finite() && usd_per_xmr.is_finite()).then_some(Answer { network, usd_per_btc, usd_per_xmr, usd_per_eth, usd_per_zec, timestamp_ms })
 }
 
 /// The lower median of a non-empty slice.
@@ -158,17 +171,26 @@ fn median(sorted: &[f64]) -> f64 {
 /// nothing until an ask answers). A network that does not price the asset gives no answer for it.
 #[must_use]
 pub fn quote(asset_id: u32, answers: &[Answer], now_ms: u64) -> Option<u128> {
+    // P1: a priced-only coin's mark is dollars per coin in the mark's units: USDm atoms per coin atom x PRICE_SCALE
+    // = usd x 10^8 / 10^decimals x 10^6 (Ether in gwei: usd x 10^5; Zcash in zatoshi: usd x 10^6), by the same agreement rule
+    if let Some(p) = crate::bridge_assets::PRICED_ONLY.iter().find(|p| p.price_asset == asset_id) {
+        let q = quote_usd(p.ticker, answers, now_ms)? * 1e14 / 10f64.powi(p.decimals as i32);
+        let q = q.round();
+        return (q >= 1.0 && q < u128::MAX as f64).then(|| q as u128);
+    }
     let scale = match asset_id {
         crate::peg::NATIVE_PEG_ASSET_ID => 1_000_000.0,
         XMR_ASSET_ID => 100.0,
         _ => return None,
     };
-    let fresh: Vec<(Network, f64)> = answers
-        .iter()
-        .filter(|a| now_ms.saturating_sub(a.timestamp_ms) <= FRESH_MS)
-        .map(|a| (a.network, if asset_id == XMR_ASSET_ID { a.usd_per_xmr } else { a.usd_per_btc } * scale))
-        .filter(|(_, v)| v.is_finite())
-        .collect();
+    let q = agree(answers.iter().filter(|a| now_ms.saturating_sub(a.timestamp_ms) <= FRESH_MS).map(|a| (a.network, if asset_id == XMR_ASSET_ID { a.usd_per_xmr } else { a.usd_per_btc } * scale)))?.round();
+    (q >= 1.0 && q < u128::MAX as f64).then(|| q as u128)
+}
+
+/// ⭐ THE ONE AGREEMENT RULE every quote reads: finite values only; those within [`AGREE_BPS`] of the median agree; an answer only
+/// from at least [`MIN_AGREEING`] agreeing values spanning at least TWO relay networks; then the median of the agreeing ones.
+fn agree(values: impl Iterator<Item = (Network, f64)>) -> Option<f64> {
+    let fresh: Vec<(Network, f64)> = values.filter(|(_, v)| v.is_finite()).collect();
     if fresh.len() < MIN_AGREEING {
         return None;
     }
@@ -183,8 +205,22 @@ pub fn quote(asset_id: u32, answers: &[Answer], now_ms: u64) -> Option<u128> {
     }
     let mut vals: Vec<f64> = agreeing.iter().map(|x| x.1).collect();
     vals.sort_by(f64::total_cmp);
-    let q = median(&vals).round();
-    (q >= 1.0 && q < u128::MAX as f64).then(|| q as u128)
+    Some(median(&vals))
+}
+
+/// ⭐ P1 — DOLLARS PER COIN for a coin the relays price beside the two bridge coins ("ETH", "ZEC"; spec §5), by the SAME agreement
+/// rule as [`quote`] (fresh, ≥ 3 agreeing within 2 %, ≥ 2 networks). `None` for a coin no two networks price (SOL) or no agreement.
+/// It decides nothing on its own: the chain's mark for such a coin is the bonded set's attested median of these, as for BTC and XMR.
+#[must_use]
+pub fn quote_usd(ticker: &str, answers: &[Answer], now_ms: u64) -> Option<f64> {
+    let pick = |a: &Answer| match ticker {
+        "BTC" => a.usd_per_btc,
+        "XMR" => a.usd_per_xmr,
+        "ETH" => a.usd_per_eth,
+        "ZEC" => a.usd_per_zec,
+        _ => f64::NAN,
+    };
+    agree(answers.iter().filter(|a| now_ms.saturating_sub(a.timestamp_ms) <= FRESH_MS).map(|a| (a.network, pick(a))))
 }
 
 /// ⭐ The `k` relays (indices into [`RELAYS`]) this validator asks in `epoch`: the k lowest `H(secret ‖ epoch ‖ i)` — distinct,
@@ -466,5 +502,36 @@ mod tests {
         assert_eq!(quote(crate::peg::NATIVE_PEG_ASSET_ID, &answers, NOW_MS), Some(60_000_000_000));
         assert_eq!(quote(XMR_ASSET_ID, &answers, NOW_MS), Some(15_000));
         assert_ne!(sampler_secret(&[1u8; 32]), sampler_secret(&[2u8; 32]));
+    }
+
+    /// ⭐ P1 (lane livediag 2026-11-28): Ether and Zcash are priced from the same relays by the same rule. A Bisq body lists ETH and ZEC
+    /// in BTC; a Haveno body lists them as coins per XMR; both turn into the same dollars per coin. A coin only one network prices
+    /// (SOL) and a set of answers from one network alone give no quote; BTC and XMR quote exactly as before.
+    /// TWO-PARTY-REVIEWED: the relays are the other side; this pins how their own published bodies are read.
+    #[test]
+    fn ether_and_zcash_are_priced_by_the_relays_under_the_same_two_network_rule() {
+        let t = NOW_MS / 1000;
+        let bisq = format!(r#"{{"data":[{{"currencyCode":"USD","price":60000,"timestampSec":{t}}},{{"currencyCode":"XMR","price":0.0025,"timestampSec":{t}}},{{"currencyCode":"ETH","price":0.05,"timestampSec":{t}}},{{"currencyCode":"ZEC","price":0.0005,"timestampSec":{t}}}]}}"#);
+        let ms = NOW_MS;
+        let haveno = format!(r#"{{"data":[{{"baseCurrencyCode":"XMR","counterCurrencyCode":"USD","price":150,"timestampMs":{ms}}},{{"baseCurrencyCode":"XMR","counterCurrencyCode":"BTC","price":0.0025,"timestampMs":{ms}}},{{"baseCurrencyCode":"XMR","counterCurrencyCode":"ETH","price":0.05,"timestampMs":{ms}}},{{"baseCurrencyCode":"XMR","counterCurrencyCode":"ZEC","price":5.0,"timestampMs":{ms}}}]}}"#);
+        let b = parse(Network::Bisq, bisq.as_bytes()).expect("a Bisq body with ETH and ZEC reads");
+        let h = parse(Network::Haveno, haveno.as_bytes()).expect("a Haveno body with ETH/XMR and ZEC/XMR reads");
+        assert!((b.usd_per_eth - 3000.0).abs() < 1e-6 && (b.usd_per_zec - 30.0).abs() < 1e-6, "Bisq: dollars per BTC x BTC per coin");
+        assert!((h.usd_per_eth - 3000.0).abs() < 1e-6 && (h.usd_per_zec - 30.0).abs() < 1e-6, "Haveno: dollars per XMR / coins per XMR");
+        let answers = [b, b, h];
+        assert_eq!(quote_usd("ETH", &answers, NOW_MS).map(|v| v.round()), Some(3000.0), "three agreeing answers over two networks");
+        assert_eq!(quote_usd("ZEC", &answers, NOW_MS).map(|v| v.round()), Some(30.0));
+        // the chain mark's units (P1b): USDm atoms per coin atom x PRICE_SCALE — Ether counted in gwei, Zcash in zatoshi
+        assert_eq!(quote(crate::peg::ETH_PRICE_ASSET_ID, &answers, NOW_MS), Some(300_000_000), "$3,000 per ETH = 3e3 x 1e8 / 1e9 x 1e6");
+        assert_eq!(quote(crate::peg::ZEC_PRICE_ASSET_ID, &answers, NOW_MS), Some(30_000_000), "$30 per ZEC = 30 x 1e8 / 1e8 x 1e6");
+        assert_eq!(crate::bridge_assets::micro_dollars(9, 300_000_000), Some(3_000_000_000), "and back: $3,000.000000 per ETH");
+        assert_eq!(quote_usd("SOL", &answers, NOW_MS), None, "⛔ a coin no two networks price is never quoted");
+        assert_eq!(quote_usd("ETH", &[b, b, b], NOW_MS), None, "⛔ one network alone never makes a quote");
+        assert_eq!(quote(crate::peg::NATIVE_PEG_ASSET_ID, &answers, NOW_MS), Some(60_000_000_000), "BTC's quote is unchanged");
+        assert_eq!(quote(XMR_ASSET_ID, &answers, NOW_MS), Some(15_000), "XMR's quote is unchanged");
+        // a relay that lists no ETH still answers for the coins it does price
+        let plain = format!(r#"{{"data":[{{"currencyCode":"USD","price":60000,"timestampSec":{t}}},{{"currencyCode":"XMR","price":0.0025,"timestampSec":{t}}}]}}"#);
+        let p = parse(Network::Bisq, plain.as_bytes()).expect("a body with no ETH still reads");
+        assert!(p.usd_per_eth.is_nan() && p.usd_per_btc > 0.0);
     }
 }

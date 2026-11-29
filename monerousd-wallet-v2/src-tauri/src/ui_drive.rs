@@ -242,8 +242,20 @@ fn drive_mode(flow: &str, tamper: Option<Tamper>, plant: Option<&str>, live: boo
 
 
 /// The commands that move value: each one the shipped UI calls must sit behind a confirmation the user sees first.
-pub const VALUE_MOVING: [&str; 28] = [
+pub const VALUE_MOVING: [&str; 34] = [
     "wallet_send",
+    // ⭐⭐ NATIVE HOLDINGS H1: Bitcoin sent from the person's own vault — behind the same dollar confirmation
+    "wallet_btc_send",
+    // S1: a held coin swapped over the bridge — behind the same dollar confirmation
+    "wallet_btc_swap",
+    // H2: Monero sent from the person's own Monero wallet — behind the same dollar confirmation
+    "wallet_xmr_send",
+    // S1b: held Monero swapped through the SAT pools — behind the same dollar confirmation
+    "wallet_xmr_swap",
+    // H3: Ether sent from the person's own key — behind the same dollar confirmation
+    "wallet_eth_send",
+    // H4: SOL sent from the person's own key — behind the same dollar confirmation
+    "wallet_sol_send",
     // §BR-2: the depositor's own refund of a week-old deposit — it ends the swap, behind the same dollar confirmation
     "wallet_reclaim_deposit",
     // §BR-1: the cash-out burns one USDm piece per payout piece — behind the same dollar confirmation

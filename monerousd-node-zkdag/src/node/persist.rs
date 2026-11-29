@@ -158,6 +158,7 @@ impl Node {
             served_seq: 0,
             fold_chain_tip: None,
             deep_fork_sweep_n: 0,
+            outside_dag_since: std::collections::HashMap::new(),
             da_sample_pending: std::collections::BTreeMap::new(),
             chain_cert: usdm_decider::whole_chain_cert::WholeChainCert::new(),
             certified_blue_work: 0,

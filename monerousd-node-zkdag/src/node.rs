@@ -1462,6 +1462,11 @@ pub struct Node {
     /// ⛔ LIVE-GROWTH — drains since the node started, so the deep-fork sweep in `drain_folded_unfolded_blocks` runs once in
     /// [`DEEP_FORK_SWEEP_EVERY`]. Process-local pacing only: it decides WHEN the sweep runs, never what it finds. One counter.
     deep_fork_sweep_n: u64,
+    /// ⛔ N1 (docs/WALLET-NODE-MEMORY-DEEP-AUDIT-20261128.md) — for each held unfolded body the DAG does NOT hold, the selected tip's
+    /// blue score when the deep sweep first saw it outside the DAG. A CACHE that only delays: the DAG is the one source of truth
+    /// (whether the block is held), this map times how long it has been absent, it is retained against the held set on every sweep
+    /// (so bounded by `unfolded_blocks`), and a restart empties it, which delays a drop by one `keep_depth`. Never persisted.
+    outside_dag_since: std::collections::HashMap<crate::block::BlockId, u64>,
     /// Records this node is sampling for availability, each with the root it was committed under.
     /// O1-FOOTPRINT-REVIEWED: bounded by DA_SAMPLE_PENDING_MAX
     da_sample_pending: std::collections::BTreeMap<u64, DaSampleState>,
@@ -3536,6 +3541,38 @@ impl Node {
         self.peer_dir.peers()
     }
 
+    /// ⭐ H3/H4-SOURCE — THE ONION RPC ENDPOINTS OF THIS NODE'S VAULT'S CUSTODIANS (`http://<onion>:<rpc port>`), from the chain's
+    /// own peer directory (each custodian's self-signed record; its RPC rides the same hidden service, `tor_supervisor`): where a
+    /// wallet with no Ethereum or Solana source of its own reads those chains, through Tor, counting an answer only when three agree.
+    /// CACHE-ONLY: a read of the gossiped directory; an address is a hint, a wrong one is a failed or refused read.
+    #[must_use]
+    pub fn custodian_rpc_sources(&self) -> Vec<String> {
+        self.custody_set_here()
+            .iter()
+            .filter_map(|id| {
+                let addr = self.peer_dir.addr_of_owner(id)?;
+                let host = crate::peer_directory::onion_host_of(&addr)?;
+                let port: u16 = addr.rsplit('/').next()?.parse().ok()?;
+                Some(format!("http://{host}:{}", crate::tor_supervisor::rpc_port_of_listen(port)))
+            })
+            .collect()
+    }
+
+    /// ⭐ H5a — the custodians' Zcash light-wallet endpoints (`onion:ZEC_LWD_ONION_PORT`), for a wallet that holds Zcash with no node
+    /// of its own: the same custodians as [`Self::custodian_rpc_sources`]. A custodian that runs no zebrad answers nothing there; the
+    /// wallet counts a value only when three agree, so a missing or lying one misleads nobody.
+    /// SCALE: one entry a custodian of this vault (a fixed committee), whatever the bonded set.
+    pub fn custodian_zec_sources(&self) -> Vec<String> {
+        self.custody_set_here()
+            .iter()
+            .filter_map(|id| {
+                let addr = self.peer_dir.addr_of_owner(id)?;
+                let host = crate::peer_directory::onion_host_of(&addr)?;
+                Some(format!("http://{host}:{}", crate::tor_supervisor::ZEC_LWD_ONION_PORT))
+            })
+            .collect()
+    }
+
     /// ECLIPSE RESISTANCE (onion-only): `(anchors, others)` where an anchor is a known peer whose signer is a
     /// BONDED validator in THIS node's live set — a Sybil-resistant identity (each cost a real stake bond). The
     /// auto-peer loop keeps every anchor dialed so a free-`.onion` Sybil set cannot displace the honest bonded
@@ -4776,6 +4813,47 @@ impl Node {
                         folded.extend(never);
                     }
                 }
+                // ⛔⛔ N1 — A BODY THE DAG NO LONGER HOLDS LEAVES RAM (docs/WALLET-NODE-MEMORY-DEEP-AUDIT-20261128.md). MEASURED why
+                // (the user's wallet node, 2026-11-28 17:40, `/fold_unfolded_census`): 8,415 of 12,098 held bodies were blocks the
+                // DAG had already pruned below its horizon (`Dag::prune_below_horizon` drops DAG nodes and tells no body store), so
+                // neither leg above ever matched them (`dag.get(id)` is None) and 2.58 GB of bodies sat in RAM for good; the origin
+                // held 24 the same way. A body outside the DAG while the tip advances one whole `keep_depth` is either pruned
+                // history or a block no peer ever made admissible: it can never fold here. It is DROPPED, not windowed (the window
+                // holds only what the DAG places; below the horizon it would prune it at once). BORROWED: Kaspa prunes bodies with
+                // their headers below the pruning point. A valid block that arrives late is asked for again by id. BOUND: the held
+                // set keeps only bodies within `keep_depth` of the tip plus at most one `keep_depth` of not-yet-admitted ones; the
+                // map below is retained against the held set. AI RESISTANT (b): a peer flooding bodies that never enter the DAG gains
+                // one `keep_depth` of RAM per body at most, as an honest fork does. Long-term (a year of reorgs and restarts):
+                // nothing accumulates; a restart re-times the absences, delaying drops by one `keep_depth`.
+                // SOUND: only a body that is NOT a member of this node's nullifier fold span (`nf_span_member`, the ONE membership
+                // definition every span reader asks) is dropped. A member contributes to A_tip and the span must keep reproducing
+                // it, so a member stays whatever its age. A non-member contributes nothing to A_tip or to the span served
+                // (`nf_fold_span_members` reads an unfolded member's blue data off the DAG), so dropping it changes no served value.
+                let keep = dag.keep_depth();
+                let outside: Vec<crate::block::BlockId> = self
+                    .unfolded_blocks
+                    .iter()
+                    .map(|b| b.id())
+                    .filter(|id| dag.get(id).is_none() && !self.nf_span_member(id))
+                    .collect();
+                let outside_set: std::collections::HashSet<crate::block::BlockId> = outside.iter().copied().collect();
+                self.outside_dag_since.retain(|id, _| outside_set.contains(id));
+                let mut gone: Vec<crate::block::BlockId> = Vec::new();
+                for id in &outside {
+                    let since = *self.outside_dag_since.entry(*id).or_insert(tip_score);
+                    if tip_score.saturating_sub(since) >= keep {
+                        gone.push(*id);
+                    }
+                }
+                if !gone.is_empty() {
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: a COUNT of public blocks; no id, tag, amount, key or owner.
+                    eprintln!("[fold-span] {} held block bod(ies) outside the DAG for a whole keep_depth can never fold here: dropped from RAM", gone.len());
+                    let gone_set: std::collections::HashSet<crate::block::BlockId> = gone.iter().copied().collect();
+                    self.unfolded_blocks.retain(|b| !gone_set.contains(&b.id()));
+                    for id in &gone {
+                        self.outside_dag_since.remove(id);
+                    }
+                }
             }
         }
         if !folded.is_empty() {
@@ -4797,7 +4875,11 @@ impl Node {
                         .get(&b.id())
                         .copied()
                         .unwrap_or(crate::block_window::GEN_NONMEMBER);
-                    self.block_window.keep(b, n.blue_work, n.blue_score, n.selected_parent, gen);
+                    // ⭐ RESTART-FOLD (2026-11-29): a body the reach rule already stored here (as a non-member, below) takes its
+                    // fold's generation now; `keep` is idempotent and would leave the old stamp
+                    if !self.block_window.keep(b, n.blue_work, n.blue_score, n.selected_parent, gen) && gen != crate::block_window::GEN_NONMEMBER {
+                        self.block_window.restamp(&b.id(), gen);
+                    }
                 }
             }
             // ⭐⭐⭐ THE NULLIFIER FOLD BASE FOLLOWS THE SAME HORIZON THIS CUTS AT.
@@ -10961,11 +11043,7 @@ impl Node {
             }
         }
         // the ledger the deposit mints on is its address's chain — Monero's own for a Monero deposit (the unit class)
-        let asset_id = if crate::bridge::is_monero_address(reserve_address) {
-            crate::peg::XMR_PEG_ASSET_ID
-        } else {
-            crate::peg::NATIVE_PEG_ASSET_ID
-        };
+        let asset_id = crate::peg::PegLedger::bridge_ledger_of(reserve_address); // the coin table decides (audit BRIDGE-ETH-WIRING E3)
         // §19.5b: the mint moves BOTH bridge ledgers (the cover) — this custodian needs fresh openings of both
         let Some(openings) = self.fresh_bridge_openings() else {
             eprintln!("[peg-in] ⛔ refused: this custodian's opening of a bridge ledger is stale (DB-5 re-sync first)");
@@ -12709,7 +12787,7 @@ impl Node {
         // node's own watcher sees at the address, at that value; it is inside the 3-day mint window; and the mint is backed
         // by no more than what the sweep keeps. So after any mint the custody can always sweep (no wallet online), and a
         // depositor can never mint and then reclaim the coin through the refund leaf.
-        if crate::peg::PegLedger::is_bitcoin_funded(ledger) && !crate::bridge::is_monero_address(&delta.reserve_address) {
+        if crate::peg::PegLedger::is_bitcoin_funded(ledger) && crate::bridge_assets::by_address(&delta.reserve_address).address_kind == crate::bridge_assets::AddressKind::NativeRest {
             let refuse = |why: &str| {
                 eprintln!("[peg-attest] ⛔ not signing (§BR-2): {why}");
                 None::<crate::peg_attest::PegInAttestation>
@@ -13344,7 +13422,7 @@ impl Node {
         }
         // (a, b, is_in, leg, mover — None when this node does not know it): in = (deposit, mint); out = (release, burn)
         type Delta = (u128, u128, bool, crate::spend_frontier::Digest4, Option<u32>);
-        let mover_of_address = |a: &str| if crate::bridge::is_monero_address(a) { crate::peg::XMR_PEG_ASSET_ID } else { crate::peg::NATIVE_PEG_ASSET_ID };
+        let mover_of_address = |a: &str| crate::peg::PegLedger::bridge_ledger_of(a); // the coin table decides (E3)
         let mut deltas: Vec<Delta> = Vec::new();
         for d in self.peg_in_published.values() {
             deltas.push((d.deposit_value, d.mint, true, d.d_blind, Some(mover_of_address(&d.reserve_address))));
@@ -13669,7 +13747,7 @@ impl Node {
         if crate::peg::PegLedger::is_custody_funded(ledger) && !self.reserve_address_is_vaults(vault, &leg.reserve_address, &leg.d_blind, depositor) {
             return refuse("its deposit address is not this reserve's for the sealed blind");
         }
-        if crate::peg::PegLedger::is_bitcoin_funded(ledger) && !crate::bridge::is_monero_address(&leg.reserve_address) {
+        if crate::peg::PegLedger::is_bitcoin_funded(ledger) && crate::bridge_assets::by_address(&leg.reserve_address).address_kind == crate::bridge_assets::AddressKind::NativeRest {
             let Some(a) = leg.sweep else {
                 return refuse("a Bitcoin leg carries no sweep authorization");
             };
@@ -13722,11 +13800,7 @@ impl Node {
             sweep: delta.sweep,
         });
         // the ledger the mint landed on is its deposit address's chain (the unit class every door enforces)
-        let asset_id = if crate::bridge::is_monero_address(&delta.reserve_address) {
-            crate::peg::XMR_PEG_ASSET_ID
-        } else {
-            crate::peg::NATIVE_PEG_ASSET_ID
-        };
+        let asset_id = crate::peg::PegLedger::bridge_ledger_of(&delta.reserve_address); // the coin table decides (audit BRIDGE-ETH-WIRING E3)
         // §19.5b: the mint moved BOTH bridge ledgers (the cover) — the ledger has ALREADY advanced to the carried pairs, and the
         // advanced openings must open them
         if !self.advance_bridge_openings(true, Some(asset_id), delta.deposit_value, delta.mint, &delta.d_blind) {
@@ -13777,6 +13851,8 @@ impl Node {
         ids.extend(self.peg.collateral_ratio_census().into_iter().map(|(id, _)| id).filter(|id| !crate::peg::PegLedger::is_coin_ledger(*id)));
         // §BR-3 17.5: SAT is quoted like any priced asset — its TWAP and 30-day low value the theft repayment pot
         ids.push(crate::peg::SAT_PRICE_ASSET_ID);
+        // P1: the coins the relays price before the bridge holds them (Ether, Zcash), quoted like any priced asset
+        ids.extend(crate::bridge_assets::PRICED_ONLY.iter().map(|p| p.price_asset));
         ids
     }
 
@@ -18349,6 +18425,22 @@ impl Node {
                             b - f
                         );
                     }
+                    // ⭐⭐ RESTART-FOLD (lane speed5-b4, 2026-11-29; AGENTS.md §2 RELIABLE; reliability.tsv restart-resume-fold): THE BODY
+                    // GOES TO THE DISK WINDOW, NEVER AWAY. A-F63 keeps RAM constant by holding a block beyond the reach as its header
+                    // shell; it also DISCARDED the body, so the fold later asked its peers for a body this node had held. A resumed
+                    // node stands far below its peers' fold, so every block arriving after a restart was beyond the reach and the fold
+                    // waited on the shell-body lane for each (MEASURED restart_probe.py on 0a1fd2b9: "the block is a SHELL here" 348
+                    // times, the fold frozen at record 43 while the height went 59 -> 118). The body now waits in the block window
+                    // (on disk, the store every catch-up lane already serves from) as a non-member; the fold's ready check refills the
+                    // shell from it (`fold_step_ready`, the one refill door), and the fold's own window write restamps it. RAM stays
+                    // the shell; DISK stays inside the window's own bound (every whole block above the DAG horizon, ~160 MB at the
+                    // default merge depth, constant in height). After a year: nothing accumulates (the horizon prunes it as before).
+                    // DB-270: the window's stamp is the one `nf_span_member` reads first, so it takes the A_tip generation the
+                    // unfolded set already holds for this block (a later A_tip fold restamps the window copy, `restamp` above)
+                    if let Some((bw, bs, sp)) = self.relay.dag().get(&id).map(|n| (n.blue_work, n.blue_score, n.selected_parent)) {
+                        let gen = self.nf_unfolded_gen.get(&id).copied().unwrap_or(crate::block_window::GEN_NONMEMBER);
+                        self.block_window.keep(&block, bw, bs, sp, gen);
+                    }
                     let shell = Self::header_shell(block.header.clone(), block.tx_ids.clone());
                     self.unfolded_blocks.push(shell.into());
                     return;
@@ -20316,17 +20408,23 @@ impl Node {
         if reserve_address.is_empty() {
             return 0;
         }
-        if crate::bridge::is_monero_address(reserve_address) {
-            // DB-121x: a Monero deposit is read from THIS custodian's own custody wallet (atomic units); an address
-            // this node has never read is unconfirmed, not zero-by-default — the same fail-closed gate.
-            let _ = crate::xmr_watch::watch_issued_reserve(reserve_address);
-            return match crate::xmr_watch::confirmed_pending_cached(reserve_address) {
-                Some((matured, _pending)) => matured as u128,
-                None => 0,
-            };
+        // ⭐ ONE WATCHER PER ADDRESS KIND, chosen by the coin table (audit BRIDGE-ETH-WIRING E3c): a new kind is a compile error here
+        // until its watcher exists, so a coin can never be listed with no deposit reader behind it
+        match crate::bridge_assets::by_address(reserve_address).address_kind {
+            crate::bridge_assets::AddressKind::Monero => {
+                // DB-121x: a Monero deposit is read from THIS custodian's own custody wallet (atomic units); an address
+                // this node has never read is unconfirmed, not zero-by-default — the same fail-closed gate.
+                let _ = crate::xmr_watch::watch_issued_reserve(reserve_address);
+                match crate::xmr_watch::confirmed_pending_cached(reserve_address) {
+                    Some((matured, _pending)) => matured as u128,
+                    None => 0,
+                }
+            }
+            crate::bridge_assets::AddressKind::NativeRest => {
+                let _ = crate::btc_watch::watch_issued_reserve(reserve_address);
+                crate::btc_watch::confirmed_pending_cached(reserve_address).0 as u128
+            }
         }
-        let _ = crate::btc_watch::watch_issued_reserve(reserve_address);
-        crate::btc_watch::confirmed_pending_cached(reserve_address).0 as u128
     }
 
     /// Reserve-movement authorization (the bond-weighted multisig tally, the PQ-secure overlay): verify a POST-QUANTUM threshold certificate

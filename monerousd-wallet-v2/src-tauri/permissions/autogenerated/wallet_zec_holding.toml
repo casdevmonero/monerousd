@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-zec-holding"
+description = "Enables the wallet_zec_holding command without any pre-configured scope."
+commands.allow = ["wallet_zec_holding"]
+
+[[permission]]
+identifier = "deny-wallet-zec-holding"
+description = "Denies the wallet_zec_holding command without any pre-configured scope."
+commands.deny = ["wallet_zec_holding"]

@@ -1992,7 +1992,7 @@ pub fn load_or_create_node_vote_key() -> (Vec<u8>, Vec<u8>) {
 /// The borrowed shape is Ethereum's: validator keys are DERIVED from the mnemonic (EIP-2333/2334), so a lost machine or
 /// file is re-provisioned from the seed and every bond on the identity survives. The wallet holds the seed and derives
 /// the identity (`pq::derive_validator_identity`); its bond flow hands THIS node only the DERIVED keys over loopback
-/// (`/provision_validator`), and the node restarts itself onto them. No password, no manual step, and the seed never
+/// (`/provision_validator`), and the node switches to them live ([`identity_generation`]). No password, no manual step, and the seed never
 /// reaches the node.
 ///
 /// A key file the node drew for itself (a node that never bonded) carries no trailer. A provisioned one ends with
@@ -2013,11 +2013,48 @@ pub fn parse_vote_key_file(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, bool)> {
     (!pk.is_empty() && !sk.is_empty()).then_some((pk, sk, provisioned))
 }
 
-/// The key files a provision replaced while this process still runs the identity it booted with: one entry per node the
-/// process hosts (a daemon: at most one). ⛔ DB-406: KEYED BY THE KEY FILE, never one process-wide bit — the journey
-/// simulator hosts several nodes in one process, and a bit set by node 0's provision read as "restart" for every node.
-/// O1-FOOTPRINT-REVIEWED: bounded by the nodes one process hosts (a daemon 1, the simulator ≤ its node count).
-static IDENTITY_RESTART: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// ⭐⭐ BOND-REDESIGN (lane speed5-b4, 2026-11-29; AGENTS.md §2 RELIABLE "no user action restarts a process") — THE IDENTITY
+/// GENERATION. A provision installs the new identity's files and moves this counter; every worker that signs with the identity
+/// (the voter, the payment-lock signer, the vote-key delegation, the seat re-sign) is owned by the one voter thread, which
+/// re-reads the key file when the counter moved and re-attaches them all (`LiveIdentity`). The key FILE stays the
+/// one source of truth; each worker's copy is a cache rebuilt from it. Before, a provision asked the process to EXIT and waited
+/// for its supervisor (launchd KeepAlive, the wallet's watchdog) to boot it onto the new key: a user's bond restarted the node,
+/// and the restart's own resume then had to work (MEASURED 2026-11-28, six bridge-proof reds of the custody bond, one at the
+/// restart and one at its resume; `scratchpad/scope/build/reliability.tsv` custody-bond).
+/// After a year: one counter, moved once per provisioning (a handful in a node's life); nothing accumulates. A process that
+/// hosts several nodes (the simulator) moves one counter for all of them: each re-reads its OWN key file, so a node whose file
+/// did not change re-reads the identity it already runs. O1-FOOTPRINT-REVIEWED: one u64.
+static IDENTITY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The identity generation (see [`IDENTITY_GEN`]): a worker that captured the key at generation `g` re-reads it when this moves.
+#[must_use]
+pub fn identity_generation() -> u64 {
+    IDENTITY_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// ⭐⭐ BOND-REDESIGN — this node's identity as its key file holds it, read at an identity generation: the voter thread (the one
+/// owner of every worker that signs with the identity) re-reads it when [`identity_generation`] moved (a provision installed a
+/// seed-derived identity), so the switch is live within one voter tick, with no exit. The key FILE is the one source of truth.
+pub struct LiveIdentity {
+    pub gen: u64,
+    pub pk: Vec<u8>,
+    pub sk: Vec<u8>,
+}
+
+impl LiveIdentity {
+    #[must_use]
+    pub fn current() -> Self {
+        let gen = identity_generation();
+        let (pk, sk) = load_or_create_node_vote_key();
+        Self { gen, pk, sk }
+    }
+
+    /// Has a provision installed another identity since this one was read?
+    #[must_use]
+    pub fn moved(&self) -> bool {
+        identity_generation() != self.gen
+    }
+}
 
 /// Was this node's identity provisioned from an operator's seed (not self-drawn)? Read from the key file itself, the one
 /// source of the identity. ⛔ DB-406: this was a process-wide bit the LAST key load set, so in a process hosting several
@@ -2029,23 +2066,6 @@ pub fn vote_identity_provisioned() -> bool {
         .ok()
         .and_then(|b| parse_vote_key_file(&b))
         .is_some_and(|(_, _, provisioned)| provisioned)
-}
-
-/// Has a provision installed a new identity this process is not running yet? The daemon's shutdown watcher treats it
-/// exactly as a shutdown request (snapshot, then a clean exit), and the supervisor (launchd KeepAlive, the wallet's
-/// watchdog) restarts the node onto the new identity. The journey simulator's step loop is that supervisor for its nodes.
-#[must_use]
-pub fn identity_restart_requested() -> bool {
-    let pending = IDENTITY_RESTART.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    !pending.is_empty() && pending.contains(&node_vote_key_path())
-}
-
-/// The process that saw [`identity_restart_requested`] is gone: a new one boots from the files and runs the installed
-/// identity. A daemon never calls this (its exit drops the static); the journey simulator, whose "processes" share one
-/// test process, calls it at each simulated node's boot.
-pub fn forget_identity_restart() {
-    let path = node_vote_key_path();
-    IDENTITY_RESTART.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| *p != path);
 }
 
 /// The custody ML-KEM-768 keypair a provisioned validator derives from its vote key: FIPS 203 `KeyGen_internal(d, z)`
@@ -2072,7 +2092,7 @@ fn custody_kem_seeds(vote_sk: &[u8]) -> ([u8; 32], [u8; 32]) {
 /// What a provision did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provision {
-    /// The derived identity is installed; the node restarts onto it.
+    /// The derived identity is installed; the node's workers switch to it live ([`identity_generation`]).
     Installed,
     /// The node already runs this exact provisioned identity; nothing changed.
     AlreadyThisIdentity,
@@ -2103,11 +2123,8 @@ pub fn provision_identity(
     let path = node_vote_key_path();
     let installed = provision_identity_at(&path, vote_pk, vote_sk, holds_weight)?;
     if installed == Provision::Installed {
-        let mut pending = IDENTITY_RESTART.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !pending.contains(&path) {
-            pending.push(path);
-        }
-        eprintln!("[validator] a seed-derived validator identity was provisioned; the node restarts onto it");
+        IDENTITY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        eprintln!("[validator] a seed-derived validator identity was provisioned; this node switches to it live (no restart)");
     }
     Ok(installed)
 }

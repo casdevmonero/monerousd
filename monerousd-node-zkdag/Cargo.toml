@@ -153,6 +153,11 @@ bitcoin_hashes = "0.14"
 # (the exact analog of k256 for the BTC leg). The MonerousD base layer / consensus / wallet stay 100% post-quantum;
 # this curve appears ONLY at crate::bridge to node-compute a TRUSTLESS t-of-n key-aggregate Monero reserve address.
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Ed25519 external Monero bridge-custody curve; base layer stays post-quantum
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Solana's own Ed25519 signature for a coin held ON SOLANA (NATIVE HOLDINGS H4; the audited crate already in this lockfile, 2.2.0); base layer stays post-quantum
+bs58 = "0.5" # Solana's plain Base58 addresses and blockhashes (already in this lockfile, 0.5.1)
+frost-rerandomized = { version = "=3.0.0", default-features = false } # the Zcash Foundation's re-randomized FROST: each Solana deposit account is the vault key plus its tag's tweak (row B4; crates.io 3.0.0, fetched with the crate below)
+frost-ed25519 = { version = "=3.0.0", default-features = false, features = ["serialization"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: the Zcash Foundation's audited FROST (RFC 9591) over Solana's own Ed25519, for the Solana vault's threshold key (spec §3.2, row B4; crates.io 3.0.0, 2026-04-23); base layer stays post-quantum
+base64 = "0.22" # Solana's RPC carries a message as base64 (already in this lockfile, 0.22.1)
 # CLASSICAL-BRIDGE-ENDPOINT: HTTP client for the BTC/XMR deposit WATCHER — each validator INDEPENDENTLY reads
 # the external chain's PUBLIC confirmed-balance data (Esplora API) for the reserve address, so USDm mints ONLY
 # after a real on-chain deposit confirms. `socks-proxy` lets the query egress over Tor (MONEROUSD_TOR_SOCKS) so

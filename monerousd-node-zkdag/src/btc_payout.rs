@@ -640,6 +640,8 @@ pub struct PayoutLane {
     book_path: PathBuf,
     slots: BTreeMap<[u8; 32], Slot>,
     foreign: Vec<([u8; 32], Obligation)>,
+    /// B3-SWEEP: minted deposits of other coins, each handed to the lane of its own coin (`take_foreign_coins`)
+    foreign_coins: Vec<(String, Digest4)>,
     last_poll_ms: u64,
     no_source_said: bool,
     /// ⭐ F347c — the proposals this node relayed WITHOUT judging them (it holds no custodian key, or no source to
@@ -807,6 +809,7 @@ impl PayoutLane {
             book_path,
             slots: BTreeMap::new(),
             foreign: Vec::new(),
+            foreign_coins: Vec::new(),
             last_poll_ms: 0,
             no_source_said: false,
             unjudged_relayed: std::collections::VecDeque::new(),
@@ -849,6 +852,12 @@ impl PayoutLane {
     /// them to that chain's lane. Drained on every call.
     pub fn take_foreign_obligations(&mut self) -> Vec<([u8; 32], Obligation)> {
         std::mem::take(&mut self.foreign)
+    }
+
+    /// B3-SWEEP: the minted deposits this lane saw whose address is another coin's — the runtime gives each to the lane of its
+    /// own coin. Drained on every call.
+    pub fn take_foreign_coins(&mut self) -> Vec<(String, Digest4)> {
+        std::mem::take(&mut self.foreign_coins)
     }
 
     /// How many proposals this node is tracking (the journeys read it).
@@ -1020,7 +1029,7 @@ impl PayoutLane {
                     if node.peg().release_pending(&usdm_nullifier) && release_sats > 0 {
                         // DB-121x: a burn owed in Monero is the Monero lane's; it is handed across untouched
                         // (`take_foreign_obligations`), never booked here where nothing could pay it.
-                        if crate::bridge::is_monero_address(&redeem_to) {
+                        if crate::bridge_assets::by_address(&redeem_to).address_kind != crate::bridge_assets::AddressKind::NativeRest { // another coin's obligation (the table decides, E3)
                             self.foreign.push((usdm_nullifier, Obligation { release_sats, redeem_to, burn_height, pay_after }));
                             continue;
                         }
@@ -1037,6 +1046,12 @@ impl PayoutLane {
                     }
                 }
                 PayoutEvent::ReserveCoin { address, d_blind, sweep } => {
+                    // B3-SWEEP: a minted deposit of another coin is that coin's lane's to sweep, handed across by kind
+                    // (`take_foreign_coins`), never derived here as a Bitcoin leaf
+                    if crate::bridge_assets::by_address(&address).address_kind != crate::bridge_assets::AddressKind::NativeRest {
+                        self.foreign_coins.push((address, d_blind));
+                        continue;
+                    }
                     self.record_coin(node, &address, &d_blind, sweep.as_ref());
                 }
                 PayoutEvent::Ticket { usdm_nullifier, release_sats, burn_height, pay_after, ticket, epoch_ct, redeem_commit, pieces, proof } => {
@@ -1104,7 +1119,7 @@ impl PayoutLane {
             for (i, sats) in pieces.into_iter().enumerate() {
                 let ob = Obligation { release_sats: sats, redeem_to: redeem_to.clone(), burn_height, pay_after: after };
                 let key = crate::unit_close_tx::piece_key(nf, i);
-                if crate::bridge::is_monero_address(&ob.redeem_to) {
+                if crate::bridge_assets::by_address(&ob.redeem_to).address_kind != crate::bridge_assets::AddressKind::NativeRest { // another coin's obligation (the table decides, E3)
                     self.foreign.push((key, ob));
                 } else {
                     self.book.obligations.entry(key).or_insert(ob);
@@ -1116,7 +1131,7 @@ impl PayoutLane {
         }
         let ob = Obligation { release_sats: t.release_sats, redeem_to, burn_height: t.burn_height, pay_after: pay_after.max(t.pay_after) };
         self.book.tickets.remove(nf);
-        if crate::bridge::is_monero_address(&ob.redeem_to) {
+        if crate::bridge_assets::by_address(&ob.redeem_to).address_kind != crate::bridge_assets::AddressKind::NativeRest { // another coin's obligation (the table decides, E3)
             self.foreign.push((*nf, ob));
         } else {
             self.book.obligations.entry(*nf).or_insert(ob);
@@ -3119,6 +3134,7 @@ impl PayoutLane {
             book_path,
             slots: BTreeMap::new(),
             foreign: Vec::new(),
+            foreign_coins: Vec::new(),
             last_poll_ms: 0,
             no_source_said: false,
             unjudged_relayed: std::collections::VecDeque::new(),

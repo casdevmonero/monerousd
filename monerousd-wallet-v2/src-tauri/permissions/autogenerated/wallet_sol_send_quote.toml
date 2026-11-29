@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-sol-send-quote"
+description = "Enables the wallet_sol_send_quote command without any pre-configured scope."
+commands.allow = ["wallet_sol_send_quote"]
+
+[[permission]]
+identifier = "deny-wallet-sol-send-quote"
+description = "Denies the wallet_sol_send_quote command without any pre-configured scope."
+commands.deny = ["wallet_sol_send_quote"]

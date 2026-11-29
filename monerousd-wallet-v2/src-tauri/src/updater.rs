@@ -167,12 +167,74 @@ pub fn check() -> Result<serde_json::Value, String> {
         "notes": m.notes,
         "size": asset.as_ref().map(|a| a.size),
         "platform": platform_key(),
+        // ⛔ UPDATE-PROGRESS: an install already handed to the system is finishing (the banner says so, never "Install")
+        "installing": installing_version(),
     }))
 }
 
+/// ⛔ UPDATE-PROGRESS (user 2026-11-28: "the wallet still shows the install button that does nothing for a while instead of saying
+/// 'restarting' … could confuse users into thinking the update doesnt work") — the install's current phase and the release file's
+/// size, so the banner shows each step as it happens (checking, downloading N of M MB, checking the signature, installing,
+/// restarting) and never an idle Install button while an install runs. CACHE-ONLY: this process's own progress.
+static PHASE: std::sync::Mutex<(&'static str, u64)> = std::sync::Mutex::new(("idle", 0));
+
+fn set_phase(p: &'static str, total: u64) {
+    *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = (p, total);
+}
+
+/// The install's progress for the banner: its phase, the release file's size and the bytes received while downloading, and the
+/// version an install handed to the system is finishing (see [`installing_version`]).
+#[must_use]
+pub fn progress() -> serde_json::Value {
+    let (phase, total) = *PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let got = if phase == "downloading" { crate::tor::HTTPS_GET_BYTES.load(std::sync::atomic::Ordering::Relaxed).min(total) } else { 0 };
+    serde_json::json!({ "phase": phase, "total": total, "got": got, "installing": installing_version() })
+}
+
+/// The mark an install leaves when it hands the verified release to the system (version, ms): a wallet opened while the system is
+/// still replacing it (the helper copies the new bundle after this one exits, then reopens it) reads "finishing the update", never
+/// an Install button. Read as valid for 10 minutes and only while this wallet is older than the version it names.
+fn mark_path() -> Option<std::path::PathBuf> {
+    Some(dirs::cache_dir()?.join("MoneroUSD").join("update-installing.json"))
+}
+
+fn write_installing_mark(version: &str) {
+    let Some(p) = mark_path() else { return };
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let _ = std::fs::write(p, serde_json::json!({ "version": version, "at_ms": at }).to_string());
+}
+
+/// The version an install is finishing, or `None` (no mark, a stale one, or this wallet is already that version — the mark is
+/// then removed).
+#[must_use]
+pub fn installing_version() -> Option<String> {
+    let p = mark_path()?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+    let version = v.get("version")?.as_str()?.to_string();
+    let at = v.get("at_ms")?.as_u64()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    if now.saturating_sub(at) > 10 * 60 * 1000 || !newer(&version, env!("CARGO_PKG_VERSION")) {
+        let _ = std::fs::remove_file(&p);
+        return None;
+    }
+    Some(version)
+}
+
 /// `update_install`: fetch and verify the manifest again (never a cached offer), download this platform's file, check its
-/// size and blake3, then hand it to the system. Returns what happens next for the person to read.
+/// size and blake3, then hand it to the system. Returns what happens next for the person to read; its phases are read by
+/// [`progress`] while it runs.
 pub fn install() -> Result<serde_json::Value, String> {
+    set_phase("checking", 0);
+    let r = install_steps();
+    match &r {
+        Ok(v) if v.get("next").and_then(|n| n.as_str()) == Some("restart") => set_phase("restarting", 0),
+        Ok(_) => set_phase("installer", 0),
+        Err(_) => set_phase("idle", 0),
+    }
+    r
+}
+
+fn install_steps() -> Result<serde_json::Value, String> {
     let current = env!("CARGO_PKG_VERSION");
     let m = fetch_manifest()?;
     if !newer(&m.version, current) {
@@ -182,7 +244,9 @@ pub fn install() -> Result<serde_json::Value, String> {
     if !safe_name(&a.name) || a.size > MAX_ASSET_BYTES {
         return Err("refused: the signed release names a file this wallet will not write".into());
     }
+    set_phase("downloading", a.size);
     let bytes = get(&format!("{}{}", base()?, a.name), a.size as usize, 3600)?;
+    set_phase("verifying", a.size);
     file_matches(&bytes, &a)?;
     let dir = dirs::cache_dir().ok_or("no cache folder on this system")?.join("MoneroUSD").join("updates");
     // the previous installer is removed first, so one file is ever kept
@@ -190,7 +254,12 @@ pub fn install() -> Result<serde_json::Value, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("the update folder: {e}"))?;
     let file = dir.join(&a.name);
     std::fs::write(&file, &bytes).map_err(|e| format!("could not write the update: {e}"))?;
-    hand_to_system(&file, &m.version)
+    set_phase("installing", a.size);
+    let r = hand_to_system(&file, &m.version)?;
+    if r.get("next").and_then(|n| n.as_str()) == Some("restart") {
+        write_installing_mark(&m.version);
+    }
+    Ok(r)
 }
 
 /// The wallet's OWN node service (its per-port launchd label, `lib.rs` `start_node_service`): restarted after an update so it
