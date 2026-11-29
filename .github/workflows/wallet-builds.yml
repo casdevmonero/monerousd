@@ -107,7 +107,8 @@ jobs:
         run: |
           cargo build --release --locked
           EXE=zec-light; case "${{ runner.os }}" in Windows) EXE=zec-light.exe ;; esac
-          install -m 0755 "target/release/$EXE" "../monerousd-wallet-v2/src-tauri/sidecar/$EXE"
+          # the job sets one CARGO_TARGET_DIR for every crate (0.3.9 CI red: "cannot stat 'target/release/zec-light'")
+          install -m 0755 "${CARGO_TARGET_DIR:-target}/release/$EXE" "../monerousd-wallet-v2/src-tauri/sidecar/$EXE"
           ls -la ../monerousd-wallet-v2/src-tauri/sidecar
 
       - name: Build the wallet installer
