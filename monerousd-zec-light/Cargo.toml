@@ -1,0 +1,38 @@
+# ⭐ H5b — zec-light: the wallet's Zcash light client, its OWN program (docs/ZCASH-HOLD-AND-BRIDGE-DEEP-AUDIT-20261128.md, "H5b's
+# shape"): its own workspace and lockfile, so its SQLite (zcash_client_sqlite → rusqlite 0.37 → libsqlite3-sys 0.35) never meets the
+# node's (libsqlite3-sys 0.37, the Tor client's cache). The NU7 crate set is Zallet v0.1.0-beta.4's own (its Cargo.lock).
+[workspace]
+
+[package]
+name = "zec-light"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+zcash_client_backend = { version = "0.25", features = ["lightwalletd-tonic", "lightwalletd-tonic-transport", "sync", "orchard", "sync-decryptor", "pczt"] }
+zcash_client_sqlite = { version = "0.23", features = ["orchard", "transparent-inputs", "serde"] }
+zcash_keys = { version = "0.17", features = ["orchard", "unstable-frost"] }
+zcash_protocol = { version = "0.11", features = ["local-consensus"] }
+zcash_primitives = "0.31"
+zcash_proofs = "0.31"
+orchard = "0.16"
+zip32 = "0.3"
+tonic = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+serde_json = "1"
+blake3 = "1"
+bip0039 = "0.12"
+rand_core = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+async-trait = "0.1"
+sapling = { package = "sapling-crypto", version = "0.9" }  # CLASSICAL-CRYPTO-EXEMPT: Zcash's own primitives on Zcash's own chain (a foreign chain's work, the stated carve-out); never MonerousD's cash layer
+jubjub = "0.11"  # CLASSICAL-CRYPTO-EXEMPT: Zcash's own primitives on Zcash's own chain (a foreign chain's work, the stated carve-out); never MonerousD's cash layer
+bls12_381 = "0.9"  # CLASSICAL-CRYPTO-EXEMPT: Zcash's own primitives on Zcash's own chain (a foreign chain's work, the stated carve-out); never MonerousD's cash layer
+secrecy = "0.8"
+hex = "0.4"
+rusqlite = "0.37"
+pasta_curves = "0.6"  # CLASSICAL-CRYPTO-EXEMPT: Zcash's own primitives on Zcash's own chain (a foreign chain's work, the stated carve-out); never MonerousD's cash layer
+ff = "0.14"
+pczt = { version = "0.10", features = ["orchard", "prover", "signer", "tx-extractor"] }

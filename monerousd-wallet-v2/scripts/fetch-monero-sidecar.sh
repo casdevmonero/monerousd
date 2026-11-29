@@ -18,7 +18,9 @@ OUT="${2:?the sidecar directory}"
 PINNED_FPR="81AC591FE9C4B65C5806AFC3F0AF4D462A0BDF92"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-export GNUPGHOME="$WORK/gnupg"; mkdir -m 700 "$GNUPGHOME"
+# 0.3.9 CI red on Windows: Git bash's mkdir -m 700 cannot set POSIX modes on the runner's temp ("cannot change permissions of
+# …/gnupg"); make the folder, then restrict it where the file system allows (gpg only warns on a looser home)
+export GNUPGHOME="$WORK/gnupg"; mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME" 2>/dev/null || true
 
 curl -fsSL --proto '=https' https://raw.githubusercontent.com/monero-project/monero/master/utils/gpg_keys/binaryfate.asc -o "$WORK/binaryfate.asc"
 gpg --batch --import "$WORK/binaryfate.asc" 2>/dev/null
