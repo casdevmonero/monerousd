@@ -48,7 +48,14 @@ fi
 mkdir -p "$WORK/x"
 case "$FILE" in
   *.tar.bz2) tar -xjf "$WORK/$FILE" -C "$WORK/x" ;;
-  *.zip) unzip -q "$WORK/$FILE" -d "$WORK/x" ;;
+  # The windows-2025 runner image of 2026-12 ships no `unzip` (exit 127 on 0.3.10's first build). 7-Zip is on that image and
+  # Python is everywhere the workflow runs; any one of the three extracts the same verified archive.
+  *.zip)
+    if command -v unzip >/dev/null; then unzip -q "$WORK/$FILE" -d "$WORK/x"
+    # relative paths: Git-bash rewrites a bare /path argument for a Windows program, but not one glued to `-o`
+    elif command -v 7z >/dev/null; then (cd "$WORK/x" && 7z x -y "../$FILE" >/dev/null)
+    else "$(command -v python3 || command -v python)" -m zipfile -e "$WORK/$FILE" "$WORK/x"
+    fi ;;
 esac
 BIN="monero-wallet-rpc"; [ "$PLATFORM" = "win-x64" ] && BIN="monero-wallet-rpc.exe"
 SRC="$(find "$WORK/x" -type f -name "$BIN" | head -1)"
