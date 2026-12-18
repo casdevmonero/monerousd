@@ -1,0 +1,23 @@
+#!/bin/bash
+# Copyright (c) 2026, The MoneroUSD Protocol
+# SPDX-License-Identifier: Apache-2.0 (see LICENSE and NOTICE at the repository root)
+#
+# A stand-in `unzip` for runners that ship none (the windows-2025 image of 2026-12: the 0.3.10 Windows build stopped at
+# fetch-monero-sidecar.sh with "unzip: command not found"). It does the one call that script makes, `unzip -q FILE -d DIR`,
+# with Python's zipfile. wallet-builds.yml puts it on PATH only when the runner has no unzip of its own.
+set -euo pipefail
+file=""; dir="."
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -q) ;;
+    -d) dir="$2"; shift ;;
+    -*) echo "unzip stand-in: unsupported option $1" >&2; exit 2 ;;
+    *) file="$1" ;;
+  esac
+  shift
+done
+[ -n "$file" ] || { echo "unzip stand-in: no archive named" >&2; exit 2; }
+py="$(command -v python || command -v python3 || true)"
+[ -n "$py" ] || { echo "unzip stand-in: no Python on PATH" >&2; exit 127; }
+mkdir -p "$dir"
+exec "$py" -m zipfile -e "$file" "$dir"

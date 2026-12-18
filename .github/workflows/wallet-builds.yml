@@ -95,6 +95,11 @@ jobs:
       - name: Bundle Monero's wallet program into the sidecar (signed release, verified)
         shell: bash
         run: |
+          # the windows-2025 image of 2026-12 ships no unzip (0.3.10's first Windows build: exit 127): the stand-in in .github/ci
+          if ! command -v unzip >/dev/null; then
+            mkdir -p "$PWD/.ci-bin" && cp .github/ci/unzip "$PWD/.ci-bin/unzip" && chmod 755 "$PWD/.ci-bin/unzip"
+            export PATH="$PWD/.ci-bin:$PATH"
+          fi
           bash monerousd-wallet-v2/scripts/fetch-monero-sidecar.sh ${{ matrix.monero_platform }} monerousd-wallet-v2/src-tauri/sidecar
           ls -la monerousd-wallet-v2/src-tauri/sidecar
 
