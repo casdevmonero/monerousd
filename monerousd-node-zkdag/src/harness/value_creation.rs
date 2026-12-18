@@ -683,8 +683,12 @@ pub const SITES: &[Site] = &[
         // Read at the ledger: `wrapped_mint_confidential` keys every mint by `wrapped_deposit_key(asset,
         // deposit_id)` and answers `PegOutcome::Replay` on a second one — applied at the graft seam on
         // every node, pinned twice. A census entry must be read off the code, not off another register.
+        // ⛔ CORRECTED 2026-12-15 (A-F355): the ledger's set is not on every node (a sweep drops an id, a joiner adopts the recent
+        // ring), so "on every node" held only once the fold retired the deposit's own id too, as a USDm mint and a unit retire it
+        // (`peg::wrapped_mint_one_time_nfs`); before, one deposit's coin note and USDm mint split the nodes that held the id from
+        // those that did not.
         once: Once::CommitmentIsTheIdentity(
-            "peg::wrapped_deposit_key — one foreign deposit mints once (PegOutcome::Replay), on every node",
+            "peg::wrapped_mint_one_time_nfs — one foreign deposit mints once across every door, by the fold's one-time ids, on every node",
         ),
     
         travels: Travels::AsAChainObject("a framed WrappedMint transaction carrying its peg transition"),
@@ -917,6 +921,24 @@ pub const SITES: &[Site] = &[
              the fold's `payout_seen` admits one payout per block and the key binds it to that block",
         ),
         travels: Travels::AsAChainObject("IT IS the chain object: laid right after the reward in the producing block's credit set, travelling whole"),
+    },
+    // ⭐ V8 prover market piece 3 (2026-11-23) — one paid merge's payout: proving shares already in the prover pool (carved from
+    // fees at the fold, 7b2f5c93) reach the merge's prover. It creates no value (the pool falls by exactly one share a note).
+    Site {
+        name: "Class::ProverPayout",
+        authority: Authority::AtTheFold(
+            "Node::apply_prover_payout_at_fold at the carrying block's fold, only while the block's payout objects' openings are \
+             exactly its named `solstice_payouts` in order (`prover_payouts_bound`), which the block door recomputed the root's io \
+             from (`Node::solstice_root_proves`): the root proof binds every opening; carried only in the producing block's credit \
+             set, never pooled",
+        ),
+        amount: Amount::DerivedByEveryNode(
+            "prover_payout_tx::ProverPayoutTx::credit_is_authorised recomputes cm = asset_note_cm(PROVING_SHARE_ATOMIC, USDm, \
+             opening); `PegLedger::pay_prover_payout` pays one share only from what the prover pool holds — the pool falls by \
+             exactly the amount, so no unit is minted",
+        ),
+        once: Once::Nullifier("prover_payout_tx::payout_nf — one payout per note commitment enters the spent SET, so a copied payout is refused"),
+        travels: Travels::AsAChainObject("IT IS the chain object: laid in the producing block's credit set in the root's level order, travelling whole"),
     },
     // ⭐ SATOSHI §6 — a SAT custody bond creates no value: it re-shapes one spent SAT note into a locked custody weight and a
     // credited change note (the class carries the CHANGE note). Filed 2026-10-23 (lane a, G7) with the reward above.

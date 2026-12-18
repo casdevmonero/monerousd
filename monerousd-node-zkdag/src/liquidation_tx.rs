@@ -176,7 +176,7 @@ pub fn decode(payload: &[u8]) -> Option<(LiquidationHeader, LiquidationLegs, Vec
 #[must_use]
 pub fn as_pq_tx(header: &LiquidationHeader, legs: &LiquidationLegs, attestors: &[MintAttestor], stamp_bits: u32) -> crate::mempool::PqTx {
     let blob = wire(header, legs, attestors);
-    let mut tx = crate::mempool::PqTx {
+    let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         id: crate::mempool::PqTx::content_id(&blob),
         weight: blob.len() as u32,
@@ -197,6 +197,7 @@ pub fn as_pq_tx(header: &LiquidationHeader, legs: &LiquidationLegs, attestors: &
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     let mut s = 0u64;
     loop {

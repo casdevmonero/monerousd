@@ -40,6 +40,8 @@
         <button class="btn btn-primary hidden" id="btnOpenSaved">
           <span>Open my wallet<span class="sub">The wallet saved on this device</span></span>
         </button>
+        <!-- MANY SEEDS, ANY DEVICE: every other wallet saved on this device, one tap each -->
+        <div class="saved-wallets hidden" id="savedWallets" role="list" aria-label="Other wallets saved on this device"></div>
         <button class="btn btn-primary" id="btnCreate">
           <span>Create new wallet<span class="sub">Generate a fresh post-quantum seed</span></span>
         </button>
@@ -159,9 +161,12 @@
           <span class="ub-go">Get it ›</span>
         </button>
         <section class="balance-card">
-          <div class="balance-label">Total balance</div>
-          <div class="balance-amount" id="homeBalance">—</div>
-          <div class="balance-sub" id="homeBalanceSub">USDm · read live from your node</div>
+          <!-- ⭐ TOTAL-USD (2026-12-02): the big figure is everything this wallet holds, in dollars (app.js `paintTotal`); the USDm
+               figure stands on its own line under it -->
+          <div class="balance-label">Total balance<span id="homeTotalNote"></span></div>
+          <div class="balance-amount" id="homeTotal">$—</div>
+          <div class="balance-usdm"><img src="assets/coins/USDm.svg" alt="" width="18" height="18"><b id="homeBalance">—</b> USDm</div>
+          <div class="balance-sub" id="homeBalanceSub">Checking balance…</div>
           <!-- TEST USDm IN ONE TAP (testnet only): its own pill under the balance, never a chip squeezed into the action row, so its
                status line wraps inside it and can never overlap Send and Receive (user 2026-11-28) -->
           <button type="button" class="test-tap hidden" id="btnTestTap" title="Free test USDm from the testnet tap, paid to this wallet">
@@ -187,8 +192,13 @@
         </section>
         <!-- ⭐⭐ NATIVE HOLDINGS H1 (AGENTS.md §1 TRUE NORTH STAR): the Bitcoin this wallet holds under the keys of its own 24 words, on
              Bitcoin itself — no mint, no collateral, nothing to pay to hold it. Its logo, its amount, its dollars, Receive and Send. -->
+        <!-- ⭐ COIN-SHELF (2026-12-02; user that day: "make the supported native assets collapsable so it looks more clean"): the coins this
+             wallet holds (or is receiving) stand under "Your coins"; every other supported coin waits behind ONE "Add a coin" row, its
+             logos stacked, opened by its arrow. A coin moves up the moment it holds anything (the remembered amount places it at once). -->
         <section class="card coin-holdings" id="coinHoldingsCard">
           <div class="mx-side-head"><div class="field-label">Your coins</div><span class="mx-live"><i></i>live</span></div>
+          <div class="coin-held" id="coinsHeld">
+          <div class="coin-item" data-coin="btc">
           <div class="coin-row" id="btcHoldingRow">
             <img class="coin-logo" src="assets/coins/BTC.svg" alt="Bitcoin" width="32" height="32">
             <div class="coin-main"><div class="coin-name">Bitcoin <span class="coin-tag">your own keys</span></div><div class="coin-sub" id="btcHoldingSub">Reading your node…</div></div>
@@ -196,43 +206,64 @@
           </div>
           <div class="coin-actions"><button class="chip chip-primary" id="btnBtcReceive">Receive</button><button class="chip" id="btnBtcSend">Send</button><button class="chip" id="btnBtcSwap">Swap</button></div>
           <div id="btcHoldingPanel"></div>
-          <div class="coin-row coin-row-next" id="xmrHoldingRow">
+          </div>
+          <div class="coin-item" data-coin="xmr">
+          <div class="coin-row" id="xmrHoldingRow">
             <img class="coin-logo" src="assets/coins/XMR.svg" alt="Monero" width="32" height="32">
             <div class="coin-main"><div class="coin-name">Monero <span class="coin-tag">your own keys</span></div><div class="coin-sub" id="xmrHoldingSub">Reading your node…</div></div>
             <div class="coin-amt"><div id="xmrHoldingAmt">—</div><div class="coin-sub" id="xmrHoldingUsd"></div></div>
           </div>
           <div class="coin-actions"><button class="chip chip-primary" id="btnXmrReceive">Receive</button><button class="chip" id="btnXmrSend">Send</button><button class="chip" id="btnXmrSwap">Swap</button></div>
           <div id="xmrHoldingPanel"></div>
-          <div class="coin-row coin-row-next" id="ethHoldingRow">
+          </div>
+          <div class="coin-item" data-coin="eth">
+          <div class="coin-row" id="ethHoldingRow">
             <img class="coin-logo" src="assets/coins/ETH.svg" alt="Ether" width="32" height="32">
             <div class="coin-main"><div class="coin-name">Ether <span class="coin-tag">your own key</span></div><div class="coin-sub" id="ethSub">Reading your source…</div></div>
             <div class="coin-amt"><div id="ethAmt">—</div><div class="coin-sub" id="ethUsd"></div></div>
           </div>
-          <div class="coin-actions coin-actions-2"><button class="chip chip-primary" id="ethReceive">Receive</button><button class="chip" id="ethSend">Send</button></div>
+          <div class="coin-actions"><button class="chip chip-primary" id="ethReceive">Receive</button><button class="chip" id="ethSend">Send</button><button class="chip" id="ethSwap">Swap</button></div>
           <div id="ethPanel"></div>
-          <div class="coin-row coin-row-next" id="solHoldingRow">
+          </div>
+          <div class="coin-item" data-coin="sol">
+          <div class="coin-row" id="solHoldingRow">
             <img class="coin-logo" src="assets/coins/SOL.svg" alt="SOL" width="32" height="32">
             <div class="coin-main"><div class="coin-name">SOL <span class="coin-tag">your own key</span></div><div class="coin-sub" id="solSub">Reading your source…</div></div>
             <div class="coin-amt"><div id="solAmt">—</div><div class="coin-sub" id="solUsd"></div></div>
           </div>
-          <div class="coin-actions coin-actions-2"><button class="chip chip-primary" id="solReceive">Receive</button><button class="chip" id="solSend">Send</button></div>
+          <div class="coin-actions"><button class="chip chip-primary" id="solReceive">Receive</button><button class="chip" id="solSend">Send</button><button class="chip" id="solSwap">Swap</button></div>
           <div id="solPanel"></div>
-          <div class="coin-row coin-row-next" id="zecHoldingRow">
+          </div>
+          <div class="coin-item" data-coin="zec">
+          <div class="coin-row" id="zecHoldingRow">
             <img class="coin-logo" src="assets/coins/ZEC.svg" alt="ZEC" width="32" height="32">
             <div class="coin-main"><div class="coin-name">Zcash <span class="coin-tag">your own key · shielded</span></div><div class="coin-sub" id="zecSub">Reading your source…</div></div>
             <div class="coin-amt"><div id="zecAmt">—</div><div class="coin-sub" id="zecUsd"></div></div>
           </div>
-          <div class="coin-actions coin-actions-2"><button class="chip chip-primary" id="zecReceive">Receive</button><button class="chip" id="zecSend">Send</button></div>
+          <div class="coin-actions"><button class="chip chip-primary" id="zecReceive">Receive</button><button class="chip" id="zecSend">Send</button><button class="chip" id="zecSwap">Swap</button></div>
           <div id="zecPanel"></div>
+          </div>
+          </div>
+          <button class="coin-more" id="coinsMore" type="button" aria-expanded="false" aria-controls="coinsMoreList" hidden>
+            <span class="coin-stack" id="coinsMoreStack" aria-hidden="true"></span>
+            <span class="coin-more-txt"><b id="coinsMoreTitle">Add a coin</b><span id="coinsMoreSub">Under your own keys</span></span>
+            <svg class="coin-more-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="coin-more-list" id="coinsMoreList"><div class="coin-more-inner" id="coinsMoreInner" inert></div></div>
         </section>
         <!-- Money set aside for something this wallet is buying: one row each, with its one action. Hidden when
              there is none. -->
         <section class="card mx-held" id="heldCard" hidden>
           <div class="mx-side-head"><div class="field-label">Purchases in escrow</div><span class="mx-live"><i></i>live</span></div>
           <div id="goodsPurchases" class="goods-list"></div>
+          <div class="card-note mx-say" id="goodsRefundNews" role="status"></div>
+          <div class="card-note mx-say" id="goodsConfirmationNews" role="status"></div>
+          <div class="card-note mx-say" id="goodsSubscriptionNews" role="status"></div>
+          <div class="card-note mx-say" id="goodsDownloadNews" role="status"></div>
           <div class="card-note mx-say" id="goodsBuyerNews"></div>
         </section>
         <div class="panel-head"><span>Recent activity</span><button class="link-btn" data-goto="activity">View all →</button></div>
+        <div id="walletRecovery" role="status"></div>
         <div class="activity-list" id="walletActivityPeek"><div class="activity-empty">Scanning your notes…</div></div>
       </div>
 
@@ -283,6 +314,18 @@
             <span class="uname-owned" id="myUsernameBox" style="display:none">—</span>
           </div>
           <div class="send-status uname-status" id="nameStatus"></div>
+          <!-- ⭐ G7 (wallet_register_dir, user 2026-11-29 "the real ecosystem testnet gate that doesnt miss any wallet features"): a GROUP
+               handle — a paid directory entry with a display name and a topic, published to the chain like a @username -->
+          <div class="uname-row" style="margin-top:8px">
+            <span class="uname-at">#</span>
+            <input class="uname-input" id="groupInput" type="text" spellcheck="false" placeholder="create a #group handle" />
+            <button class="btn btn-ghost uname-btn" id="btnClaimGroup">Create group</button>
+          </div>
+          <div class="uname-row">
+            <input class="uname-input" id="groupDisplay" type="text" spellcheck="false" placeholder="group name people see" />
+            <input class="uname-input" id="groupTopic" type="text" spellcheck="false" placeholder="topic" />
+          </div>
+          <div class="send-status uname-status" id="groupStatus"></div>
         </div>
 
         <!-- Pay / POS (in-person checkout) merged under the card. -->
@@ -295,12 +338,25 @@
         <section class="card" id="payPanel">
           <div class="field-label">Pay to</div>
           <textarea class="addr-input" id="sendTo" rows="2" spellcheck="false" placeholder="@username, address, or a payment link"></textarea>
-          <div class="field-label">Amount (USDm)</div>
+          <div class="field-label">Amount</div>
           <select class="amt-input" id="sendAsset" aria-label="Asset to send">
             <option value="USDM">USDm</option>
             <option value="SAT">SAT · Satoshi</option>
           </select>
-          <input class="amt-input" id="sendAmount" type="number" min="0" step="0.00000001" placeholder="0.00" />
+          <!-- ⭐ AMOUNT-BOX (2026-12-02): the one amount box every form shares — Max, dollars or coin, and what you hold in dollars
+               (app.js `amountBox`); its ticker follows the asset picked above -->
+          <div class="amt-field amt-dollars" id="sendAmountField" data-ticker="USDm" data-purpose="send">
+            <div class="amt-box">
+              <input class="amt-input amt-coin" id="sendAmount" type="number" min="0" step="0.00000001" inputmode="decimal" placeholder="0.00" aria-label="Amount to send" />
+              <input class="amt-input amt-usd" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" aria-label="Amount in US dollars" hidden />
+              <span class="amt-unit">USDm</span>
+              <button class="amt-max" type="button" title="The most you can send, after its network fees">Max</button>
+            </div>
+            <div class="amt-foot">
+              <button class="amt-flip" type="button" title="Enter the amount in dollars" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v14m0 0-3-3m3 3 3-3M17 20V6m0 0-3 3m3-3 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="amt-alt"></span></button>
+              <span class="amt-avail">Reading what you hold…</span>
+            </div>
+          </div>
           <button class="btn btn-primary full" id="btnSend">Send</button>
           <div class="send-status" id="sendStatus"></div>
           <div id="goodsOfferBox" style="display:none">
@@ -334,7 +390,9 @@
             <!-- Charge first: key in the sale amount (or build it by tapping products below) → an ML-DSA-signed charge. -->
             <div class="field-label">Amount to charge (USDm)</div>
             <input class="amt-input pos-amt-input" id="reqAmount" type="number" min="0" step="0.00000001" placeholder="0.00" />
+            <div class="card-note" id="posFeePreview" aria-live="polite" hidden></div>
             <button class="btn btn-primary full" id="btnRequest">Charge</button>
+            <div class="pos-status err" id="posEntryError" role="alert" hidden></div>
             <div class="card-note">A private post-quantum <b>tap-to-pay</b> terminal — like Apple&nbsp;Pay / Stripe,
               but no card network. The charge is <b>ML-DSA-signed to you</b>, so the amount and destination can't be
               altered mid-tap; the payer holds their phone near, unlocks Face&nbsp;ID, and a confidential PQ note
@@ -356,7 +414,7 @@
                 <input class="pos-add-photo-file" id="posAddPhotoFile" type="file" accept="image/*" hidden />
                 <div class="pos-add-fields">
                   <input class="addr-input pos-add-name" id="posAddName" type="text" spellcheck="false" placeholder="Product name" />
-                  <input class="amt-input pos-add-price" id="posAddPrice" type="number" min="0" step="0.01" placeholder="Price (USDm)" />
+                  <input class="amt-input pos-add-price" id="posAddPrice" type="number" min="0" step="0.00000001" placeholder="Price (USDm)" />
                   <button class="btn btn-primary pos-add-btn" id="btnPosAdd">Add product</button>
                 </div>
               </div>
@@ -377,6 +435,7 @@
           <div id="posTerminal" class="pos-terminal" style="display:none">
             <div class="pos-amount"><span id="posAmount">0.00</span><span class="pos-amount-cur">USDm</span></div>
             <div class="pos-merchant" id="posMerchant">to —</div>
+            <div class="card-note" id="posFeeAmount"></div>
             <div class="pos-tap" id="posTap">
               <div class="pos-tap-ring"><div class="pos-tap-ico">📲</div></div>
               <div class="pos-tap-label">Hold your phone near to pay</div>
@@ -508,6 +567,7 @@
             <section class="card mx-panel mx-sales">
               <div class="mx-side-head"><div class="field-label">Your sales</div><span class="mx-live"><i></i>live</span></div>
               <div id="goodsSales" class="goods-list">—</div>
+              <div class="card-note mx-say" id="goodsReleaseNews" role="status"></div>
               <div class="card-note mx-say" id="goodsSellerNews"></div>
             </section>
 
@@ -561,17 +621,88 @@
       <!-- ACTIVITY: the wallet's received PQ notes (local ML-KEM decap; scan key stays local). -->
       <div class="view" data-view="activity">
         <div class="view-head"><h1>Activity</h1><div class="view-sub">Sent &amp; received · read live, never cached</div></div>
+        <div id="activityRecovery" role="status"></div>
         <div class="activity-list" id="activityList"><div class="activity-empty">Open to scan…</div></div>
       </div>
 
       <!-- EARN: stake USDm to earn a share of network fees. Validator/bond + votes now live in Governance. -->
       <div class="view" data-view="earn">
-        <div class="view-head"><h1>Earn</h1><div class="view-sub">Stake USDm · earn a share of the network fees</div></div>
+        <div class="view-head"><h1>Earn</h1><div class="view-sub">Provide liquidity to the coin pools and earn every trade's fee · or stake USDm</div></div>
+        <!-- ⭐⭐ E1 (AGENTS.md §1 TRUE NORTH STAR, 2026-11-28: "The liquidity design that is supposed to encourage liquidity providers to join
+             monerousd isnt built into the wallets earn page yet and needs to be"): the coin pools' liquidity, on the Earn page itself.
+             A provider deposits SAT into the SAT/BTC or SAT/XMR pool, earns its share of every trade's fee, and withdraws any time. -->
+        <section class="card action-card lp-card" id="lpCard">
+          <!-- ⭐ EARN HERO (user 2026-12-10: "Users should be able to deposit liquidity straight from the earn page in the wallet ... the
+               adding liquidity front end should look high quality like the rest of the wallet with moving designs"): the chosen pool's
+               emblem, its last price and this wallet's own share in it (`renderLpHero`: public chain state and this wallet's own positions) -->
+          <div class="lp-hero" id="lpHero">
+            <div class="lp-orbit" aria-hidden="true">
+              <span class="lp-ring"></span><span class="lp-ring lp-ring-2"></span>
+              <span class="lp-spark lp-spark-1"></span><span class="lp-spark lp-spark-2"></span><span class="lp-spark lp-spark-3"></span>
+              <img class="lp-orb lp-orb-sat" src="assets/coins/SAT.png" alt="" width="46" height="46">
+              <img class="lp-orb lp-orb-coin" id="lpHeroCoin" src="assets/coins/BTC.svg" alt="" width="46" height="46">
+            </div>
+            <div class="lp-hero-txt">
+              <div class="lp-hero-kicker">Provide liquidity</div>
+              <div class="lp-hero-pair" id="lpHeroPair">SAT / Bitcoin pool</div>
+              <div class="lp-hero-sub">Your share of the pool earns a cut of every trade through it, paid into the pool. Withdraw any time.</div>
+            </div>
+          </div>
+          <div class="lp-stats" aria-live="polite">
+            <div class="lp-stat"><span class="lp-k">Pool price</span><span class="lp-v" id="lpHeroPrice">—</span></div>
+            <div class="lp-stat"><span class="lp-k">Your liquidity</span><span class="lp-v" id="lpHeroMine">—</span></div>
+            <div class="lp-stat"><span class="lp-k">Fees you earned</span><span class="lp-v" id="lpHeroFees">—</span></div>
+          </div>
+          <!-- ⭐ EARN: deposit SAT into a pool and earn its trading fees; withdraw your share and your income at any Earn batch. -->
+          <div id="earnForm">
+            <div class="field-label earn-side-head">Choose a pool</div>
+            <div class="seg buy-seg pool-tiles" id="earnCoinSeg" role="group" aria-label="Which pool">
+              <button class="seg-btn active" data-coin="BTC"><span class="pt-pair"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="22" height="22"><img class="seg-coin" src="assets/coins/BTC.svg" alt="" width="22" height="22"></span><span class="pt-name">Bitcoin</span><span class="pt-sub">SAT / BTC</span></button>
+              <button class="seg-btn" data-coin="XMR"><span class="pt-pair"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="22" height="22"><img class="seg-coin" src="assets/coins/XMR.svg" alt="" width="22" height="22"></span><span class="pt-name">Monero</span><span class="pt-sub">SAT / XMR</span></button>
+              <button class="seg-btn" data-coin="ETH"><span class="pt-pair"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="22" height="22"><img class="seg-coin" src="assets/coins/ETH.svg" alt="" width="22" height="22"></span><span class="pt-name">Ether</span><span class="pt-sub">SAT / ETH</span></button>
+              <button class="seg-btn" data-coin="SOL"><span class="pt-pair"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="22" height="22"><img class="seg-coin" src="assets/coins/SOL.svg" alt="" width="22" height="22"></span><span class="pt-name">SOL</span><span class="pt-sub">SAT / SOL</span></button>
+              <button class="seg-btn" data-coin="ZEC"><span class="pt-pair"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="22" height="22"><img class="seg-coin" src="assets/coins/ZEC.svg" alt="" width="22" height="22"></span><span class="pt-name">Zcash</span><span class="pt-sub">SAT / ZEC</span></button>
+            </div>
+            <!-- ⭐ E1c: a deposit of either side of the pool, or both at once (how a new pool gets its first price) -->
+            <div class="field-label earn-side-head">Deposit with</div>
+            <div class="seg buy-seg earn-side-seg" id="earnSideSeg" role="group" aria-label="Deposit with">
+              <button class="seg-btn active" data-side="sat"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="16" height="16"> SAT</button>
+              <button class="seg-btn" data-side="coin"><img class="seg-coin" id="earnSideCoinLogo" src="assets/coins/BTC.svg" alt="" width="16" height="16"> <span id="earnSideCoinName">Bitcoin</span></button>
+              <button class="seg-btn" data-side="both">Both</button>
+            </div>
+            <div class="buy-amount-field" id="earnSatField">
+              <span class="buy-amount-label">You deposit</span>
+              <input class="buy-amount-input" id="earnAmount" type="number" min="0" step="0.00000001" placeholder="0.00" />
+              <span class="buy-amount-unit">SAT</span>
+            </div>
+            <div class="sat-notes hidden" id="earnWholeNotes" role="group" aria-label="Deposit one whole SAT note"></div>
+            <div class="buy-amount-field hidden" id="earnCoinField">
+              <span class="buy-amount-label" id="earnCoinLabel">You deposit</span>
+              <input class="buy-amount-input" id="earnCoinAmount" type="number" min="0" step="any" placeholder="0.00" />
+              <span class="buy-amount-unit" id="earnCoinUnit">BTC</span>
+            </div>
+            <div class="muted earn-held hidden" id="earnHeld"></div>
+            <div class="buy-receive" id="earnReceive">Enter how much SAT to deposit to see what it earns.</div>
+            <button class="btn btn-primary full buy-go" id="btnEarnGo">Deposit SAT</button>
+            <div class="settings-rows buy-rows" id="earnRows"></div>
+            <div class="settings-rows buy-rows" id="earnFlight" aria-live="polite"></div>
+            <div class="field-label earn-head">Your positions</div>
+            <div class="settings-rows buy-rows" id="earnPositionRows"><div class="settings-empty">No positions yet. A deposit becomes one once its batch clears.</div></div>
+            <div class="card-note buy-note">Deposit either side of a pool, or both. Half of a deposit is traded for the pool's other side in the hour's deposit batch; the rest joins the pool with it, so your share earns every trade's fee. A new pool's first price is set by its first providers: deposit both sides in the same hour, in the ratio of their dollar prices. Withdraw any time: it pays out at the pool's next Earn batch (one in every eight), your share in SAT and the coin plus the income it earned. The chain shows only each batch's price — never who deposited, how much, or when.</div>
+            <!-- ⭐⭐ E1b: the token pools (IonSwap), each with its size in dollars and the person's own share; Add and Remove through the
+                 wallet's own first-person dialogs (the same ones a website's request uses, in its own words) -->
+            <div class="field-label earn-head">Token pools</div>
+            <div class="settings-rows buy-rows" id="lpTokenPools"><div class="settings-empty">Reading the pools…</div></div>
+          </div>
+        </section>
+        <div class="earn-section-head" id="stakeHead"><span class="esh-title">Stake USDm</span><span class="esh-sub">earn a share of every network fee</span></div>
         <section class="card action-card hidden" id="potCard">
           <div class="ac-head"><span class="ac-title">SAT at the repayment floor</span><span class="send-avail" id="potAvail">Pot: —</span></div>
-          <input class="amt-input" id="potAmount" type="number" min="0" step="0.01" placeholder="USDm to spend" />
+          <input class="amt-input" id="potAmount" type="number" min="0" step="0.00000001" placeholder="USDm to spend" aria-label="USDm to spend on SAT" />
           <button class="btn btn-primary full" id="btnPotBuy">Buy SAT</button>
-          <div class="send-status" id="potStatus"></div>
+          <div class="send-status" id="potStatus" role="status"></div>
+          <div class="card-note" id="potTerms" hidden></div>
+          <section id="potOrders" aria-label="Earlier purchases this session" aria-live="polite" hidden></section>
           <div class="card-note" id="potNote">After a custody theft, the thief's slashed SAT is sold here at half its 30-day low; every USDm paid is retired, restoring the reserve.</div>
         </section>
         <div class="stat-hero">
@@ -579,7 +710,7 @@
           <div class="stat-card"><div class="stat-ic stat-ic-earn">↑</div><div class="stat-val" id="earnApr">—</div><div class="stat-lbl">Live APR</div></div>
           <div class="stat-card"><div class="stat-ic stat-ic-earn">$</div><div class="stat-val" id="earnYieldUsd">—</div><div class="stat-lbl">Your yield</div></div>
         </div>
-        <section class="card action-card">
+        <section class="card action-card" id="stakeCard">
           <div class="ac-head"><span class="ac-title">Stake USDm</span><span class="send-avail" id="stakeAvail">Spendable: —</span></div>
           <input class="amt-input" id="stakeAmount" type="number" min="0" step="0.00000001" placeholder="0.00" />
           <button class="btn btn-primary full" id="btnStake">Stake</button>
@@ -592,34 +723,6 @@
           <div class="send-status" id="claimStatus"></div>
           <div class="card-note">Your stake is private: nobody sees how much you stake, when you started, or which claim is
             yours. Rewards are paid from the network fees the stakers' pool collects — never newly minted. Unstake any time.</div>
-        </section>
-        <!-- ⭐⭐ E1 (AGENTS.md §1 TRUE NORTH STAR, 2026-11-28: "The liquidity design that is supposed to encourage liquidity providers to join
-             monerousd isnt built into the wallets earn page yet and needs to be"): the coin pools' liquidity, on the Earn page itself.
-             A provider deposits SAT into the SAT/BTC or SAT/XMR pool, earns its share of every trade's fee, and withdraws any time. -->
-        <section class="card action-card lp-card" id="lpCard">
-          <div class="ac-head"><span class="ac-title">Provide liquidity</span><span class="send-avail">earns every trade's fee</span></div>
-          <!-- ⭐ EARN: deposit SAT into a pool and earn its trading fees; withdraw your share and your income at any Earn batch. -->
-          <div id="earnForm">
-            <div class="seg buy-seg" id="earnCoinSeg" role="group" aria-label="Which pool">
-              <button class="seg-btn active" data-coin="BTC"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="16" height="16"><img class="seg-coin" src="assets/coins/BTC.svg" alt="" width="16" height="16"> SAT / Bitcoin</button>
-              <button class="seg-btn" data-coin="XMR"><img class="seg-coin" src="assets/coins/SAT.png" alt="" width="16" height="16"><img class="seg-coin" src="assets/coins/XMR.svg" alt="" width="16" height="16"> SAT / Monero</button>
-            </div>
-            <div class="buy-amount-field">
-              <span class="buy-amount-label">You deposit</span>
-              <input class="buy-amount-input" id="earnAmount" type="number" min="0" step="0.0001" placeholder="0.00" />
-              <span class="buy-amount-unit">SAT</span>
-            </div>
-            <div class="buy-receive" id="earnReceive">Enter how much SAT to deposit to see what it earns.</div>
-            <button class="btn btn-primary full buy-go" id="btnEarnGo">Deposit SAT</button>
-            <div class="settings-rows buy-rows" id="earnRows"></div>
-            <div class="field-label earn-head">Your positions</div>
-            <div class="settings-rows buy-rows" id="earnPositionRows"><div class="settings-empty">No positions yet. A deposit becomes one once its batch clears.</div></div>
-            <div class="card-note buy-note">Half of a deposit is sold for the pool's coin in the next batch; the rest joins the pool with it, so your share earns every trade's fee. Withdraw any time: it pays out at the pool's next Earn batch (one in every eight), your share in SAT and the coin plus the income it earned. The chain shows only each batch's price — never who deposited, how much, or when.</div>
-            <!-- ⭐⭐ E1b: the token pools (IonSwap), each with its size in dollars and the person's own share; Add and Remove through the
-                 wallet's own first-person dialogs (the same ones a website's request uses, in its own words) -->
-            <div class="field-label earn-head">Token pools</div>
-            <div class="settings-rows buy-rows" id="lpTokenPools"><div class="settings-empty">Reading the pools…</div></div>
-          </div>
         </section>
         <div class="cta-link" data-goto="governance" role="button" tabindex="0">
           <div class="cta-ic">🛡</div>
@@ -661,7 +764,7 @@
         <div class="stat-hero">
           <div class="stat-card"><div class="stat-ic stat-ic-gov">🛡</div><div class="stat-val" id="govReqBondHero">—</div><div class="stat-lbl" id="govReqBondLbl">Required bond (live)</div></div>
           <div class="stat-card"><div class="stat-ic stat-ic-gov">◈</div><div class="stat-val" id="govValidators">—</div><div class="stat-lbl">Validators</div></div>
-          <div class="stat-card"><div class="stat-ic stat-ic-gov">⚖</div><div class="stat-val" id="govMyWeight">—</div><div class="stat-lbl">Chamber weight</div></div>
+          <div class="stat-card"><div class="stat-ic stat-ic-gov">⚖</div><div class="stat-val" id="govMyWeight">—</div><div class="stat-lbl">Node weight (atomic units)</div></div>
         </div>
         <div class="panel-head"><span>Become a validator</span></div>
         <!-- ONE validator section (user 2026-11-10): the validator set, live, as a chart; the one-tap bond; this
@@ -685,15 +788,16 @@
           </div>
           <div class="ac-head"><span class="ac-title">Run a validator: one tap, then nothing</span><span class="send-avail" id="bondAvail">Spendable: —</span></div>
           <div class="settings-rows vx-terms">
-            <div class="settings-row"><span class="settings-k">Bond</span><span class="settings-v" id="bvBond">your largest SAT note · network fee $0.00</span></div>
+            <div class="settings-row"><span class="settings-k">Bond</span><span class="settings-v" id="bvBond">all your spendable SAT · network fee $0.00</span></div>
             <div class="settings-row"><span class="settings-k">This computer</span><span class="settings-v">stays on and online — it validates by itself</span></div>
             <div class="settings-row"><span class="settings-k">Earns</span><span class="settings-v">the bonders' share of every network fee, at its uptime</span></div>
-            <div class="settings-row"><span class="settings-k">Leaving</span><span class="settings-v">21 days · seven days offline retires it, nothing burned</span></div>
+            <div class="settings-row"><span class="settings-k">Leaving</span><span class="settings-v">21 days by default · seven days offline retires it, nothing burned</span></div>
             <div class="settings-row"><span class="settings-k">If it cheats</span><span class="settings-v">its own bond is burned; delegators' SAT only if it helps steal</span></div>
           </div>
           <button class="btn btn-primary full" id="btnBecomeValidator">Become a validator</button>
           <div class="send-status" id="bvStatus"></div>
           <div class="settings-rows vx-status" id="validatorStatusCard" hidden>
+            <div class="settings-row"><span class="settings-k">Bond lock</span><span class="settings-v" id="vsBondLock">—</span></div>
             <div class="settings-row"><span class="settings-k">Uptime</span><span class="settings-v" id="vsUptime">—</span></div>
             <div class="settings-row"><span class="settings-k">This hour</span><span class="settings-v" id="vsDrawn">—</span></div>
             <div class="settings-row"><span class="settings-k">Earned, ready to claim</span><span class="settings-v" id="vsEarned">—</span></div>
@@ -705,10 +809,10 @@
             <input class="amt-input" id="bondAmount" type="number" min="0" step="0.00000001" placeholder="0.00 SAT" aria-label="SAT to bond" />
             <div class="vx-two">
               <button class="btn btn-primary" id="btnBond">Bond this amount</button>
-              <button class="btn btn-ghost" id="btnUnbond">Unbond</button>
+              <button class="btn btn-ghost" id="btnUnbond">Unbond all</button>
             </div>
-            <div class="send-status" id="bondStatus"></div>
-            <div class="stake-terms"><span class="st-lock" id="govReqBond">🛡 Required bond: —</span><span class="st-apr" id="govBridgeTvl">Bridge TVL: —</span></div>
+            <div class="send-status" role="status" id="bondStatus"></div>
+            <div class="stake-terms"><span class="st-lock" id="govReqBond">🛡 Required bond: —</span></div>
           </details>
           <details class="vx-more">
             <summary>Rewards</summary>
@@ -716,7 +820,7 @@
             <div class="stake-terms"><span class="st-lock" id="minerPoolLine">⛏ Miner pool: —</span></div>
             <div class="settings-row bond-rewards-row"><span class="settings-k">Bond my rewards</span><span class="settings-v" id="bondRewardsState">off</span>
               <button type="button" class="chip" id="bondRewardsToggle">Turn on</button></div>
-            <div class="card-note" id="bondRewardsHint">Off: the SAT your node mines lands in your spendable balance. On: each reward goes straight into your custody bond (unbonding takes 21 days).</div>
+            <div class="card-note" id="bondRewardsHint">Off: the SAT your node mines lands in your spendable balance. On: each reward goes straight into your custody bond (the default unbonding window is 21 days).</div>
             <div class="settings-row rewards-btc-row"><span class="settings-k">Take my rewards in Bitcoin</span><span class="settings-v" id="rewardsBtcState">off</span>
               <button type="button" class="chip" id="rewardsBtcToggle">Turn on</button></div>
             <div class="card-note" id="rewardsBtcHint">Off: rewards stay USDm. On: once your rewards reach one payout piece, they are cashed out privately to your Bitcoin vault.</div>
@@ -726,7 +830,7 @@
           </details>
           <details class="vx-more">
             <summary>The network's figures</summary>
-            <div class="settings-rows" id="earnRows"><div class="settings-empty">Reading the validator set…</div></div>
+            <div class="settings-rows" id="govNetRows"><div class="settings-empty">Reading the validator set…</div></div>
           </details>
           <div class="card-note">Bonding locks SAT (Satoshi, the native token your node mines to this wallet) as your
             validator weight and turns this node into a validator (permissionless-by-bond) — the same full node with
@@ -739,16 +843,17 @@
         <div class="panel-head"><span>Delegate SAT</span></div>
         <section class="card action-card" id="delegateCard">
           <div class="ac-head"><span class="ac-title">Earn with your SAT without running a validator</span><span class="send-avail" id="delegateAvail">Validators: —</span></div>
-          <input class="amt-input" id="delegateAmount" type="number" min="0" step="0.00000001" placeholder="0.00 SAT" aria-label="SAT to delegate" />
+          <div class="card-note" id="delegateLimit">Largest note available to delegate: —</div>
+          <input class="amt-input" id="delegateAmount" type="number" min="0" step="0.00000001" placeholder="0.00 SAT" aria-label="SAT to delegate" aria-describedby="delegateLimit" />
           <input class="amt-input" id="delegateValidator" type="text" placeholder="Validator id (optional — any validator if empty)" aria-label="Validator id" />
           <button class="btn btn-primary full" id="btnDelegate">Delegate</button>
           <button class="btn btn-ghost full" id="btnUndelegate">Undelegate all</button>
-          <div class="send-status" id="delegateStatus"></div>
-          <div class="card-note" id="delegateList">You have no delegated SAT.</div>
+          <div class="send-status" role="status" id="delegateStatus"></div>
+          <div class="card-note" id="delegateList" aria-live="polite">Checking your delegations…</div>
           <div class="card-note" id="delegateValidators"></div>
           <div class="card-note">Delegating adds your SAT to a validator's custody weight and earns the bonders' share of every
-            network fee. The validator never holds your SAT: it stays a note only you can spend back. Undelegating takes 21 days,
-            then your SAT returns to your balance by itself. You earn at your validator's uptime, and the wallet moves you off one
+            network fee. The validator never holds your SAT: it stays a note only you can spend back. The default unbonding window is 21 days.
+            Epoch rounding and release add time. Check the current schedule when you undelegate. You earn at your validator's uptime, and the wallet moves you off one
             that goes quiet. If it double-signs or deals a bad key, only its own bond is burned and your SAT comes back; if it helps
             steal from the reserve, the SAT delegated to it is lost with it — spreading across validators is the default.</div>
         </section>
@@ -757,10 +862,10 @@
         <section class="card gv" id="govVotesCard">
           <div class="gv-head">
             <div class="ac-title">Proposals</div>
-            <div class="gv-sub">A change passes when two thirds of the validators and two thirds of the miners vote for it.</div>
+            <div class="gv-sub">A proposal needs at least two thirds of the voting weight in each chamber.</div>
           </div>
           <div class="gv-list" id="govRows"><div class="settings-empty">Reading proposals…</div></div>
-          <div class="send-status" id="propStatus"></div>
+          <div class="send-status" role="status" id="propStatus"></div>
           <details class="vx-more gv-new" id="govProposeCard">
             <summary>Propose a change</summary>
             <div class="gov-propose">
@@ -770,22 +875,22 @@
                 <option value="mint_ratio_bps">Mint collateral ratio (bps)</option>
                 <option value="stake_reward_apr_bps">Staking APR (bps)</option>
                 <option value="stake_lock_blocks">Stake lock (blocks)</option>
-                <option value="withdraw_fee_min_bps">Withdraw fee floor (bps)</option>
-                <option value="withdraw_fee_max_bps">Withdraw fee ceiling (bps)</option>
+                <option value="withdraw_fee_band">Withdrawal fee range (bps)</option>
               </select>
               <input class="amt-input" id="propValue" type="number" min="0" step="1" placeholder="New value, e.g. 64" aria-label="New value" />
+              <input class="amt-input" id="propCeiling" type="number" min="0" step="1" placeholder="Ceiling (bps)" aria-label="Withdrawal fee ceiling in basis points" hidden />
             </div>
             <button class="btn btn-primary full" id="btnPropose">Create proposal</button>
           </details>
-          <div class="card-note">Your validator-chamber vote weight = your bonded stake; each vote is ML-DSA
-            signed by your spend key (which never leaves this device). A proposal enacts only when BOTH chambers
-            (miners &perp; validators) reach 2/3 — anti-capture by design.</div>
+          <div class="card-note">Your wallet signs each public vote with your validator key.
+            Your bonded stake determines your voting weight. Both validators and miners must approve a change
+            before it can take effect.</div>
         </section>
       </div>
 
-      <!-- BUY/SELL: mint USDm (deposit BTC/XMR) OR burn USDm (release BTC/XMR) via the ≥150% PQ-FROST PSM reserve. -->
+      <!-- The wallet registry supplies the USDm reserve coins in both directions. -->
       <div class="view" data-view="buy">
-        <div class="view-head"><h1 id="buySellTitle">Buy USDm</h1><div class="view-sub" id="buySellSub">Atomic swap · send BTC or XMR, get USDm</div></div>
+        <div class="view-head"><h1 id="buySellTitle">Buy USDm</h1><div class="view-sub" id="buySellSub">Deposit a supported coin to receive USDm</div></div>
         <section class="card buy-card">
           <!-- Buy = mint (deposit → USDm) · Sell = burn (USDm → deposit released). One toggle, both directions. -->
           <div class="seg buy-mode-seg" id="buyModeSeg">
@@ -795,10 +900,9 @@
             <button class="seg-btn" data-mode="earn">Earn</button>
           </div>
           <div id="satForm" class="hidden">
-            <div class="seg buy-seg" id="satCoinSeg" role="group" aria-label="Which pool">
-              <button class="seg-btn active" data-coin="BTC"><span class="buy-asset-mark">₿</span> SAT / Bitcoin</button>
-              <button class="seg-btn" data-coin="XMR"><span class="buy-asset-mark">ɱ</span> SAT / Monero</button>
-            </div>
+            <!-- ONE ROW (user 2026-12-07): one button per coin of the bridge's coin table that has a SAT pool, built by wireSatForm from
+                 the core's `wallet_bridge_coins` — a coin the bridge gains is a pool here the day its row is -->
+            <div class="seg buy-seg" id="satCoinSeg" role="group" aria-label="Which pool"></div>
             <div class="sat-chart" id="satChart">
               <div class="sat-chart-head">
                 <div>
@@ -831,6 +935,7 @@
               <span class="buy-amount-unit" id="satAmountUnit">USD</span>
               <button class="buy-unit-toggle" id="satUnitToggle" type="button" title="Switch between entering dollars or the coin">⇅</button>
             </div>
+            <div class="sat-notes hidden" id="satWholeNotes" role="group" aria-label="Sell one whole SAT note"></div>
             <div class="buy-receive" id="satReceive">Enter an amount to see what you'll receive.</div>
             <textarea class="addr-input hidden" id="satPayout" rows="2" spellcheck="false" placeholder="Your Bitcoin address to receive the coin"></textarea>
             <div id="buySatMaxRow">
@@ -857,22 +962,19 @@
             </div>
             <div class="buy-receive" id="buyReceiveCalc">Enter a deposit amount to see how much USDm you'll receive.</div>
             <div class="field-label buy-paywith">Pay with</div>
-            <div class="seg buy-seg" id="buyAssetSeg">
-              <button class="seg-btn active" data-asset="BTC"><span class="buy-asset-mark">₿</span> Bitcoin</button>
-              <button class="seg-btn" data-asset="XMR"><span class="buy-asset-mark">ɱ</span> Monero</button>
-            </div>
+            <div class="seg seg-coins buy-seg" id="buyAssetSeg" role="group" aria-label="Deposit coin"></div>
+            <div class="card-note hidden" id="depositPieces"></div>
             <div class="field-label buy-paywith">You get</div>
             <div class="seg buy-seg" id="buyGetSeg">
               <button class="seg-btn active" data-get="USDM">USDm</button>
               <button class="seg-btn" data-get="COIN" id="buyGetCoin">Monero</button>
             </div>
             <textarea class="addr-input hidden" id="buyPayoutAddr" rows="2" spellcheck="false" placeholder="Your Monero address to receive the swap"></textarea>
-            <button class="btn btn-primary full buy-go" id="btnBuyQuote">Generate swap address</button>
+            <button class="btn btn-primary full buy-go" id="btnBuyQuote" disabled>Generate swap address</button>
             <div class="settings-rows buy-rows" id="buyRows"><div class="settings-empty">Enter an amount — you'll get a reserve deposit address to send your crypto to.</div></div>
             <div class="card-note hidden" id="addMoneyCosts"></div>
-            <div class="card-note buy-note">Your crypto goes to a <b>PQ-FROST reserve</b> no single party controls — a
-              threshold quorum of bonded validators. USDm mints to your wallet automatically when your deposit confirms.
-              Backed <span id="buyBackingBadge">150%</span>, governance-set. Nothing is charged beyond what you swap.</div>
+            <div class="card-note buy-note">Review the amount, reserve requirement and fees before sending funds.
+              Your balance changes once the mint settles. Reserve backing <span id="buyBackingBadge">set by governance</span>.</div>
           </div>
           <div id="sellForm" class="hidden">
             <div class="buy-amount-field">
@@ -882,10 +984,7 @@
             </div>
             <div class="buy-receive" id="sellReceiveCalc">Enter a USDm amount to see how much crypto you'll receive.</div>
             <div class="field-label buy-paywith">Receive</div>
-            <div class="seg buy-seg" id="sellAssetSeg">
-              <button class="seg-btn active" data-asset="BTC"><span class="buy-asset-mark">₿</span> Bitcoin</button>
-              <button class="seg-btn" data-asset="XMR"><span class="buy-asset-mark">ɱ</span> Monero</button>
-            </div>
+            <div class="seg seg-coins buy-seg" id="sellAssetSeg" role="group" aria-label="Payout coin"></div>
             <div class="field-label">Pay to</div>
             <div class="seg buy-seg" id="sellDestSeg">
               <button class="seg-btn active" data-dest="vault" title="A fresh address of this wallet's own Bitcoin vault for every piece — never reused">My vault (fresh addresses)</button>
@@ -894,14 +993,12 @@
             <textarea class="addr-input hidden" id="sellPayoutAddr" rows="2" spellcheck="false" placeholder="Your BTC address to receive the payout (reusing an address links your pieces)"></textarea>
             <div class="buy-toggle auto-opsec-row" id="sellOpsecRow"><span class="auto-opsec-state" id="sellOpsecState">Auto-OPSEC: on</span>
               <button type="button" class="chip" id="sellOpsecToggle">Turn off</button>
-              <span class="buy-toggle-hint" id="sellOpsecHint">Each piece pays in a random batch within 24 hours, among many same-size payouts, to a fresh address — automatically.</span></div>
-            <button class="btn btn-primary full buy-go" id="btnSellUsdm">Cash out</button>
+              <span class="buy-toggle-hint" id="sellOpsecHint">Each piece targets a random batch within 24 hours. Payout may take longer.</span></div>
+            <button class="btn btn-primary full buy-go" id="btnSellUsdm" disabled>Cash out</button>
             <div class="settings-rows buy-rows" id="sellRows"></div>
             <div id="cashOutPlans" class="cashout-plans"></div>
-            <div class="card-note buy-note">Cashing out <b>burns</b> your USDm in standard-size pieces (a real PQ nullifier
-              spend per piece, ML-DSA signed on this device) and the <b>PQ-FROST reserve quorum</b> pays each piece to its
-              own fresh address in a random batch — no single party controls it, nothing links your pieces to your deposit,
-              and the USDm supply falls by exactly what you cash out. Anything below the smallest piece stays USDm.</div>
+            <div class="card-note buy-note">Cashing out burns USDm in standard pieces. Any remainder stays in USDm.
+              Payments to the same outside address can be linked. Check delivery on the receiving chain.</div>
           </div>
         </section>
         <div id="swapHistory" class="swap-history"></div>
@@ -954,10 +1051,9 @@
               <button type="button" class="seg-btn" data-network="tor">Tor only</button>
               <button type="button" class="seg-btn" data-network="own">Our network only</button>
             </span></div>
-          <div class="settings-row"><span class="settings-k">Support the team</span><span class="settings-v" id="settingsSupportState">off</span>
-            <button type="button" class="chip" id="settingsSupportToggle">Turn on</button></div>
-          <div class="card-note">Optional: adds 0.10% to each send you make ($0.10 on $100) to fund MonerousD's development.
-            Paid privately with the wallet's other fees once a week — nothing on chain shows you opted in. Stays as you set it.</div>
+          <div class="settings-row"><span class="settings-k">Support the team</span><span class="settings-v" id="settingsSupportState" role="status">Checking…</span>
+            <button type="button" class="chip" id="settingsSupportToggle" disabled>Checking…</button></div>
+          <div class="card-note" id="settingsSupportHint" aria-live="polite"></div>
           <!-- SITE HOSTING (MonerousD Veil): what this wallet's own node holds for the network's sites, against its budget. -->
           <div class="settings-row"><span class="settings-k">Site hosting</span><span class="settings-v" id="settingsVeilHost">—</span></div>
           <!-- PROOF OF INCOME (user 2026-11-10): one switch. On: what this wallet was paid and holds, live, and a proof
@@ -988,6 +1084,11 @@
           <div class="card-note m-help" id="settingsIncomeNote">Off unless you turn it on, and off again each time the wallet opens. While it is on, this wallet works out what you
             were paid and still hold, and can make a proof of it. That costs some privacy: whoever you give a proof to learns those amounts.
             While it is off, nothing about your income is worked out at all.</div>
+          <!-- MANY SEEDS, ANY DEVICE (user 2026-12-02): every wallet saved here, each its own balance, switched in one tap -->
+          <div class="field-label" style="margin-top:14px">Wallets on this device</div>
+          <div class="settings-rows" id="walletsList"></div>
+          <button class="btn btn-ghost full" id="btnAddWallet" type="button">Add another wallet</button>
+          <div class="card-note">Each wallet keeps its own money, history and settings. Switching never moves money between them.</div>
           <button class="btn btn-ghost full" id="btnViewSeed">View recovery seed</button>
           <div id="viewSeedBox" class="hidden" style="margin:8px 0; padding:10px; border:1px solid var(--warn); border-radius:8px; font-family:monospace; word-break:break-word; user-select:all;"></div>
           <button class="btn btn-ghost hidden" id="btnCopyViewSeed" type="button">Copy seed</button>

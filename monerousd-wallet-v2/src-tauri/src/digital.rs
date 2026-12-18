@@ -279,7 +279,7 @@ pub fn open(c: &Checked, key: &VaultSecret, read_large: &dyn Fn(&[u8; 32]) -> Re
             let sealed = read_large(&large.sealed_root)?;
             let file = stream(&fk, &sealed);
             if file.len() as u64 != large.len || *blake3::hash(&file).as_bytes() != large.id {
-                return Err("the file that arrived is not the file this offer's ID names. The seller was paid for its key; the file itself was not proven before payment, as the offer said.".to_string());
+                return Err("the file that arrived is not the file this offer's ID names. Check the payment in Wallet. Only the file record was verified before payment.".to_string());
             }
             Ok((name, file))
         }
@@ -295,14 +295,14 @@ pub fn open(c: &Checked, key: &VaultSecret, read_large: &dyn Fn(&[u8; 32]) -> Re
 const KEEP_OPEN: &str = "Keep your wallet open until the file arrives, usually within a minute of paying: if you close it before then, the key can be missed and you would have paid without getting the file.";
 
 pub fn sentence(c: &Checked, who: &str, title: &str, amount: u64, days: &str) -> String {
-    let base = format!("Pay ${:.2} to {who} for {}, a download.", atomic_to_usdm(amount), approval_short(title, 60));
+    let base = format!("Pay {} to {who} for {}, a download.", crate::usd_plain(amount), approval_short(title, 60));
     match &c.large {
         None => format!(
-            "{base} Your wallet has checked that the key you are paying for opens exactly this file ({} bytes). {KEEP_OPEN} If the seller does not deliver within {days}, the payment returns to you.",
+            "{base} Your wallet has checked that the key you are paying for opens exactly this file ({} bytes). {KEEP_OPEN} After {days}, check Wallet to claim any undelivered payment.",
             c.len
         ),
         Some(l) => format!(
-            "{base} It is a large file ({:.1} MB, ID {}). Your wallet has checked that the key you are paying for opens the file's key record, and it will check the file against its ID after payment. Before payment only the record is proven: buy a large file only when you trust its ID. {KEEP_OPEN} If the seller does not deliver within {days}, the payment returns to you.",
+            "{base} It is a large file ({:.1} MB, ID {}). Your wallet has checked that the key you are paying for opens the file's key record, and it will check the file against its ID after payment. Before payment only the record is proven: buy a large file only when you trust its ID. {KEEP_OPEN} After {days}, check Wallet to claim any undelivered payment.",
             l.len as f64 / 1_048_576.0,
             hex::encode(&l.id[..6])
         ),

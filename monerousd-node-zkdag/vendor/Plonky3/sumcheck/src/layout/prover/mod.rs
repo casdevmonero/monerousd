@@ -50,7 +50,7 @@ pub trait Layout<F: TwoAdicField, EF: ExtensionField<F>>: Sized {
         starting_log_inv_rate: usize,
     ) -> (Self, MT::Commitment, MT::ProverData<CodewordRows<F>>)
     where
-        Dft: TwoAdicSubgroupDft<F>,
+        Dft: TwoAdicSubgroupDft<F> + Sync,
         MT: Mmcs<F>,
         Challenger: CanObserve<MT::Commitment>;
 

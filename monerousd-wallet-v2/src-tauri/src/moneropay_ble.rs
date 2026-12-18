@@ -1400,7 +1400,7 @@ pub fn pay_nearby(timeout: Duration) -> Result<PayerOutcome, String> {
         // convergence over the tap; no cross-thread radio access).
         arm_payer_cell_timer(queue.clone(), shared_thread.clone());
         // Keep the manager + delegate alive until the payment completes or times out.
-        std::thread::sleep(timeout + Duration::from_millis(500));
+        crate::sim_clock::nap(timeout + Duration::from_millis(500));
         shared_thread.cell_run.store(false, Ordering::SeqCst);
         unsafe { mgr.stopScan() };
         drop(mgr);
@@ -1457,7 +1457,7 @@ pub fn selftest_loopback(charge_bytes: Vec<u8>, timeout: Duration) -> Result<ser
     bt_authorization_gate()?;
     let merchant = start_merchant(charge_bytes.clone())?;
     // Give the peripheral a moment to power on + begin advertising before the central scans.
-    std::thread::sleep(Duration::from_millis(600));
+    crate::sim_clock::nap(Duration::from_millis(600));
 
     // ⛔ FAIL FAST AND SAY WHY WHEN THE RADIO IS UNAUTHORIZED.
     //

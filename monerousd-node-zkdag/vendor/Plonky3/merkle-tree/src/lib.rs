@@ -9,7 +9,7 @@ mod mmcs;
 mod pruning;
 
 pub use hiding_mmcs::*;
-pub use merkle_tree::MerkleTree;
+pub use merkle_tree::{MerkleTree, STREAMED_COSET_BUDGET_BYTES, streamed_batch};
 pub use mmcs::{MerkleTreeError, MerkleTreeMmcs, PrunedBatchOpening};
 pub use p3_symmetric::MerkleCap;
 pub use pruning::{PrunedMerklePaths, PrunedPath};

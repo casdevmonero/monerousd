@@ -34,6 +34,32 @@ use crate::fixed::FixedBytes;
 pub const LOC_BYTES: usize = 16;
 /// Index-key byte WIDTH — `K = keyed-blake3(clue-bytes)`. PRODUCTION-SCALE-REVIEWED: a serialization width, not a cover/block count.
 pub const K_BYTES: usize = 16;
+/// ⭐ SOLSTICE D6′ step 3 — an index entry whose ordinal carries this bit names a block's PAIR record (its pair lane, `Node::
+/// pair_record_id`) at the main record ordinal under it; ordinals are ≤ 2^56 (the 56-bit record key), so the two ranges are
+/// disjoint. Decoded once by every reader of an entry's ordinal; never part of ordinal arithmetic (AGENTS.md §6).
+pub const PAIR_ORDINAL_BIT: u64 = 1 << 62;
+
+/// ⭐ SOLSTICE SC8-g2b — the bits of a pair ordinal that name its LANE (a wide block's part, `cover::pair_lanes`): bits 40..53 under the
+/// pair bit, so a main fold ordinal must stay below 2^40 (≈ 3.5 × 10¹² blocks: a structure bound, named). Lane 0 carries no lane
+/// bits, so every pair ordinal of a one-lane block is today's.
+pub const PAIR_LANE_SHIFT: u32 = 40;
+
+/// The pair ordinal of `lane`'s slots of the block whose main record folded at `main` (`main < 2^PAIR_LANE_SHIFT`).
+#[must_use]
+pub const fn pair_ordinal(main: u64, lane: u64) -> u64 {
+    PAIR_ORDINAL_BIT | (lane << PAIR_LANE_SHIFT) | (main & ((1 << PAIR_LANE_SHIFT) - 1))
+}
+
+/// A pair ordinal's `(main ordinal, lane)` (the inverse of [`pair_ordinal`]); `None` for an ordinal without the pair bit.
+#[must_use]
+pub const fn pair_ordinal_parts(id: u64) -> Option<(u64, u64)> {
+    if id & PAIR_ORDINAL_BIT == 0 {
+        return None;
+    }
+    let main = id & ((1 << PAIR_LANE_SHIFT) - 1);
+    let lane = (id & !PAIR_ORDINAL_BIT) >> PAIR_LANE_SHIFT;
+    Some((main, lane))
+}
 /// One index entry: fingerprint(7) ‖ the record's FOLD ORDINAL u64 LE (NOT-AN-ADDRESS, DB-223 Q2 §11 (a)) ‖ slot u8. PRODUCTION-SCALE-REVIEWED: the packed byte layout width, not a cover/block count.
 pub const ENTRY_BYTES: usize = 16;
 /// Slots per bucket (2-choice hashing, offline-built per epoch).
@@ -280,7 +306,56 @@ pub fn index_key(clue_bytes: &[u8]) -> [u8; K_BYTES] {
 }
 
 /// The blake3 derive-key context of [`filing_d_bytes_from_keys`] — one spelling, read by the node and the wallet.
-pub const FILING_D_CONTEXT: &str = "MUSD/spend/filing-D/v1";
+/// v2 (A-F277): each filed output's record also binds its note body's hash ([`note_body_hash`]).
+pub const FILING_D_CONTEXT: &str = "MUSD/spend/filing-D/v2";
+
+/// Note-body hash WIDTH — [`note_body_hash`]. PRODUCTION-SCALE-REVIEWED: a serialization width, not a cover/block count.
+pub const H_BYTES: usize = 32;
+
+/// ⭐ A-F277 — ONE FILING RECORD as a block's `oli_tags` carries it: `cm(32) ‖ k(K_BYTES) ‖ h(H_BYTES)`, 80 B. Every reader
+/// and writer of `oli_tags` sizes a record by this one constant. PRODUCTION-SCALE-REVIEWED: a serialization width.
+pub const FILING_REC: usize = 32 + K_BYTES + H_BYTES;
+
+/// What one output files: its locator index key and its note body's hash.
+pub type Filed = ([u8; K_BYTES], [u8; H_BYTES]);
+
+/// The blake3 derive-key context of [`note_body_hash`].
+pub const NOTE_BODY_CONTEXT: &str = "MUSD/spend/note-body/v1";
+
+/// ⭐⭐⭐ A-F277 — THE ONE HASH OF A NOTE'S BODY: every byte after its 32-byte commitment front (the ciphertext, the sealed
+/// amount, the view tag; for a pair note, all of its pair bytes). D binds it for every filed output, so a relay that moves
+/// any body byte of a pooled spend states another D and its carrier verifies at no door (Zcash's sighash covers every
+/// output's ciphertext; here D is the spend's sighash). Read by the wallet, the pool door, the producer and the graft
+/// door; nothing else hashes a body for this purpose.
+/// MEASURED why (forged-proof, fd29 03210c26d, rig fp27, 2026-12-08 13:45): a copy of a payment with ONE ciphertext byte
+/// moved pooled first and settled; its payee located the note and could never open it (`[oli-yield] … does NOT open`).
+/// cons: one blake3 over ≤ 1,121 B per output (~1 µs); nothing is stored.
+#[must_use]
+pub fn note_body_hash(note: &[u8]) -> [u8; H_BYTES] {
+    *blake3::Hasher::new_derive_key(NOTE_BODY_CONTEXT).update(note.get(32..).unwrap_or(&[])).finalize().as_bytes()
+}
+
+/// ⭐ A-F277 — one filing record's bytes (`FILING_REC`), the one writer every producer path calls.
+#[must_use]
+pub fn filing_record(cm: &[u8; 32], f: &Filed) -> [u8; FILING_REC] {
+    let mut r = [0u8; FILING_REC];
+    r[..32].copy_from_slice(cm);
+    r[32..32 + K_BYTES].copy_from_slice(&f.0);
+    r[32 + K_BYTES..].copy_from_slice(&f.1);
+    r
+}
+
+/// ⭐ A-F277 — one filing record read back: `(cm, (k, h))`, or `None` when `r` is not exactly [`FILING_REC`] bytes.
+#[must_use]
+pub fn read_filing_record(r: &[u8]) -> Option<([u8; 32], Filed)> {
+    if r.len() != FILING_REC {
+        return None;
+    }
+    let cm = <[u8; 32]>::try_from(&r[..32]).ok()?;
+    let k = <[u8; K_BYTES]>::try_from(&r[32..32 + K_BYTES]).ok()?;
+    let h = <[u8; H_BYTES]>::try_from(&r[32 + K_BYTES..]).ok()?;
+    Some((cm, (k, h)))
+}
 
 /// ⭐⭐⭐ DB-351 — THE ONE DEFINITION OF A SPEND'S FILING DIGEST `D`, the public input its carrier binds.
 ///
@@ -292,14 +367,16 @@ pub const FILING_D_CONTEXT: &str = "MUSD/spend/filing-D/v1";
 /// own `oli_tags`. Zero wire bytes (§3a).
 ///
 /// Over the outputs in ASCENDING cm byte order (the DB-350 set order — derivable without knowing which is out0):
-/// `rec(cm) = cm ‖ 0x00` when the spend carries no clue for `cm`, else `cm ‖ 0x01 ‖ k`; then
-/// `blake3::derive_key(FILING_D_CONTEXT, u8(n) ‖ rec…)`. `k_of` answers each output's filed key. A repeated output
-/// cm, or more outputs than a `u8` counts, is refused (`None`): one output, one record.
-/// cons: none — one derive over ≤ n × 49 bytes per spend; nothing is stored.
+/// `rec(cm) = cm ‖ 0x00` when the spend carries no clue for `cm`, else `cm ‖ 0x01 ‖ k ‖ h` (A-F277: `h` is the output's
+/// [`note_body_hash`], so the filed body is the payer's own); then `blake3::derive_key(FILING_D_CONTEXT, u8(n) ‖ rec…)`.
+/// `k_of` answers each output's filing `(k, h)`. A repeated output cm, or more outputs than a `u8` counts, is refused
+/// (`None`): one output, one record. An output filed with no clue binds no body: the ledger refuses such a spend
+/// (`uniform_ledger_filing_with_tails`: every spend output files), so no settled payment's body goes unbound.
+/// cons: none — one derive over ≤ n × 81 bytes per spend; nothing is stored.
 #[must_use]
 pub fn filing_d_bytes_from_keys(
     outputs: &[[u8; 32]],
-    k_of: impl Fn(&[u8; 32]) -> Option<[u8; K_BYTES]>,
+    k_of: impl Fn(&[u8; 32]) -> Option<Filed>,
 ) -> Option<[u8; 32]> {
     let n = u8::try_from(outputs.len()).ok()?;
     let mut sorted = outputs.to_vec();
@@ -311,23 +388,26 @@ pub fn filing_d_bytes_from_keys(
     h.update(&[n]);
     for cm in &sorted {
         h.update(cm);
-        match k_of(cm) {
-            Some(k) => {
-                h.update(&[1u8]);
-                h.update(&k);
-            }
-            None => {
-                h.update(&[0u8]);
-            }
-        }
+        let Some((k, body)) = k_of(cm) else {
+            h.update(&[0u8]);
+            continue;
+        };
+        h.update(&[1u8]).update(&k).update(&body);
     }
     Some(*h.finalize().as_bytes())
 }
 
 /// [`filing_d_bytes_from_keys`] from a clue list as a transaction carries it — the pool door's and the wallet's form.
+/// `notes` are the spend's output notes in full (each starts with its 32-byte commitment front), so each filed output's
+/// `h` is computed from the very bytes the transaction carries.
 #[must_use]
-pub fn filing_d_bytes_from_clues(outputs: &[[u8; 32]], clues: &[([u8; 32], Vec<u8>)]) -> Option<[u8; 32]> {
-    filing_d_bytes_from_keys(outputs, |cm| clues.iter().find(|(c, _)| c == cm).map(|(_, clue)| index_key(clue)))
+pub fn filing_d_bytes_from_clues(notes: &[&[u8]], clues: &[([u8; 32], Vec<u8>)]) -> Option<[u8; 32]> {
+    let outputs: Vec<[u8; 32]> = notes.iter().map(|n| <[u8; 32]>::try_from(n.get(..32)?).ok()).collect::<Option<_>>()?;
+    filing_d_bytes_from_keys(&outputs, |cm| {
+        let clue = clues.iter().find(|(c, _)| c == cm).map(|(_, clue)| index_key(clue))?;
+        let note = notes.iter().find(|n| n.get(..32) == Some(cm.as_slice()))?;
+        Some((clue, note_body_hash(note)))
+    })
 }
 
 /// `D` as the carrier absorbs it: 8 lanes. `hash32_to_digest`, because these bytes were never a digest — they are
@@ -1213,7 +1293,8 @@ impl Index {
             if per_key.values().any(|n| *n > MAX_PER_KEY) {
                 // newest first per key: sort by (key, fold ordinal desc — a later fold is a newer note) and keep the
                 // first MAX_PER_KEY of each key
-                entries.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                // (a PAIR record's ordinal carries `PAIR_ORDINAL_BIT`: its age is the ordinal under it, never the flag)
+                entries.sort_by(|a, b| a.0.cmp(&b.0).then((b.1 & !PAIR_ORDINAL_BIT).cmp(&(a.1 & !PAIR_ORDINAL_BIT))).then(b.2.cmp(&a.2)));
                 let mut kept: Vec<([u8; K_BYTES], u64, u8)> = Vec::with_capacity(entries.len());
                 let mut run_key: Option<[u8; K_BYTES]> = None;
                 let mut run_n = 0usize;
@@ -1421,13 +1502,28 @@ mod tests {
     fn db351_the_filing_digest_binds_every_filed_byte_and_both_doors_agree() {
         let out_a = *blake3::hash(b"db351-out-a").as_bytes();
         let out_b = *blake3::hash(b"db351-out-b").as_bytes();
+        let note = |cm: &[u8; 32], fill: u8| -> Vec<u8> {
+            let mut n = cm.to_vec();
+            n.extend(std::iter::repeat_n(fill, 1_121));
+            n
+        };
+        let (note_a, note_b) = (note(&out_a, 0xa1), note(&out_b, 0xb2));
+        let notes: [&[u8]; 2] = [&note_a, &note_b];
         let clue = vec![0x51u8; 608];
         let honest = vec![(out_a, clue.clone())];
-        let d = filing_d_bytes_from_clues(&[out_a, out_b], &honest).expect("two distinct outputs");
+        let d = filing_d_bytes_from_clues(&notes, &honest).expect("two distinct outputs");
         assert_eq!(
-            filing_d_bytes_from_clues(&[out_b, out_a], &honest),
+            filing_d_bytes_from_clues(&[&note_b, &note_a], &honest),
             Some(d),
             "CALIBRATION: D is a function of the output set, not of which output is out0"
+        );
+        // ⭐ A-F277 TAMPER: one ciphertext byte of the filed output moved (forged-proof's lie) moves D.
+        let mut moved = note_a.clone();
+        moved[600] ^= 1;
+        assert_ne!(
+            filing_d_bytes_from_clues(&[&moved, &note_b], &honest),
+            Some(d),
+            "⛔ A-F277: a relay moved one body byte of a filed output and D did not move — the payee could never open its note"
         );
         let mut rewritten = clue.clone();
         rewritten[300] ^= 1;
@@ -1438,18 +1534,19 @@ mod tests {
             ("a clue moved to the other output", vec![(out_b, clue.clone())]),
         ] {
             assert_ne!(
-                filing_d_bytes_from_clues(&[out_a, out_b], &tampered),
+                filing_d_bytes_from_clues(&notes, &tampered),
                 Some(d),
                 "⛔ DB-351: {why} left D unchanged — a relay could rewrite it and the carrier would still verify"
             );
         }
-        // The graft door reads the filed key straight from the block's `oli_tags`.
-        let tags = [(out_a, index_key(&clue))];
+        // The graft door reads the filed key and body hash straight from the block's `oli_tags`.
+        let rec = filing_record(&out_a, &(index_key(&clue), note_body_hash(&note_a)));
+        let tags = [read_filing_record(&rec).expect("one whole record")];
         let from_block = filing_d_bytes_from_keys(&[out_a, out_b], |cm| {
-            tags.iter().find(|(c, _)| c == cm).map(|(_, k)| *k)
+            tags.iter().find(|(c, _)| c == cm).map(|(_, f)| *f)
         });
         assert_eq!(from_block, Some(d), "⛔ DB-351: the graft door and the pool door computed two different D");
-        assert_eq!(filing_d_bytes_from_clues(&[out_a, out_a], &honest), None, "a repeated output is refused");
+        assert_eq!(filing_d_bytes_from_clues(&[&note_a, &note_a], &honest), None, "a repeated output is refused");
         assert_eq!(filing_d_digest(&d), usdm_decider::poseidon2_compress::hash32_to_digest(&d), "8 lanes, hashed in");
     }
 

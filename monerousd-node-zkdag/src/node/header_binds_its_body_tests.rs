@@ -70,7 +70,7 @@ fn db223b_a_transition_forged_onto_a_block_is_refused_by_the_gossip_door() {
         tuples: vec![0u8; crate::note_transition::TUPLE_BYTES],
         shape: [0; 8],
         clock_ms: 0,
-        bodies: [0u8; 32],
+        bodies: [0u8; 32], tag_epoch: 0,
     });
     let mut tampered_peer = Node::new(genesis_block()).unwrap();
     let got = tampered_peer.ingest_block(forged.clone(), 9_000);
@@ -244,7 +244,7 @@ fn a_verifier_refuses_a_block_whose_findability_sidecars_were_stripped_or_forged
     // TAMPER 2 — FORGE a locator tag. A garbage tag is worse than none: it occupies the index slot, so
     // the owner's own PIR probe resolves to nothing while the block looks fully tagged.
     let mut t2 = blk.clone();
-    t2.oli_tags = vec![7u8; 32 + crate::oli::K_BYTES];
+    t2.oli_tags = vec![7u8; crate::oli::FILING_REC];
     assert_eq!(
         t2.id(),
         blk.id(),

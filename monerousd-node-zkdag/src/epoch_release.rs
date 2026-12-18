@@ -59,8 +59,11 @@ fn to_share(raw: &[u8]) -> Option<crate::shamir::Share> {
 }
 
 /// The shares that verify: from a roster member, of a recorded dealer, under the commitment the dealer signed to that member.
+/// A-F227: the roster is append-only after a re-deal (a sorted prefix, then the custody bonded since, sorted), so a member is
+/// found by its POSITION, never by a binary search; a member past the dealer's own commitments (added by another dealer's
+/// re-deal) holds no share of this dealer, and `rec.commits.get(pos)` is `None` for it.
 fn verified(round: &EpochRound, epoch: u64, dealer: &[u8; 32], rec: &DealRecord, from: &[u8; 32], raw: &[u8]) -> bool {
-    let Ok(pos) = round.roster.binary_search(from) else { return false };
+    let Some(pos) = round.roster.iter().position(|id| id == from) else { return false };
     let Ok(plain) = <[u8; SHARE_BYTES]>::try_from(raw) else { return false };
     rec.commits.get(pos) == Some(&share_commit(dealer, epoch, from, &plain))
 }
@@ -92,10 +95,11 @@ pub fn open_epoch(
     pk: &crate::epoch_key::EpochPublicKey,
     bundles: &[ReleaseBundle],
 ) -> EpochOpen {
-    let t = crate::shamir::two_thirds_threshold(round.roster.len());
     let mut secrets = Vec::with_capacity(round.dealers.len());
     let mut faults = Vec::new();
     for (dealer, rec) in &round.dealers {
+        // A-F227: each dealer's threshold is over the recipients IT dealt to (its re-deal may have reached more than another's)
+        let t = crate::shamir::two_thirds_threshold(rec.commits.len());
         let mut good: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(t);
         for b in bundles.iter().filter(|b| b.epoch == epoch) {
             if good.len() == t || good.iter().any(|(f, _)| *f == b.from) {
@@ -132,7 +136,7 @@ pub fn open_epoch(
 #[must_use]
 pub fn fraud_proof_holds(round: &EpochRound, p: &FraudProof) -> bool {
     let Some(rec) = round.dealers.get(&p.dealer) else { return false };
-    let t = crate::shamir::two_thirds_threshold(round.roster.len());
+    let t = crate::shamir::two_thirds_threshold(rec.commits.len()); // A-F227: the dealer's own recipients
     let mut froms: Vec<[u8; 32]> = p.shares.iter().map(|(f, _)| *f).collect();
     froms.sort_unstable();
     froms.dedup();
@@ -225,7 +229,7 @@ pub fn test_epoch_keypair() -> (crate::epoch_key::EpochPublicKey, crate::epoch_k
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epoch_deal_tx::{build, open_share, EpochKeyDealTx, EpochKeyLedger, DEAL_LEAD_EPOCHS};
+    use crate::epoch_deal_tx::{build, open_share, redeal_seed, EpochKeyDealTx, EpochKeyLedger, DEAL_LEAD_EPOCHS};
 
     struct Member {
         id: [u8; 32],
@@ -349,5 +353,87 @@ mod tests {
         assert!(!fraud_proof_holds(&round, &altered), "an altered share breaks the dealer's commitment");
         let (e2, round2, pk2, bundles2) = dealt_epoch(&c, None);
         assert!(matches!(open_epoch(e2, &round2, &pk2, &bundles2), EpochOpen::Key(_)), "CONTROL: an honest epoch opens");
+    }
+
+    /// ⭐⭐⭐ A-F227 (lane eco, 2026-12-06; docs/FOUNDER-FREE-VAULT-DEEP-AUDIT-20261206.md §10 item 9). On a one-bond launch
+    /// the founding seat deals each round a day ahead to itself alone. Once two seats bond and the founder goes dark, those
+    /// rounds cannot be opened by anyone, so a fast cash-out sealed to them waits up to 26 hours. The founder RE-DEALS its
+    /// seed to the custody bonded since; the round's key is unchanged, and the two new seats open it without the founder.
+    /// RED ARM (the defect): before the re-deal the new seats hold nothing of the round, and their releases open nothing.
+    /// TAMPERS: a re-deal of another seed, one that leaves a bonded seat out, the first deal resent as a re-deal, a re-deal
+    /// by a seat that never dealt, and a second re-deal with nothing bonded since are each refused.
+    /// SEED: a founder that lost its kept seed (a restart) recovers it from its own lone share. A seed of another public part
+    /// is never used.
+    #[test]
+    fn af227_a_round_the_founding_seat_dealt_alone_opens_without_it_after_its_redeal_to_custody_bonded_since() {
+        let c = custody(3);
+        let f = &c[2]; // the founding seat (whatever its place in id order)
+        let mut l = EpochKeyLedger::default();
+        l.tick(10, &[f.id]);
+        let e = 10 + DEAL_LEAD_EPOCHS;
+        let seed: [u8; 32] = entropy(1, 0, 32).try_into().unwrap();
+        let deal = build(&f.pk, &f.sk, e, &[(f.id, f.ek.clone())], &seed, &[]).expect("the founder's lone deal");
+        assert_eq!(l.refusal(&deal), None, "CALIBRATION: the founder's deal applies");
+        l.observe_deal(&deal);
+        let own = open_share(&f.dk, &deal.shares[0].sealed).expect("the founder's own share");
+        let rec = l.epochs[&e].dealers[&f.id].clone();
+        assert_eq!(redeal_seed(e, &rec, &[], Some(&own)), Some(seed), "⛔ a lone holder's own share did not give back its seed");
+        let stray: [u8; 32] = entropy(7, 0, 32).try_into().unwrap();
+        assert_eq!(redeal_seed(e, &rec, &[stray], None), None, "⛔ a seed of another public part was offered for a re-deal");
+        assert_eq!(redeal_seed(e, &rec, &[stray, seed], None), Some(seed), "the kept seed whose public part is recorded");
+
+        // two seats bond; the round dealt a day ahead stays the founder's alone
+        let ids: Vec<[u8; 32]> = c.iter().map(|m| m.id).collect();
+        l.tick(11, &ids);
+        let pk = l.public_key(e).expect("CALIBRATION: the round's key is final");
+        let blind = usdm_decider::poseidon2_compress::lanes_of(&[0xa2, 2, 2, 7]);
+        let addr = b"bc1qfounderdarkredealticketdestination0000".to_vec();
+        let (key, ct, ticket, tc) = seal_ticket(&pk, &entropy(3, 0, 32).try_into().unwrap(), &addr, 4_000, &blind).unwrap();
+        let empty: Vec<ReleaseBundle> = c.iter().filter(|m| m.id != f.id).map(|m| ReleaseBundle { from: m.id, epoch: e, shares: Vec::new() }).collect();
+        assert!(
+            matches!(open_epoch(e, &l.epochs[&e], &pk, &empty), EpochOpen::Short),
+            "RED ARM: with the founder dark and no re-deal, the seats bonded since open nothing"
+        );
+
+        // the re-deal: the same seed, to the roster then the custody bonded since
+        assert_eq!(l.min_holders_from_release(), Some(1), "CALIBRATION: before the re-deal the founder alone holds its round");
+        let to = l.redeal_recipients(e, &f.id, &ids).expect("⛔ A-F227: custody grew and no re-deal is owed");
+        assert_eq!((to.len(), to[0]), (3, f.id), "the roster as it stands first, then the seats bonded since");
+        let roster: Vec<([u8; 32], Vec<u8>)> = to.iter().map(|id| (*id, c.iter().find(|m| m.id == *id).unwrap().ek.clone())).collect();
+        let t = crate::shamir::two_thirds_threshold(roster.len());
+        let redeal = build(&f.pk, &f.sk, e, &roster, &seed, &entropy(2, 0, (t - 1) * 32)).unwrap();
+        assert_eq!(l.redeal_refusal(&redeal, &ids), None, "⛔ the founder's honest re-deal was refused");
+        // tampers
+        let other = build(&f.pk, &f.sk, e, &roster, &stray, &entropy(2, 0, (t - 1) * 32)).unwrap();
+        assert!(l.redeal_refusal(&other, &ids).is_some(), "⛔ a re-deal of ANOTHER seed (another epoch key) applied");
+        let short = build(&f.pk, &f.sk, e, &roster[..2], &seed, &entropy(2, 0, 32)).unwrap();
+        assert!(l.redeal_refusal(&short, &ids).is_some(), "⛔ a re-deal that leaves a bonded seat out applied");
+        assert!(l.redeal_refusal(&deal, &ids).is_some(), "⛔ the first deal resent as a re-deal applied");
+        let n = c.iter().find(|m| m.id != f.id).unwrap();
+        let stranger = build(&n.pk, &n.sk, e, &roster, &seed, &entropy(2, 1, (t - 1) * 32)).unwrap();
+        assert!(l.redeal_refusal(&stranger, &ids).is_some(), "⛔ a re-deal by a seat that never dealt this round applied");
+
+        l.observe_redeal(&redeal);
+        assert_eq!(l.redeal_recipients(e, &f.id, &ids), None, "⛔ a re-deal owed again after it folded");
+        assert_eq!(l.min_holders_from_release(), Some(3), "⛔ after the re-deal a held round is still held by fewer than the custody set");
+        assert!(l.redeal_refusal(&redeal, &ids).is_some(), "⛔ the same re-deal applied twice");
+        let pk2 = l.public_key(e).expect("final");
+        assert_eq!(pk2, pk, "⛔ the re-deal changed the epoch key (a sealed ticket would be lost)");
+
+        // the founder is dark: the two seats bonded since release, and the round opens
+        let round = l.epochs[&e].clone();
+        let bundles: Vec<ReleaseBundle> = c
+            .iter()
+            .filter(|m| m.id != f.id)
+            .map(|m| {
+                let s = redeal.shares.iter().find(|s| s.to == m.id).unwrap();
+                ReleaseBundle { from: m.id, epoch: e, shares: vec![(f.id, open_share(&m.dk, &s.sealed).unwrap().to_vec())] }
+            })
+            .collect();
+        let EpochOpen::Key(sk) = open_epoch(e, &round, &pk2, &bundles) else {
+            panic!("⛔ A-F227: the founder re-dealt to the custody bonded since and its round still does not open without it")
+        };
+        assert_eq!(open_ticket(&pk, &sk, &ct, &ticket, &tc), Some((key, addr, 4_000, blind)), "the ticket sealed before the re-deal opens");
+        assert!(matches!(open_epoch(e, &round, &pk2, &bundles[..1]), EpochOpen::Short), "one seat of three opens nothing (t = 2)");
     }
 }

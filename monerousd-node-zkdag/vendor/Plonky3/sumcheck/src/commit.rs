@@ -344,7 +344,8 @@ pub fn commit_base<F, Dft, MT, Challenger>(
 ) -> (MT::Commitment, MT::ProverData<CodewordRows<F>>)
 where
     F: TwoAdicField,
-    Dft: TwoAdicSubgroupDft<F>,
+    // COMMIT-PAR: the cosets are computed by several threads at once (`MerkleTree::new_streamed`), so the DFT is shared
+    Dft: TwoAdicSubgroupDft<F> + Sync,
     MT: Mmcs<F>,
     Challenger: CanObserve<MT::Commitment>,
 {

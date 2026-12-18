@@ -666,6 +666,13 @@ fn order_is_under_lock(o: &VaultOrder, lock_hex: &str) -> bool {
     o.role == "buyer" && !lock1.is_empty() && o.lock1 == lock1 && o.lock2 == lock2
 }
 
+// The buyer can also be holding the paperwork for a relay whose bond
+// belongs to the seller. The page and the actual reclaim use one decision.
+fn clock_refund_owner(o: &VaultOrder) -> Result<bool, String> {
+    Ok(o.state == "locked" && o.kind != "sub" && matches!(o.role.as_str(), "buyer" | "beneficiary")
+        && digest_of_hex(&o.buyer_spk)? == own_spk()?)
+}
+
 /// Where a purchase stands, read from THIS wallet's own node: `locked` is true once the vault's path is held here.
 pub fn order_status(id: &str) -> Result<serde_json::Value, String> {
     let o = get_order(id)?;
@@ -673,6 +680,10 @@ pub fn order_status(id: &str) -> Result<serde_json::Value, String> {
     let now_h = usdm_decider::whir_rec_block::chain_hours(node_chain_time_ms()).unwrap_or(0);
     Ok(serde_json::json!({
         "id": o.id, "role": o.role, "title": o.title, "amount": o.amount, "state": o.state, "kind": o.kind,
+        "amount_atomic": o.amount.to_string(), "refund_fee_atomic": P2P_FEE_ATOMIC.to_string(),
+        "funding_fee_atomic": P2P_FEE_ATOMIC.to_string(),
+        "claim_fee_atomic": P2P_FEE_ATOMIC.to_string(),
+        "clock_refund": clock_refund_owner(&o).ok(),
         "locked": locked,
         "deadline_ms": o.t_h * CHAIN_HOUR_MS,
         "deadline_passed": now_h >= o.t_h,
@@ -700,10 +711,6 @@ pub fn order_refund_code(id: &str) -> Result<String, String> {
 fn split_code(code: &str) -> Result<(String, VaultSecret), String> {
     let (id, lanes) = code.trim().split_once(':').ok_or_else(|| "that is not a code".to_string())?;
     Ok((hex_of_len(id, 16)?, lanes_of_hex(lanes)?))
-}
-
-fn take(o: &VaultOrder, branch: VaultBranch, secret: VaultSecret) -> Result<serde_json::Value, String> {
-    take_with(o, branch, secret, None)
 }
 
 fn take_with(o: &VaultOrder, branch: VaultBranch, secret: VaultSecret, deliver: Option<ListingSalt>) -> Result<serde_json::Value, String> {
@@ -750,8 +757,7 @@ pub fn order_code_is_good(code: &str) -> Result<bool, String> {
 }
 
 /// SELLER: take the money with the buyer's handover code. The code is checked against the vault THIS wallet computed
-/// before anything is sent; a wrong code changes nothing. Hand over once this returns: the node refuses a vault that
-/// was already spent.
+/// before anything is sent. A submitted claim is not a final seller credit.
 pub fn order_release(code: &str) -> Result<serde_json::Value, String> {
     if !order_code_is_good(code)? {
         return Err("that is not this purchase's code — nothing was taken, and nothing should be handed over".to_string());
@@ -761,7 +767,86 @@ pub fn order_release(code: &str) -> Result<serde_json::Value, String> {
     if o.state != "locked" {
         return Err("this sale is not waiting for a handover code".to_string());
     }
-    take(&o, VaultBranch::Lock1, secret)
+    take_claim(&o, VaultBranch::Lock1, secret)
+}
+
+// The command returns after submission. The output commitment from the
+// wallet distinguishes this response from an unverified acknowledgement.
+// Neither the response nor any displayed total establishes final credit.
+pub(crate) fn claim_credit(amount: u64) -> Option<u64> {
+    amount.checked_sub(P2P_FEE_ATOMIC).filter(|n| *n > 0)
+}
+
+// One fee per note to fund, and one fee per note if the buyer claims a return.
+pub(crate) fn funding_costs(price: u64, parts: &[u64]) -> Option<(u64, u64, u64)> {
+    if parts.is_empty() || parts.iter().try_fold(0u64, |a, &p| a.checked_add(p))? != price {
+        return None;
+    }
+    let refund = parts.iter().try_fold(0u64, |a, &p| a.checked_add(claim_credit(p)?))?;
+    let fees = price.checked_sub(refund)?;
+    Some((fees, price.checked_add(fees)?, refund))
+}
+
+#[test]
+fn funding_costs_bind_every_funded_part() {
+    assert_eq!(funding_costs(80_000_001, &[50_000_001, 30_000_000]), Some((200_000, 80_200_001, 79_800_001)));
+    assert_eq!(funding_costs(80_000_000, &[50_000_001, 30_000_000]), None);
+    assert_eq!(funding_costs(0, &[]), None);
+    assert_eq!(funding_costs(300_000, &[100_000, 200_000]), None);
+    assert_eq!(funding_costs(u64::MAX, &[u64::MAX]), None);
+    assert_eq!(funding_costs(u64::MAX, &[u64::MAX, 1]), None);
+}
+
+pub(crate) fn claim_summary(id: &str, amount: u64, sent: &serde_json::Value) -> Option<serde_json::Value> {
+    let cm = sent["recipient_cm"].as_str()?;
+    let credit = claim_credit(amount)?;
+    if cm.len() != 64 || !cm.bytes().all(|c| c.is_ascii_hexdigit()) ||
+        cm.bytes().all(|c| c == b'0') || !crate::payment_reply_ok(sent) ||
+        sent.get("queued").is_some_and(|q| q != false) {
+        return None;
+    }
+    Some(serde_json::json!({"id": id, "status": "submitted", "amount_atomic": amount.to_string(),
+        "fee_atomic": P2P_FEE_ATOMIC.to_string(), "credit_atomic": credit.to_string()}))
+}
+
+fn take_claim(o: &VaultOrder, branch: VaultBranch, secret: VaultSecret) -> Result<serde_json::Value, String> {
+    let field = match branch {
+        VaultBranch::Lock1 => "release",
+        VaultBranch::Clock if o.kind == "sub" => "collection",
+        _ => "refund",
+    };
+    let mut sent = take_with(o, branch, secret, None)?;
+    let receipt = claim_summary(&o.id, o.amount, &sent);
+    if let Some(fields) = sent.as_object_mut() {
+        fields.remove(field);
+        if let Some(receipt) = receipt {
+            fields.insert(field.into(), receipt);
+        }
+    }
+    Ok(sent)
+}
+
+#[test]
+fn claim_summary_requires_a_submitted_output() {
+    let sent = serde_json::json!({"recipient_cm":"ab".repeat(32)});
+    let amount = 9_007_199_254_740_993u64;
+    let summary = claim_summary("one", amount, &sent).unwrap();
+    assert_eq!(summary["id"], "one");
+    assert_eq!(summary["amount_atomic"], "9007199254740993");
+    assert_eq!(summary["credit_atomic"], (amount - P2P_FEE_ATOMIC).to_string());
+    assert_eq!(summary["fee_atomic"], P2P_FEE_ATOMIC.to_string());
+    assert_eq!(summary["status"], "submitted");
+    for bad in [serde_json::json!({}), serde_json::json!({"recipient_cm":"00".repeat(32)}),
+        serde_json::json!({"recipient_cm":"ab".repeat(32),"ok":false}),
+        serde_json::json!({"recipient_cm":"ab".repeat(32),"ok":1}),
+        serde_json::json!({"recipient_cm":"ab".repeat(32),"queued":true}),
+        serde_json::json!({"recipient_cm":"ab".repeat(32),"queued":null}),
+        serde_json::json!({"recipient_cm":"ab".repeat(32),"error":"failed"})] {
+        assert!(claim_summary("one", amount, &bad).is_none());
+    }
+    assert!(claim_summary("one", P2P_FEE_ATOMIC, &sent).is_none());
+    assert_eq!(claim_credit(P2P_FEE_ATOMIC + 1), Some(1));
+    assert_eq!(claim_credit(P2P_FEE_ATOMIC - 1), None);
 }
 
 /// BUYER: take the money back with the seller's refund code (the seller called the sale off).
@@ -775,7 +860,7 @@ pub fn order_refund(code: &str) -> Result<serde_json::Value, String> {
     if note.lock2 == NO_LOCK || vault_lock(&own_spk()?, &secret, &note.opening()) != note.lock2 {
         return Err("that is not this purchase's refund code — nothing was taken".to_string());
     }
-    take(&o, VaultBranch::Lock2, secret)
+    take_claim(&o, VaultBranch::Lock2, secret)
 }
 
 /// KEYHOLDER, step 1 of a BOND: ask `poster` (who answers with an ordinary ACCEPT) to lock `amount` until
@@ -841,7 +926,7 @@ pub fn order_cancel(id: &str) -> Result<serde_json::Value, String> {
     if o.kind != "sub" || o.role != "buyer" || o.state != "locked" {
         return Err("this is not a subscription payment this wallet can cancel".to_string());
     }
-    take(&o, VaultBranch::Lock2, own_secret(&o.id, "cancel")?)
+    take_claim(&o, VaultBranch::Lock2, own_secret(&o.id, "cancel")?)
 }
 
 /// MERCHANT: collect a subscription period that has started. The clock is the only key.
@@ -850,7 +935,7 @@ pub fn order_collect(id: &str) -> Result<serde_json::Value, String> {
     if o.kind != "sub" || o.role != "seller" || o.state != "locked" {
         return Err("this is not a subscription payment this wallet can collect".to_string());
     }
-    take(&o, VaultBranch::Clock, NO_LOCK)
+    take_claim(&o, VaultBranch::Clock, NO_LOCK)
 }
 
 /// BUYER: take the money back after the deadline, with nobody's help.
@@ -860,11 +945,10 @@ pub fn order_reclaim(id: &str) -> Result<serde_json::Value, String> {
         return Err("a subscription payment is cancelled before it starts, never taken back after".to_string());
     }
     // the clock pays the vault's default party: the buyer of a purchase, the beneficiary of a bond
-    let mine = digest_of_hex(&o.buyer_spk)? == own_spk()?;
-    if !mine || !matches!(o.role.as_str(), "buyer" | "beneficiary") || o.state != "locked" {
+    if !clock_refund_owner(&o)? {
         return Err("this purchase is not one this wallet can take back".to_string());
     }
-    take(&o, VaultBranch::Clock, NO_LOCK)
+    take_claim(&o, VaultBranch::Clock, NO_LOCK)
 }
 
 // ── the commands the app and the checkout helper call ───────────────────────────────────────────────────────────
@@ -912,7 +996,13 @@ pub async fn purchase_status(id: String) -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub async fn purchase_list() -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let all: Vec<serde_json::Value> = open_orders().iter().filter_map(|o| order_status(&o.id).ok()).collect();
+        let all: Vec<serde_json::Value> = open_orders().iter().filter_map(|o| {
+            let mut row = order_status(&o.id).ok()?;
+            if o.role == "buyer" {
+                row["shop_linked"] = serde_json::Value::Bool(checkout::has_link(&o.id));
+            }
+            Some(row)
+        }).collect();
         Ok(serde_json::json!({ "purchases": all }))
     })
     .await

@@ -148,6 +148,41 @@ pub fn deal_nf(vid: &[u8; 32], epoch: u64) -> [u8; 32] {
     crate::cover::canonical_tag_of_hash(crate::hash::Hash32::hash(&pre).as_bytes())
 }
 
+/// ⭐ A-F227 — one RE-DEAL per custodian, epoch and recipient count (`Class::EpochKeyRedeal`). A dealer's re-deals strictly grow
+/// its recipients ([`EpochKeyLedger::redeal_refusal`]), so each count is re-dealt at most once and the spent set refuses a copy.
+#[must_use]
+pub fn redeal_nf(vid: &[u8; 32], epoch: u64, recipients: usize) -> [u8; 32] {
+    let mut pre = b"MONEROUSD-EPOCH-REDEAL-NF-v1".to_vec();
+    pre.extend_from_slice(vid);
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&(recipients as u64).to_le_bytes());
+    crate::cover::canonical_tag_of_hash(crate::hash::Hash32::hash(&pre).as_bytes())
+}
+
+/// ⭐⭐ A-F227: the most seeds a dealer keeps for one round (one per try the pool did not take; tries are spaced by the
+/// peg lane's publish backoff, so a round sees one or two in practice).
+pub const DEALT_SEEDS_MAX: usize = 8;
+
+/// ⭐⭐ A-F227: the seed a dealer re-deals for `epoch`, or `None` when it holds none. It is the seed whose public part is the
+/// one the dealer's record holds. Candidates are the seeds it kept for that round (`kept`) and, when it dealt to a single
+/// holder (threshold one), that holder's share if it is the dealer's own (`own_share`): a degree-0 polynomial's share is
+/// the seed itself, so a lone founding seat re-deals its own rounds even after a restart that lost the kept seeds.
+/// A seed that rebuilds another public part is never used, so a re-deal never fails the door's
+/// `blake3(b) == b_hash`.
+#[must_use]
+pub fn redeal_seed(epoch: u64, rec: &DealRecord, kept: &[[u8; 32]], own_share: Option<&[u8]>) -> Option<[u8; 32]> {
+    let lone = (crate::shamir::two_thirds_threshold(rec.commits.len()) == 1)
+        .then_some(own_share)
+        .flatten()
+        .filter(|s| s.len() == SHARE_BYTES)
+        .and_then(|s| crate::shamir::combine(&[crate::shamir::Share { x: s[0], y: s[1..].to_vec() }]))
+        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+    kept.iter().copied().chain(lone).find(|seed| {
+        let (_, part) = crate::epoch_key::deal(&matrix_seed(epoch), seed);
+        *blake3::hash(&crate::epoch_key::pack_b(&part)).as_bytes() == rec.b_hash
+    })
+}
+
 /// The commitment a dealer signs to the plaintext share it sealed to `to`.
 #[must_use]
 pub fn share_commit(vid: &[u8; 32], epoch: u64, to: &[u8; 32], share: &[u8; SHARE_BYTES]) -> [u8; 32] {
@@ -299,7 +334,9 @@ pub struct DealRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochRound {
     /// The RECIPIENTS: the bonded custodians SELECTED for work when the epoch's dealing hour opened (§22 2: a seat idle for
-    /// more than two hours is not drawn), sorted by id — every deal addresses exactly these.
+    /// more than two hours is not drawn), sorted by id — every deal addresses exactly these. ⭐ A-F227: APPEND-ONLY after that —
+    /// a re-deal ([`EpochKeyLedger::redeal_refusal`]) appends the custodians bonded since, sorted, after the opening roster, so
+    /// the first `commits.len()` recipients of every dealer's record are always its share holders, in this order.
     /// O1-FOOTPRINT-REVIEWED: bounded by protocol constant — at most `PEG_ATTEST_SEALED_MAX` ids.
     pub roster: Vec<[u8; 32]>,
     /// ⭐ §22 2 — the ELIGIBLE DEALERS: every custodian seated then, benched or not. Dealing is each seat's hourly heartbeat,
@@ -499,6 +536,93 @@ impl EpochKeyLedger {
         if let Some(c) = self.current() {
             self.activity.observe(&t.vid, c);
         }
+    }
+
+    /// ⭐⭐ A-F227: the recipients a re-deal of `vid`'s shares for `epoch` must address NOW, or `None` when no re-deal is owed.
+    /// The list is the round's roster as it stands, then every custodian in `custody_now` that is not on it and not benched,
+    /// sorted, up to `PEG_ATTEST_SEALED_MAX` in all. A re-deal is owed only while that list is LONGER than `vid`'s record
+    /// and the epoch has not been released past. A seat bonded since the last hourly tick is not in the activity ledger
+    /// yet and counts as present, so new custody is reached at once. A benched seat (idle past `BENCH_WINDOWS`, §22) is
+    /// left out: it would raise the threshold and hold nothing it can open. This is the one rule both the builder
+    /// (`Node::epoch_key_redeal_due`) and the door ([`Self::redeal_refusal`]) read, so a dealer never builds a re-deal
+    /// the fold refuses.
+    #[must_use]
+    pub fn redeal_recipients(&self, epoch: u64, vid: &[u8; 32], custody_now: &[[u8; 32]]) -> Option<Vec<[u8; 32]>> {
+        let c = self.current()?;
+        if epoch < self.release_epoch()? {
+            return None; // released and on its way out: its tickets are opened or in their owners' escrow
+        }
+        let r = self.epochs.get(&epoch)?;
+        let rec = r.dealers.get(vid)?;
+        let benched = |id: &[u8; 32]| self.activity.idle(id, c).is_some() && !self.activity.selected(id, c);
+        let mut adds: Vec<[u8; 32]> = custody_now.iter().copied().filter(|id| !r.roster.contains(id) && !benched(id)).collect();
+        adds.sort_unstable();
+        adds.dedup();
+        let mut to = r.roster.clone();
+        to.extend(adds.into_iter().take(crate::peg_attest::PEG_ATTEST_SEALED_MAX.saturating_sub(r.roster.len())));
+        (to.len() > rec.commits.len()).then_some(to)
+    }
+
+    /// ⭐⭐ A-F227: THE RE-DEAL'S RULE (`Class::EpochKeyRedeal`; docs/FOUNDER-FREE-VAULT-DEEP-AUDIT-20261206.md §10 item 9).
+    /// Each round is dealt `DEAL_LEAD_EPOCHS` ahead over the custody set of that hour. So for about a day after a seat joins,
+    /// the rounds that come up are held by the old set alone. On a one-bond launch that set is the founding seat alone, and
+    /// while it is dark no fast cash-out of those hours can be opened by custody. The fix: a dealer that already dealt for
+    /// `epoch` deals the SAME seed again, to the grown set. The re-deal must carry the public part the dealer recorded
+    /// (`blake3(b) == b_hash`), so the epoch key, and every ticket already sealed to it, stays the same. Its shares must
+    /// address exactly [`Self::redeal_recipients`]: the roster as it stands, then the custodians bonded since. `None` = it applies.
+    /// BORROWED: share redistribution to a new holder set (Desmedt–Jajodia 1997; CHURP, 2019). Here the dealer redistributes,
+    /// keeping its own seed until the epoch is released.
+    /// §9.6 checklist:
+    /// (1) PoW: the carrying block's.
+    /// (2) Signature: ML-DSA-65 by `vid`'s key, checked at admission and at the fold (the caller's `authorised`); here, the
+    ///     dealer's record and its unchanged public part.
+    /// (3) Value: none created; the key's sum is untouched.
+    /// (4) Replay: `redeal_nf(vid, epoch, n)` in the spent set, plus strict growth here.
+    /// (5) Bound: at most `PEG_ATTEST_SEALED_MAX` shares and one hash compare.
+    /// (6) Parity with the deal's door: the same signature check; a dealer record stands in for a seat on the opening
+    ///     roster; addressing must be exact.
+    /// (7) Scale: one re-deal per dealer per round each time the set grows, each at most `PEG_ATTEST_SEALED_MAX` sealed shares.
+    /// (8) AI resistance, class (a): the release rebuilds each dealer's public part from the rebuilt seed and convicts a
+    ///     dealer whose shares rebuild a different one (`epoch_release::rebuild`, a fraud proof any node checks). A lying
+    ///     re-dealer sinks only its own epoch's tickets into their owners' escrow, exactly as a lying first deal does.
+    #[must_use]
+    pub fn redeal_refusal(&self, t: &EpochKeyDealTx, custody_now: &[[u8; 32]]) -> Option<&'static str> {
+        let Some(r) = self.epochs.get(&t.epoch) else { return Some("its epoch has no round") };
+        let Some(rec) = r.dealers.get(&t.vid) else { return Some("its dealer has not dealt for this epoch") };
+        if *blake3::hash(&t.b).as_bytes() != rec.b_hash {
+            return Some("its public part is not the one its dealer dealt (a re-deal never changes the epoch key)");
+        }
+        let Some(to) = self.redeal_recipients(t.epoch, &t.vid, custody_now) else {
+            return Some("no re-deal is owed for this round (released, or nothing bonded since its last addressing)");
+        };
+        if t.shares.len() != to.len() || t.shares.iter().zip(&to).any(|(s, id)| s.to != *id) {
+            return Some("it does not address exactly the round's roster then the custody bonded since");
+        }
+        None
+    }
+
+    /// ⭐⭐ A-F227: the FEWEST custodians holding a share of any dealer's seed, over every dealt round from the release epoch on
+    /// (each dealer's recipients, `DealRecord::commits`), or `None` while no such round is dealt. A seat can go dark without
+    /// shutting a held round only while its threshold is reachable without it, so a rig's check reads this count (public:
+    /// the size of a public roster, no id) before it stops the founding seat.
+    #[must_use]
+    pub fn min_holders_from_release(&self) -> Option<usize> {
+        let r = self.release_epoch()?;
+        self.epochs.range(r..).flat_map(|(_, round)| round.dealers.values().map(|d| d.commits.len())).min()
+    }
+
+    /// Apply a decided re-deal: the round's roster grows to the re-deal's recipients (it only ever grows), and the dealer's
+    /// record takes the new commitments. The key's sum is untouched, because the public part is the one already summed.
+    pub fn observe_redeal(&mut self, t: &EpochKeyDealTx) {
+        let hour = self.current();
+        let Some(r) = self.epochs.get_mut(&t.epoch) else { return };
+        let Some(rec) = r.dealers.get_mut(&t.vid) else { return };
+        if t.shares.len() > r.roster.len() {
+            r.roster = t.shares.iter().map(|s| s.to).collect();
+        }
+        rec.commits = t.shares.iter().map(|s| s.commit).collect();
+        // §22 1: a re-deal is its dealer's heartbeat, as a deal is
+        hour.into_iter().for_each(|c| self.activity.observe(&t.vid, c));
     }
     /// The FINAL public key of `epoch` for SEALING (its dealing hour has passed and it has not begun, and someone dealt). A
     /// ticket encrypts to this; `None` while the epoch is still dealing, once it has begun, or when empty.
@@ -707,6 +831,31 @@ mod tests {
     /// ⭐ §BR-9a step (b) TAMPERS — the ledger refuses a deal for an epoch not dealing now, by a dealer off the roster, a
     /// second deal by the same dealer, and a deal that skips a roster member; the signature refuses a field changed after
     /// signing and a deal under another custodian's key; decode refuses a ragged public part.
+    #[test]
+    fn admitted_deal_and_redeal_tags_require_their_own_exact_signed_frame() {
+        use crate::chain_object::{admissible, admitted_own_nullifiers, frame, object_own_nullifiers, Class};
+        let good = deal_by(&custody(2), 0, 7);
+        for (class, tag) in [
+            (Class::EpochKeyDeal, deal_nf(&good.vid, 7)),
+            (Class::EpochKeyRedeal, redeal_nf(&good.vid, 7, good.shares.len())),
+        ] {
+            let wire = frame(class, &good.encode());
+            assert!(admissible(&wire, 0, 0, false));
+            assert_eq!(object_own_nullifiers(&wire), Some(vec![tag]));
+            assert_eq!(admitted_own_nullifiers(&wire, 0, 0, false), Some(vec![tag]));
+            let mut bad = good.clone();
+            bad.sig[0] ^= 1;
+            let altered = frame(class, &bad.encode());
+            assert_eq!(object_own_nullifiers(&altered), Some(vec![tag]));
+            let mut extra = wire.clone();
+            extra.push(0);
+            for rejected in [altered, extra, Vec::new()] {
+                assert!(!admissible(&rejected, 0, 0, false));
+                assert_eq!(admitted_own_nullifiers(&rejected, 0, 0, false), None);
+            }
+        }
+    }
+
     #[test]
     fn br9a_b_a_deal_off_window_off_roster_twice_misaddressed_or_altered_is_refused() {
         let c = custody(4);

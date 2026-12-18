@@ -105,7 +105,7 @@ struct Inner {
 
 fn class_inners(st: &PaymentStatement) -> Result<[Inner; 3], String> {
     let params = usdm_decider::committed_air::CarrierParams::LIVE;
-    let sp = note_spend_statement(st.c0, st.c1, st.nf, st.lc, st.d, st.t1, st.fee, st.hours).ok_or("the note spend's door refuses this statement")?;
+    let sp = note_spend_statement(st.c0, st.c1, st.nf, st.lc, st.d, st.t1, st.fee, st.hours, 0).ok_or("the note spend's door refuses this statement")?;
     let (w, laid) = (sp.laid_shape.1, sp.laid_shape.0);
     let (gp, lay) = with_opaque_perms(|| spend_validity_program(&sp.gate, w, laid + 1)).ok_or("the spend gate does not trace")?;
     let spend = Inner {

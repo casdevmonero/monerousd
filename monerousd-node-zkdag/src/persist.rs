@@ -370,11 +370,26 @@ pub mod frozen_v32;
 // gains `due_tick` (the governed window's time half beside the evidence horizon's `due_blue`); the custody record's
 // `VaultKeyRow::{since,replaced,mixed}_tick` and `VaultPart::opened_tick` and every `bond_height` anchor now hold ticks.
 // A v75 file would read blue scores as ticks, so it takes the refusal arm (the O(1) resync). 76 is 75 + 1.
-pub const SNAPSHOT_SCHEMA: u32 = 76;
+// v77 (2026-11-23, lane speed5-b4, SOLSTICE V8 prover market): `PegLedger::fee_pool_prover` (the prover pool, design §9.7) sits
+// after `custody_cost_retired`, and the certified `PegBrWords::words` grows 25 -> 26. Positional, so a v76 file would mis-decode
+// every ledger field after it: it takes the refusal arm (the O(1) resync). 77 is 76 + 1.
+// v78 (2026-11-28, lane speed5-b4, CERT-SETTLE-HASHSIG RL1): `validator_vote_keys` appended after `ion_cache`, and every journaled
+// `VidState` gains `vote_key` (positional): a v77 file would mis-decode its journal, so it takes the refusal arm (the O(1) resync).
+// 78 is 77 + 1.
+// v79 (2026-12-06, lane eco, BRIDGE-COVER COVER-SYSTEM + A-F234): `PegLedger::vault_covered` and `cover_short` appended after
+// `vault_coin_keys` (the ledger the snapshot carries whole), the journaled `PegUndo` gains `vault_covered` (word 32 is the short
+// count), and the certified `PegBrWords` grows `words` 26 -> 27 and appends `vault_coin_keys` and `vault_covered`. Positional, so a
+// v78 file would mis-decode the ledger: it takes the refusal arm (the O(1) resync). No release ever wrote 77 or 78 (the testnet
+// runs 76, migrated once at the Solstice handoff by `legacy_v76`, whose frozen V76 shapes this change does not touch). 79 is 78 + 1.
+// v80 (2026-12-10, lane speed5-tests, A-F306 ZERO-LINES): every `DefiBook` gains `zero_lines`, appended last (positional), so a
+// v79 file would mis-decode the books: it takes the refusal arm (the O(1) resync). The testnet's v76 books are read in the frozen
+// `defi_batch::DefiBookV76` shape (inside `PegLedgerV76`, `PegBrWordsV76`, `PegUndoV76`), which derives the flag from the book's
+// own commitments, and `open_missing_pairs` opens the empty pairs with it set. 80 is 79 + 1.
+pub const SNAPSHOT_SCHEMA: u32 = 80;
 
 /// `NodeSnapshot::da_macc_steps` on disk: each entry as fixed-width little-endian bytes, so its size is a function of the
 /// entry COUNT alone, never of the accumulator's magnitude (see the field's v51 note).
-pub(crate) mod macc_steps_fixed {
+pub mod macc_steps_fixed {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use usdm_decider::poseidon2_compress::DIGEST_LANES;
     type Wire = Vec<([u8; 8], [[u8; 8]; DIGEST_LANES])>;
@@ -384,7 +399,7 @@ pub(crate) mod macc_steps_fixed {
     }
     /// The bytes this field occupies on disk — what the operator-disk pin's per-field table must read.
     #[cfg(test)]
-    pub(crate) fn disk_len(v: &[(u64, crate::spend_frontier::Digest4)]) -> usize {
+    pub fn disk_len(v: &[(u64, crate::spend_frontier::Digest4)]) -> usize {
         postcard::to_stdvec(&v.iter().map(|(o, d)| (o.to_le_bytes(), d.map(u64::to_le_bytes))).collect::<Wire>()).map_or(0, |b| b.len())
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(u64, crate::spend_frontier::Digest4)>, D::Error> {
@@ -419,7 +434,7 @@ static HEAVIEST_SEEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf,
 /// The complete resumable node state (see the module docs). Postcard-serialized; all fields are the exact
 /// in-memory value-bearing state a node holds after committing its tip block.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct NodeSnapshot {
+pub struct NodeSnapshot<C = crate::sync::FoldCarry> {
     /// Layout guard — a mismatch means "ignore this snapshot".
     pub schema: u32,
     /// Genesis-parity guard — refuse a snapshot minted under a different genesis (anti chain-split).
@@ -469,6 +484,10 @@ pub struct NodeSnapshot {
     pub departed_custody_seats: Vec<([u8; 32], u128, u64, u64)>,
     #[serde(default)]
     pub departed_finality_seats: Vec<([u8; 32], u128, u64, u64)>,
+    /// ⭐⭐ FIN-JAIL — each seat's highest epoch with a carried vote folded in time (`ValidatorSet::voted_epochs`), certified
+    /// beside the seats so a jumped or restarted node judges the same roster.
+    #[serde(default)]
+    pub finality_voted_epochs: Vec<([u8; 32], u64)>,
     /// v25 — permanently slashed ids (equivocation bar survives a restart; a slashed validator must
     /// never re-admit just because the process cycled).
     #[serde(default)]
@@ -507,6 +526,10 @@ pub struct NodeSnapshot {
     /// a row with no entry takes the idle key (a regenerated idle row). Same bound as `circulating_records`.
     #[serde(default)]
     pub record_cover_keys: Vec<(u64, [u8; 32])>,
+    /// ⭐ PERFECT-CHAIN B6 piece 1 — each saved record's REFUSED SLOTS `(rid, slots)` (`Node::da_refused_mem`): the units of its
+    /// committed payload its leaf rule reads as the empty leaf. Absent for every honest record; same bound as the rows.
+    #[serde(default)]
+    pub record_refused: Vec<(u64, Vec<u16>)>,
     /// v26 (user-authorized 2026-08-24, versioned by the SNAPSHOT_SCHEMA = 26 bump): filed mail bytes per
     /// retained record — same class and bound as `circulating_records` directly above, so a restart keeps
     /// mail exactly as it keeps balances.
@@ -601,12 +624,12 @@ pub struct NodeSnapshot {
     /// restarts forever; nothing is ever evicted, expired, or windowed out.
     #[serde(default)]
     pub sparse_acc_root: [u8; 32],
+    /// What this node keeps to prove its chain to a joiner (`crate::join_proof`).
+    pub join: crate::join_proof::JoinState,
     /// Ask 2 idle-privacy closure: the CONFIDENTIAL real-spend-blob accumulator, so a RESTARTED node resumes the
     /// per-block decoy stream in lockstep. `serde(default)` keeps pre-closure snapshots loadable (resume from the
     /// genesis accumulator seed).
     #[serde(default)]
-    /// What this node keeps to prove its chain to a joiner (`crate::join_proof`).
-    pub join: crate::join_proof::JoinState,
     pub nf_cover_conf_acc: [u8; 32],
     /// ⭐⭐⭐ THE DSOL TOKEN REGISTRY — count and peaks, the accumulator's ENTIRE state.
     ///
@@ -684,7 +707,7 @@ pub struct NodeSnapshot {
     /// data) — re-grafted on resume so the DAG reaches the tip and the canonical fold continues. Bounded by
     /// fixed constants (see `crate::sync::FoldCarry`).
     #[serde(default)]
-    pub fold_carry: crate::sync::FoldCarry,
+    pub fold_carry: C,
     /// ⭐⭐⭐ v33 — THE PROVEN-SERVED READINESS WATERMARK: `Node::sidecar_cursor`, "one past the highest
     /// record position whose unspent-set sidecars this node has proven held/served". Persisted because
     /// NO local re-derivation is sound: the restored SPINE proves the span is CERTIFIED, never that this
@@ -761,9 +784,9 @@ pub struct NodeSnapshot {
     /// Installed only when the ring's newest entry IS the frontier this file carries (same ordinal, root and leaf count),
     /// ascending, within the ring bound; else nothing installs and the node resumes exactly as before v43.
     /// cons: ≤ 128 × (one frontier ≈ ≤ 64 digests + one accumulator) ≈ 260 KB per checkpoint, constant in height.
-    #[serde(default)]
     /// v50 (G2a): the 4th element is `root_history` through that ordinal (one anchor per record) — the anchor spine rewinds
     /// with the frontier. cons: + ≤ 2 KB per entry, ≤ 128 KB per checkpoint, constant in height.
+    #[serde(default)]
     pub spine_frontiers: Vec<(u64, PoseidonSpendFrontier, Option<crate::spend_frontier::Digest4>, PoseidonSpendFrontier)>,
     /// v44 (G1g-iii, lane a 2026-10-23) — THE CERTIFIED ANCHOR TRIPLE AS THE LIVE PROCESS HELD IT: `(anchor block, its blue
     /// score, certified_prefix_len)` = `Node::certified_anchor` / `certified_anchor_score` / `certified_prefix_len`. Until
@@ -800,8 +823,8 @@ pub struct NodeSnapshot {
     /// set (`None` on a node that never adopted — it rewinds from its own per-ordinal roots). Installed only when its shape is
     /// consistent (`frontier.count() == k · BLOCK_FIXED_NOTE_COUNT`, `k` ≤ the restored fold ordinal); else `None`.
     /// cons: one frontier (≤ 64 digests ≈ 2 KB) per checkpoint when set, 1 B when not — constant in height.
-    #[serde(default)]
     /// v50 (G2a): the third element is `root_history` at `k` (k anchors), installed only when `count == k`.
+    #[serde(default)]
     pub fold_checkpoint: Option<(u64, PoseidonSpendFrontier, PoseidonSpendFrontier)>,
     /// v47 (G1d) — `Node::synced` as held: the state a certified adopt installed, `None` on a node that adopted nothing. Its
     /// production readers are the diagnostics (`spine_state`, `/status` `jumped`), so a resumed node no longer reports a jump
@@ -818,10 +841,10 @@ pub struct NodeSnapshot {
     /// `begin_da_sample` (v49: the carried plan replaces the fresh draw when well-formed) only when the restored DAG
     /// holds the record's block with THAT `output_notes_root` and the bytes are still absent; a forged root installs nothing.
     /// cons: ≤ DA_SAMPLE_PENDING_MAX × (≈ 56 B + 8 B per proved piece) per checkpoint — bounded, never f(height).
-    #[serde(default)]
     /// v49 (G1-DA): the tuple carries the PLAN after the root — `(address, root, plan, proved, asked_at)` — because the
     /// sampling secret folds the per-process `miner_seed`, so a re-derived plan was a fresh draw that dropped every proved
     /// piece. Installed only when well-formed (`Node::da_plan_is_wellformed`). cons: + 8 B per planned piece (≤ 16).
+    #[serde(default)]
     pub da_samples: Vec<(u64, crate::hash::Hash32, Vec<u64>, Vec<u64>, u64)>,
     /// v52 (G2g-r2d, lane b) — the DSYNC body catch-up as held (`None` on a node that never adopted). Re-installed through
     /// `Node::restore_body_catchup` (shape-checked; an OPEN span re-opens at its origin). cons: ≈ 6 KB per checkpoint while
@@ -898,6 +921,10 @@ pub struct NodeSnapshot {
     /// token's creation is paid for).
     #[serde(default)]
     pub ion_cache: Option<crate::node::objects::ion_pool::IonCacheFile>,
+    /// v78 (CERT-SETTLE-HASHSIG RL1) — every seat's lock vote key with its serial (`ValidatorSet::seated_vote_keys`), so a restarted node
+    /// verifies round locks against the keys a node that never stopped holds. cons: ≤ 160 B per seat.
+    #[serde(default)]
+    pub validator_vote_keys: Vec<([u8; 32], u64, Vec<u8>)>,
 }
 
 /// v52 — `Node`'s note-body / roots-run catch-up fields as a checkpoint carries them (see [`NodeSnapshot::body_catchup`]).
@@ -988,10 +1015,11 @@ impl BootFiles {
 /// ⭐ DB-341 — the ONE state directory and served port every per-node file is named through: defined in [`crate::node_files`]
 /// (moved there by the node split, lane dcash 2026-11-11, so the validator's key path in the ledger reads it without the node).
 pub use crate::node_files::{serving_port, set_serving_port, state_base, state_dir};
+pub use crate::node_files::{lane_file_tag, with_lane_vault}; // ⭐ A-F224: a twin's custody lanes name their own files
 #[cfg(test)]
 pub use crate::node_files::{set_thread_node_files_for_test, with_thread_node_files_for_test};
 #[cfg(test)]
-pub(crate) use crate::node_files::thread_node_dir_for_test;
+pub use crate::node_files::thread_node_dir_for_test;
 
 /// The per-node snapshot path under `~/.usdmd-node/`. Keyed by the loopback RPC port so two same-host nodes
 /// (e.g. :27780 and :27781) each persist their OWN checkpoint and never clobber each other.
@@ -1175,6 +1203,13 @@ const PEG_CARRY_MAGIC: &[u8; 8] = b"MUSDPEGJ";
 pub struct PegCarry {
     pub journal: Vec<(u64, crate::peg::PegUndo)>,
     pub floor: u64,
+}
+
+/// SH5c (B4-LANE) — [`PegCarry`] as the release before Solstice 1.0 wrote it (its undo layout, `peg::PegUndoV76`). Only read.
+#[derive(serde::Deserialize)]
+struct PegCarryV76 {
+    journal: Vec<(u64, crate::peg::PegUndoV76)>,
+    floor: u64,
 }
 
 impl PegCarry {
@@ -1427,8 +1462,13 @@ impl FoldRecord {
         if b.get(..8)? != PEG_CARRY_MAGIC {
             return None;
         }
-        let (carry, rest) = postcard::take_from_bytes::<PegCarry>(&b[8..]).ok()?;
-        rest.is_empty().then_some(carry)
+        if let Some(carry) = postcard::take_from_bytes::<PegCarry>(&b[8..]).ok().and_then(|(c, rest)| rest.is_empty().then_some(c)) {
+            return Some(carry);
+        }
+        // SH5c (B4-LANE): a schema-76 checkpoint's journal, in the undo layout before Solstice 1.0, carried across the handoff so
+        // its fold record (and the finality and pending-fold marks after it) is not dropped
+        let (old, rest) = postcard::take_from_bytes::<PegCarryV76>(&b[8..]).ok()?;
+        rest.is_empty().then(|| PegCarry { journal: old.journal.into_iter().map(|(o, u)| (o, u.into())).collect(), floor: old.floor })
     }
 
     /// Parse a directory-carry segment body; `None` for anything but the magic followed by exactly one encoded carry.
@@ -1648,7 +1688,7 @@ pub fn save(path: &PathBuf, snap: &NodeSnapshot) -> std::io::Result<()> {
 /// watermark. One composition for the writer and for a pin that restarts a node through the boot's own decode door
 /// (every `#[serde(skip)]` field of a carried block is dropped here, as on disk).
 /// cons: none — the same bytes the writer composed inline before.
-pub fn encode_checkpoint(snap: &NodeSnapshot, fold: Option<&FoldRecord>) -> Result<Vec<u8>, String> {
+pub fn encode_checkpoint<B: serde::Serialize>(snap: &NodeSnapshot<crate::sync::FoldCarry<B>>, fold: Option<&FoldRecord>) -> Result<Vec<u8>, String> {
     let mut bytes = postcard::to_stdvec(snap).map_err(|e| e.to_string())?;
     if let Some(f) = fold {
         let rec = f.encode();
@@ -1661,7 +1701,7 @@ pub fn encode_checkpoint(snap: &NodeSnapshot, fold: Option<&FoldRecord>) -> Resu
 
 /// ⛔ DB-270 step 2 — write the checkpoint WITH its fold record as a trailer (same bytes, same rename). `Ok(true)` only
 /// when the file was written: the caller unlinks what this checkpoint absorbed only then.
-pub fn save_with_fold(path: &PathBuf, snap: &NodeSnapshot, fold: &FoldRecord) -> std::io::Result<bool> {
+pub fn save_with_fold<B: serde::Serialize>(path: &PathBuf, snap: &NodeSnapshot<crate::sync::FoldCarry<B>>, fold: &FoldRecord) -> std::io::Result<bool> {
     save_inner(path, snap, Some(fold))
 }
 
@@ -1679,7 +1719,7 @@ pub fn save_would_be_refused(path: &PathBuf, blue_score: u64, height: u64) -> bo
     g.as_ref().and_then(|m| m.get(path)).is_some_and(|best| (blue_score, height) < *best)
 }
 
-fn save_inner(path: &PathBuf, snap: &NodeSnapshot, fold: Option<&FoldRecord>) -> std::io::Result<bool> {
+fn save_inner<B: serde::Serialize>(path: &PathBuf, snap: &NodeSnapshot<crate::sync::FoldCarry<B>>, fold: Option<&FoldRecord>) -> std::io::Result<bool> {
     // MONOTONE PERSIST (see `HEAVIEST_SEEN`). WHAT PRODUCES the refused condition: a SECOND node process
     // on the same snapshot path — measured 2026-08-13 as a hand-spawned twin with the wrong env that came
     // up unjoined, produced ~300 island blocks, and overwrote the 111,797-block checkpoint at its exit.
@@ -1843,6 +1883,32 @@ pub type CanonHead = (
     u64,
     [u8; 32],
 );
+// ⭐⭐ SH5c FOR THE CANON HEAD (A-F156 F21, 2026-11-29) — THE PRE-SOLSTICE `CanonHead`, FROZEN: the shape the release before Solstice 1.0
+// writes beside its snapshot (`state-<port>.canonhead`). Solstice widened `CanonSnap` from a 3-tuple to a 5-tuple (the shard ends and the
+// k ring) and `CanonState` by `k` and `shards_digest`, so at the handoff `load_canon_ring` refused the old head, `restore_canon_ring` read
+// "no sidecar", and the node's canonical tag chain would have restarted EMPTY at the upgrade height — every record of the 25 MB ring
+// dropped (read in `node/persist.rs` before run 8 ran it). A pre-Solstice rewind entry converts as `CanonStateV76` does: one shard at
+// width 1, the handoff k ring `[(e, 1, 0), (e + 1, 1, 0), (e + 2, 1, 0)]` for the epoch the record is in. Never written: only read.
+pub type CanonSnapV76 = (u64, crate::spend_frontier::Digest4, (u64, u64, u64));
+pub type CanonHeadV76 = (
+    u64,
+    crate::spend_frontier::Digest4,
+    u64,
+    (u64, u64, u64),
+    Option<crate::legacy_v76::CanonStateV76>,
+    Vec<(u64, CanonSnapV76)>,
+    u64,
+    [u8; 32],
+);
+#[must_use]
+pub fn canon_snap_up(s: CanonSnapV76) -> crate::canon_chain::CanonSnap {
+    let e = s.0 / (crate::canon_carrier_core::EPOCH as u64);
+    (s.0, s.1, s.2, (1, Vec::new()), [(e, 1, 0), (e + 1, 1, 0), (e + 2, 1, 0)])
+}
+#[must_use]
+pub fn canon_head_up(h: CanonHeadV76) -> CanonHead {
+    (h.0, h.1, h.2, h.3, h.4.map(Into::into), h.5.into_iter().map(|(o, s)| (o, canon_snap_up(s))).collect(), h.6, h.7)
+}
 pub fn canon_ring_path(snapshot: &PathBuf) -> PathBuf {
     snapshot.with_extension("canonring")
 }
@@ -1931,7 +1997,16 @@ pub fn save_canon_ring(snapshot: &PathBuf, head: &CanonHead, slots: &[(u64, Vec<
 /// head; a slot that is not the record its index names ends the run). The caller checks the run's links and its reach.
 /// O1-INFINITY-REVIEWED: reads one fixed-length file (CANON_RING_SLOTS × CANON_SLOT_BYTES) and a head of a few KB; at most CANON_RING_SLOTS records come back, at any height.
 pub fn load_canon_ring(snapshot: &PathBuf) -> Option<(CanonHead, Vec<CanonEntry>)> {
-    let head = crate::chain_object::decode_exact::<CanonHead>(&std::fs::read(canon_head_path(snapshot)).ok()?)?;
+    let head_bytes = std::fs::read(canon_head_path(snapshot)).ok()?;
+    // F21: the current layout first; a head the release before Solstice wrote takes the frozen door and converts (the handoff)
+    let head = match crate::chain_object::decode_exact::<CanonHead>(&head_bytes) {
+        Some(h) => h,
+        None => {
+            let h = canon_head_up(crate::chain_object::decode_exact::<CanonHeadV76>(&head_bytes)?);
+            eprintln!("[upgrade] SH5c: a pre-Solstice canon head (record {}) read through the frozen layout at the handoff", h.0);
+            h
+        }
+    };
     let Ok(bytes) = std::fs::read(canon_ring_path(snapshot)) else { return Some((head, Vec::new())) };
     if bytes.len() != CANON_RING_SLOTS * CANON_SLOT_BYTES {
         return Some((head, Vec::new()));
@@ -1949,6 +2024,117 @@ pub fn load_canon_ring(snapshot: &PathBuf) -> Option<(CanonHead, Vec<CanonEntry>
     out.reverse();
     Some((head, out))
 }
+
+/// ⭐ A-F212 RESTORE HALF, P1 (lane eco, 2026-12-02; docs/UPGRADABILITY-DEEP-AUDIT-20261202.md) — THE BRIDGE'S CANONICAL RECORDS, KEPT AT
+/// THE HANDOFF, READ BY SLOT. The migrating boot keeps the release-before-Solstice's ring and head beside the snapshot
+/// (`<stem>.canonring.pre-solstice`, `<stem>.canonhead.pre-solstice`, `move_aside_pre_solstice`: "the bridge chain's end and window are
+/// what a pre-Solstice note's carry is judged against"). A wallet restored from its phrase AFTER the handoff holds no carry kit; to make
+/// one it follows exactly these records to the bridge's end, as the bridge wallet followed `/canon/records`. This reads the page
+/// `[from, from + want)` of them (want ≤ 64), each slot at its index's place and only while it is the record its index names, and
+/// returns `(next, oldest, records)` — `next` the head's index (one past the bridge's last record, fixed at the handoff), `oldest` the
+/// first index the kept ring can hold. The slot layout is this release's (the same `canon_unslot`); the head may be the bridge's own
+/// layout (the frozen door, [`canon_head_up`]). `None` when this node kept no pre-Solstice chain (it was never a bridge node).
+/// NO GROWTH IN THE NUMBER OF UPGRADES (user 2026-12-02; secure.py S-ONE-TURNSTILE): these files are the ONE era any node keeps, fixed
+/// at the handoff; a later upgrade keeps the chain and leaves nothing beside the snapshot, so serving them adds nothing that grows.
+/// O1-INFINITY-REVIEWED: at most 64 fixed-width slots (64 × CANON_SLOT_BYTES ≈ 1 MB) and the head, read per call from two files fixed at
+/// the handoff; nothing is written, cached or kept, and nothing grows with height or upgrades (the kept ring is CANON_RING_SLOTS records).
+#[must_use]
+pub fn pre_solstice_canon_page(snapshot: &PathBuf, from: u64, want: usize) -> Option<(u64, u64, Vec<CanonEntry>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let aside = |p: PathBuf| {
+        let mut s = p.into_os_string();
+        s.push(".pre-solstice");
+        PathBuf::from(s)
+    };
+    let head_bytes = std::fs::read(aside(canon_head_path(snapshot))).ok()?;
+    let head = match crate::chain_object::decode_exact::<CanonHead>(&head_bytes) {
+        Some(h) => h,
+        None => canon_head_up(crate::chain_object::decode_exact::<CanonHeadV76>(&head_bytes)?),
+    };
+    let next = head.0;
+    let oldest = next.saturating_sub(CANON_RING_SLOTS as u64);
+    let mut f = std::fs::File::open(aside(canon_ring_path(snapshot))).ok()?;
+    if f.metadata().ok()?.len() != (CANON_RING_SLOTS * CANON_SLOT_BYTES) as u64 {
+        return Some((next, next, Vec::new()));
+    }
+    let start = from.max(oldest);
+    let mut out = Vec::new();
+    let mut slot = vec![0u8; CANON_SLOT_BYTES];
+    for i in start..next.min(start.saturating_add(want.min(64) as u64)) {
+        f.seek(SeekFrom::Start((i as usize % CANON_RING_SLOTS * CANON_SLOT_BYTES) as u64)).ok()?;
+        f.read_exact(&mut slot).ok()?;
+        match canon_unslot(&slot) {
+            Some(e) if e.0 == i => out.push(e),
+            _ => break,
+        }
+    }
+    Some((next, oldest, out))
+}
+/// ⭐ SOLSTICE SC3b — SHARD j ≥ 1's ring beside the snapshot, the same fixed-slot file as shard 0's (`canonring<j>`) and a head of
+/// its record index and end (`canonhead<j>`), written incrementally like it (the slots since the last write that succeeded).
+/// O1-INFINITY-REVIEWED: one fixed-length file a shard (CANON_RING_SLOTS × CANON_SLOT_BYTES) — a constant per shard, k shards.
+pub fn shard_ring_path(snapshot: &PathBuf, j: usize) -> PathBuf {
+    snapshot.with_extension(format!("canonring{j}"))
+}
+pub fn shard_head_path(snapshot: &PathBuf, j: usize) -> PathBuf {
+    snapshot.with_extension(format!("canonhead{j}"))
+}
+pub fn save_shard_ring(snapshot: &PathBuf, j: usize, head: &(u64, crate::spend_frontier::Digest4), slots: &[(u64, Vec<u8>)]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let total = (CANON_RING_SLOTS * CANON_SLOT_BYTES) as u64;
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(shard_ring_path(snapshot, j))?;
+    if f.metadata()?.len() != total {
+        f.set_len(total)?;
+    }
+    for (i, b) in slots {
+        if b.len() != CANON_SLOT_BYTES {
+            return Err(std::io::Error::other("a canonical slot of the wrong width"));
+        }
+        f.seek(SeekFrom::Start((*i as usize % CANON_RING_SLOTS * CANON_SLOT_BYTES) as u64))?;
+        f.write_all(b)?;
+    }
+    f.sync_data()?;
+    let bytes = postcard::to_allocvec(head).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = snapshot.with_extension(format!("canonhead{j}.tmp"));
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, shard_head_path(snapshot, j))
+}
+/// Shard j's head and the run its slots hold ending at `head.0 − 1`, oldest first (as [`load_canon_ring`]).
+pub fn load_shard_ring(snapshot: &PathBuf, j: usize) -> Option<((u64, crate::spend_frontier::Digest4), Vec<CanonEntry>)> {
+    let head = crate::chain_object::decode_exact::<(u64, crate::spend_frontier::Digest4)>(&std::fs::read(shard_head_path(snapshot, j)).ok()?)?;
+    let bytes = std::fs::read(shard_ring_path(snapshot, j)).ok()?;
+    if bytes.len() != CANON_RING_SLOTS * CANON_SLOT_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = head.0;
+    while i > 0 && out.len() < CANON_RING_SLOTS {
+        i -= 1;
+        let at = i as usize % CANON_RING_SLOTS * CANON_SLOT_BYTES;
+        match canon_unslot(&bytes[at..at + CANON_SLOT_BYTES]) {
+            Some(e) if e.0 == i => out.push(e),
+            _ => break,
+        }
+    }
+    out.reverse();
+    Some((head, out))
+}
+
+/// ⭐ SOLSTICE SC2 — the chain's shard-count ring beside the snapshot (`Node::canon_k`): 48 bytes, rewritten whole.
+pub fn canon_k_path(snapshot: &PathBuf) -> PathBuf {
+    snapshot.with_extension("canonk")
+}
+pub fn save_canon_k(snapshot: &PathBuf, k: &crate::canon_chain::KRing) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(k).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = snapshot.with_extension("canonk.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, canon_k_path(snapshot))
+}
+#[must_use]
+pub fn load_canon_k(snapshot: &PathBuf) -> Option<crate::canon_chain::KRing> {
+    crate::chain_object::decode_exact::<crate::canon_chain::KRing>(&std::fs::read(canon_k_path(snapshot)).ok()?)
+}
+
 pub fn load_canon(snapshot: &PathBuf) -> Option<CanonSidecar> {
     let bytes = std::fs::read(canon_path(snapshot)).ok()?;
     let v = crate::chain_object::decode_exact::<CanonSidecar>(&bytes)?;
@@ -1970,6 +2156,38 @@ pub fn save_window_anchor(snapshot: &PathBuf, ordinal: u64, peaks_hex: &str) -> 
 pub fn load_window_anchor(snapshot: &PathBuf) -> Option<(u64, String)> {
     let bytes = std::fs::read(window_anchor_path(snapshot)).ok()?;
     crate::chain_object::decode_exact::<(u64, String)>(&bytes)
+}
+
+/// ⭐ A-F217 (lane eco 2026-12-03, docs/RESTART-RING-REPLAY-DEEP-AUDIT-20261203.md) — THE STREAM RING beside the snapshot
+/// (`Node::completed_windows`: `(ordinal, [(level, window, root)])` for the last `anchor_ring_len()` folded ordinals, oldest first).
+/// Without it every boot rebuilt the ring by replaying the whole ring reach (MEASURED: the origin's 03:56 restart was DOWN 44 min,
+/// ~40 of them this replay under load). A CACHE that decides nothing: the boot believes it only when it is whole and true against
+/// the window index it just restored (`Node::stream_ring_restored_whole`), else it replays exactly as before. Its own file, never a
+/// fold-record segment (ROLLBACK, read: the fold record's decoder refuses a tail magic it does not know, so a segment would make the
+/// build before this one refuse the checkpoint; an unknown file it simply never reads).
+/// LOCAL-STORAGE-REQUIRED: the O(1) restart cardinal ("restart is an O(1) frontier resume plus delta replay, never full replay"):
+/// the only other source of this ring is replaying the whole ring reach at every boot (the 40-minute outage), and no proof the node
+/// carries holds per-window roots; it is a restart cache judged against the restored index, exactly as the window index's own
+/// cache files beside the same snapshot (T1.7), and never authority (a ring the index does not confirm is dropped and replayed).
+/// bound: one file of ≈ 216 KB (3,600 ordinals, `anchor_ring_len()`, × about one completed window each × ~60 B postcard: ordinal 8 +
+/// level 1 + window 8 + root ~40 as varints; arithmetic, not measured), overwritten whole at each checkpoint. cons: none —
+/// f(fixed constants) (`anchor_ring_len()`), no history term: the file never grows with height, blocks or notes.
+pub type StreamRing = Vec<(u64, Vec<(u8, u64, crate::spend_frontier::Digest4)>)>;
+pub fn stream_ring_path(snapshot: &PathBuf) -> PathBuf {
+    snapshot.with_extension("streamring")
+}
+pub fn save_stream_ring(snapshot: &PathBuf, ring: &StreamRing) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(ring).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = snapshot.with_extension("streamring.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &stream_ring_path(snapshot))
+}
+/// The stream ring the last checkpoint wrote, or `None` (no file, a file that does not decode exactly, or one longer than
+/// `max_ordinals`: a hostile or foreign file is never read past the ring's own bound).
+pub fn load_stream_ring(snapshot: &PathBuf, max_ordinals: usize) -> Option<StreamRing> {
+    let bytes = std::fs::read(stream_ring_path(snapshot)).ok()?;
+    let ring = crate::chain_object::decode_exact::<StreamRing>(&bytes)?;
+    (!ring.is_empty() && ring.len() <= max_ordinals).then_some(ring)
 }
 
 /// ⭐⭐ T1.7 — THE WINDOW INDEX IS A VERIFIED RESUME CACHE (Bitcoin's chainstate shape, the chain stays the authority).
@@ -2038,15 +2256,87 @@ pub fn load_window_index(snapshot: &PathBuf) -> crate::window_index::WindowIndex
 pub fn da_records_path(snapshot: &PathBuf) -> PathBuf {
     snapshot.with_extension("darecs")
 }
-pub fn save_da_records(snapshot: &PathBuf, rows: &[(u64, [u8; 32], Vec<Vec<u8>>, [u8; 32])]) -> std::io::Result<()> {
-    let bytes = postcard::to_allocvec(rows).map_err(|e| std::io::Error::other(e.to_string()))?;
+
+/// ⭐ PAIR-ROWS (A-F171, lane o1 2026-11-30) — one held block's PAIR-lane notes: its main record address (the key a pair position
+/// resolves to: `oli::pair_ordinal_parts` → the main ordinal → `da_addr_at_ordinal`), its pair record id (the address a fetch row
+/// names), and per lane its index and its REAL slots (`count` × `faucet::PAIR_NOTE_BYTES`, the lane's first `count` slots).
+pub type PairRow = (u64, u64, Vec<(u16, Vec<u8>)>);
+/// The pair rows beside the snapshot (`<stem>.pairrows`): this node's own held rows, the same class as the snapshot's circulating
+/// record rows, kept while their main record is held (`Node::prune_pair_rows`), restored as held, never fetched.
+/// LOCAL-STORAGE-REQUIRED: a pair note's bytes (every Solstice change note and every reward) ride only its block's body; once the
+/// block window drops the block, no proof, DA record or wire field carries them, and a seed restore that located the note must
+/// fetch its bytes to open it (A-F171). It is the record row of the pair lane, the class `circulating_records` already persists.
+/// bound: 65 B per real pair note, kept only while its main record row is held (the held-row class's own pruner), one file
+/// rewritten whole per checkpoint; cover slots are never kept. cons: no growth term the node did not already carry — the release
+/// before Solstice kept the same change note in that class at 1,153 B. O1-INFINITY-REVIEWED: bounded by the held main rows.
+pub fn pair_rows_path(snapshot: &PathBuf) -> PathBuf {
+    snapshot.with_extension("pairrows")
+}
+
+/// ⭐ SH5-CARRY (A-F169, lane o1 2026-11-30) — THE BRIDGE CHAIN'S FINAL END: `(record index, chain value)` of the canonical chain the
+/// release before Solstice stopped on, read ONCE at the migrating boot through the frozen canon head (before SH5d moves it aside)
+/// and written here (`<stem>.bridgeend`). A pre-Solstice note's carry is verified against it (`Node::canon_absence_refusal_at`).
+/// LOCAL-STORAGE-REQUIRED: the bridge's head file is moved aside at the handoff and its chain value is carried by no block, record
+/// or proof of the Solstice chain; every carry's verify needs it. bound: one constant 40-byte file, written once. cons: none —
+/// f(fixed constants), no growth term. O1-INFINITY-REVIEWED: one value, never a term in height, records or notes.
+pub fn bridge_end_path(snapshot: &PathBuf) -> PathBuf {
+    snapshot.with_extension("bridgeend")
+}
+pub fn save_bridge_end(snapshot: &PathBuf, end: &(u64, crate::spend_frontier::Digest4)) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(end).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = snapshot.with_extension("bridgeend.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, bridge_end_path(snapshot))
+}
+pub fn load_bridge_end(snapshot: &PathBuf) -> Option<(u64, crate::spend_frontier::Digest4)> {
+    crate::chain_object::decode_exact::<(u64, crate::spend_frontier::Digest4)>(&std::fs::read(bridge_end_path(snapshot)).ok()?)
+}
+
+/// ⭐ SH5-CARRY — THE CARRIED SET: the bridge nullifier of every pre-Solstice note the fold applied a carry for (`<stem>.carried`), so a
+/// second carry of one note is refused. LOCAL-STORAGE-REQUIRED: no node holds the pre-Solstice spent set (the bridge's canonical
+/// window is 1,024 records) and a carried note's nullifier is laid on no record a later carry's proof can be checked against. bound:
+/// 32 B per pre-Solstice note ever carried — a CLOSED set, at most the notes that existed at the handoff (no note can be made before
+/// H after H). cons: none on any axis that grows with height, blocks or spends — f(the handoff's fixed note count).
+/// O1-INFINITY-REVIEWED: bounded by the pre-H note count, a constant fixed at H.
+pub fn carried_path(snapshot: &PathBuf) -> PathBuf {
+    snapshot.with_extension("carried")
+}
+pub fn save_carried(snapshot: &PathBuf, set: &[[u8; 32]]) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(set).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = snapshot.with_extension("carried.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, carried_path(snapshot))
+}
+pub fn load_carried(snapshot: &PathBuf) -> Option<Vec<[u8; 32]>> {
+    crate::chain_object::decode_exact::<Vec<[u8; 32]>>(&std::fs::read(carried_path(snapshot)).ok()?)
+}
+// These caches use the same byte columns as the live block window. Borrow every
+// row during save and own it only when restoring. Historical files remain readable.
+type DaRow = (u64, [u8; 32], Vec<Vec<u8>>, [u8; 32]);
+pub(crate) type PairBytes<'a> = serde_with::ser::SerializeAsWrap<'a, [PairRow], [crate::sync::sidecar_bytes::Pair]>;
+pub(crate) type RecordBytes<'a> = serde_with::ser::SerializeAsWrap<'a, [DaRow], [crate::sync::sidecar_bytes::Record]>;
+type PairFile = serde_with::de::DeserializeAsWrap<Vec<PairRow>, Vec<crate::sync::sidecar_bytes::Pair>>;
+type RecordFile = serde_with::de::DeserializeAsWrap<Vec<DaRow>, Vec<crate::sync::sidecar_bytes::Record>>;
+
+pub fn save_pair_rows(snapshot: &PathBuf, rows: &[PairRow]) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(&PairBytes::new(rows)).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = snapshot.with_extension("pairrows.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, pair_rows_path(snapshot))
+}
+pub fn load_pair_rows(snapshot: &PathBuf) -> Option<Vec<PairRow>> {
+    let bytes = std::fs::read(pair_rows_path(snapshot)).ok()?;
+    crate::chain_object::decode_exact::<PairFile>(&bytes).map(PairFile::into_inner)
+}
+pub fn save_da_records(snapshot: &PathBuf, rows: &[DaRow]) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(&RecordBytes::new(rows)).map_err(|e| std::io::Error::other(e.to_string()))?;
     let tmp = snapshot.with_extension("darecs.tmp");
     std::fs::write(&tmp, &bytes)?;
     std::fs::rename(&tmp, da_records_path(snapshot))
 }
-pub fn load_da_records(snapshot: &PathBuf) -> Option<Vec<(u64, [u8; 32], Vec<Vec<u8>>, [u8; 32])>> {
+pub fn load_da_records(snapshot: &PathBuf) -> Option<Vec<DaRow>> {
     let bytes = std::fs::read(da_records_path(snapshot)).ok()?;
-    crate::chain_object::decode_exact::<Vec<(u64, [u8; 32], Vec<Vec<u8>>, [u8; 32])>>(&bytes)
+    crate::chain_object::decode_exact::<RecordFile>(&bytes).map(RecordFile::into_inner)
 }
 
 /// ⭐⭐ G1 — THE RESTART CENSUS (lane a 2026-10-22): THE GRAFT'S PER-TX NULLIFIER RECORD IS A VERIFIED RESUME CACHE TOO.
@@ -2087,7 +2377,7 @@ pub fn snapshot_file_exists(path: &PathBuf) -> bool {
 /// has a `migrate()`, by construction (§AG), so there is no path from any of them into a live snapshot.
 /// The door diagnosis, reachable from the crate's other test modules (node.rs owns the v25 fixture).
 #[cfg(test)]
-pub(crate) fn pre_fork_door_diagnosis_for_tests(bytes: &[u8]) -> String {
+pub fn pre_fork_door_diagnosis_for_tests(bytes: &[u8]) -> String {
     pre_fork_door_diagnosis(bytes)
 }
 
@@ -2196,6 +2486,56 @@ pub fn load(path: &PathBuf) -> Option<NodeSnapshot> {
 }
 
 /// [`load`] plus the DB-270 step-2 fold record the same file carries (one read, at boot).
+/// SH5d — move the pre-Solstice sidecars of the snapshot at `path` aside (`<name>.pre-solstice`): the window index
+/// (`<stem>.windows`), the window anchor (`<stem>.winanchor`) and the block window directory (`pruning-window-<port>` beside it,
+/// the port read from the snapshot's `state-<port>` stem). Each that exists is renamed, never deleted.
+/// ⭐ SH5-CANON-FRESH (A-F169 L3, lane o1 2026-11-30) — AND THE OLD RELEASE'S CANONICAL CHAIN (`<stem>.canon`, `.canonhead`,
+/// `.canonring`). Its slot layout is this release's, but its STEP is not: the release before Solstice folds `chain_step` over a
+/// `Record`, this one `span_chain::record_step` over a `SpanRecord` with span and epoch closes (B1), so no record of the old ring
+/// links under this release's rule. MEASURED (real nodes, 2026-11-30 06:1x, `scratchpad/net/evidence/o1-handoff-20261130`): the
+/// kept ring read "233 record(s) … 1 link from its start, 1 back from the head's end", the node adopted record 233 to PULL its
+/// window, every peer had upgraded at the same height so none held one, and the fold waited on that pull for good
+/// (`[fold-wait-why] … the canonical window is being pulled` ×128+, served_seq 234 while blocks reached 352). So the state crosses
+/// H and the canonical chain does not: with these files aside the resume finds no canonical sidecar and the node stands on the
+/// chain every Solstice node begins with (`Node::genesis`'s idle genesis epoch, B1b), identically on every node that migrates —
+/// a pure function of this release's constants, no peer asked. The old files are kept (`.pre-solstice`), never deleted: the
+/// bridge chain's end and window are what a pre-Solstice note's carry is judged against (A-F169, the turnstile).
+/// What accumulates: nothing (renames). What can disagree: nothing (every migrating node starts the same genesis epoch). What
+/// repairs it: n/a.
+/// O1-INFINITY-REVIEWED: at most six renames, once, at the migrating boot.
+/// ⭐ SH5-TAGS-CARRY — the pre-Solstice block window [`move_aside_pre_solstice`] moved aside beside the snapshot at `path`
+/// (`pruning-window-<port>.pre-solstice`), when it exists: every boot re-files its blocks' locator tags from it
+/// (`Node::refile_pre_solstice_tags`), as the window re-derive does for the window's own.
+#[must_use]
+pub fn pre_solstice_window_dir(path: &std::path::Path) -> Option<PathBuf> {
+    let (dir, port) = (path.parent()?, path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("state-"))?);
+    let d = dir.join(format!("{}{port}.pre-solstice", crate::block_window::WINDOW_DIR_PREFIX));
+    d.is_dir().then_some(d)
+}
+
+fn move_aside_pre_solstice(path: &PathBuf) {
+    let mut targets = vec![
+        window_index_dir(path),
+        path.with_extension("winanchor"),
+        canon_path(path),
+        canon_head_path(path),
+        canon_ring_path(path),
+    ];
+    if let (Some(dir), Some(port)) = (path.parent(), path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("state-"))) {
+        targets.push(dir.join(format!("{}{port}", crate::block_window::WINDOW_DIR_PREFIX)));
+    }
+    for t in targets {
+        if t.exists() {
+            let mut aside = t.clone().into_os_string();
+            aside.push(".pre-solstice");
+            match std::fs::rename(&t, &aside) {
+                Ok(()) => eprintln!("[upgrade] SH5d: {} moved aside (pre-Solstice blocks stay with the old release)", t.display()),
+                Err(e) => eprintln!("[upgrade] ⛔ SH5d: {} could not be moved aside: {e}", t.display()),
+            }
+        }
+    }
+}
+
 pub fn load_with_fold(path: &PathBuf) -> Option<(NodeSnapshot, Option<FoldRecord>)> {
     // This is the #106 boot checkpoint read, restored unchanged — ONE file, opened ONCE per process start
     // and never consulted again while the node runs. It is not a local-storage authority path: nothing here
@@ -2215,6 +2555,30 @@ pub fn load_with_fold(path: &PathBuf) -> Option<(NodeSnapshot, Option<FoldRecord
             return None;
         }
     };
+    // ⭐⭐ SH5d (docs/SOLSTICE-UPGRADE-SH5-DEEP-AUDIT-20261125.md) — A MIGRATED CHECKPOINT LEAVES THE OLD BLOCKS BEHIND. The block window
+    // and its index hold pre-Solstice blocks in the old encoding, which this release cannot decode (an unreadable entry reads as
+    // missing, and a fold that finds its own blocks missing waits on a peer: the A-F138 class). The state crossed the upgrade in the
+    // snapshot; the history stays with the old release, moved aside as `<name>.pre-solstice` (kept, never deleted), and the node
+    // resumes from the snapshot's tip as its anchor. The canonical ring (layout unchanged, read 2026-11-25) is kept.
+    if bytes.first() == Some(&76) && snap.schema == SNAPSHOT_SCHEMA {
+        // ⭐ SH5-CARRY: the bridge chain's final end, read through the frozen head before SH5d moves it aside (written once).
+        // O1-INFINITY-REVIEWED: one constant value read once at the handoff; no authority of the Solstice chain comes from it (it
+        // only names the end a pre-Solstice note's own proof must stand on), never a term in height.
+        // ⭐ A-F238 (lane eco, 2026-12-06): the end kept is the frozen head PADDED to the next span close with the bridge's own
+        // idle records (`bridge_kit_v76::padded_end`, at most 15 chain steps): a kit's proven end moves only at a span close, so a
+        // head off one could be reached by no kit and every carry would be refused. Every migrating node pads the same frozen
+        // head the same way (a pure function of it). O1-INFINITY-REVIEWED: the same one 40-byte value this boot already reads
+        // once at the handoff, stepped at most SPAN − 1 = 15 times: f(fixed constants), never a term in height or records.
+        if !bridge_end_path(path).exists() {
+            if let Some((head, _)) = load_canon_ring(path) {
+                match bridge_kit_v76::padded_end(head.0, &head.1).ok_or_else(|| "an idle record did not step".to_string()).and_then(|e| save_bridge_end(path, &e).map(|()| e).map_err(|e| e.to_string())) {
+                    Ok(e) => eprintln!("[upgrade] SH5-CARRY: the bridge chain's final end (record {}, padded to the span close at {}) is kept beside the snapshot", head.0, e.0),
+                    Err(e) => eprintln!("[upgrade] ⛔ SH5-CARRY: the bridge chain's final end could not be kept ({e}): no pre-Solstice note can be carried here"),
+                }
+            }
+        }
+        move_aside_pre_solstice(path);
+    }
     // Seed the monotone-persist watermark with the on-disk weight — this is what makes even a process
     // that DECLINES to adopt the loaded state (an island twin, a fresh-env spawn) unable to overwrite
     // the tall checkpoint with its own lighter one (see `HEAVIEST_SEEN` / `save`). Two fixed words, O(1).
@@ -2261,7 +2625,17 @@ pub fn decode_checkpoint(bytes: &[u8]) -> Result<(NodeSnapshot, Option<FoldRecor
         // v31 door's own law now applied uniformly to v25..v33. The hash replacement is a RE-GENESIS: an
         // operator moves the pre-fork file aside deliberately. Returning None routes into
         // `enable_persist`'s corrupt-load refusal (exit 97) rather than booting fresh beside real custody.
-        _ => return Err(resume_refusal_reason(bytes)),
+        // ⭐⭐ SH5c (docs/SOLSTICE-UPGRADE-SH5-DEEP-AUDIT-20261125.md) — THE ONE MIGRATING DOOR: a schema-76 checkpoint written by the
+        // release before Solstice 1.0, once its chain activated Solstice, is carried into this layout (`legacy_v76::migrate_snapshot`);
+        // its next save rewrites it at this schema. The state crosses the upgrade, never the history.
+        _ => match crate::legacy_v76::migrate_snapshot(bytes) {
+            Ok(Some(s)) => {
+                eprintln!("[upgrade] SH5c: a pre-Solstice checkpoint (schema 76) migrated into schema {SNAPSHOT_SCHEMA} at the Solstice handoff");
+                s
+            }
+            Ok(None) => return Err(resume_refusal_reason(bytes)),
+            Err(why) => return Err(why),
+        },
     };
     Ok((snap, fold_record_of(bytes)))
 }
@@ -2271,7 +2645,7 @@ pub fn decode_checkpoint(bytes: &[u8]) -> Result<(NodeSnapshot, Option<FoldRecor
 /// varint-encodes integers, so a plain `u64`/`u128` field would creep up logarithmically as the chain climbs; these
 /// emit exactly 8 / 16 bytes at EVERY height. Applied via `#[serde(with = ...)]` on the counter fields.
 #[cfg(test)]
-pub(crate) mod real_v27_fixture_tests {
+pub mod real_v27_fixture_tests {
     //! ⛔⛔⛔ A LEGACY DOOR WITH NO TEST AGAINST REAL BYTES IS A DOOR NOBODY HAS OPENED.
     //!
     //! The v26 incident taught that postcard is POSITIONAL and every schema bump needs a frozen decoder.
@@ -2289,14 +2663,14 @@ pub(crate) mod real_v27_fixture_tests {
     /// tests below) build the reader on the chain the bytes came from. Hoisted from the closures inside
     /// `a_real_live_snapshot_carries_through_the_door…` 2026-09-02 after persist.rs:1304 referenced them as
     /// module fns and the crate stopped compiling for every session.
-    pub(crate) fn testnet_params() -> crate::params::ChainParams {
+    pub fn testnet_params() -> crate::params::ChainParams {
         let mut p = crate::params::ChainParams::default();
         p.genesis_parity_commit = crate::params::network_genesis_prefix("testnet");
         p.net_prefix_len = p.genesis_parity_commit.len();
         p
     }
 
-    pub(crate) fn testnet_genesis() -> crate::block::Block {
+    pub fn testnet_genesis() -> crate::block::Block {
         let mut g = crate::node::tests::genesis_block();
         g.header = crate::block::genesis_header_for_network(
             &crate::params::network_genesis_prefix("testnet"),
@@ -2502,7 +2876,7 @@ pub(crate) mod real_v27_fixture_tests {
 
 }
 
-mod fixed_u64 {
+pub mod fixed_u64 {
     pub fn serialize<S: serde::Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(&v.to_be_bytes())
     }
@@ -2524,7 +2898,7 @@ mod fixed_u64 {
     }
 }
 
-mod fixed_u128 {
+pub mod fixed_u128 {
     pub fn serialize<S: serde::Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(&v.to_be_bytes())
     }
@@ -2699,7 +3073,7 @@ mod live_snapshot_probe {
     /// Point it at a snapshot with MONEROUSD_SNAP_PROBE=/path/to/state-NNNNN.snap
     #[test]
     fn attribute_a_real_on_disk_snapshot_when_one_is_named() {
-        let Ok(path) = std::env::var("MONEROUSD_SNAP_PROBE") else {
+        let Ok(path) = crate::penv::var("MONEROUSD_SNAP_PROBE") else {
             eprintln!("[snap-probe] no MONEROUSD_SNAP_PROBE set — nothing to attribute (not a failure)");
             return;
         };
@@ -2849,7 +3223,7 @@ fn probe_live_checkpoint_ledger_histogram() {
 
 #[cfg(all(test, feature = "pins-core"))]
 mod db341_one_state_dir {
-    /// ⛔ DB-341 — ONE BASE FOR EVERY PER-NODE FILE. REJECTS any `".usdmd-node"` path literal outside `node_files.rs` (the
+    /// ⛔ DB-341 — ONE BASE FOR EVERY PER-NODE FILE. REJECTS any `".usdmd-node"` path literal outside `node_paths.rs` (the
     /// one definition), `lifecycle.rs` (the machine-level LaunchAgent sentinel launchd watches at a fixed home path) and
     /// `harness/` (the operator's view of a CHILD process's datadir). A second formula is how the validator key split
     /// three ways and how an isolated node read the operator's live custody books. CALIBRATED: the census flags the old
@@ -2878,7 +3252,7 @@ mod db341_one_state_dir {
                     }
                     continue;
                 }
-                if !rel.ends_with(".rs") || rel == "node_files.rs" || rel == "lifecycle.rs" {
+                if !rel.ends_with(".rs") || rel == "node_paths.rs" || rel == "lifecycle.rs" {
                     continue;
                 }
                 // O1-INFINITY-REVIEWED: a #[test] census reads this crate's SOURCE files once — never node state; its cost is f(number of source files), independent of chain height or note count.

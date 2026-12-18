@@ -125,11 +125,28 @@ fn terms_are_sane(t: &OrderTerms) -> bool {
 ///
 /// The payout note is sealed to `(my_ek, my_spk)` — this wallet's own scan and spend keys — so the maker finds and
 /// spends it later by ordinary scanning, with no new discovery path to get wrong.
+/// ⭐ PERFECT-CHAIN B4 — the maker's lot note as an absence carrier holds it: `(private nullifier, leaf)`.
+#[must_use]
+pub fn maker_lot_entry(lot_owner: &usdm_decider::whir_rec_block::NoteOwner, terms: &OrderTerms) -> (Digest4, Digest4) {
+    let leaf = usdm_decider::whir_rec_block::asset_note_cm(terms.lot, terms.asset_a, lot_owner.opening());
+    (usdm_decider::whir_rec_block::note_nullifier(&lot_owner.nk, &leaf), leaf)
+}
+
+/// ⭐ PERFECT-CHAIN B4 — the taker's paying note as an absence carrier holds it: `(private nullifier, leaf)`.
+#[must_use]
+pub fn taker_pay_entry(pay_owner: &usdm_decider::whir_rec_block::NoteOwner, pay_value: u64, terms: &OrderTerms) -> (Digest4, Digest4) {
+    let leaf = usdm_decider::whir_rec_block::asset_note_cm(pay_value, terms.asset_b, pay_owner.opening());
+    (usdm_decider::whir_rec_block::note_nullifier(&pay_owner.nk, &leaf), leaf)
+}
+
+/// ⭐ B4: `tag_epoch` is the epoch the maker's half states (the wallet reads it from its carrier, `maker_lot_entry`); the order
+/// rests in that epoch only: a fill states the same epoch for both halves, and strict landing refuses it once the epoch closes.
 pub fn post_order(
     my_ek: &[u8],
     my_spk: &Digest4,
     lot_owner: usdm_decider::whir_rec_block::NoteOwner,
     terms: &OrderTerms,
+    tag_epoch: u64,
 ) -> Result<PostedOrder, OrderError> {
     if !terms_are_sane(terms) {
         return Err(OrderError::MalformedTerms);
@@ -141,7 +158,7 @@ pub fn post_order(
         .ok_or(OrderError::SealFailed)?;
     // DB-363: ONE blinding draw where the order is assembled; the half and the lot note's membership carrier share it.
     let lc_blind = usdm_decider::whir_rec_block::fresh_lc_blind().ok_or(OrderError::BlindingUnavailable)?;
-    let w = MakerHalfWitness { owner: lot_owner, payout_opening, lc_blind };
+    let w = MakerHalfWitness { owner: lot_owner, payout_opening, lc_blind, tag_epoch };
     let (carrier, public) = prove_order_maker_half(&w, terms).ok_or(OrderError::ProveFailed)?;
     Ok(PostedOrder {
         carrier,
@@ -165,8 +182,10 @@ pub fn fill_order(
     maker_payout_note: &[u8],
     terms: &OrderTerms,
     fee_bps: u64,
+    // ⭐ B4: the maker's order's epoch (`OrderWire::tag_epoch`): both halves of a fill state one
+    tag_epoch: u64,
 ) -> Result<BuiltFill, OrderError> {
-    fill_order_with_record(my_ek, my_spk, pay_owner, pay_value, maker_payout_note, terms, fee_bps, None)
+    fill_order_with_record(my_ek, my_spk, pay_owner, pay_value, maker_payout_note, terms, fee_bps, None, tag_epoch)
 }
 
 /// [`fill_order`]'s one body. ⭐ DB-288 §9: with `payout_record = Some((out_sk, j))` the taker's PAYOUT note (the lot it
@@ -182,6 +201,7 @@ pub fn fill_order_with_record(
     terms: &OrderTerms,
     fee_bps: u64,
     payout_record: Option<(&[u8; 32], u64)>,
+    tag_epoch: u64,
 ) -> Result<BuiltFill, OrderError> {
     if !terms_are_sane(terms) {
         return Err(OrderError::MalformedTerms);
@@ -223,7 +243,7 @@ pub fn fill_order_with_record(
             .ok_or(OrderError::SealFailed)?;
     // DB-363: ONE blinding draw where the fill is assembled; the half and the paying note's membership carrier share it.
     let lc_blind = usdm_decider::whir_rec_block::fresh_lc_blind().ok_or(OrderError::BlindingUnavailable)?;
-    let w = TakerHalfWitness { value_in: pay_value, owner: pay_owner, change_opening, payout_opening, lc_blind };
+    let w = TakerHalfWitness { value_in: pay_value, owner: pay_owner, change_opening, payout_opening, lc_blind, tag_epoch };
     let (carrier, public) =
         prove_order_taker_half(&w, terms, fee_bps).ok_or(OrderError::ProveFailed)?;
     Ok(BuiltFill {
@@ -288,12 +308,12 @@ mod tests {
         let t = terms();
         let (maker_ek, _maker_dk, maker) = wallet(1);
         let (taker_ek, taker_dk, taker) = wallet(2);
-        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t)
+        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t, 0)
             .expect("the maker rests an order");
         let pay_owner = lot_of(&taker, &[55, 66, 77, 88]);
         let out_sk = [0x3Cu8; 32];
         let fill =
-            fill_order_with_record(&taker_ek, &taker.spk, pay_owner, 10_000_000, &order.payout_note, &t, FEE, Some((&out_sk, 5)))
+            fill_order_with_record(&taker_ek, &taker.spk, pay_owner, 10_000_000, &order.payout_note, &t, FEE, Some((&out_sk, 5)), 0)
                 .expect("a stranger fills it, recording its input");
         assert!(
             verify_order_fill(&order.carrier, &order.public, &fill.carrier, &fill.public, &t, FEE),
@@ -310,7 +330,7 @@ mod tests {
             Some((t.lot, t.asset_a)),
             "the taker's own scan reads the lot it bought"
         );
-        let plain = fill_order(&taker_ek, &taker.spk, pay_owner, 10_000_000, &order.payout_note, &t, FEE)
+        let plain = fill_order(&taker_ek, &taker.spk, pay_owner, 10_000_000, &order.payout_note, &t, FEE, 0)
             .expect("fills without a record");
         assert_ne!(
             crate::pq::open_self_note_record(&plain.payout_note, &taker_dk, &taker.spk, &out_sk, "chg", 5),
@@ -327,8 +347,8 @@ mod tests {
         let (maker_ek, maker_dk, maker) = wallet(1);
         let (taker_ek, taker_dk, taker) = wallet(2);
 
-        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t).expect("the maker rests an order");
-        let fill = fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[55, 66, 77, 88]), 10_000_000, &order.payout_note, &t, FEE)
+        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t, 0).expect("the maker rests an order");
+        let fill = fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[55, 66, 77, 88]), 10_000_000, &order.payout_note, &t, FEE, 0)
             .expect("a stranger fills it");
 
         assert!(
@@ -381,7 +401,7 @@ mod tests {
         let t = terms();
         let (maker_ek, _maker_dk, maker) = wallet(1);
         let (_taker_ek, taker_dk, taker) = wallet(2);
-        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t).unwrap();
+        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t, 0).unwrap();
         assert!(
             crate::pq::scan_note_full_asset(&order.payout_note, &taker_dk, &taker.spk).is_none()
                 && crate::pq::scan_note_full_asset(&order.payout_note, &taker_dk, &maker.spk).is_none(),
@@ -400,19 +420,19 @@ mod tests {
         // and fail with a proof error instead of a fact the user can act on.
         let need = t.pay_b + t.protocol_fee(FEE);
         assert!(need > t.pay_b, "a zero fee would make this boundary the same test as before");
-        let short = fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[1, 2, 3, 4]), need - 1, &[0u8; 1153], &t, FEE)
+        let short = fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[1, 2, 3, 4]), need - 1, &[0u8; 1153], &t, FEE, 0)
             .expect_err("one unit short of price-plus-fee cannot build a fill");
         assert_eq!(short, OrderError::Insufficient);
         assert!(short.reason().contains("does not hold enough"), "and says so in words a user can act on");
         // Holding the price BUT NOT THE FEE is refused for the same reason — this is the case a
         // fee-blind wallet would have accepted, so it is the one worth naming.
         assert_eq!(
-            fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[1, 2, 3, 4]), t.pay_b, &[0u8; 1153], &t, FEE).unwrap_err(),
+            fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[1, 2, 3, 4]), t.pay_b, &[0u8; 1153], &t, FEE, 0).unwrap_err(),
             OrderError::Insufficient,
             "the price alone no longer covers a fill"
         );
         // Paying EXACTLY price-plus-fee, with zero change, is honest and must still build.
-        assert!(fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[1, 2, 3, 4]), need, &[0u8; 1153], &t, FEE).is_ok());
+        assert!(fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[1, 2, 3, 4]), need, &[0u8; 1153], &t, FEE, 0).is_ok());
     }
 
     /// ⛔ MALFORMED TERMS NEVER REACH A BOOK: an asset traded for itself, a zero lot, or a zero price.
@@ -420,12 +440,12 @@ mod tests {
     fn malformed_terms_are_refused_on_both_sides() {
         let (ek, _dk, keys) = wallet(1);
         let same = OrderTerms { asset_b: terms().asset_a, ..terms() };
-        assert_eq!(post_order(&ek, &keys.spk, lot_of(&keys, &[1, 2, 3, 4]), &same).unwrap_err(), OrderError::MalformedTerms);
+        assert_eq!(post_order(&ek, &keys.spk, lot_of(&keys, &[1, 2, 3, 4]), &same, 0).unwrap_err(), OrderError::MalformedTerms);
         let zero_lot = OrderTerms { lot: 0, ..terms() };
-        assert_eq!(post_order(&ek, &keys.spk, lot_of(&keys, &[1, 2, 3, 4]), &zero_lot).unwrap_err(), OrderError::MalformedTerms);
+        assert_eq!(post_order(&ek, &keys.spk, lot_of(&keys, &[1, 2, 3, 4]), &zero_lot, 0).unwrap_err(), OrderError::MalformedTerms);
         let zero_price = OrderTerms { pay_b: 0, ..terms() };
         assert_eq!(
-            fill_order(&ek, &keys.spk, lot_of(&keys, &[1, 2, 3, 4]), 10, &[0u8; 1153], &zero_price, FEE).unwrap_err(),
+            fill_order(&ek, &keys.spk, lot_of(&keys, &[1, 2, 3, 4]), 10, &[0u8; 1153], &zero_price, FEE, 0).unwrap_err(),
             OrderError::MalformedTerms
         );
     }
@@ -438,10 +458,10 @@ mod tests {
         let t = terms();
         let (maker_ek, _md, maker) = wallet(1);
         let (taker_ek, _td, taker) = wallet(2);
-        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t).unwrap();
+        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t, 0).unwrap();
         let cheap = OrderTerms { pay_b: t.pay_b / 2, ..t };
         let fill =
-            fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[55, 66, 77, 88]), 10_000_000, &order.payout_note, &cheap, FEE)
+            fill_order(&taker_ek, &taker.spk, lot_of(&taker, &[55, 66, 77, 88]), 10_000_000, &order.payout_note, &cheap, FEE, 0)
             .expect("it builds for ITS OWN terms");
         assert!(
             !verify_order_fill(&order.carrier, &order.public, &fill.carrier, &fill.public, &t, FEE),
@@ -459,7 +479,7 @@ mod tests {
     fn the_published_payout_commitment_matches_the_note_bytes() {
         let t = terms();
         let (maker_ek, maker_dk, maker) = wallet(1);
-        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t).unwrap();
+        let order = post_order(&maker_ek, &maker.spk, lot_of(&maker, &[11, 22, 33, 44]), &t, 0).unwrap();
         let (amt, seed, asset) =
             crate::pq::scan_note_full_asset(&order.payout_note, &maker_dk, &maker.spk).expect("ours");
         assert_eq!(asset_note_cm(amt, asset, maker.view().opening(&seed)), order.public.payout_cm);

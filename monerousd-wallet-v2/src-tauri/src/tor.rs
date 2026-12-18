@@ -130,6 +130,72 @@ fn start_forwarder(onion: String, remote_port: u16, local_port: u16) -> bool {
     true
 }
 
+/// ⭐ PUBLIC-SOURCE (2026-11-29) — the public Zcash light-wallet servers (lightwalletd gRPC on 443) a held Zcash balance syncs from when
+/// no custodian serves Zcash. MEASURED 2026-11-29: each answered HTTP/2 through Tor (one operator, zec.rocks, across regions).
+pub const PUBLIC_TLS_HOSTS: [&str; 4] = ["zec.rocks", "na.zec.rocks", "eu.zec.rocks", "ap.zec.rocks"];
+
+/// ⭐ A TLS FORWARDER for a program of the wallet's own that speaks plain HTTP/2 (`zec-light`'s gRPC client has no TLS or proxy):
+/// `127.0.0.1:<local_port>` is carried over Tor, a fresh circuit per connection, to `<host>:443`, where the wallet opens the TLS
+/// (webpki roots, ALPN h2). `host` must be one of [`PUBLIC_TLS_HOSTS`]. Each target is started once.
+pub fn ensure_tls_forward(host: &str, local_port: u16) -> bool {
+    static STARTED: std::sync::Mutex<Vec<(String, u16)>> = std::sync::Mutex::new(Vec::new());
+    if !PUBLIC_TLS_HOSTS.contains(&host) {
+        eprintln!("[tor] refusing a TLS forward to {host}: not a public chain source");
+        return false;
+    }
+    let key = (host.to_string(), local_port);
+    let mut s = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if s.contains(&key) {
+        return true;
+    }
+    let Some(tor) = tor() else { return false };
+    let client_rx = tor.client_rx.clone();
+    let host = host.to_string();
+    tor.rt.spawn(async move {
+        let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[tor] TLS forwarder bind 127.0.0.1:{local_port} failed: {e}");
+                return;
+            }
+        };
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else { break };
+            let mut rx = client_rx.clone();
+            let host = host.clone();
+            tokio::spawn(async move {
+                let client = loop {
+                    if let Some(c) = rx.borrow_and_update().clone() {
+                        break c;
+                    }
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                };
+                let Ok(stream) = client.isolated_client().connect((host.as_str(), 443)).await else {
+                    eprintln!("[tor] TLS forward: Tor could not reach {host}");
+                    return;
+                };
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let Ok(cfg) = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions() else { return };
+                let mut cfg = cfg.with_root_certificates(roots).with_no_client_auth();
+                cfg.alpn_protocols = vec![b"h2".to_vec()];
+                let Ok(name) = rustls::pki_types::ServerName::try_from(host.clone()) else { return };
+                match futures_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, stream).await {
+                    Ok(tls) => {
+                        let mut outbound = tls.compat();
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                    Err(e) => eprintln!("[tor] TLS to {host}: {e}"),
+                }
+            });
+        }
+    });
+    s.push(key);
+    true
+}
+
 /// THE ONE ACCEPT LOOP of every loopback forwarder: each local connection waits for arti, then rides its own fresh
 /// circuit to `<onion>:<remote_port>`. Nothing else leaves this module.
 async fn carry_to_onion(
@@ -310,6 +376,96 @@ pub fn https_get(url: &str, max_bytes: usize, timeout_s: u64) -> Result<Vec<u8>,
                 return Ok(body);
             }
             Err("too many redirects".to_string())
+        })
+        .await
+        .map_err(|_| format!("no answer within {timeout_s} s"))?
+    })
+}
+
+/// ⭐ PUBLIC-SOURCE (2026-11-29; user: "they are supposed to be able to hold their own assets without custodians") — the public
+/// JSON-RPC hosts a held Ether or SOL balance is read from when no custodian serves the chain, each answered over its OWN isolated
+/// Tor circuit (no two asks share an exit, so no host links two of this wallet's addresses). MEASURED 2026-11-29 through Tor: each
+/// answered `eth_blockNumber` 0x194aa54 / `getSlot` (Cloudflare, llamarpc, Ankr and drpc's Solana refused a Tor client).
+pub const PUBLIC_RPC_HOSTS: [&str; 8] = [
+    "ethereum-rpc.publicnode.com",
+    "1rpc.io",
+    "eth.merkle.io",
+    "rpc.mevblocker.io",
+    "eth-mainnet.public.blastapi.io",
+    "rpc.flashbots.net",
+    "api.mainnet-beta.solana.com",
+    "solana-rpc.publicnode.com",
+];
+
+/// POST one JSON body to `https://<host><path>` over Tor (an isolated circuit), `host` one of [`PUBLIC_RPC_HOSTS`]; the answer's
+/// body, bounded by `max_bytes` and `timeout_s`. PQ: the TLS is the public host's classical crypto on its own data (the
+/// 2026-11-09 exception); nothing it answers is believed alone (`chain_proxy::agree`).
+pub fn https_post_json(host: &str, path: &str, body: &str, max_bytes: usize, timeout_s: u64) -> Result<Vec<u8>, String> {
+    if !PUBLIC_RPC_HOSTS.contains(&host) {
+        return Err(format!("refused: {host} is not a public chain source"));
+    }
+    let t = tor().ok_or("Tor could not start on this device")?;
+    let mut rx = t.client_rx.clone();
+    let (host, path, body) = (host.to_string(), path.to_string(), body.to_string());
+    t.rt.block_on(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(timeout_s), async move {
+            let client = loop {
+                if let Some(c) = rx.borrow().clone() {
+                    break c;
+                }
+                rx.changed().await.map_err(|_| "Tor stopped before it connected".to_string())?;
+            };
+            let stream = client.isolated_client().connect((host.as_str(), 443)).await.map_err(|e| format!("Tor could not reach {host}: {e}"))?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| format!("TLS name: {e}"))?;
+            let mut tls = futures_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+                .connect(name, stream)
+                .await
+                .map_err(|e| format!("TLS to {host}: {e}"))?;
+            use futures::io::{AsyncReadExt, AsyncWriteExt};
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: monerousd-wallet\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(req.as_bytes()).await.map_err(|e| format!("send: {e}"))?;
+            tls.flush().await.map_err(|e| format!("send: {e}"))?;
+            let mut raw = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = match tls.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+                    Err(e) => return Err(format!("read: {e}")),
+                };
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > max_bytes + 64 * 1024 {
+                    return Err(format!("refused: the answer is larger than {max_bytes} bytes"));
+                }
+            }
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("a malformed HTTP answer")?;
+            let head = String::from_utf8_lossy(&raw[..split]).to_string();
+            let body = raw[split + 4..].to_vec();
+            let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or("no HTTP status")?;
+            if status != 200 {
+                return Err(format!("{host} answered HTTP {status}"));
+            }
+            let chunked = head.lines().skip(1).any(|l| {
+                l.split_once(':').is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case("transfer-encoding") && b.trim().eq_ignore_ascii_case("chunked"))
+            });
+            let body = if chunked { dechunk(&body)? } else { body };
+            if body.len() > max_bytes {
+                return Err(format!("refused: the answer is larger than {max_bytes} bytes"));
+            }
+            Ok(body)
         })
         .await
         .map_err(|_| format!("no answer within {timeout_s} s"))?

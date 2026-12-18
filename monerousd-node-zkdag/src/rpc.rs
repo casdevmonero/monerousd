@@ -171,6 +171,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: BlockHeader {
             note_commitments_root: crate::hash::Hash32::hash(&[]),
@@ -184,6 +187,23 @@ mod tests {
                 transitions_root: crate::block::empty_transitions_root(),
                 cover_seed_commit: crate::hash::Hash32::ZERO,
                 member_ring_commit: crate::hash::Hash32::ZERO,
+                solstice_root: crate::hash::Hash32::ZERO,
+                solstice_pay: 0,
+                solstice_objects: crate::hash::Hash32::ZERO,
+                solstice_ledger_bind: 0,
+                pair_notes_root: crate::hash::Hash32::ZERO,
+                solstice_part_ios: Vec::new(),
+                solstice_part_ledger_ios: Vec::new(),
+                solstice_parts_root: Hash32::ZERO,
+                solstice_sidecars_root: Hash32::ZERO,
+                solstice_parts: 0,
+                solstice_ledger_tree_io: Hash32::ZERO,
+                solstice_part_da_roots: Vec::new(),
+                solstice_part_bodies: Vec::new(),
+                solstice_spacing_ms: 0,
+                solstice_part_sidecars: Vec::new(),
+                solstice_part_counts: Vec::new(),
+                solstice_held: 0,
                 account_targets_root: crate::block::da_sidecar_root_of(&[]),
                 bond_set_root: crate::block::da_sidecar_root_of(&[]),
                 dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -219,6 +239,12 @@ mod tests {
             tag_evidence: Vec::new(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
 
@@ -226,7 +252,7 @@ mod tests {
         let id = PqTx::content_id(blob);
         let mut s = 0u64;
         loop {
-            let tx = PqTx {
+            let tx = PqTx { fee_cm: [0u8; 32],
                 clock_ms: 0,
                 note_clues: Vec::new(),
                 account_targets: Vec::new(),
@@ -247,6 +273,7 @@ mod tests {
                 spend_or_decoy: Vec::new(),
                 member_carrier: Vec::new(),
                 member_tuple: Vec::new(),
+                pair_notes: Vec::new(),
             };
             if tx.stamp_work() >= need {
                 return tx;

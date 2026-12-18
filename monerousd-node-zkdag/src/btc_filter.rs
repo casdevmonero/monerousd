@@ -520,6 +520,29 @@ impl HeaderFollower {
         self.ring[self.ring.len() - 1]
     }
 
+    /// ⭐ BTC-LOCATOR (2026-11-29) — a block locator over the held chain, newest first: the last ten, then each step doubling, then the
+    /// oldest held (BORROWED: Bitcoin Core `CChain::GetLocator`). A peer answers headers from the newest one it shares, so a tip a
+    /// Bitcoin reorg replaced still finds the fork point inside the ring. MEASURED why: the sweep sent the tip alone; after a reorg no
+    /// peer had it, each answered from far back, the first header's parent was outside the ring (`UnknownParent`), and every filter
+    /// peer was set aside in turn (the testnet origin's log: 24 times), so the light client never moved again.
+    #[must_use]
+    pub fn locator(&self) -> Vec<[u8; 32]> {
+        let n = self.ring.len();
+        let mut out = Vec::new();
+        let (mut i, mut step) = (n as i64 - 1, 1i64);
+        while i >= 0 {
+            out.push(self.ring[i as usize].hash);
+            if out.len() >= 10 {
+                step *= 2;
+            }
+            i -= step;
+        }
+        if out.last() != Some(&self.ring[0].hash) {
+            out.push(self.ring[0].hash);
+        }
+        out
+    }
+
     /// How many headers of the most-work chain sit on `hash` (1 = it is the tip); `None` if it is not on that chain within
     /// the ring.
     #[must_use]

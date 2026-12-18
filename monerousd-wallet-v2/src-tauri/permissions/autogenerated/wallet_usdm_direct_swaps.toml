@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-usdm-direct-swaps"
+description = "Enables the wallet_usdm_direct_swaps command without any pre-configured scope."
+commands.allow = ["wallet_usdm_direct_swaps"]
+
+[[permission]]
+identifier = "deny-wallet-usdm-direct-swaps"
+description = "Denies the wallet_usdm_direct_swaps command without any pre-configured scope."
+commands.deny = ["wallet_usdm_direct_swaps"]

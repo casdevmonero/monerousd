@@ -153,10 +153,17 @@ struct Assembly {
     id: [u8; 32],
     total: usize,
     parts: Vec<Option<Vec<u8>>>,
-    /// when its parts were last asked for (the puller's clock): a join is LIVE for `stale_ms` after that
+    /// One reply per requested slice. A negative reply never supplies bytes.
+    refused: [bool; PARTS],
     asked_ms: u64,
-    /// C1: the form its parts are cut from (`gossip_encode_compact` when true): one form per join, never mixed.
     compact: bool,
+}
+
+impl Assembly {
+    fn receiving(&self, now_ms: u64, stale_ms: u64) -> bool {
+        now_ms.saturating_sub(self.asked_ms) < stale_ms
+            && self.parts.iter().zip(&self.refused).any(|(bytes, refused)| bytes.is_none() && !refused)
+    }
 }
 
 /// How many joins may be LIVE at once: the by-id lane's own width (`BULK_BY_ID_INFLIGHT` part asks in flight, `PARTS`
@@ -199,23 +206,35 @@ impl Assemblies {
     /// cut from other bytes, so none of them can land here); in the same form it keeps its parts, as `open` does.
     #[must_use]
     pub fn open_as(&mut self, id: [u8; 32], now_ms: u64, stale_ms: u64, compact: bool) -> bool {
-        if let Some(a) = self.ring.iter_mut().find(|a| a.id == id) {
-            if a.compact != compact {
-                *a = Assembly { id, total: 0, parts: vec![None; PARTS], asked_ms: now_ms, compact };
-            }
-            a.asked_ms = now_ms;
-            return true;
-        }
-        let live = self.ring.iter().filter(|a| now_ms.saturating_sub(a.asked_ms) < stale_ms).count();
-        if live >= LIVE_JOINS {
+        // A retry consumes the same bounded window as a new download.
+        // Keep the partial bytes for later, even after every request ended.
+        let existing = self.ring.iter().position(|a| a.id == id);
+        let busy = |a: &Assembly| a.receiving(now_ms, stale_ms);
+        if !existing.is_some_and(|i| busy(&self.ring[i])) && self.live(now_ms, stale_ms) >= LIVE_JOINS {
             return false;
         }
+        let fresh = || Assembly { id, total: 0, parts: vec![None; PARTS], asked_ms: now_ms, compact, refused: [false; PARTS] };
+        if let Some(i) = existing {
+            let a = &mut self.ring[i];
+            if a.compact != compact {
+                *a = fresh();
+            } else {
+                a.asked_ms = now_ms;
+                a.refused.fill(false);
+            }
+            return true;
+        }
         if self.ring.len() >= ASSEMBLY_RING {
-            // fewer than LIVE_JOINS of ASSEMBLY_RING are live, so the one asked longest ago is stale
-            let oldest = self.ring.iter().enumerate().min_by_key(|(_, a)| a.asked_ms).map_or(0, |(i, _)| i);
+            // A negative page cannot discard a partial download. Only the
+            // original local expiry or an empty, idle slot permits reuse.
+            let Some((oldest, _)) = self.ring.iter().enumerate().filter(|(_, a)| {
+                now_ms.saturating_sub(a.asked_ms) >= stale_ms
+                    || (!busy(a) && a.parts.iter().all(Option::is_none))
+            })
+                .min_by_key(|(_, a)| a.asked_ms) else { return false };
             self.ring.remove(oldest);
         }
-        self.ring.push(Assembly { id, total: 0, parts: vec![None; PARTS], asked_ms: now_ms, compact });
+        self.ring.push(fresh());
         true
     }
 
@@ -225,12 +244,28 @@ impl Assemblies {
         self.ring.retain(|a| a.id != *id || a.parts.iter().any(Option::is_some));
     }
 
-    /// How many joins are LIVE at `now_ms`: asked within `stale_ms` (the by-id re-ask interval) — blocks this node was told
-    /// exist and is receiving now. At `LIVE_JOINS` every download slot is busy. Read by this node's own production timer
-    /// (`NodeRuntime::behind_peers`, A-F60); no door reads it.
+    /// A negative reply ends just this request. Preserve the assembly for
+    /// retry against another supplier, with the same per-id retry clock.
+    /// A stray id, an unrelated encoding or a repeated reply has no effect.
+    pub fn unavailable(&mut self, id: &[u8; 32], part: u8, compact: bool) {
+        if let Some(a) = self.ring.iter_mut().find(|a| a.id == *id && a.compact == compact) {
+            if let Some(slot) = a.refused.get_mut(usize::from(part)) {
+                *slot = true;
+            }
+        }
+    }
+
+    /// Local evidence for the production timer. Whether another request can
+    /// start is a different question. Missing slices never cancel this clock.
+    pub fn recently_asked(&self, now_ms: u64, stale_ms: u64) -> usize {
+        self.ring.iter().filter(|a| now_ms.saturating_sub(a.asked_ms) < stale_ms).count()
+    }
+
+    /// Only live requests count against the window. Partial bytes stay in
+    /// the fixed ring across retries and disappear on restart.
     #[must_use]
     pub fn live(&self, now_ms: u64, stale_ms: u64) -> usize {
-        self.ring.iter().filter(|a| now_ms.saturating_sub(a.asked_ms) < stale_ms).count()
+        self.ring.iter().filter(|a| a.receiving(now_ms, stale_ms)).count()
     }
 
     /// Is `id` being joined?
@@ -264,8 +299,17 @@ impl Assemblies {
             return None;
         }
         let join = self.ring.remove(at);
-        let bytes: Vec<u8> = join.parts.into_iter().flatten().flatten().collect();
-        (bytes.len() == join.total).then_some(bytes)
+        // Reserve only the bytes actually held. Copy each range as a slice, in slot
+        // order, instead of flattening each received byte through an iterator.
+        let held = join.parts.iter().flatten().try_fold(0usize, |n, part| n.checked_add(part.len()))?;
+        if held != join.total {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(held);
+        for part in join.parts {
+            bytes.extend_from_slice(&part?);
+        }
+        Some(bytes)
     }
 
     /// The parts of `id` not yet landed (the re-ask names only these).
@@ -281,6 +325,54 @@ impl Assemblies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_bytes_stay_until_local_expiry() {
+        let mut joins = Assemblies::default();
+        for j in 0..ASSEMBLY_RING {
+            let id = [j as u8; 32];
+            assert!(joins.open(id, 100, 30_000));
+            let data = encode_answer(&id, 0, Some(&[4; 64]));
+            assert_eq!(joins.land(decode_answer(&data[8..]).unwrap().unwrap()), None);
+            for k in 0..PARTS as u8 {
+                joins.unavailable(&id, k, false);
+            }
+        }
+        assert_eq!(joins.live(101, 30_000), 0);
+        assert!(!joins.open([90; 32], 30_099, 30_000));
+        assert!(joins.open([90; 32], 30_100, 30_000));
+    }
+
+    #[test]
+    fn answered_parts_release_only_their_own_window_and_keep_received_bytes() {
+        let mut joins = Assemblies::default();
+        let id = [91; 32];
+        let bytes = [3; 64];
+        let part = |k| decode_answer(&encode_answer(&id, k, Some(&bytes))[8..]).unwrap().unwrap();
+        assert!(joins.open(id, 10, 30_000));
+        assert_eq!(joins.land(part(0)), None);
+        for k in 1..PARTS as u8 {
+            joins.unavailable(&id, k, true);
+            joins.unavailable(&[99; 32], k, false);
+            assert_eq!(joins.live(20, 30_000), 1);
+            joins.unavailable(&id, k, false);
+            joins.unavailable(&id, k, false);
+        }
+        assert_eq!(joins.live(21, 30_000), 0);
+        for j in 0..LIVE_JOINS {
+            assert!(joins.open([j as u8; 32], 22, 30_000));
+        }
+        assert!(!joins.open(id, 23, 30_000), "retry cannot exceed the window");
+        assert!(!joins.open([84; 32], 24, 30_000));
+        assert!(joins.open(id, 30_022, 30_000));
+        assert_eq!(joins.live(30_022, 30_000), 1);
+        assert!(!joins.missing(&id).contains(&0));
+        let mut got = None;
+        for k in 1..PARTS as u8 {
+            got = joins.land(part(k));
+        }
+        assert_eq!(got.as_deref(), Some(bytes.as_slice()));
+    }
 
     /// The ranges tile the block exactly, an answer round-trips, and every malformed answer is refused: a part out of
     /// range, a total past the frame, a slice longer or shorter than its range.
@@ -335,9 +427,17 @@ mod tests {
                 assert_eq!(joins.land(answer(k)), None, "a second copy of a part is refused");
             } else {
                 assert_eq!(got, Some(bytes.clone()), "every part landed: the block joins whole");
+                assert_eq!(got.as_ref().map(Vec::capacity), Some(bytes.len()), "reserve the exact assembled length once");
             }
         }
         assert!(!joins.is_open(&id), "a joined block leaves the ring");
+        assert!(joins.open(id, 1_500, STALE));
+        for k in 0..PARTS as u8 {
+            let mut oversized = answer(k);
+            oversized.total = usize::MAX;
+            assert!(joins.land(oversized).is_none(), "matching declarations cannot override the bytes held");
+        }
+        assert!(!joins.is_open(&id), "a bad total releases the assembly slot");
         assert!(joins.open(id, 2_000, STALE));
         let mut liar = answer(1);
         liar.total += 1;

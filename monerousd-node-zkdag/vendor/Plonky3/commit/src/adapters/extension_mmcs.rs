@@ -51,7 +51,7 @@ where
         &self,
         leaf: M,
         cosets: usize,
-        mut coset_rows: impl FnMut(&M, usize) -> RowMajorMatrix<EF>,
+        coset_rows: impl Fn(&M, usize) -> RowMajorMatrix<EF> + Sync,
     ) -> (Self::Commitment, Self::ProverData<M>) {
         // each coset is flattened exactly as `FlatMatrixView` flattens a row: every EF entry → its DIMENSION base
         // coordinates, in place, so a coset row hashes to the same leaf as the flattened `leaf` row

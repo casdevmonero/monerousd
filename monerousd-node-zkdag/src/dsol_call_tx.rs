@@ -89,6 +89,9 @@ pub struct CallFee {
     pub change_note: Vec<u8>,
     /// The change note's OLI clue (non-empty, ≤ `peg_in_tx::OWNER_CLUE_MAX`).
     pub change_clue: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -163,6 +166,35 @@ pub fn publisher_fee_cm(manifest: &ContractManifest, cid: &[u8; 32], tx_hash: &[
     Some(usdm_decider::whir_rec_block::asset_note_cm(manifest.fee(), usdm_decider::whir_rec_block::USDM_ASSET_TAG, opening))
 }
 
+/// The REFERENCE CONTRACT: the one DSOL program every proof of a deployed-contract call uses, from the node's pins
+/// (`dsol_call_tx::fixtures::program()` returns these bytes), netsim, and the real-node check `ui-live-dsol-call` (which reads
+/// them from the release's own `net_signer dsol-reference`). One source, so the rig deploys the bytes the pins prove.
+/// It writes one storage slot, emits one nullifier from THIS call's tx hash (two calls emit two tags; one secret twice is one
+/// tag, rightly a double spend) and returns: `main: PUSH_BYTES "key"; PUSH_U64 7; SSTORE; TX_HASH; NULLIFIER; RETURN`.
+/// Nothing in consensus names it: it is an ordinary program, deployed and called through the ordinary doors.
+#[must_use]
+pub fn reference_program() -> Vec<u8> {
+    use usdm_decider::dsol_vm::op;
+    let hdr = 5 + 8;
+    let mut out = vec![usdm_decider::dsol_vm::DSOL_VERSION];
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&usdm_decider::dsol_vm::entry_hash(b"main").to_le_bytes());
+    out.extend_from_slice(&(hdr as u32).to_le_bytes());
+    out.push(op::PUSH_BYTES);
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(b"key");
+    out.push(op::PUSH_U64);
+    out.extend_from_slice(&7u64.to_le_bytes());
+    out.push(op::SSTORE);
+    out.push(op::TX_HASH);
+    out.push(op::NULLIFIER);
+    out.push(op::RETURN);
+    out
+}
+
+/// The CPU-trace height class (log2 rows) the reference contract is deployed and proven at.
+pub const REFERENCE_HEIGHT_CLASS: u8 = 14;
+
 impl DsolCallTx {
     #[must_use]
     pub fn wire(&self) -> Vec<u8> {
@@ -208,7 +240,7 @@ impl DsolCallTx {
             return None;
         }
         let f = &t.fee;
-        if f.carrier.is_empty() || f.membership_carrier.is_empty() || f.membership_tip.is_empty() {
+        if !crate::asset_tx::fee_carriers_present(&f.carrier, &f.membership_carrier, &f.membership_tip) { // NAMES-CANON: the one rule
             return None;
         }
         if f.change_clue.is_empty() || f.change_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX {
@@ -343,7 +375,7 @@ impl DsolCallTx {
                 nf,
                 self.manifest.fee(),
                 lc,
-                usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC,
+                usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, f.tag_epoch
             )
     }
 

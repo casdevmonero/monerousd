@@ -68,6 +68,11 @@ pub struct PegInHeader {
     /// every node rebuilds the attested statement at apply and a stale signature can never complete
     /// another proposal for the same deposit.
     pub proposal_nonce: [u8; 32],
+    /// ⭐⭐ MINT-CLAIM (A-F216 + A-F201 part 2, FORMAT): the mint's slot tag — `N_d` when the requesting install claims device
+    /// slot `d` by this mint (its note filed at the claim's fixed locator `(chg.d, 1)`), a fresh random canonical digest when
+    /// its slot is decided; the two are not told apart. An own `OneTime` tag of the object (the window admits one record
+    /// carrying it), committed by `recipient` (`peg::peg_in_recipient` v3), canonical or not an object.
+    pub slot_tag: [u8; 32],
 }
 
 /// The EXACT payload type this class's bytes deserialize to: header, the confidential peg-in carrier, the
@@ -160,8 +165,11 @@ pub fn decode(payload: &[u8]) -> Option<PegInDecoded> {
     if owner_clue.is_empty() || owner_clue.len() > OWNER_CLUE_MAX {
         return None;
     }
-    if crate::peg::peg_in_recipient(&h.deposit_id, &owner_clue) != h.recipient {
-        return None; // a stripped or swapped clue: the signed recipient does not commit to it
+    if !crate::peg::mint_slot_tag_is_canonical(&h.slot_tag) {
+        return None; // MINT-CLAIM: a slot tag no claim could be (and a random one is drawn canonical too)
+    }
+    if crate::peg::peg_in_recipient(&h.deposit_id, &owner_clue, &h.slot_tag) != h.recipient {
+        return None; // a stripped or swapped clue or slot tag: the signed recipient does not commit to it
     }
     if sealed.len() > crate::peg_attest::PEG_ATTEST_SEALED_MAX {
         return None; // more envelopes than the bonded custodian set can hold
@@ -223,15 +231,47 @@ mod tests {
         vec![0xC7u8; OWNER_CLUE_MAX]
     }
 
+    fn slot() -> [u8; 32] {
+        crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[0x51, 0x07, 1, 2]))
+    }
+
     fn header() -> PegInHeader {
         PegInHeader {
             deposit_id: [1u8; 32],
-            recipient: crate::peg::peg_in_recipient(&[1u8; 32], &clue()),
+            recipient: crate::peg::peg_in_recipient(&[1u8; 32], &clue(), &slot()),
             new_reserve_commit: usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4]),
             new_minted_commit: usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]),
             delta_commit: usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]),
             proposal_nonce: [3u8; 32],
+            slot_tag: slot(),
         }
+    }
+
+    /// ⭐⭐ MINT-CLAIM (A-F216) — THE SLOT TAG IS UNDER THE QUORUM'S SIGNATURE AND IS ONE OF THE OBJECT'S OWN TAGS: a peg-in
+    /// whose slot tag a relay swapped (the signed recipient no longer opens), or whose tag is not a canonical digest, is
+    /// not an object; the honest one names its slot tag among its own one-time tags beside the deposit's, so the window
+    /// admits one record carrying it. CALIBRATION: the honest object decodes and the swapped copy differs only in the tag.
+    #[test]
+    fn mint_claim_a_peg_ins_slot_tag_is_signed_canonical_and_one_of_its_own_tags() {
+        let a = vec![MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
+        let enc = |h: &PegInHeader| encode(h, &[3u8; 16], &[4u8; 16], &[5u8; 16], &a, &[9u8; 64], &[], &clue());
+        assert!(decode(&enc(&header())).is_some(), "CALIBRATION: the honest peg-in decodes");
+        let other = crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[0x51, 0x07, 1, 3]));
+        let swapped = PegInHeader { slot_tag: other, ..header() };
+        assert!(decode(&enc(&swapped)).is_none(), "⛔ a peg-in whose slot tag a relay SWAPPED decoded");
+        let mut odd = [0xFFu8; 32];
+        odd[0] = 0x01;
+        let not_canonical =
+            PegInHeader { slot_tag: odd, recipient: crate::peg::peg_in_recipient(&[1u8; 32], &clue(), &odd), ..header() };
+        assert!(decode(&enc(&not_canonical)).is_none(), "⛔ a peg-in whose slot tag is no canonical digest decoded");
+        let blob = wire(&header(), &[3u8; 16], &[4u8; 16], &[5u8; 16], &a, &[9u8; 64], &[], &clue());
+        let own = crate::chain_object::object_own_nullifiers(&blob).expect("a peg-in names its own tags");
+        assert!(own.contains(&slot()), "⛔ the peg-in's slot tag is not one of its own tags: the window would admit two claims");
+        let roles = crate::chain_object::object_tag_roles(&blob).expect("a peg-in's tags have roles");
+        assert!(
+            roles.iter().any(|(t, r)| *t == slot() && *r == crate::chain_object::TagRole::OneTime),
+            "⛔ the slot tag is not a one-time tag of the peg-in"
+        );
     }
 
     /// ⭐ DB-273 §19 L1 — THE PEG-IN'S OWNER IS UNDER THE QUORUM'S SIGNATURE: the signed `recipient` commits to exactly

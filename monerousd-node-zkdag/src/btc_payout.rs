@@ -332,6 +332,23 @@ pub enum LegShare {
     Ask { vault: u32, from: [u8; 32], nullifier: [u8; 32], round: u32 },
     /// The signed parts of the cash-out that burned `nullifier` (an encoded `peg_out_tx::LegProof`), for `to`.
     Give { to: [u8; 32], nullifier: [u8; 32], proof: Vec<u8> },
+    /// ⭐ A-F343 — the ticket key of the cash-out (or unit close) `nullifier`, sealed to `to`'s registered custody key
+    /// (`frost_lane::seal_to`): what a vault mate that missed its epoch's release hour can never re-gather, since the epoch's
+    /// secret is erased with its round. A node of the version before this variant refuses to decode it and keeps the `Give`.
+    GiveKey { to: [u8; 32], nullifier: [u8; 32], sealed: Vec<u8> },
+}
+
+/// The one width of a sealed ticket key: the custody key's ciphertext, the 16-byte tag and the 32-byte key.
+#[must_use]
+pub fn leg_key_sealed_len() -> usize {
+    crate::pqkem::ciphertext_len() + 16 + 32
+}
+
+/// ⭐ A-F343 — THE ONE "this key opens this ticket" decision: the destination, pay-after and blind `key` opens ticket `t` to, only
+/// when they open the quorum-signed ticketed commitment the ticket holds (`cashout_ticket::open_ticketed`). The epoch's own release
+/// and a vault mate's hand both go through it, so a key handed by a lying mate books nothing.
+fn ticket_opens(t: &PendingTicket, key: &[u8; 32]) -> Option<(Vec<u8>, u64, Digest4)> {
+    crate::cashout_ticket::open_ticketed(key, &t.ticket, &crate::cashout_ticket::ct_commits(&t.epoch_ct), &t.redeem_commit)
 }
 
 impl LegShare {
@@ -345,8 +362,34 @@ impl LegShare {
         let m: Self = crate::chain_object::decode_exact(b)?;
         match &m {
             LegShare::Give { proof, .. } if proof.is_empty() || proof.len() > LEG_SHARE_PROOF_MAX => None,
+            LegShare::GiveKey { sealed, .. } if sealed.len() != leg_key_sealed_len() => None,
             _ => Some(m),
         }
+    }
+}
+
+/// ⭐ A-F343 part 2 — THE OWNER'S KEY HANDED TO CUSTODY (`WireMsg::TicketKey`): the node that built a cash-out's ticket for its own
+/// wallet hands the ticket key, sealed to each custodian of the paying vault, once the release is still owed after its epoch's
+/// release hour closed (`PayoutLane::hand_ticket_keys`). Every node relays it once while it shows the release owed; a custodian
+/// opens only its own seal and believes the key only through the ticket's quorum-signed commitment (`ticket_opens`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketKeyMsg {
+    pub nullifier: [u8; 32],
+    /// O1-FOOTPRINT-REVIEWED: 1 to `custody_vaults::VAULT_MAX` seals (one vault's custodians), each exactly `leg_key_sealed_len()` bytes
+    /// (`decode` refuses others).
+    pub sealed: Vec<([u8; 32], Vec<u8>)>,
+}
+
+impl TicketKeyMsg {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).unwrap_or_default()
+    }
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let m: Self = crate::chain_object::decode_exact(bytes)?;
+        (!m.sealed.is_empty() && m.sealed.len() <= crate::custody_vaults::VAULT_MAX && m.sealed.iter().all(|(_, s)| s.len() == leg_key_sealed_len()))
+            .then_some(m)
     }
 }
 
@@ -636,10 +679,15 @@ const RESEND_BACKOFF_MAX_SHIFT: u32 = 6;
 /// The lane: the book, the proposals in flight, the burns owed on another chain awaiting their own lane (drained
 /// every tick), and the poll clock.
 pub struct PayoutLane {
+    // One single-piece sale per isolated fixture. Keep only the most recent
+    // confirmation in this process. Never persist or log a burn/payment link.
+    #[cfg(all(test, feature = "pins-harness"))]
+    pub confirmed_sale: Option<([u8; 32], [u8; 32], u64)>,
     book: CustodyBook,
     book_path: PathBuf,
     slots: BTreeMap<[u8; 32], Slot>,
-    foreign: Vec<([u8; 32], Obligation)>,
+    /// Each with its burn's set nullifier (A-F340: the leg's own key, or a unit close's nullifier for each of its pieces).
+    foreign: Vec<([u8; 32], Obligation, [u8; 32])>,
     /// B3-SWEEP: minted deposits of other coins, each handed to the lane of its own coin (`take_foreign_coins`)
     foreign_coins: Vec<(String, Digest4)>,
     last_poll_ms: u64,
@@ -690,6 +738,16 @@ pub struct PayoutLane {
     /// the last `LEG_SHARE_EVERY_MS` (a vault's custodians times the burns asked for).
     leg_want: BTreeMap<[u8; 32], (u32, u64)>,
     leg_gave: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    /// ⭐ A-F343 — the ticket key of every cash-out (or unit close) this custodian opened whose release is still owed: what it
+    /// hands a vault mate that missed the epoch's release hour (`LegShare::GiveKey`). Beside the book (`node_files::TicketKeys`),
+    /// so a restart still answers. O1-INFINITY-REVIEWED: one entry per opened release still owed, dropped once the chain shows
+    /// it paid (`leg_share_tick`).
+    opened_keys: crate::node_files::TicketKeys,
+    /// ⭐ A-F343 part 2 — the ticket keys this node drew for its own wallet's cash-outs, kept until paid (`node_files::TicketHands`),
+    /// and when each release's keys were last handed to custody (process-local: a restart hands again, which is harmless).
+    /// O1-INFINITY-REVIEWED: the hand clock holds one entry per kept release, retained with them.
+    ticket_hands: crate::node_files::TicketHands,
+    hands_sent_ms: BTreeMap<[u8; 32], u64>,
     /// This node's own x-only custody point, derived once from the key file (`refresh_own_point`), and whether and
     /// when that was last tried. The PUBLIC half of its Bitcoin custody key: nothing secret is kept here.
     own_point: Option<[u8; 32]>,
@@ -705,7 +763,7 @@ pub struct PayoutLane {
 thread_local! {
     /// TESTS ONLY — the Bitcoin custody secret the lanes on this thread sign with (`PayoutLane::own_secret`): a pin
     /// switches it to act as one fixture custodian, then another.
-    pub(crate) static TEST_BRIDGE_SECRET: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    pub static TEST_BRIDGE_SECRET: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
 /// One fee reading a minute, a day of them, and the fewest a "low fee" judgement stands on (six minutes).
@@ -716,11 +774,29 @@ pub const FEE_RING_MIN: usize = 6;
 fn book_path() -> PathBuf {
     // DB-341: a per-node file lives in the node's state directory under the port this process SERVES — an isolated
     // node (MONEROUSD_STATE_DIR) never reads or writes the operator's live book.
-    crate::persist::state_dir().join(format!("custody-book-{}.bin", crate::persist::serving_port()))
+    crate::persist::state_dir().join(format!("custody-book-{}.bin", crate::persist::lane_file_tag()))
 }
 
 fn h32(display: &[u8; 32]) -> String {
     btc_tx::hex(&display[..8])
+}
+
+/// ⭐ A-F224 (lane eco, 2026-12-07; lap 12a on real nodes): IS `proposer` A MEMBER OF THE VAULT THIS NODE IS ACTING FOR — the
+/// seated vault, or the founder-free twin inside `NodeRuntime::as_twin` (`Node::custody_set_here`)? A proposal by anyone else
+/// spends another vault's coins, which this node can neither judge nor sign. The Ether, Solana and Zcash lanes rotate their
+/// proposer over the vault in hand (`am_proposer` over `custody_set_here`) and never test a proposer's SEATED vault; the
+/// runtime hands every custody message to both passes (`NodeRuntime::on_vault_msg` inside `as_twin`). WHY (MEASURED 2026-12-07 01:33, rig
+/// ~/.usdmd-net-eco-fd, founder dark): this lane judged by the proposer's SEATED vault (`custody_vault_of(proposer) !=
+/// custody_set_here()`). A twin's members are seated in their founder's vault, so inside the twin every member refused every
+/// twin proposal, its own included: nodes 1 and 2 logged "PROPOSING a co-signed deposit sweep" 71 and 66 times and "SIGNED"
+/// never. The twin's 40 BTC deposit was never swept, its reserve never matured, and the cash-out paid nothing in 1,200 s.
+/// A proposer the chain seats in NO vault is judged as before (the verify decides: a key holder the chain no longer seats
+/// proposes the move of its old key's coins, `key_holder`); only a proposer seated elsewhere and absent from the vault in hand
+/// is another vault's.
+/// CACHE-ONLY: read from the chain-derived validator set; the signatures it lets through are judged again by every node at the
+/// ledger door (`peg::vault_signed`) and by Bitcoin.
+pub(crate) fn proposer_in_hand(node: &crate::node::Node, proposer: &[u8; 32]) -> bool {
+    node.custody_vault_of(proposer).is_none() || node.custody_set_here().contains(proposer)
 }
 
 impl PayoutLane {
@@ -805,7 +881,12 @@ impl PayoutLane {
             }
         };
         PayoutLane {
+            #[cfg(all(test, feature = "pins-harness"))]
+            confirmed_sale: None,
             book,
+            opened_keys: crate::node_files::TicketKeys::open(&book_path),
+            ticket_hands: crate::node_files::TicketHands::open(&book_path),
+            hands_sent_ms: BTreeMap::new(),
             book_path,
             slots: BTreeMap::new(),
             foreign: Vec::new(),
@@ -849,8 +930,9 @@ impl PayoutLane {
     }
 
     /// DB-121x: the burns this lane opened from blocks whose destination is on another chain — the runtime hands
-    /// them to that chain's lane. Drained on every call.
-    pub fn take_foreign_obligations(&mut self) -> Vec<([u8; 32], Obligation)> {
+    /// them to that chain's lane, each with the set nullifier of the burn it pays (A-F340, `node_files::BurnTags`). Drained on
+    /// every call.
+    pub fn take_foreign_obligations(&mut self) -> Vec<([u8; 32], Obligation, [u8; 32])> {
         std::mem::take(&mut self.foreign)
     }
 
@@ -1024,13 +1106,19 @@ impl PayoutLane {
             let _ = node.recover_cash_out_legs_from_window();
         }
         for ev in node.drain_payout_events() {
+            // ⭐ A-F354: a burn already paid when it reached this lane is a gap in every coin lane's history
+            if Self::missed(node, &ev) {
+                node.note_payout_gap();
+            }
             match ev {
                 PayoutEvent::Obligation { usdm_nullifier, release_sats, redeem_to, burn_height, pay_after } => {
-                    if node.peg().release_pending(&usdm_nullifier) && release_sats > 0 {
+                    // CACHE-ONLY: owed by the chain and not paid by this custodian (`Node::payout_owed_here`): a block window read
+                    // again after a restart never books, nor hands across, a burn whose payout this custodian watched confirm
+                    if node.payout_owed_here(&usdm_nullifier) && release_sats > 0 {
                         // DB-121x: a burn owed in Monero is the Monero lane's; it is handed across untouched
                         // (`take_foreign_obligations`), never booked here where nothing could pay it.
                         if crate::bridge_assets::by_address(&redeem_to).address_kind != crate::bridge_assets::AddressKind::NativeRest { // another coin's obligation (the table decides, E3)
-                            self.foreign.push((usdm_nullifier, Obligation { release_sats, redeem_to, burn_height, pay_after }));
+                            self.foreign.push((usdm_nullifier, Obligation { release_sats, redeem_to, burn_height, pay_after }, usdm_nullifier));
                             continue;
                         }
                         self.book
@@ -1054,38 +1142,193 @@ impl PayoutLane {
                     }
                     self.record_coin(node, &address, &d_blind, sweep.as_ref());
                 }
-                PayoutEvent::Ticket { usdm_nullifier, release_sats, burn_height, pay_after, ticket, epoch_ct, redeem_commit, pieces, proof } => {
-                    if !(node.peg().release_pending(&usdm_nullifier) && release_sats > 0) {
-                        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed line; no nullifier, amount or destination.
-                        eprintln!("[btc-payout] ⛔ a cash-out ticket arrived for a release this node's chain does not show pending — not held");
-                    }
-                    if node.peg().release_pending(&usdm_nullifier) && release_sats > 0 {
-                        // OWED, the hand-over: the object's signed parts stay beside the leg until the release is paid
-                        // CHAIN-OBJECT: Class::PegOut — a copy of public parts of the object this event was opened from.
-                        if !proof.is_empty() && proof.len() <= LEG_SHARE_PROOF_MAX {
-                            self.book.leg_proofs.entry(usdm_nullifier).or_insert(proof);
-                        }
-                        self.leg_want.remove(&usdm_nullifier);
-                        self.book.tickets.entry(usdm_nullifier).or_insert(PendingTicket {
-                            release_sats,
-                            burn_height,
-                            pay_after,
-                            ticket,
-                            epoch_ct,
-                            redeem_commit,
-                            escrow: None,
-                            key: None,
-                            opened: None,
-                            key_known_ms: 0,
-                            burn_requested_ms: 0,
-                            pieces,
-                        });
-                        self.try_open_ticket(&usdm_nullifier);
-                        self.save();
-                    }
-                }
+                ev @ PayoutEvent::Ticket { .. } => self.book_ticket(node, ev),
             }
         }
+    }
+
+    /// ⭐ A-F345 — THE ONE INTAKE OF A CASH-OUT TICKET: one a block carried, or one a vault mate's hand-over recovered
+    /// (`on_leg_share`'s Give, which takes it in at once so a ticket key in the same answer finds it).
+    /// The leg stays WANTED while its ticket is unopened. `leg_share_tick` alone decides when a wanted leg is in hand (A-F343: an
+    /// unopened ticket is not), so a ticket that arrives without its key is asked for again. Before A-F345 the intake dropped the
+    /// want here, and a custodian with no epoch secret waited for a payout round naming the burn to arrive again.
+    fn book_ticket(&mut self, node: &Node, ev: PayoutEvent) {
+        let PayoutEvent::Ticket { usdm_nullifier, release_sats, burn_height, pay_after, ticket, epoch_ct, redeem_commit, pieces, proof } = ev else { return };
+        // A-F347: owed by the one rule (a unit close's own key stays owed for good; its pieces say whether anything is still owed)
+        if !(Self::release_owed(node, &usdm_nullifier, u32::try_from(pieces.len()).unwrap_or(u32::MAX)) && release_sats > 0) {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed line; no nullifier, amount or destination.
+            eprintln!("[btc-payout] ⛔ a cash-out ticket arrived for a release this node's chain does not show pending — not held");
+            return;
+        }
+        // OWED, the hand-over: the object's signed parts stay beside the leg until the release is paid
+        // CHAIN-OBJECT: Class::PegOut — a copy of public parts of the object this event was opened from.
+        if !proof.is_empty() && proof.len() <= LEG_SHARE_PROOF_MAX {
+            self.book.leg_proofs.entry(usdm_nullifier).or_insert(proof);
+        }
+        self.book.tickets.entry(usdm_nullifier).or_insert(PendingTicket {
+            release_sats,
+            burn_height,
+            pay_after,
+            ticket,
+            epoch_ct,
+            redeem_commit,
+            escrow: None,
+            key: None,
+            opened: None,
+            key_known_ms: 0,
+            burn_requested_ms: 0,
+            pieces,
+        });
+        self.try_open_ticket(&usdm_nullifier);
+        self.save();
+    }
+
+    /// ⭐ A-F343 — the ticket this book holds unopened for leg `nf`: its own (a cash-out's), or the unit close's whose piece `nf` is
+    /// (`unit_close_tx::piece_key`). O1-INFINITY-REVIEWED: reads the tickets in flight (a ticket leaves when it opens), each
+    /// unit close's pieces a ladder's few.
+    fn unopened_ticket_of(&self, nf: &[u8; 32]) -> Option<[u8; 32]> {
+        if self.book.tickets.contains_key(nf) {
+            return Some(*nf);
+        }
+        self.book.tickets.iter().find(|(p, t)| (0..t.pieces.len()).any(|i| crate::unit_close_tx::piece_key(p, i) == *nf)).map(|(p, _)| *p)
+    }
+
+    /// ⭐ A-F346 — the unit close whose ladder piece `piece` is, among the closes this custodian holds a ticket or an opened key of.
+    fn unit_of_piece(&self, piece: &[u8; 32]) -> Option<[u8; 32]> {
+        self.book
+            .tickets
+            .iter()
+            .find(|(p, t)| (0..t.pieces.len()).any(|i| crate::unit_close_tx::piece_key(p, i) == *piece))
+            .map(|(p, _)| *p)
+            .or_else(|| self.opened_keys.unit_of_piece(piece))
+    }
+
+    /// ⭐ A-F346 — the ladder pieces of the release `nf` whose kept parts are `parts`: a unit close's (from its ticket, its opened key,
+    /// else its parts' public terms), 0 for a cash-out.
+    fn pieces_of(&self, nf: &[u8; 32], parts: &[u8]) -> u32 {
+        if let Some(t) = self.book.tickets.get(nf) {
+            return u32::try_from(t.pieces.len()).unwrap_or(u32::MAX);
+        }
+        if let Some((_, pieces)) = self.opened_keys.get(nf) {
+            return pieces;
+        }
+        crate::unit_close_tx::UnitLegProof::decode(parts)
+            .and_then(|(_, request)| crate::unit_close_tx::release_pieces(&request.terms))
+            .map_or(0, |p| u32::try_from(p.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Whether the chain still owes the release ticket `nf` opened into: the cash-out's own, or any of a unit close's `pieces`.
+    /// ⭐ A-F347: THE ONE "is this release still owed" rule — the ticket intake, the node's recoveries and the kept keys and parts all
+    /// ask it (a unit close's own key stays an owed release for good, so reading it alone would book a fully paid close again).
+    pub(crate) fn release_owed(node: &Node, nf: &[u8; 32], pieces: u32) -> bool {
+        if pieces == 0 {
+            return node.peg().release_pending(nf);
+        }
+        (0..pieces as usize).any(|i| node.peg().release_pending(&crate::unit_close_tx::piece_key(nf, i)))
+    }
+
+    /// ⭐ A-F354 — whether a burn's event reached this lane only after the chain had confirmed its payout (`Class::ReleaseConfirm`
+    /// takes a burn out of the owed set only once it was paid): a release worth something that is no longer owed, by the one rule
+    /// ([`Self::release_owed`]). No lane books it, so the coin lanes' history has a gap there (`Node::note_payout_gap`). In a node
+    /// that keeps up a burn is owed for many blocks after it applies (its payment waits for finality and its delay), so this is
+    /// seen only when one tick took in blocks that also paid it: a catch-up, or a stall.
+    /// ⭐ A-F363: a burn the chain this node follows provably does not hold (its block abandoned: a losing branch, an adopt;
+    /// `Node::burn_on_chain` reads `Some(false)` only on a proof of absence, and the event's nullifier is the burn's own tag) was
+    /// never paid, since payment waits for finality: no miss, no gap, no witness fee. A paid burn stays spent for good
+    /// (`Some(true)`). SAFE-FALLBACK: an index that cannot describe it (`None`) still counts as missed, so the floors hold.
+    /// CACHE-ONLY: reads this node's chain state for the event a block it applied carried; it decides only its own lanes' floors.
+    #[must_use]
+    pub(crate) fn missed(node: &Node, ev: &PayoutEvent) -> bool {
+        match ev {
+            PayoutEvent::Obligation { usdm_nullifier, release_sats, .. } => *release_sats > 0 && !node.peg().release_pending(usdm_nullifier) && node.burn_on_chain(usdm_nullifier) != Some(false),
+            PayoutEvent::Ticket { usdm_nullifier, release_sats, pieces, .. } => {
+                *release_sats > 0 && !Self::release_owed(node, usdm_nullifier, u32::try_from(pieces.len()).unwrap_or(u32::MAX)) && node.burn_on_chain(usdm_nullifier) != Some(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// ⭐ A-F343 part 2 — keep the ticket key this node drew for its own wallet's cash-out `nf` (sealed to `vault`'s custodians under
+    /// `epoch`'s key) beside the book, until the burn is redeemed and its release paid. `false` when it is not kept or not written.
+    /// CACHE-ONLY: this node's own key for its own wallet's ticket; it moves no chain state.
+    /// ⭐ A-F348: `pieces` — a unit close's ladder pieces (`unit_close_tx::ticket_pieces`), 0 for a cash-out's: a close's key is owed
+    /// while any of its pieces is, by the one rule (`release_owed`), never by the close's own key, which stays owed for good.
+    #[must_use]
+    pub fn keep_ticket_hand(&mut self, node: &Node, nf: [u8; 32], key: [u8; 32], vault: u32, epoch: u64, pieces: u32) -> bool {
+        self.ticket_hands.keep(&self.book_path, nf, key, vault, epoch, pieces, |n, p| Self::release_owed(node, n, p))
+    }
+
+    /// ⭐ A-F343 part 2 — HAND THE OWNER'S KEYS: for each cash-out this node built a ticket for whose release its chain still owes
+    /// AFTER the release hour of the epoch the ticket sealed to closed (custody could have opened it only in that hour, from the
+    /// epoch's release), one `TicketKey` per kept key, sealed to each custodian of that ticket's vault; again every
+    /// `LEG_SHARE_EVERY_MS` while owed. A release custody opened and paid in its hour is never handed. Keys of a paid release are
+    /// dropped. PRIVACY: K reaches custody only after the hour custody was meant to read it in; a relay sees the burn's public
+    /// nullifier and sealed blobs, sent by the node that gossiped the request.
+    /// CACHE-ONLY: copies of this node's own keys to the custodians of its own wallet's cash-outs; no chain state moves.
+    pub fn hand_ticket_keys(&mut self, node: &Node, now_ms: u64) -> Vec<WireMsg> {
+        // ⭐ A-F348: owed by the one rule, given each release's pieces (a unit close's own key stays owed for good)
+        // CACHE-ONLY: which of this node's own kept keys to drop, read from its chain's redeemed and owed sets (`burn_redeemed`)
+        self.ticket_hands.retain_unpaid(&self.book_path, |nf, p| node.peg().burn_redeemed(nf) && !Self::release_owed(node, nf, p));
+        let kept: std::collections::BTreeSet<[u8; 32]> = self.ticket_hands.iter().map(|(nf, _)| *nf).collect();
+        self.hands_sent_ms.retain(|nf, _| kept.contains(nf));
+        let Some(released) = node.peg().epoch_keys().release_epoch() else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut handed = Vec::new();
+        for (nf, hands) in self.ticket_hands.iter() {
+            if !Self::release_owed(node, nf, self.ticket_hands.pieces(nf)) || self.hands_sent_ms.get(nf).is_some_and(|t| now_ms.saturating_sub(*t) < LEG_SHARE_EVERY_MS) {
+                continue;
+            }
+            let before = out.len();
+            for h in hands.iter().filter(|h| released > h.epoch) {
+                let sealed: Vec<([u8; 32], Vec<u8>)> = node
+                    .custodian_eks_of_vault(h.vault)
+                    .into_iter()
+                    .take(crate::custody_vaults::VAULT_MAX)
+                    .filter_map(|(id, ek)| crate::frost_lane::seal_to(&ek, &h.key).map(|s| (id, s)))
+                    .collect();
+                if !sealed.is_empty() {
+                    out.push(WireMsg::TicketKey(TicketKeyMsg { nullifier: *nf, sealed }.encode()));
+                }
+            }
+            if out.len() > before {
+                handed.push(*nf);
+            }
+        }
+        for nf in handed {
+            self.hands_sent_ms.insert(nf, now_ms.max(1));
+        }
+        if !out.is_empty() {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence and a count — no nullifier, amount or destination.
+            eprintln!("[btc-payout] handed custody {} ticket key(s) of this wallet's cash-outs still owed after their epoch's release hour", out.len());
+        }
+        out
+    }
+
+    /// ⭐ A-F343 part 2 — an owner's `TicketKey` arrived: relayed once while this node's chain shows the release owed (`true` = relay).
+    /// A custodian holding that ticket unopened opens its own seal with its custody key and believes the key only if it opens the
+    /// ticket's quorum-signed commitment (`ticket_opens`); the ticket then opens as at its epoch's release, and the key is kept for
+    /// vault mates (`try_open_ticket`).
+    pub fn on_ticket_key(&mut self, bytes: &[u8], node: &Node) -> bool {
+        let Some(m) = TicketKeyMsg::decode(bytes) else { return false };
+        if !node.peg().release_pending(&m.nullifier) || !self.first_unjudged_sight(blake3::hash(bytes).as_bytes()) {
+            return false;
+        }
+        let Some((me, dk)) = node.bonded_custodian_identity() else { return true };
+        let Some((_, sealed)) = m.sealed.iter().find(|(id, _)| id == me) else { return true };
+        let Some(t) = self.book.tickets.get(&m.nullifier).filter(|t| t.opened.is_none()) else { return true };
+        let key = crate::frost_lane::open_sealed(dk, sealed).and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok());
+        let Some(key) = key.filter(|k| ticket_opens(t, k).is_some()) else {
+            eprintln!("[btc-payout] ⛔ an owner's ticket key was NOT used: it is not sealed to this custodian, or it does not open the ticket's signed commitment");
+            return true;
+        };
+        if let Some(t) = self.book.tickets.get_mut(&m.nullifier) {
+            t.opened = Some(key);
+        }
+        self.try_open_ticket(&m.nullifier);
+        self.save();
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence — no nullifier, amount or destination.
+        eprintln!("[btc-payout] the owner handed this custodian the key of a ticket its epoch's release did not open here — it opens the signed commitment");
+        true
     }
 
     /// ⭐ §BR-5 / §BR-9a step (c) — open ticket `nf` once its epoch is open here: decapsulate its ONE ciphertext under each
@@ -1093,9 +1336,15 @@ impl PayoutLane {
     /// and book the obligation (a Monero destination is handed to the Monero lane). A ticket no held epoch opens stays pending.
     fn try_open_ticket(&mut self, nf: &[u8; 32]) {
         let Some(t) = self.book.tickets.get(nf) else { return };
+        // ⭐ A-F343: a key this custodian already kept beside its book is tried before the epoch secrets: the key file is written
+        // before the book, so a process that ended between the two reopens the ticket from its own disk, not a mate's
         let found = match t.opened {
             Some(k) => Some(k),
-            None => self.epoch_secrets.values().find_map(|(pk, sk)| crate::epoch_key::decapsulate_message(pk, sk, &t.epoch_ct)).map(|(_, k)| k),
+            None => self
+                .opened_keys
+                .get(nf)
+                .map(|(k, _)| k)
+                .or_else(|| self.epoch_secrets.values().find_map(|(pk, sk)| crate::epoch_key::decapsulate_message(pk, sk, &t.epoch_ct)).map(|(_, k)| k)),
         };
         let Some(key) = found else {
             // DIGITAL-CASH-PRIVACY-REVIEWED: public counts only.
@@ -1105,11 +1354,14 @@ impl PayoutLane {
             );
             return;
         };
-        let commits = crate::cashout_ticket::ct_commits(&t.epoch_ct);
-        let Some((address, pay_after, _blind)) = crate::cashout_ticket::open_ticketed(&key, &t.ticket, &commits, &t.redeem_commit) else {
+        let Some((address, pay_after, _blind)) = ticket_opens(t, &key) else {
             eprintln!("[btc-payout] ⛔ a ticket does not open its signed commitment under its epoch's key — it stays pending");
             return;
         };
+        // ⭐ A-F343: the key stays beside the book until the release is paid, for a vault mate that missed the epoch's release hour
+        if !self.opened_keys.note(&self.book_path, *nf, key, u32::try_from(t.pieces.len()).unwrap_or(u32::MAX)) {
+            eprintln!("[btc-payout] ⛔ an opened ticket's key did not persist — a vault mate that missed its release asks another seat");
+        }
         let Ok(redeem_to) = String::from_utf8(address) else { return };
         // ⭐ §BR-4 B4-3: a unit close's ticket books one obligation per ladder piece, each under its own key (the chain holds every
         // piece's key as an owed release), so the pieces join the ordinary per-denomination batches like any cash-out's
@@ -1120,7 +1372,7 @@ impl PayoutLane {
                 let ob = Obligation { release_sats: sats, redeem_to: redeem_to.clone(), burn_height, pay_after: after };
                 let key = crate::unit_close_tx::piece_key(nf, i);
                 if crate::bridge_assets::by_address(&ob.redeem_to).address_kind != crate::bridge_assets::AddressKind::NativeRest { // another coin's obligation (the table decides, E3)
-                    self.foreign.push((key, ob));
+                    self.foreign.push((key, ob, *nf)); // A-F340: a piece's burn is the unit close's, whose nullifier keys the ticket
                 } else {
                     self.book.obligations.entry(key).or_insert(ob);
                 }
@@ -1132,7 +1384,7 @@ impl PayoutLane {
         let ob = Obligation { release_sats: t.release_sats, redeem_to, burn_height: t.burn_height, pay_after: pay_after.max(t.pay_after) };
         self.book.tickets.remove(nf);
         if crate::bridge_assets::by_address(&ob.redeem_to).address_kind != crate::bridge_assets::AddressKind::NativeRest { // another coin's obligation (the table decides, E3)
-            self.foreign.push((*nf, ob));
+            self.foreign.push((*nf, ob, *nf));
         } else {
             self.book.obligations.entry(*nf).or_insert(ob);
         }
@@ -1471,6 +1723,8 @@ impl PayoutLane {
     /// when, on ITS OWN chain, book and source:
     ///   • its own vault has a part at rest with a Bitcoin leg, and two thirds of the receiving vault consented to a key the
     ///     chain records as that vault's CURRENT key (`Node::rebalance_send_key`);
+    ///   • A-F360: inside the first half of the cancel's wait (`Node::rebalance_move_open`), so it never signs a move after
+    ///     it may have signed the part's cancel;
     ///   • the first output is exactly the part's sats (its own opening of the part) at that key's leaf under the slot's seed,
     ///     and the second the whole rest less the fee at its own vault's current home — the proposal names no address;
     ///   • every input is a matured, unspent reserve coin of its own book under a key of its own vault (never a co-signed
@@ -1496,6 +1750,9 @@ impl PayoutLane {
         let from = node.vault_here();
         if !p.decoys.is_empty() || p.inputs.is_empty() || Self::rebalance_leg_id(node, from) != Some(p.legs[0]) {
             return refuse("it names no part at rest of this custodian's own vault");
+        }
+        if !node.rebalance_move_open(from) {
+            return refuse("half the cancel's wait has passed: this custodian may sign the part's cancel, never its move (A-F360)");
         }
         let Some(key) = node.rebalance_send_key(from) else {
             return refuse("two thirds of the receiving vault have not consented to its current key");
@@ -1528,8 +1785,11 @@ impl PayoutLane {
             let Some(rec) = self.book.addresses.get(&inp.address) else {
                 return refuse("an input is at an address this custodian's book does not hold");
             };
-            if node.vault_of_btc_leaf(&rec.leaf_hash).is_some_and(|v| v != from) {
-                return refuse("an input belongs to another vault");
+            // ⭐ A-F362: only coins under the vault's current key, which the move's gate holds to the key current at the carve: the
+            // cancel counts two thirds of that key, so every signer of the move must be its member (an older key's coins are its own
+            // members' to sign, and they move to the current key's home by the consolidation first)
+            if rec.leaf_hash != home_leaf.leaf_hash {
+                return refuse("an input is not under the vault's current key, the key current at the carve (A-F362)");
             }
             let Some(leaf) = self.book.leaves.get(&rec.leaf_hash).and_then(|m| Self::leaf_of(m)).filter(|l| l.leaf_hash == rec.leaf_hash) else {
                 return refuse("an input's custody leaf is not in this custodian's book");
@@ -1582,7 +1842,8 @@ impl PayoutLane {
         }
         let from = node.vault_here();
         let (Some(id), Some(sats), Some(rate), Some(me)) = (Self::rebalance_leg_id(node, from), Self::rebalance_sats(node, from), src.fee_rate_sat_vb(), self.own_point()) else { return out };
-        if self.book.locks.contains_key(&id) || self.slots.values().any(|s| s.proposal.legs.first() == Some(&id)) || node.rebalance_send_key(from).is_none() {
+        // A-F360: never past the move's half of the cancel's wait (`verify_rebalance_move` refuses it there too)
+        if self.book.locks.contains_key(&id) || self.slots.values().any(|s| s.proposal.legs.first() == Some(&id)) || node.rebalance_send_key(from).is_none() || !node.rebalance_move_open(from) {
             return out;
         }
         let Some((home_leaf, home_nonce, _, false)) = node.vault_coins_home(from) else { return out };
@@ -1597,7 +1858,8 @@ impl PayoutLane {
             probe.estimate_vbytes(&home_leaf).saturating_mul(rate)
         };
         'scan: for (address, coin) in &self.book.addresses {
-            if self.book.deposits.contains_key(address) || node.vault_of_btc_leaf(&coin.leaf_hash).is_some_and(|v| v != from) {
+            // ⭐ A-F362: the vault's current key's coins alone (`verify_rebalance_move` refuses any other)
+            if self.book.deposits.contains_key(address) || coin.leaf_hash != home_leaf.leaf_hash {
                 continue;
             }
             let Some(utxos) = src.utxos(address) else { continue };
@@ -1836,6 +2098,15 @@ impl PayoutLane {
     #[must_use]
     pub fn cost_evidence(&self) -> Vec<([u8; 32], Vec<u8>)> {
         self.book.costs.iter().map(|(t, e)| (*t, e.clone())).collect()
+    }
+
+    /// ⛔ A-F356 v3 — WHETHER THIS CUSTODIAN MAY SIGN CUSTODY MOVE `p` (a consolidation or a rebalance move: coins custody moves
+    /// for itself) on the fee it names ([`Node::custody_move_funded`]), counting every such move it holds signed and every one it
+    /// saw confirmed whose cost the chain has not booked (one in both counts twice: the reading only errs toward not signing).
+    fn custody_move_funded(&self, p: &PayoutProposal, node: &Node) -> bool {
+        let signed = self.slots.values().filter(|s| s.proposal.legs.is_empty() || s.plan.rebalance_out.is_some()).map(|s| s.proposal.fee_sats);
+        let seen = self.book.costs.values().filter_map(|e| CostEvidence::decode(e)).map(|(q, _)| q.fee_sats);
+        node.custody_move_funded(crate::peg::NATIVE_PEG_ASSET_ID, signed.chain(seen).fold(0u64, u64::saturating_add), p.fee_sats)
     }
 
     /// Keep the evidence of a consolidation ANOTHER custodian of this vault signed for, once this node's own source
@@ -2111,14 +2382,26 @@ impl PayoutLane {
     /// burn joins the legs this custodian asks its vault for. At most `LEG_WANT_MAX` at once: a further one is noted
     /// when a payout names it again after one of these left.
     /// CACHE-ONLY: a list of what THIS custodian is missing; it decides nothing for the chain.
+    /// ⭐ A-F343: a leg held only as a ticket this node never opened (it missed the epoch's release hour, and the epoch's secret
+    /// is erased with its round) is wanted too — under the ticket's own key, so the answer is that ticket's key.
     pub fn note_leg_wanted(&mut self, node: &Node, nf: &[u8; 32], held_elsewhere: bool) {
-        if held_elsewhere || self.holds_leg(nf) || self.leg_want.contains_key(nf) || self.leg_want.len() >= LEG_WANT_MAX {
+        if held_elsewhere || self.book.obligations.contains_key(nf) {
+            return; // the leg is open on this node
+        }
+        let want = match self.unopened_ticket_of(nf) {
+            Some(ticket) => ticket,
+            None if self.holds_leg(nf) => return,
+            None => *nf,
+        };
+        if self.leg_want.contains_key(&want) || self.leg_want.len() >= LEG_WANT_MAX {
             return;
         }
-        if node.custodian_id().is_none() || !node.peg().release_pending(nf) {
+        // CACHE-ONLY: owed by the chain and not paid by this custodian (`Node::payout_owed_here`): a custodian that paid a burn and
+        // restarted before the fold never asks its vault for that burn's leg again (A-F375)
+        if node.custodian_id().is_none() || !node.payout_owed_here(nf) {
             return;
         }
-        self.leg_want.insert(*nf, (0, 0));
+        self.leg_want.insert(want, (0, 0));
         // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence and a count — no nullifier, amount or destination.
         eprintln!(
             "[btc-payout] a payout names an owed cash-out this custodian holds no leg for (it joined after that block left its window) — asking its vault for the leg ({} asked for)",
@@ -2126,18 +2409,66 @@ impl PayoutLane {
         );
     }
 
+    /// ⭐ A-F349 — A FULLY PAID UNIT CLOSE'S OWN KEY LEAVES THE LEDGER. The close door makes the close's own key and each piece's key
+    /// owed (`PegLedger::unit_close_door`). Payouts pay and confirm only the pieces, so the close's own key stayed owed for good: one
+    /// entry per close ever, in every node's ledger. Once the chain shows none of a close's pieces owed while its own key still is,
+    /// this custodian queues its own release of that key, in the shape every key without a payment of its own takes (txid = the key,
+    /// as A-F244's deposit release keys). The door is unchanged (two thirds of the vault, every named key owed), and every custodian
+    /// that held the close forms the same statement from the chain alone. The runtime calls this just before `leg_share_tick`, which
+    /// drops the close from this book in the same pass. So each custodian queues it once, as every release is queued once.
+    /// CACHE-ONLY: queues this custodian's own signature; the key leaves the owed set only when a block carries the release.
+    pub fn release_paid_closes(&self, node: &mut Node) {
+        let pieces = |nf: &[u8; 32]| self.pieces_of(nf, self.book.leg_proofs.get(nf).map_or(&[][..], Vec::as_slice));
+        let paid: std::collections::BTreeSet<[u8; 32]> = self
+            .book
+            .tickets
+            .keys()
+            .chain(self.book.leg_proofs.keys())
+            .chain(self.opened_keys.nullifiers())
+            // a cash-out (no pieces) never passes: its own key is the one release_owed reads
+            .filter(|nf| node.peg().release_pending(nf) && !Self::release_owed(node, nf, pieces(nf)))
+            .copied()
+            .collect();
+        if paid.is_empty() {
+            return;
+        }
+        let ledger = node.ledger_here(crate::peg::NATIVE_PEG_ASSET_ID);
+        for nf in paid {
+            node.queue_own_release(ledger, nf, vec![nf], Vec::new());
+        }
+    }
+
     /// OWED, the hand-over — this custodian's own turn: forget every wanted burn it now holds or the chain shows paid,
     /// drop the kept parts of every cash-out the chain shows paid, and ask its vault for each burn still wanted, at
     /// most once per `LEG_SHARE_EVERY_MS`, each ask a new round (so the next seat answers). The messages are the
     /// lane's own; the runtime signs each into the hand-over envelope before it leaves.
     pub fn leg_share_tick(&mut self, node: &Node, now_ms: u64) -> Vec<WireMsg> {
-        let before = self.book.leg_proofs.len();
-        self.book.leg_proofs.retain(|nf, _| node.peg().release_pending(nf));
-        if self.book.leg_proofs.len() != before {
+        // ⭐ A-F347: what this book holds for a release the chain no longer owes leaves it, by the one rule (`release_owed`: a unit
+        // close's own key stays owed for good, its pieces say whether anything is): kept parts, tickets never opened here (paid by
+        // the vault without this custodian), and wants. All three are judged against the book as it stands, before any leaves.
+        let owed = |nf: &[u8; 32]| Self::release_owed(node, nf, self.pieces_of(nf, self.book.leg_proofs.get(nf).map_or(&[][..], Vec::as_slice)));
+        let paid_parts: Vec<[u8; 32]> = self.book.leg_proofs.keys().filter(|nf| !owed(nf)).copied().collect();
+        let paid_tickets: Vec<[u8; 32]> = self.book.tickets.keys().filter(|nf| !owed(nf)).copied().collect();
+        let paid_wants: Vec<[u8; 32]> = self.leg_want.keys().filter(|nf| !owed(nf)).copied().collect();
+        for nf in &paid_parts {
+            self.book.leg_proofs.remove(nf);
+        }
+        for nf in &paid_tickets {
+            self.book.tickets.remove(nf);
+        }
+        if !(paid_parts.is_empty() && paid_tickets.is_empty()) {
             self.save();
         }
-        let held: Vec<[u8; 32]> = self.leg_want.keys().filter(|nf| self.holds_leg(nf) || !node.peg().release_pending(nf)).copied().collect();
-        for nf in held {
+        // ⭐ A-F343: a key leaves once its release is paid (a unit close's once none of its pieces is owed)
+        self.opened_keys.retain_owed(&self.book_path, |nf, pieces| Self::release_owed(node, nf, pieces));
+        // a wanted leg is in hand once no unopened ticket stands for it and it is held, or its ticket opened here
+        let held: Vec<[u8; 32]> = self
+            .leg_want
+            .keys()
+            .filter(|nf| !self.book.tickets.contains_key(*nf) && (self.holds_leg(nf) || self.opened_keys.get(nf).is_some()))
+            .copied()
+            .collect();
+        for nf in held.into_iter().chain(paid_wants) {
             self.leg_want.remove(&nf);
         }
         self.leg_gave.retain(|_, t| now_ms < t.saturating_add(LEG_SHARE_EVERY_MS));
@@ -2167,6 +2498,9 @@ impl PayoutLane {
     /// answered this asker for this burn within `LEG_SHARE_EVERY_MS`. A GIVE addressed here for a burn this custodian
     /// asked for is handed to `Node::recover_peg_out_leg_signed`, which books the leg only if the custody quorum signed
     /// exactly these parts for a release this node's own ledger shows owed; the next `absorb` books the ticket.
+    /// ⭐ A-F343: the answer also carries the ticket key, when this custodian opened that ticket (`GiveKey`, sealed to the asker's
+    /// registered custody key). A GIVEKEY addressed here for a ticket this custodian holds unopened and asked for is opened with
+    /// its own custody key and believed only if it opens the ticket's quorum-signed commitment (`ticket_opens`).
     pub fn on_leg_share(&mut self, body: &[u8], sender: [u8; 32], node: &mut Node, now_ms: u64) -> (bool, Vec<WireMsg>) {
         let Some(msg) = LegShare::decode(body) else { return (false, Vec::new()) };
         if matches!(&msg, LegShare::Ask { from, .. } if *from != sender) {
@@ -2188,28 +2522,74 @@ impl PayoutLane {
                 if others.is_empty() || others[round as usize % others.len()] != me {
                     return (true, Vec::new());
                 }
+                // ⭐ A-F346: an asker that never saw a unit close knows only the pieces a payout named; the answer is the close's own
+                // parts and key, under the close's key
+                if !node.peg().release_pending(&nullifier) {
+                    return (true, Vec::new());
+                }
+                let nullifier = self.unit_of_piece(&nullifier).unwrap_or(nullifier);
                 if !node.peg().release_pending(&nullifier) || self.leg_gave.contains_key(&(from, nullifier)) {
                     return (true, Vec::new());
                 }
-                // this custodian holds no kept parts for it (or an empty entry, which is none): the next round asks the next seat
-                let kept: Vec<u8> = match self.book.leg_proofs.get(&nullifier) {
-                    Some(parts) if !parts.is_empty() => parts.clone(),
-                    _ => return (true, Vec::new()),
-                };
-                let give = LegShare::Give { to: from, nullifier, proof: kept }.encode();
-                self.leg_gave.insert((from, nullifier), now_ms);
-                // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence — no nullifier, amount or destination.
-                eprintln!("[btc-payout] handed a vault mate the signed parts of an owed cash-out it holds no leg for");
-                (true, vec![WireMsg::LegShare(give)])
-            }
-            LegShare::Give { to, nullifier, proof } => {
-                if to != me || !self.leg_want.contains_key(&nullifier) || self.holds_leg(&nullifier) {
+                let mut out = Vec::new();
+                // the kept parts (an empty entry is none), for a mate that holds no leg
+                if let Some(parts) = self.book.leg_proofs.get(&nullifier).filter(|p| !p.is_empty()) {
+                    out.push(WireMsg::LegShare(LegShare::Give { to: from, nullifier, proof: parts.clone() }.encode()));
+                }
+                // ⭐ A-F343: the ticket key this custodian opened, sealed to the asker's registered custody key, for a mate that
+                // missed the epoch's release hour. It goes only to a seated custodian of this vault, which signs the payout to
+                // that destination anyway; a relay sees a sealed blob.
+                if let Some((key, _)) = self.opened_keys.get(&nullifier) {
+                    if let Some(sealed) = node.validators().custodian_eks_of(&[from]).first().and_then(|(_, ek)| crate::frost_lane::seal_to(ek, &key)) {
+                        out.push(WireMsg::LegShare(LegShare::GiveKey { to: from, nullifier, sealed }.encode()));
+                    }
+                }
+                // this custodian holds neither: the next round asks the next seat
+                if out.is_empty() {
                     return (true, Vec::new());
                 }
-                let Some(proof) = crate::peg_out_tx::LegProof::decode(&proof) else { return (true, Vec::new()) };
+                self.leg_gave.insert((from, nullifier), now_ms);
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence and a count — no nullifier, amount or destination.
+                eprintln!("[btc-payout] handed a vault mate {} piece(s) of an owed cash-out it holds no open leg for", out.len());
+                (true, out)
+            }
+            LegShare::GiveKey { to, nullifier, sealed } => {
+                if to != me || !self.leg_want.contains_key(&nullifier) {
+                    return (true, Vec::new());
+                }
+                let Some(t) = self.book.tickets.get(&nullifier) else { return (true, Vec::new()) };
+                let key = node
+                    .bonded_custodian_identity()
+                    .and_then(|(_, dk)| crate::frost_lane::open_sealed(dk, &sealed))
+                    .and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok());
+                // believed only if it opens the quorum-signed ticketed commitment this ticket holds
+                let Some(key) = key.filter(|k| ticket_opens(t, k).is_some()) else {
+                    eprintln!("[btc-payout] ⛔ a vault mate's ticket key was NOT used: it is not sealed to this custodian, or it does not open the ticket's signed commitment");
+                    return (true, Vec::new());
+                };
+                if let Some(t) = self.book.tickets.get_mut(&nullifier) {
+                    t.opened = Some(key);
+                }
+                self.try_open_ticket(&nullifier);
+                self.save();
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence — no nullifier, amount or destination.
+                eprintln!("[btc-payout] a vault mate handed this custodian the key of a ticket whose release hour it missed — it opens the signed commitment");
+                (true, Vec::new())
+            }
+            LegShare::Give { to, nullifier, proof } => {
+                if to != me || self.holds_leg(&nullifier) {
+                    return (true, Vec::new());
+                }
                 // dated at this node's tip: every burn in its certified ledger had applied by then (the window recovery's rule)
                 let at = node.tip_height();
+                let Some(proof) = crate::peg_out_tx::LegProof::decode(&proof).filter(|_| self.leg_want.contains_key(&nullifier)) else {
+                    // ⭐ A-F346: not a cash-out's parts: a unit close's, for an ask under the close's key or one of its pieces'
+                    self.take_unit_close(node, nullifier, &proof, at);
+                    return (true, Vec::new());
+                };
                 if node.recover_peg_out_leg_signed(nullifier, &proof, &verifier, at) {
+                    // the recovered ticket is taken in now, not at the lane's next turn: a ticket key in the same answer opens it
+                    self.absorb(node);
                     // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence — no nullifier, amount or destination.
                     eprintln!("[btc-payout] a vault mate's hand-over opened this custodian's leg of an owed cash-out — the custody quorum signed exactly these parts");
                 } else {
@@ -2218,6 +2598,34 @@ impl PayoutLane {
                 (true, Vec::new())
             }
         }
+    }
+
+    /// ⭐ A-F346 — OWED, THE HAND-OVER of a unit close this custodian never saw (it adopted past the close's block): a vault mate's
+    /// kept parts (`unit_close_tx::UnitLegProof`), used only when this custodian asked for the close or one of its pieces and the
+    /// node finds the custody quorum's own signatures on them (`Node::recover_unit_close_leg_signed`). The ticket is taken in at
+    /// once, so the close's key in the same answer opens it; the pieces' wants become ONE want under the close's own key while its
+    /// ticket stays unopened, since the answer to that is the ticket's key (A-F343's rule).
+    fn take_unit_close(&mut self, node: &mut Node, unit: [u8; 32], parts: &[u8], at: u64) {
+        let Some((parts, request)) = crate::unit_close_tx::UnitLegProof::decode(parts) else { return };
+        let pieces = crate::unit_close_tx::release_pieces(&request.terms).map_or(0, |p| p.len());
+        let keys: Vec<[u8; 32]> = (0..pieces).map(|i| crate::unit_close_tx::piece_key(&unit, i)).collect();
+        if !self.leg_want.contains_key(&unit) && !keys.iter().any(|k| self.leg_want.contains_key(k)) {
+            return; // nobody here asked for it
+        }
+        if !node.recover_unit_close_leg_signed(unit, &parts, &request, &crate::pqauth::MlDsaVerifier, at) {
+            eprintln!("[btc-payout] ⛔ a hand-over of a unit close was NOT used: the custody quorum did not sign these parts, or this node's chain does not show its release owed");
+            return;
+        }
+        self.absorb(node);
+        let mut asked_by_piece = false;
+        for k in &keys {
+            asked_by_piece |= self.leg_want.remove(k).is_some();
+        }
+        if asked_by_piece && self.book.tickets.contains_key(&unit) {
+            self.leg_want.entry(unit).or_insert((0, 0));
+        }
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence — no nullifier, amount or destination.
+        eprintln!("[btc-payout] a vault mate's hand-over booked this custodian's ticket of a unit close it never saw — the custody quorum signed exactly these parts");
     }
 
     /// ⭐ §BR-8 B8-a — the decoy legs the decoy rule gives a batch of `leg_units` at `fee_rate` under `seed`, from THIS node's
@@ -2271,12 +2679,13 @@ impl PayoutLane {
         // SAFE AT SCALE, stage three: any other proposal with no legs is a CONSOLIDATION, judged by its own rule — reserve
         // coins from under this vault's other keys to its current key's home, for nobody but the vault itself.
         if p.legs.is_empty() {
-            return self.verify_consolidation(p, node, src);
+            return self.verify_consolidation(p, node, src).filter(|_| self.custody_move_funded(p, node));
         }
         // spec §3g.1: a proposal whose one leg is this vault's part at rest is the REBALANCE MOVE, judged by its own rule —
-        // the part to the key the receiving vault consented to, the rest home (it names no burn)
+        // the part to the key the receiving vault consented to, the rest home (it names no burn). Both moves are custody's own:
+        // signed only on a fee a ledger carries without its notes (`custody_move_funded`)
         if p.legs.len() == 1 && node.custodian_id().is_some() && Self::rebalance_leg_id(node, node.vault_here()) == Some(p.legs[0]) {
-            return self.verify_rebalance_move(p, node, src);
+            return self.verify_rebalance_move(p, node, src).filter(|_| self.custody_move_funded(p, node));
         }
         if node.custodian_id().is_none() {
             // a key holder the chain no longer seats signs the move of its old key's coins and nothing else
@@ -2296,8 +2705,10 @@ impl PayoutLane {
             if p.legs[..i].contains(nf) {
                 return None;
             }
-            if !node.peg().release_pending(nf) {
-                eprintln!("[btc-payout] not signing: a leg is not an owed burn on this node's chain");
+            // CACHE-ONLY: the chain's owed book less this custodian's own kept releases (`Node::payout_owed_here`); it decides only
+            // this signature
+            if !node.payout_owed_here(nf) {
+                eprintln!("[btc-payout] not signing: a leg is not an owed burn on this node's chain, or this custodian paid it");
                 return None;
             }
             let Some(ob) = self.book.obligations.get(nf) else {
@@ -2520,7 +2931,7 @@ impl PayoutLane {
         // ⭐ SAFE AT SCALE: a proposal by a custodian of ANOTHER vault spends that vault's coins under that vault's leaf —
         // this custodian holds neither its book nor its keys, so it is exactly a node that cannot judge: it relays the
         // proposal once and signs nothing. (Never reached on a one-vault chain: every proposer is in this node's vault.)
-        if seated && node.custody_vault_of(&p.proposer).is_some_and(|v| v != node.custody_set_here()) {
+        if seated && !proposer_in_hand(node, &p.proposer) {
             return (self.first_unjudged_sight(&id), Vec::new());
         }
         // A consolidation of coins this node's book does not hold — another vault's, or its own vault's from before it
@@ -2683,7 +3094,20 @@ impl PayoutLane {
                             .map(|i| crate::peg::deposit_id_for_reserve_address(&i.address))
                             .filter(|d| node.peg().deposit_minted(d))
                             .collect();
+                        // ⭐ A-F244: each swept deposit's release key leaves by its OWN release (txid = the key, the one shape every
+                        // bridge deposit's key takes, `PegLedger::authorize_deposit_release`), never inside this transaction's, so
+                        // a sweep's release never passes `MAX_RELEASED` and a key never waits on a payout
+                        for d in &swept {
+                            let key = crate::peg::deposit_release_key(d);
+                            if node.peg().release_pending(&key) {
+                                node.queue_own_release(ledger, key, vec![key], Vec::new());
+                            }
+                        }
                         node.queue_own_release(ledger, tb, legs.clone(), swept);
+                        #[cfg(all(test, feature = "pins-harness"))]
+                        if let [burn] = legs.as_slice() {
+                            self.confirmed_sale = Some((tb, *burn, legs_sats));
+                        }
                     }
                     for nf in legs.iter().filter(|_| !rebalance) {
                         let outcome = node.settle_reserve_release_observed(nf);
@@ -2834,7 +3258,9 @@ impl PayoutLane {
         let in_flight: Vec<[u8; 32]> = self.slots.values().flat_map(|s| s.proposal.legs.iter().copied()).collect();
         let mut legs: Vec<([u8; 32], u64, u64)> = Vec::new(); // (nf, sats, order key)
         for (nf, ob) in &self.book.obligations {
-            if in_flight.contains(nf) || !node.peg().release_pending(nf) || !leg_is_payable(ob, finalized, finalized_ms) {
+            // CACHE-ONLY: the chain's owed book less this custodian's own kept releases (`Node::payout_owed_here`); it decides only
+            // this proposal
+            if in_flight.contains(nf) || !node.payout_owed_here(nf) || !leg_is_payable(ob, finalized, finalized_ms) {
                 continue;
             }
             // CACHE-ONLY: the order key is a pure function of the burn's nullifier and the finalized-height epoch
@@ -3128,9 +3554,14 @@ impl PayoutLane {
 #[cfg(test)]
 impl PayoutLane {
     /// TEST — a lane over its own book file (never the operator's).
-    pub(crate) fn for_test(book_path: PathBuf) -> Self {
+    pub fn for_test(book_path: PathBuf) -> Self {
         Self {
+            #[cfg(all(test, feature = "pins-harness"))]
+            confirmed_sale: None,
             book: CustodyBook::default(),
+            opened_keys: crate::node_files::TicketKeys::open(&book_path),
+            ticket_hands: crate::node_files::TicketHands::open(&book_path),
+            hands_sent_ms: BTreeMap::new(),
             book_path,
             slots: BTreeMap::new(),
             foreign: Vec::new(),
@@ -3156,12 +3587,12 @@ impl PayoutLane {
             rebalance_seen: std::collections::BTreeSet::new(),
         }
     }
-    pub(crate) fn ticket_pending(&self, nf: &[u8; 32]) -> bool {
+    pub fn ticket_pending(&self, nf: &[u8; 32]) -> bool {
         self.book.tickets.contains_key(nf)
     }
     /// Book a single-leaf reserve coin address under `members`' leaf, as a minted deposit's sweep or a payout's change
     /// would have: the address it derives.
-    pub(crate) fn book_coin_for_test(&mut self, members: &[([u8; 32], u128)], nonce: &[u8]) -> String {
+    pub fn book_coin_for_test(&mut self, members: &[([u8; 32], u128)], nonce: &[u8]) -> String {
         let leaf = Self::leaf_of(members).expect("the members form a leaf");
         let out = btc_tx::reserve_output(&leaf, nonce).expect("the coin's output derives");
         let address = btc_tx::reserve_address(crate::bridge::btc_net().hrp(), &out.output_x);
@@ -3169,44 +3600,44 @@ impl PayoutLane {
         self.book.addresses.insert(address.clone(), CoinAddress { nonce: nonce.to_vec(), leaf_hash: leaf.leaf_hash });
         address
     }
-    pub(crate) fn seed_fee_ring_for_test(&mut self, readings: &[u64]) {
+    pub fn seed_fee_ring_for_test(&mut self, readings: &[u64]) {
         self.fee_ring = readings.iter().copied().collect();
     }
-    pub(crate) fn slot_count_for_test(&self) -> usize {
+    pub fn slot_count_for_test(&self) -> usize {
         self.slots.len()
     }
-    pub(crate) fn propose_consolidation_for_test(&mut self, node: &Node, now_ms: u64, epoch: u64) -> Vec<WireMsg> {
+    pub fn propose_consolidation_for_test(&mut self, node: &Node, now_ms: u64, epoch: u64) -> Vec<WireMsg> {
         let src = btc_source(crate::bridge::btc_net()).expect("the pin installed a Bitcoin source");
         self.propose_consolidation(node, &src, now_ms, epoch)
     }
     /// The poll's settle step alone, against the pin's installed Bitcoin source.
     /// CACHE-ONLY: the lane's own book follows what its Bitcoin source shows; no chain state is decided here.
-    pub(crate) fn settle_for_test(&mut self, node: &mut Node) {
+    pub fn settle_for_test(&mut self, node: &mut Node) {
         let src = btc_source(crate::bridge::btc_net()).expect("the pin installed a Bitcoin source");
         self.settle_or_recover(node, &src);
     }
-    pub(crate) fn scan_for_test(&mut self, node: &mut Node) -> Option<(std::collections::BTreeSet<[u8; 32]>, u128)> {
+    pub fn scan_for_test(&mut self, node: &mut Node) -> Option<(std::collections::BTreeSet<[u8; 32]>, u128)> {
         let src = btc_source(crate::bridge::btc_net()).expect("the pin installed a Bitcoin source");
         self.scan_coins(node, &src);
         self.coin_scan.clone()
     }
-    pub(crate) fn judge_cost_for_test(&self, evidence: &[u8], node: &Node) -> Option<(u32, u64, [u8; 32])> {
+    pub fn judge_cost_for_test(&self, evidence: &[u8], node: &Node) -> Option<(u32, u64, [u8; 32])> {
         let src = btc_source(crate::bridge::btc_net()).expect("the pin installed a Bitcoin source");
         self.judge_cost(evidence, node, &src)
     }
-    pub(crate) fn book_homes_for_test(&mut self, node: &Node) {
+    pub fn book_homes_for_test(&mut self, node: &Node) {
         self.book_key_homes(node);
     }
     /// The destination of the obligation booked for `nf` (BTC book or the Monero hand-over).
-    pub(crate) fn obligation_to(&self, nf: &[u8; 32]) -> Option<String> {
+    pub fn obligation_to(&self, nf: &[u8; 32]) -> Option<String> {
         self.book
             .obligations
             .get(nf)
             .map(|o| o.redeem_to.clone())
-            .or_else(|| self.foreign.iter().find(|(n, _)| n == nf).map(|(_, o)| o.redeem_to.clone()))
+            .or_else(|| self.foreign.iter().find(|(key, _, _)| key == nf).map(|(_, ob, _)| ob.redeem_to.clone()))
     }
     /// TEST — a ticket as a block's apply hands it to this lane (the burn applied, its leg opened).
-    pub(crate) fn insert_ticket_for_test(&mut self, nf: [u8; 32], release_sats: u64, pay_after: u64, ticket: Vec<u8>, epoch_ct: Vec<u8>, redeem_commit: [u8; 32]) {
+    pub fn insert_ticket_for_test(&mut self, nf: [u8; 32], release_sats: u64, pay_after: u64, ticket: Vec<u8>, epoch_ct: Vec<u8>, redeem_commit: [u8; 32]) {
         self.book.tickets.insert(
             nf,
             PendingTicket { release_sats, burn_height: 1, pay_after, ticket, epoch_ct, redeem_commit, escrow: None, key: None, opened: None, key_known_ms: 0, pieces: Vec::new(), burn_requested_ms: 0 },
@@ -3214,7 +3645,7 @@ impl PayoutLane {
         self.try_open_ticket(&nf);
     }
     /// TEST — hold an epoch's key pair as if this lane had opened it, and try every pending ticket.
-    pub(crate) fn hold_epoch_for_test(&mut self, e: u64, pk: crate::epoch_key::EpochPublicKey, sk: crate::epoch_key::EpochSecretKey) {
+    pub fn hold_epoch_for_test(&mut self, e: u64, pk: crate::epoch_key::EpochPublicKey, sk: crate::epoch_key::EpochSecretKey) {
         self.epoch_secrets.insert(e, (pk, sk));
         let pending: Vec<[u8; 32]> = self.book.tickets.iter().filter(|(_, t)| t.opened.is_none()).map(|(nf, _)| *nf).collect();
         for nf in pending {
@@ -3222,10 +3653,10 @@ impl PayoutLane {
         }
     }
     /// The epochs this lane has opened (a pin asserts what each custodian's node holds).
-    pub(crate) fn opened_epochs_for_test(&self) -> Vec<u64> {
+    pub fn opened_epochs_for_test(&self) -> Vec<u64> {
         self.epoch_secrets.keys().copied().collect()
     }
-    pub(crate) fn release_epochs_for_test(&mut self, node: &Node, now_ms: u64) -> Vec<WireMsg> {
+    pub fn release_epochs_for_test(&mut self, node: &Node, now_ms: u64) -> Vec<WireMsg> {
         self.release_epochs(node, now_ms)
     }
 }

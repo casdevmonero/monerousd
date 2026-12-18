@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-earn-deposit-coin"
+description = "Enables the wallet_earn_deposit_coin command without any pre-configured scope."
+commands.allow = ["wallet_earn_deposit_coin"]
+
+[[permission]]
+identifier = "deny-wallet-earn-deposit-coin"
+description = "Denies the wallet_earn_deposit_coin command without any pre-configured scope."
+commands.deny = ["wallet_earn_deposit_coin"]

@@ -111,7 +111,7 @@ impl ReleaseConfirmTx {
     #[must_use]
     pub fn as_pq_tx(&self, stamp_bits: u32) -> crate::mempool::PqTx {
         let blob = self.wire();
-        let mut tx = crate::mempool::PqTx {
+        let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             id: crate::mempool::PqTx::content_id(&blob),
             weight: blob.len() as u32,
@@ -132,6 +132,7 @@ impl ReleaseConfirmTx {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         let mut s = 0u64;
         loop {
@@ -150,13 +151,17 @@ impl ReleaseConfirmTx {
         self.attestors.iter().map(|(pubkey, sig)| MintAttestor { pubkey: pubkey.clone(), sig: sig.clone() }).collect()
     }
 
-    /// Its one-time id: one release per `(ledger, txid)`.
+    /// Its one-time id: one release per `(ledger, txid)`, a canonical digest like every one-time id that rides a lane
+    /// (`peg::one_time_id_nf`, kind [`crate::peg::ONE_TIME_RELEASE_CONFIRM`]).
+    /// ⛔ A-F187 (lane o1, 2026-12-01): it was the raw blake3 of the key, which the pool's canonical-tag law (node/ingest.rs §RF-3:
+    /// every carried tag decodes by `spend_frontier::cm_bytes_to_root`) refuses as a tag no honest wallet makes. MEASURED (Solstice
+    /// btc-bridge lap, 7e05aabfb): 7,714 and 7,594 refusals on the two nodes, no release landed.
     #[must_use]
     pub fn one_time_id(&self) -> [u8; 32] {
         let mut key = b"musdm.peg.release-confirm.key.v1".to_vec();
         key.extend_from_slice(&self.ledger.to_le_bytes());
         key.extend_from_slice(&self.txid);
-        *blake3::hash(&key).as_bytes()
+        crate::peg::one_time_id_nf(crate::peg::ONE_TIME_RELEASE_CONFIRM, blake3::hash(&key).as_bytes())
     }
 }
 
@@ -204,6 +209,47 @@ impl ReleaseSig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⛔ A-F186 (OWN-LANE-ONE-SOURCE, lane o1 2026-12-01): a release whose wrapper carries its own one-time id on its lane (what
+    /// `Node::lay_object_lane` lays) IS its own carriage at the pool door; a lane without that id is not. RED before the fix: the door's
+    /// hand-kept list of classes that may carry a lane did not name `ReleaseConfirm`, so every release was refused "the carriage is not
+    /// the object" (Solstice btc-bridge lap, a76ee151d: 8,229 refusals on two nodes, no release landed, the seller's BTC never left).
+    #[test]
+    fn a_f186_a_release_carrying_its_own_one_time_id_on_its_lane_is_its_own_carriage() {
+        let t = ReleaseConfirmTx { ledger: 1, txid: [7; 32], released: Vec::new(), swept: vec![[9; 32]], attestors: Vec::new() };
+        let mut tx = t.as_pq_tx(0);
+        let lane = crate::cover::pad_tx_nullifiers_to_fixed(&[t.one_time_id()], tx.id.as_bytes()).expect("one id pads to the lane");
+        tx.nullifiers = lane.into_iter().map(crate::hash::Hash32).collect();
+        let carries_own = crate::chain_object::wrapper_binds_object(&tx);
+        let other = crate::cover::pad_tx_nullifiers_to_fixed(&[[5u8; 32]], tx.id.as_bytes()).expect("pads");
+        tx.nullifiers = other.into_iter().map(crate::hash::Hash32).collect();
+        let carries_other = crate::chain_object::wrapper_binds_object(&tx);
+        assert!(carries_own, "⛔ A-F186: a release carrying its own one-time id was refused as not its own carriage");
+        assert!(!carries_other, "a lane without the release's own id is not its carriage (the strict rule)");
+    }
+
+    /// ⛔ A-F187 (lane o1, 2026-12-01): every tag the release's lane carries passes the pool's canonical-tag law, the one decode
+    /// both the submit and the gossip doors run (node/ingest.rs §RF-3: `spend_frontier::cm_bytes_to_root`), for any ledger and
+    /// foreign transaction. RED before the fix: the id was a raw blake3 digest (Solstice btc-bridge lap, 7e05aabfb: 7,714 and
+    /// 7,594 refusals "a carried tag is not a canonical digest", no release landed). Two releases of one payout share the id
+    /// (the replay set refuses the second); another transaction or ledger has its own.
+    /// TWO-PARTY-REVIEWED: a pure function of the object's bytes; the second side is every peer's pool door running this same
+    /// decode on the gossiped wire bytes, proven across two real nodes by the btc-bridge lap (the release lands on both).
+    #[test]
+    fn a_f187_a_releases_lane_passes_the_pools_canonical_tag_law() {
+        for (ledger, txid) in [(0u32, [7u8; 32]), (1, [0xff; 32]), (2, [0; 32]), (3, *blake3::hash(b"a payout").as_bytes())] {
+            let t = ReleaseConfirmTx { ledger, txid, released: vec![[1; 32]], swept: Vec::new(), attestors: Vec::new() };
+            let tx = t.as_pq_tx(0);
+            let lane = crate::cover::pad_tx_nullifiers_to_fixed(&[t.one_time_id()], tx.id.as_bytes()).expect("one id pads to the lane");
+            assert!(
+                lane.iter().all(|tag| crate::spend_frontier::cm_bytes_to_root(tag).is_some()),
+                "⛔ A-F187: the release's lane carries a tag the pool's canonical-tag law refuses (ledger {ledger})"
+            );
+            let again = ReleaseConfirmTx { released: vec![[2; 32]], ..t.clone() };
+            assert_eq!(t.one_time_id(), again.one_time_id(), "one payout, one release id");
+            assert_ne!(t.one_time_id(), ReleaseConfirmTx { ledger: ledger + 1, ..t.clone() }.one_time_id(), "another ledger, another id");
+        }
+    }
 
     /// One encoding: a release round-trips, and an unsorted, repeated, empty or oversized burn list is refused.
     #[test]

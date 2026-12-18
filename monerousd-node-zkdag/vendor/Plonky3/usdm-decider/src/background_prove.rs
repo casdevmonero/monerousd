@@ -14,17 +14,9 @@
 use std::sync::OnceLock;
 
 fn lower_this_thread() {
-    // SAFETY: both calls change only the calling thread's scheduling class and take no pointers.
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        // UTILITY, not BACKGROUND: macOS confines BACKGROUND to the efficiency cores and throttles its I/O
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe {
-        // on Linux, `who = 0` under PRIO_PROCESS is the calling thread
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-    }
+    // A-F213e: the BACKGROUND tier of the one ordering every thread stands in (`thread_tier`): UTILITY on macOS (not BACKGROUND,
+    // which macOS confines to the efficiency cores and throttles its I/O), nice 19 on Linux
+    crate::thread_tier::enter_background_tier();
 }
 
 fn pool() -> Option<&'static rayon::ThreadPool> {

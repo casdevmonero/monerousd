@@ -21,11 +21,28 @@
 //! epoch (a relay cannot aim a lie); outliers (> 2 %) and stale answers (> 2 epochs) are dropped; and a false mark must still
 //! win > 2/3 of bond and then pass the TWAP / 30-day low / band every door reads (§19.6).
 //!
-//! DIGITAL-CASH-PRIVACY-REVIEWED: public market prices only; the request carries no user data and travels over onion.
+//! ⭐ PRICE-SOURCES (lane o1, 2026-12-02; user that day: "if anything this will make our prices more reliable and secure", approving
+//! "Validators also read exchange prices over HTTPS through Tor exits, as more independent networks"): beside the onion relays every
+//! validator asks the exchanges of [`EXCHANGES`] for their own public dollar tickers, over HTTPS THROUGH TOR (the same SOCKS port, a
+//! Tor exit, never this machine's address). Why: the onion list is two volunteer networks (and mempool.space, Bitcoin only), so SOL,
+//! priced by Haveno alone, could never form a mark, and Monero rested on two networks. Each exchange is its OWN network for the
+//! two-network rule; the rule, the 2 % agreement, the three answers, the >2/3 bonded tally and every door's 7-day average are
+//! unchanged, so more independent sources make a false price harder to pass, never easier.
+//! MEASURED 2026-12-02 through this machine's Tor (one request each): Kraken, Coinbase, Bitfinex and Gemini answered in 1.3-2.1 s with
+//! dollar prices agreeing within 0.5 %; KuCoin, Binance and Bitstamp refused a Tor exit. Kraken and Bitfinex price all five coins;
+//! Coinbase and Gemini every coin but Monero.
+//! What protects it (AI RESISTANT): (b) code and economics — a lying exchange is one network: alone it is an outlier and dropped; a
+//! lie must carry ≥ 3 agreeing answers across ≥ 2 networks on more than two thirds of the bonded validators, each asking at its own
+//! moment. (c) the exchange's TLS certificate keeps a Tor exit from editing an answer in flight.
+//! CLASSICAL-CRYPTO-EXEMPT: TLS to an exchange verifies the certificate an outside company puts on its own data (pillar 2's one
+//! exception); nothing of the chain rests on it beyond one network's vote in the agreement rule.
+//!
+//! DIGITAL-CASH-PRIVACY-REVIEWED: public market prices only; the request carries no user data and travels over Tor (an onion
+//! service, or an exchange's public ticker through a Tor exit).
 
 use serde_json::Value;
 
-/// `peg::ASSETS[1]` — the Monero peg's asset id.
+/// The Monero peg's asset id (`peg::XMR_PEG_ASSET_ID`, the XMR row's `psm_ledger`).
 pub const XMR_ASSET_ID: u32 = crate::peg::XMR_PEG_ASSET_ID;
 /// An answer is fresh for two price epochs: 20 minutes, a TIME, never a count of blocks turned into one (finding A-F60's class:
 /// this read `2 × PRICE_EPOCH_BLOCKS × 500`, true only at 500 ms blocks).
@@ -44,6 +61,65 @@ pub enum Network {
     Haveno,
     /// mempool.space's own price API (Bitcoin only).
     Mempool,
+    /// PRICE-SOURCES: an exchange's own public ticker, over HTTPS through a Tor exit ([`EXCHANGES`]); each exchange is its own network.
+    Kraken,
+    Coinbase,
+    Bitfinex,
+    Gemini,
+}
+
+/// Every network, in one list: the two-network rule counts the distinct members of this list among the agreeing answers.
+pub const NETWORKS: [Network; 7] =
+    [Network::Bisq, Network::Haveno, Network::Mempool, Network::Kraken, Network::Coinbase, Network::Bitfinex, Network::Gemini];
+
+/// ⭐ PRICE-SOURCES — one exchange's public dollar ticker: the whole URL a validator asks (HTTPS, through Tor), and the network
+/// whose shape the body is read in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchange {
+    pub url: &'static str,
+    pub network: Network,
+}
+
+/// The exchanges every validator asks each price epoch, beside its sampled onion relays (each read from the exchange's own public
+/// API documentation shape and MEASURED answering through Tor on 2026-12-02). One request each: all five coins where listed.
+/// Bounded: four requests a validator a 10-minute epoch (and one a minute only while the chain holds no mark for the epoch), each
+/// body read to at most [`MAX_RESPONSE`]; constant in the bonded set, the users and the height.
+pub const EXCHANGES: &[Exchange] = &[
+    Exchange { url: "https://api.kraken.com/0/public/Ticker?pair=XBTUSD,XMRUSD,ETHUSD,ZECUSD,SOLUSD", network: Network::Kraken },
+    Exchange { url: "https://api.coinbase.com/v2/exchange-rates?currency=USD", network: Network::Coinbase },
+    Exchange { url: "https://api-pub.bitfinex.com/v2/tickers?symbols=tBTCUSD,tXMRUSD,tETHUSD,tZECUSD,tSOLUSD", network: Network::Bitfinex },
+    Exchange { url: "https://api.gemini.com/v1/pricefeed", network: Network::Gemini },
+];
+
+/// The port an exchange's ticker is asked on: HTTPS ([`EXCHANGES`] are all `https://` with no port named).
+pub const EXCHANGE_PORT: u16 = 443;
+
+/// The host of an exchange URL: what follows `https://` up to the first `/`. `None` for any other scheme or an empty host.
+#[must_use]
+pub fn exchange_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split('/').next().unwrap_or("");
+    (!host.is_empty() && !host.contains(':') && !host.contains('@')).then_some(host)
+}
+
+/// ⭐ A-F256 — WHAT THE NODE'S OWN TOR ROUTE OPENS (lane eco, 2026-12-07). The node's embedded Tor serves one loopback SOCKS port
+/// (`arti_transport::serve_loopback_onion_socks`, read by every chain watcher and by [`fetch_exchange`] through
+/// `btc_watch::agent`). It opens exactly two kinds of stream: a `.onion` service (every peer, relay, explorer and daemon), and an
+/// exchange of [`EXCHANGES`] on [`EXCHANGE_PORT`] through a Tor exit (PRICE-SOURCES, the user's word of 2026-12-02). Everything
+/// else (any other clearnet name, an exchange on another port, an address form) is refused, so the port still never reaches a
+/// host a validator was not told to ask, and the exchange list stays the ONE source of what it may reach.
+/// MEASURED why (2026-12-07): the port admitted `.onion` alone, so `fetch_exchange` was refused with SOCKS code 2 on every default
+/// node — "0 of 4 exchanges answered" on all 67 price samples of four rigs that day — and SOL, priced on the onions by Haveno
+/// alone (one network), never formed a mark: no SOL holding showed dollars and no SOL swap could quote.
+/// Bounded: a constant list of four hosts; one string comparison each. Hides: the request carries no user data and leaves through
+/// a Tor exit, never this machine's address. What protects it (AI RESISTANT): (b) code — a name is admitted only if it equals a
+/// host of the compiled list; a lookalike (`api.kraken.com.evil.example`, a suffix, a port) is refused.
+#[must_use]
+pub fn tor_route_admits(host: &str, port: u16) -> bool {
+    if host.ends_with(".onion") {
+        return true;
+    }
+    port == EXCHANGE_PORT && EXCHANGES.iter().any(|ex| exchange_host(ex.url) == Some(host))
 }
 
 /// One compiled relay.
@@ -66,12 +142,13 @@ pub const RELAYS: &[Relay] = &[
     Relay { onion: "mempool4t6mypeemozyterviq3i5de4kpoua65r3qkn5i3kknu5l2cad.onion", operator: "emzy", network: Network::Mempool },
 ];
 
-/// The path a network serves its prices at.
+/// The path an onion network serves its prices at (an exchange's whole URL is its [`Exchange::url`]).
 #[must_use]
 pub fn path(network: Network) -> &'static str {
     match network {
         Network::Bisq | Network::Haveno => "/getAllMarketPrices",
         Network::Mempool => "/api/v1/prices",
+        Network::Kraken | Network::Coinbase | Network::Bitfinex | Network::Gemini => "",
     }
 }
 
@@ -93,10 +170,12 @@ pub struct Answer {
     pub usd_per_xmr: f64,
     /// ⭐ P1 (lane livediag 2026-11-28, `docs/BRIDGE-MORE-COINS-SPEC-20261110.md` §5): dollars per ETH and per ZEC where the relay
     /// prices them (Bisq in BTC, Haveno against XMR; measured on the relays 2026-11-10), NaN where it does not — a coin a relay does
-    /// not price never voids that relay's answer for the coins it does. SOL is priced by one network only (Haveno), so it has no
-    /// field: the two-network rule is not relaxed for one coin.
+    /// not price never voids that relay's answer for the coins it does.
     pub usd_per_eth: f64,
     pub usd_per_zec: f64,
+    /// PRICE-SOURCES (2026-12-02): dollars per SOL where the source prices it (Haveno against XMR, the exchanges in dollars), NaN
+    /// where it does not. The two-network rule is the same for SOL as for every coin.
+    pub usd_per_sol: f64,
     pub timestamp_ms: u64,
 }
 
@@ -104,7 +183,8 @@ fn positive(v: Option<&Value>) -> Option<f64> {
     v.and_then(Value::as_f64).filter(|p| p.is_finite() && *p > 0.0)
 }
 
-/// ⭐ Parse a relay's body in its network's own convention. `None` for anything malformed or missing a price.
+/// ⭐ Parse an ONION relay's body in its network's own convention. `None` for anything malformed or missing a price, and for an
+/// exchange's network: an exchange body carries no time of its own, so it is read by [`parse_exchange`] with the moment it was fetched.
 #[must_use]
 pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
     let v: Value = serde_json::from_slice(body).ok()?;
@@ -112,11 +192,20 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
     if network == Network::Mempool {
         let usd_per_btc = positive(v.get("USD"))?;
         let ts = v.get("time")?.as_u64()?;
-        return Some(Answer { network, usd_per_btc, usd_per_xmr: f64::NAN, usd_per_eth: f64::NAN, usd_per_zec: f64::NAN, timestamp_ms: ts.saturating_mul(1000) });
+        return Some(Answer {
+            network,
+            usd_per_btc,
+            usd_per_xmr: f64::NAN,
+            usd_per_eth: f64::NAN,
+            usd_per_zec: f64::NAN,
+            usd_per_sol: f64::NAN,
+            timestamp_ms: ts.saturating_mul(1000),
+        });
     }
     let data = v.get("data")?.as_array()?;
-    let (usd_per_btc, usd_per_xmr, usd_per_eth, usd_per_zec, timestamp_ms) = match network {
+    let (usd_per_btc, usd_per_xmr, usd_per_eth, usd_per_zec, usd_per_sol, timestamp_ms) = match network {
         Network::Mempool => return None, // answered above
+        Network::Kraken | Network::Coinbase | Network::Bitfinex | Network::Gemini => return None, // `parse_exchange`
         // Bisq: a fiat entry is fiat per BTC; a crypto entry is BTC per coin
         Network::Bisq => {
             let entry = |code: &str| data.iter().find(|e| e.get("currencyCode").and_then(Value::as_str) == Some(code));
@@ -126,12 +215,12 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
             let ts = usd.get("timestampSec")?.as_u64()?.min(xmr.get("timestampSec")?.as_u64()?);
             // a crypto entry is BTC per coin: dollars per coin = dollars per BTC x BTC per coin (NaN when the relay lists none)
             let in_usd = |code: &str| entry(code).and_then(|e| positive(e.get("price"))).map_or(f64::NAN, |btc_per| usd_per_btc * btc_per);
-            (usd_per_btc, usd_per_btc * btc_per_xmr, in_usd("ETH"), in_usd("ZEC"), ts.saturating_mul(1000))
+            (usd_per_btc, usd_per_btc * btc_per_xmr, in_usd("ETH"), in_usd("ZEC"), in_usd("SOL"), ts.saturating_mul(1000))
         }
         // Haveno: counter per base, inverted to XMR as the base when it is not
         Network::Haveno => {
             let (mut usd_per_xmr, mut btc_per_xmr, mut ts) = (None, None, u64::MAX);
-            let (mut eth_per_xmr, mut zec_per_xmr) = (None, None);
+            let (mut eth_per_xmr, mut zec_per_xmr, mut sol_per_xmr) = (None, None, None);
             for e in data {
                 let (Some(base), Some(counter), Some(price)) = (
                     e.get("baseCurrencyCode").and_then(Value::as_str),
@@ -147,6 +236,7 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
                     "BTC" => btc_per_xmr = Some(price),
                     "ETH" => eth_per_xmr = Some(price),
                     "ZEC" => zec_per_xmr = Some(price),
+                    "SOL" => sol_per_xmr = Some(price),
                     _ => continue,
                 }
                 ts = ts.min(at?);
@@ -154,10 +244,76 @@ pub fn parse(network: Network, body: &[u8]) -> Option<Answer> {
             let (usd_per_xmr, btc_per_xmr) = (usd_per_xmr?, btc_per_xmr?);
             // a market quoted as coin per XMR: dollars per coin = dollars per XMR / coins per XMR (NaN when the relay lists none)
             let per = |c: Option<f64>| c.map_or(f64::NAN, |coin_per_xmr| usd_per_xmr / coin_per_xmr);
-            (usd_per_xmr / btc_per_xmr, usd_per_xmr, per(eth_per_xmr), per(zec_per_xmr), ts)
+            (usd_per_xmr / btc_per_xmr, usd_per_xmr, per(eth_per_xmr), per(zec_per_xmr), per(sol_per_xmr), ts)
         }
     };
-    (usd_per_btc.is_finite() && usd_per_xmr.is_finite()).then_some(Answer { network, usd_per_btc, usd_per_xmr, usd_per_eth, usd_per_zec, timestamp_ms })
+    (usd_per_btc.is_finite() && usd_per_xmr.is_finite())
+        .then_some(Answer { network, usd_per_btc, usd_per_xmr, usd_per_eth, usd_per_zec, usd_per_sol, timestamp_ms })
+}
+
+/// ⭐ PRICE-SOURCES — an EXCHANGE's ticker body read in that exchange's own shape, stamped with `fetched_ms` (the moment this node
+/// read it: an exchange ticker is the live book, and its body carries no time). Each coin the exchange does not list is NaN, never a
+/// guess; `None` for a body that is not the exchange's shape or prices nothing.
+/// - Kraken `/0/public/Ticker`: `{"error":[],"result":{"XXBTZUSD":{"c":["<last>",…],…},…}}` (Kraken's own pair names).
+/// - Coinbase `/v2/exchange-rates?currency=USD`: `{"data":{"currency":"USD","rates":{"BTC":"<coins per dollar>",…}}}`, inverted.
+/// - Bitfinex `/v2/tickers`: `[["tBTCUSD",bid,bid_size,ask,ask_size,change,change_rel,LAST,…],…]`.
+/// - Gemini `/v1/pricefeed`: `[{"pair":"BTCUSD","price":"<last>",…},…]`.
+#[must_use]
+pub fn parse_exchange(network: Network, body: &[u8], fetched_ms: u64) -> Option<Answer> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    // a decimal string or a JSON number, positive and finite
+    let num = |x: Option<&Value>| -> f64 {
+        x.and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))).filter(|p| p.is_finite() && *p > 0.0).unwrap_or(f64::NAN)
+    };
+    let [btc, xmr, eth, zec, sol]: [f64; 5] = match network {
+        Network::Kraken => {
+            if !v.get("error")?.as_array()?.is_empty() {
+                return None;
+            }
+            let result = v.get("result")?.as_object()?;
+            let last = |names: &[&str]| names.iter().find_map(|n| result.get(*n)).map_or(f64::NAN, |t| num(t.get("c").and_then(|c| c.get(0))));
+            [
+                last(&["XXBTZUSD", "XBTUSD"]),
+                last(&["XXMRZUSD", "XMRUSD"]),
+                last(&["XETHZUSD", "ETHUSD"]),
+                last(&["XZECZUSD", "ZECUSD"]),
+                last(&["SOLUSD"]),
+            ]
+        }
+        Network::Coinbase => {
+            let data = v.get("data")?;
+            if data.get("currency")?.as_str()? != "USD" {
+                return None;
+            }
+            let rates = data.get("rates")?;
+            // coins per dollar, so dollars per coin is its inverse
+            let inv = |t: &str| {
+                let r = num(rates.get(t));
+                if r.is_finite() { 1.0 / r } else { f64::NAN }
+            };
+            [inv("BTC"), inv("XMR"), inv("ETH"), inv("ZEC"), inv("SOL")]
+        }
+        Network::Bitfinex => {
+            let rows = v.as_array()?;
+            let last = |sym: &str| rows.iter().find(|r| r.get(0).and_then(Value::as_str) == Some(sym)).map_or(f64::NAN, |r| num(r.get(7)));
+            [last("tBTCUSD"), last("tXMRUSD"), last("tETHUSD"), last("tZECUSD"), last("tSOLUSD")]
+        }
+        Network::Gemini => {
+            let rows = v.as_array()?;
+            let last = |pair: &str| rows.iter().find(|r| r.get("pair").and_then(Value::as_str) == Some(pair)).map_or(f64::NAN, |r| num(r.get("price")));
+            [last("BTCUSD"), last("XMRUSD"), last("ETHUSD"), last("ZECUSD"), last("SOLUSD")]
+        }
+        Network::Bisq | Network::Haveno | Network::Mempool => return None, // onion relays: `parse`
+    };
+    [btc, xmr, eth, zec, sol].iter().any(|p| p.is_finite()).then_some(Answer {
+        network,
+        usd_per_btc: btc,
+        usd_per_xmr: xmr,
+        usd_per_eth: eth,
+        usd_per_zec: zec,
+        usd_per_sol: sol,
+        timestamp_ms: fetched_ms,
+    })
 }
 
 /// The lower median of a non-empty slice.
@@ -199,7 +355,7 @@ fn agree(values: impl Iterator<Item = (Network, f64)>) -> Option<f64> {
     let m = median(&all);
     let agreeing: Vec<(Network, f64)> =
         fresh.into_iter().filter(|(_, v)| (v - m).abs() * 10_000.0 <= m * AGREE_BPS as f64).collect();
-    let networks = [Network::Bisq, Network::Haveno, Network::Mempool].iter().filter(|n| agreeing.iter().any(|(x, _)| x == *n)).count();
+    let networks = NETWORKS.iter().filter(|n| agreeing.iter().any(|(x, _)| x == *n)).count();
     if agreeing.len() < MIN_AGREEING || networks < 2 {
         return None;
     }
@@ -208,8 +364,9 @@ fn agree(values: impl Iterator<Item = (Network, f64)>) -> Option<f64> {
     Some(median(&vals))
 }
 
-/// ⭐ P1 — DOLLARS PER COIN for a coin the relays price beside the two bridge coins ("ETH", "ZEC"; spec §5), by the SAME agreement
-/// rule as [`quote`] (fresh, ≥ 3 agreeing within 2 %, ≥ 2 networks). `None` for a coin no two networks price (SOL) or no agreement.
+/// ⭐ P1 — DOLLARS PER COIN for a coin priced beside the two bridge coins ("ETH", "ZEC", and from PRICE-SOURCES "SOL"; spec §5), by the
+/// SAME agreement rule as [`quote`] (fresh, ≥ 3 agreeing within 2 %, ≥ 2 networks). `None` for a coin no two networks price, or no
+/// agreement.
 /// It decides nothing on its own: the chain's mark for such a coin is the bonded set's attested median of these, as for BTC and XMR.
 #[must_use]
 pub fn quote_usd(ticker: &str, answers: &[Answer], now_ms: u64) -> Option<f64> {
@@ -218,6 +375,7 @@ pub fn quote_usd(ticker: &str, answers: &[Answer], now_ms: u64) -> Option<f64> {
         "XMR" => a.usd_per_xmr,
         "ETH" => a.usd_per_eth,
         "ZEC" => a.usd_per_zec,
+        "SOL" => a.usd_per_sol,
         _ => f64::NAN,
     };
     agree(answers.iter().filter(|a| now_ms.saturating_sub(a.timestamp_ms) <= FRESH_MS).map(|a| (a.network, pick(a))))
@@ -265,6 +423,22 @@ pub fn fetch(relay: &Relay) -> Option<Answer> {
     parse(relay.network, &read_bounded(resp.into_reader())?)
 }
 
+/// ⭐ PRICE-SOURCES runtime — ASK ONE EXCHANGE over the node's own Tor: the same onion-only agent ([`crate::btc_watch::agent`], the
+/// SOCKS port the node's Tor keeps; `None` with no Tor route, never a direct path), HTTPS to the exchange's public ticker through a Tor
+/// exit, the body read bounded and parsed in the exchange's shape, stamped with this moment. `None` on any failure (an exchange that
+/// refuses a Tor exit, a timeout, a body past the bound): the validator quotes from the sources that did answer, or not at all.
+/// Blocking: the runtime calls it off its tick thread.
+/// DIGITAL-CASH-PRIVACY-REVIEWED: public market prices only; the request carries no user data and leaves through a Tor exit.
+/// CLASSICAL-CRYPTO-EXEMPT: the exchange's TLS certificate (an outside company's signature on its own data, pillar 2's one exception).
+#[must_use]
+pub fn fetch_exchange(ex: &Exchange) -> Option<Answer> {
+    let agent = crate::btc_watch::agent()?;
+    let resp = agent.get(ex.url).set("Accept", "application/json").call().ok()?;
+    let body = read_bounded(resp.into_reader())?;
+    let now_ms = u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+    parse_exchange(ex.network, &body, now_ms)
+}
+
 /// One text answer from a Bitcoin explorer onion (`Network::Mempool`), retried while a fresh Tor builds its first circuits
 /// (eight tries, five seconds apart), read bounded. `None` on every failure.
 fn explorer_text(socks: &str, onion: &str, path: &str) -> Option<String> {
@@ -281,7 +455,7 @@ fn explorer_text(socks: &str, onion: &str, path: &str) -> Option<String> {
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        crate::process_ctx::nap(std::time::Duration::from_secs(3));
     }
     None
 }
@@ -335,6 +509,8 @@ pub fn sim_body(i: usize, usd_per_btc: f64, usd_per_xmr: f64, now_ms: u64) -> Ve
             r#"{{"data":[{{"baseCurrencyCode":"XMR","counterCurrencyCode":"USD","price":{usd_per_xmr},"timestampMs":{now_ms}}},{{"baseCurrencyCode":"BTC","counterCurrencyCode":"XMR","price":{},"timestampMs":{now_ms}}}]}}"#,
             1.0 / btc_per_xmr
         ),
+        // [`RELAYS`] holds onion relays only; an exchange is asked by URL (`EXCHANGES`) and never served from here
+        Network::Kraken | Network::Coinbase | Network::Bitfinex | Network::Gemini => String::new(),
     }
     .into_bytes()
 }
@@ -533,5 +709,97 @@ mod tests {
         let plain = format!(r#"{{"data":[{{"currencyCode":"USD","price":60000,"timestampSec":{t}}},{{"currencyCode":"XMR","price":0.0025,"timestampSec":{t}}}]}}"#);
         let p = parse(Network::Bisq, plain.as_bytes()).expect("a body with no ETH still reads");
         assert!(p.usd_per_eth.is_nan() && p.usd_per_btc > 0.0);
+    }
+
+    /// The four bodies the exchanges SENT through this machine's Tor on 2026-12-02 (saved whole, never edited): the bytes a
+    /// validator reads, so each reader is pinned on the exchange's real shape.
+    fn measured(network: Network) -> Answer {
+        let body: &[u8] = match network {
+            Network::Kraken => include_bytes!("../tests/fixtures/price-exchanges-20261202/kraken.json"),
+            Network::Coinbase => include_bytes!("../tests/fixtures/price-exchanges-20261202/coinbase.json"),
+            Network::Bitfinex => include_bytes!("../tests/fixtures/price-exchanges-20261202/bitfinex.json"),
+            Network::Gemini => include_bytes!("../tests/fixtures/price-exchanges-20261202/gemini.json"),
+            _ => b"",
+        };
+        parse_exchange(network, body, NOW_MS).unwrap_or_else(|| panic!("{network:?}'s measured body does not read"))
+    }
+
+    /// ⭐ PRICE-SOURCES — EACH EXCHANGE'S MEASURED BODY READS TO DOLLARS PER COIN in its own shape (Kraken's pair names and last trade,
+    /// Coinbase's coins-per-dollar inverted, Bitfinex's last-price column, Gemini's pair feed), each within 1 % of the others; a coin
+    /// an exchange does not list is NaN (Coinbase and Gemini: Monero), never a number; a body of another shape, an error body and an
+    /// onion relay's body read as nothing. TWO-PARTY-REVIEWED: the exchanges are the other side; their own bytes are the fixture.
+    #[test]
+    fn price_sources_each_exchanges_measured_body_reads_to_dollars_per_coin() {
+        let all = [Network::Kraken, Network::Coinbase, Network::Bitfinex, Network::Gemini].map(measured);
+        for (pick, name, lo, hi) in [
+            ((|a: &Answer| a.usd_per_btc) as fn(&Answer) -> f64, "BTC", 59_000.0, 61_000.0),
+            (|a: &Answer| a.usd_per_eth, "ETH", 1_640.0, 1_690.0),
+            (|a: &Answer| a.usd_per_zec, "ZEC", 780.0, 810.0),
+            (|a: &Answer| a.usd_per_sol, "SOL", 71.0, 74.0),
+        ] {
+            for a in &all {
+                assert!((lo..hi).contains(&pick(a)), "{:?} read {name} as {}", a.network, pick(a));
+            }
+        }
+        assert!((390.0..405.0).contains(&all[0].usd_per_xmr) && (390.0..405.0).contains(&all[2].usd_per_xmr), "Kraken and Bitfinex list XMR");
+        assert!(all[1].usd_per_xmr.is_nan() && all[3].usd_per_xmr.is_nan(), "⛔ Coinbase and Gemini list no XMR: NaN, never a number");
+        assert!(all.iter().all(|a| a.timestamp_ms == NOW_MS), "an exchange answer is stamped when it was read");
+        assert!(parse_exchange(Network::Kraken, br#"{"error":["EGeneral:Too many requests"],"result":{}}"#, NOW_MS).is_none(), "an error body reads as nothing");
+        assert!(parse_exchange(Network::Coinbase, br#"{"data":{"currency":"EUR","rates":{"BTC":"0.00002"}}}"#, NOW_MS).is_none(), "⛔ rates against another currency are never dollars");
+        assert!(parse_exchange(Network::Gemini, include_bytes!("../tests/fixtures/price-exchanges-20261202/kraken.json"), NOW_MS).is_none(), "another exchange's shape reads as nothing");
+        assert!(parse_exchange(Network::Bitfinex, br#"[["tBTCUSD",1,1,1,1,0,0,-5]]"#, NOW_MS).is_none(), "a non-positive price is refused");
+        assert!(parse(Network::Kraken, include_bytes!("../tests/fixtures/price-exchanges-20261202/kraken.json")).is_none(), "an exchange body is never read without its fetch time");
+        assert!(EXCHANGES.iter().all(|e| e.url.starts_with("https://")), "every exchange is asked over TLS (through Tor)");
+    }
+
+    /// ⭐ PRICE-SOURCES — SOL IS PRICED, by the same rule. MEASURED before (2026-12-01, live /price_marks and run 27's rig): no SOL mark,
+    /// because only Haveno priced it. Now Haveno and the exchanges agree, so SOL quotes in the mark's units (lamports: $72.35 = 7,235,000);
+    /// one exchange alone (three answers of one network) never quotes; one exchange lying alone is dropped; and with EVERY onion relay
+    /// gone the exchanges still quote Bitcoin and SOL (losing a whole kind of source stops nothing).
+    #[test]
+    fn price_sources_sol_is_quoted_by_two_networks_and_one_exchange_never_decides() {
+        let ms = NOW_MS;
+        let haveno = format!(r#"{{"data":[{{"baseCurrencyCode":"XMR","counterCurrencyCode":"USD","price":397.5,"timestampMs":{ms}}},{{"baseCurrencyCode":"XMR","counterCurrencyCode":"BTC","price":0.006646,"timestampMs":{ms}}},{{"baseCurrencyCode":"XMR","counterCurrencyCode":"SOL","price":5.494,"timestampMs":{ms}}}]}}"#);
+        let h = parse(Network::Haveno, haveno.as_bytes()).expect("a Haveno body with SOL/XMR reads");
+        assert!((h.usd_per_sol - 72.35).abs() < 0.01, "Haveno: dollars per XMR / SOL per XMR, read {}", h.usd_per_sol);
+        let (k, g) = (measured(Network::Kraken), measured(Network::Gemini));
+        let q = quote(crate::peg::SOL_PRICE_ASSET_ID, &[h, k, g], NOW_MS).expect("Haveno and two exchanges agree on SOL");
+        assert!((7_230_000..=7_240_000).contains(&q), "SOL mark {q}: dollars x 1e8 / 1e9 lamports x 1e6");
+        assert!(crate::bridge_assets::micro_dollars(9, q).is_some_and(|m| (72_300_000..=72_400_000).contains(&m)), "and back: $72.3x per SOL");
+        assert_eq!(quote(crate::peg::SOL_PRICE_ASSET_ID, &[k, k, k], NOW_MS), None, "⛔ one exchange alone never makes a quote");
+        let mut liar = measured(Network::Bitfinex);
+        liar.usd_per_sol *= 3.0;
+        let q2 = quote(crate::peg::SOL_PRICE_ASSET_ID, &[h, k, g, liar], NOW_MS).expect("three honest answers over two networks");
+        assert!((7_230_000..=7_240_000).contains(&q2), "⛔ one lying exchange moved SOL to {q2}");
+        let exchanges_only = [Network::Kraken, Network::Coinbase, Network::Bitfinex, Network::Gemini].map(measured);
+        assert!(quote(crate::peg::NATIVE_PEG_ASSET_ID, &exchanges_only, NOW_MS).is_some(), "⛔ with every onion relay gone Bitcoin stopped");
+        assert!(quote(crate::peg::SOL_PRICE_ASSET_ID, &exchanges_only, NOW_MS).is_some(), "⛔ with every onion relay gone SOL stopped");
+        assert!(quote(XMR_ASSET_ID, &exchanges_only, NOW_MS).is_none(), "Monero: only two exchanges list it, fewer than three answers");
+        let old: Vec<Answer> =
+            [Network::Kraken, Network::Coinbase, Network::Bitfinex].map(measured).iter().map(|a| Answer { timestamp_ms: NOW_MS - FRESH_MS - 1, ..*a }).collect();
+        assert_eq!(quote(crate::peg::SOL_PRICE_ASSET_ID, &old, NOW_MS), None, "an exchange answer read more than two epochs ago is stale");
+        assert!(crate::bridge_assets::PRICED_ONLY.iter().any(|p| p.ticker == "SOL" && p.price_asset == crate::peg::SOL_PRICE_ASSET_ID), "SOL has its price-only mark");
+    }
+
+    /// ⭐ A-F256 — the node's own Tor route opens every exchange the price relay asks, on HTTPS, and nothing else that is clearnet.
+    /// MEASURED red before (2026-12-07): the route admitted `.onion` names alone, so `api.kraken.com:443` was refused (SOCKS code 2)
+    /// on every default node and no SOL mark ever formed.
+    /// TWO-PARTY-REVIEWED: an admission rule over a host name, one side by nature; its two sides (the node's SOCKS port and the
+    /// exchange behind a Tor exit) meet in the real-node check ui-live-sol-holding, where the SOL mark forms only if they did.
+    #[test]
+    fn af256_the_nodes_tor_route_opens_every_exchange_it_asks_and_no_other_clearnet_host() {
+        let hosts: Vec<&str> = EXCHANGES.iter().map(|ex| exchange_host(ex.url).expect("every exchange URL is https://<host>/…")).collect();
+        assert_eq!(hosts, ["api.kraken.com", "api.coinbase.com", "api-pub.bitfinex.com", "api.gemini.com"], "the four exchanges, read from the one list");
+        for h in &hosts {
+            assert!(tor_route_admits(h, EXCHANGE_PORT), "⛔ the price relay asks {h} on 443 and the node's own Tor route refuses it");
+            assert!(!tor_route_admits(h, 80), "an exchange on another port is not what the relay asks: {h}:80");
+        }
+        assert!(tor_route_admits("tztsbu27stm4ktl2rjyfa25z6l4gi3gzuecfyag72fxgx74mtpjmhkad.onion", 9735), "every onion service stays open");
+        for bad in ["api.kraken.com.evil.example", "evil-api.kraken.com", "kraken.com", "api.binance.com", "127.0.0.1", "example.com", "", "onion"] {
+            assert!(!tor_route_admits(bad, EXCHANGE_PORT), "⛔ the node's Tor route opened a host the relay never asks: {bad:?}");
+        }
+        assert_eq!(exchange_host("http://api.kraken.com/x"), None, "only HTTPS");
+        assert_eq!(exchange_host("https://user@api.kraken.com/x"), None, "no credentials form");
+        assert_eq!(exchange_host("https://api.kraken.com:8443/x"), None, "no port form");
     }
 }

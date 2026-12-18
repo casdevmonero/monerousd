@@ -166,6 +166,10 @@ struct SimWalletState {
     pubkey: [u8; 32],
     own_address: String,
     msig: Option<Msig>,
+    /// XMR-DEPOSIT-BOOK: the outputs THIS wallet holds frozen (Monero's `freeze`): never chosen by its builds, never
+    /// signed for (M5), and left out of its balance (M6). Per wallet, as Monero keeps it: the account is shared, the
+    /// freeze is not.
+    frozen: BTreeSet<OutRef>,
 }
 
 impl SimWalletState {
@@ -213,6 +217,20 @@ fn address_of(tag: &[u8], material: &[u8]) -> String {
     let spend = blake(b"USDMD-XMR-SIM-SPEND-v1", &[tag, material]);
     let view = blake(b"USDMD-XMR-SIM-VIEW-v1", &[tag, material]);
     crate::bridge::encode_monero_address(crate::bridge::xmr_net_byte(), &spend, &view)
+}
+
+/// A person's own wallet's address `(account, index)` under its primary address (Monero's subaddress table, as this world
+/// draws addresses: a checksummed STANDARD address from derivation tags; `(0, 0)` is the primary itself). A function of the
+/// primary, so the same words restored anywhere derive the same addresses.
+#[must_use]
+pub fn holding_subaddress(primary: &str, account: u32, index: u32) -> String {
+    if account == 0 && index == 0 {
+        return primary.to_string();
+    }
+    let mut material = primary.as_bytes().to_vec();
+    material.extend_from_slice(&account.to_le_bytes());
+    material.extend_from_slice(&index.to_le_bytes());
+    address_of(b"sub", &material)
 }
 
 /// The k-of-n account's address: a function of the member set and the threshold, so every member derives the same.
@@ -308,6 +326,15 @@ impl SimMonero {
         self.mempool.len()
     }
 
+    /// The only pending wallet transfer in an isolated payment journey.
+    /// Give the other simulator the transaction, never the sender's state.
+    pub fn pending_holding(&self) -> Option<SimTx> {
+        match self.mempool.as_slice() {
+            [tx] if !tx.inputs.is_empty() && tx.txid == Self::holding_id(tx) => Some(tx.clone()),
+            _ => None,
+        }
+    }
+
     /// Opens one more custodian wallet on this chain (what `WalletRpc::from_env` does under the Sim arm); its id.
     pub fn open_wallet(&mut self) -> u32 {
         let id = self.next_wallet;
@@ -315,7 +342,7 @@ impl SimMonero {
         let secret = blake(b"USDMD-XMR-SIM-WALLET-v1", &[&self.seed.to_le_bytes(), &id.to_le_bytes()]);
         let pubkey = blake(b"USDMD-XMR-SIM-PUB-v1", &[&secret]);
         let own_address = address_of(b"own", &pubkey);
-        self.wallets.insert(id, SimWalletState { secret, pubkey, own_address, msig: None });
+        self.wallets.insert(id, SimWalletState { secret, pubkey, own_address, msig: None, frozen: BTreeSet::new() });
         id
     }
 
@@ -415,6 +442,25 @@ impl SimMonero {
         }
     }
 
+    /// Single-deposit journey only. Follow its confirmed output, never a
+    /// balance total shared by all integrated addresses of this reserve.
+    pub fn confirmed_deposit_sweep(&self, funding: &[u8; 32], amount: u64) -> bool {
+        let Some(source) = self.blocks.iter().flatten().find(|tx| tx.txid == *funding) else { return false };
+        let [deposit] = source.outputs.as_slice() else { return false };
+        if !source.inputs.is_empty() || deposit.amount != amount || deposit.payment_id == NO_PAYMENT_ID {
+            return false;
+        }
+        let input = (*funding, 0);
+        let mut spends = self.blocks.iter().flatten().filter(|tx| tx.inputs.contains(&input));
+        let Some(sweep) = spends.next() else { return false };
+        let [credit] = sweep.outputs.as_slice() else { return false };
+        spends.next().is_none() && sweep.inputs.as_slice() == [input]
+            && credit.to == deposit.to && credit.payment_id == NO_PAYMENT_ID
+            && credit.amount > 0 && sweep.fee > 0 && sweep.fee == self.fee_for(1, 1)
+            && credit.amount.checked_add(sweep.fee) == Some(amount)
+            && self.tx_confirmations(&sweep.txid).is_some_and(|n| n >= SPEND_LOCK_BLOCKS)
+    }
+
     /// Every input spent on the chain or in the pool — a function of the chain, recomputed on every read.
     fn spent(&self) -> BTreeSet<OutRef> {
         self.blocks.iter().flatten().chain(self.mempool.iter()).flat_map(|t| t.inputs.iter().copied()).collect()
@@ -449,12 +495,13 @@ impl SimMonero {
 
     /// (balance, unlocked) of `address`, as `get_balance` reports them: unspent confirmed, and of those the ones past
     /// the lock.
-    fn balance_of(&self, address: &str) -> (u64, u64) {
+    fn balance_of(&self, address: &str, frozen: &BTreeSet<OutRef>) -> (u64, u64) {
         let spent = self.spent();
         let mut balance = 0u64;
         let mut unlocked = 0u64;
         for (r, v, _, conf) in self.outputs_to(address) {
-            if spent.contains(&r) {
+            // M6 (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §4.1): a frozen output is in neither figure
+            if spent.contains(&r) || frozen.contains(&r) {
                 continue;
             }
             balance = balance.saturating_add(v);
@@ -470,6 +517,140 @@ impl SimMonero {
     pub fn received_atomic(&self, address: &str) -> Option<u64> {
         let (main, _) = main_and_pid(address)?;
         Some(self.outputs_to(&main).iter().fold(0u64, |a, (_, v, _, _)| a.saturating_add(*v)))
+    }
+
+    /// ⭐ A PERSON'S OWN MONERO WALLET — the wallet app's holding (`holdings.rs`), served by the simulator's monero-wallet-rpc
+    /// stand-in (`harness::xmr_holding_rpc`): (balance, unlocked) over the addresses it holds, as `get_balance` sums an
+    /// account's subaddresses. Unspent confirmed outputs; of those, the ones past Monero's lock.
+    pub fn holding_balance(&self, addresses: &[String]) -> (u64, u64) {
+        addresses.iter().fold((0u64, 0u64), |(b, u), a| {
+            let (ab, au) = self.balance_of(a, &BTreeSet::new());
+            (b.saturating_add(ab), u.saturating_add(au))
+        })
+    }
+
+    /// The fee of a transaction spending `n_in` outputs to `n_out` outputs at this world's fee per byte (the size rule every
+    /// build here prices by).
+    #[must_use]
+    pub fn fee_for(&self, n_in: u64, n_out: u64) -> u64 {
+        // A one-destination sweep still pays for the dummy output. Price
+        // that here so a sweep, a review and the peer use the same size.
+        self.fee_per_byte.saturating_mul(tx_bytes(n_in as usize, n_out.max(2) as usize))
+    }
+
+    /// A transfer from a person's own wallet (single key, no rounds): the unlocked unspent outputs of `from`, oldest first, until
+    /// they cover `dests` plus the fee; the rest returns to `change_to`. `None` dests = SWEEP: everything unlocked to `change_to`
+    /// less the fee. `relay` puts it in the pool (the next block confirms it); unrelayed it only prices (Monero's
+    /// `do_not_relay`). Returns (txid, fee, amount sent). Refused: an address off this network, nothing to send, outputs that
+    /// do not cover it — nothing is spent then. A replay is refused by the OUTPUT SET: a chosen input is unspent on the chain
+    /// and in the pool (`spent`), so the same outputs cannot be sent twice.
+    pub fn holding_send(
+        &mut self,
+        from: &[String],
+        dests: Option<&[(String, u64)]>,
+        change_to: &str,
+        relay: bool,
+    ) -> Result<([u8; 32], u64, u64), String> {
+        let (tx, amount) = self.holding_plan(from, dests, change_to)?;
+        if relay {
+            self.relay_holding(from, &tx)?;
+        }
+        Ok((tx.txid, tx.fee, amount))
+    }
+
+    /// Build one immutable simulated transfer. The wallet RPC can retain
+    /// this exact transaction between transfer and relay_tx without spending
+    /// its inputs or asking the coin selector to choose them a second time.
+    pub fn holding_plan(
+        &self,
+        from: &[String],
+        dests: Option<&[(String, u64)]>,
+        change_to: &str,
+    ) -> Result<(SimTx, u64), String> {
+        let (change_main, _) = main_and_pid(change_to).ok_or("transfer: the change address is not a Monero address on this network")?;
+        let mut outs: Vec<SimOut> = Vec::new();
+        for (a, v) in dests.unwrap_or(&[]) {
+            let (to, payment_id) = main_and_pid(a).ok_or_else(|| format!("transfer: {a} is not a Monero address on this network"))?;
+            if *v == 0 {
+                return Err("transfer: an amount of 0".into());
+            }
+            outs.push(SimOut { to, amount: *v, payment_id });
+        }
+        let send = outs.iter().try_fold(0u64, |n, o| n.checked_add(o.amount)).ok_or("transfer: amount overflow")?;
+        if from.iter().collect::<BTreeSet<_>>().len() != from.len() {
+            return Err("transfer: duplicate source".into());
+        }
+        let mut have: Vec<(OutRef, u64)> = from.iter().flat_map(|a| self.unlocked_outputs(a)).collect();
+        have.sort_by_key(|(r, _)| self.locate(&r.0).flatten().unwrap_or(u64::MAX));
+        let (mut inputs, mut total) = (Vec::new(), 0u64);
+        for (r, v) in have {
+            if dests.is_some() && total >= send.saturating_add(self.fee_for(inputs.len() as u64, outs.len() as u64 + 1)) {
+                break;
+            }
+            inputs.push(r);
+            total = total.checked_add(v).ok_or("transfer: input overflow")?;
+        }
+        if inputs.is_empty() {
+            return Err("transfer: not enough unlocked money".into());
+        }
+        let fee = self.fee_for(inputs.len() as u64, outs.len() as u64 + 1);
+        let amount = if dests.is_some() { send } else { total.saturating_sub(fee) };
+        let change = total.checked_sub(amount.checked_add(fee).ok_or("transfer: total overflow")?).ok_or("transfer: not enough unlocked money")?;
+        if amount == 0 {
+            return Err("transfer: nothing to send after the fee".into());
+        }
+        if dests.is_none() {
+            outs.push(SimOut { to: change_main.clone(), amount, payment_id: NO_PAYMENT_ID });
+        }
+        if change > 0 && dests.is_some() {
+            outs.push(SimOut { to: change_main, amount: change, payment_id: NO_PAYMENT_ID });
+        }
+        let mut tx = SimTx { txid: [0; 32], inputs, outputs: outs, fee };
+        tx.txid = Self::holding_id(&tx);
+        Ok((tx, amount))
+    }
+
+    /// An input set alone did not distinguish two amounts or recipients.
+    /// This identifies a simulator transaction, never a Monero signature.
+    fn holding_id(tx: &SimTx) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"USDMD-XMR-SIM-HOLDING-v2");
+        h.update(&(tx.inputs.len() as u64).to_le_bytes());
+        for (id, index) in &tx.inputs {
+            h.update(id);
+            h.update(&index.to_le_bytes());
+        }
+        h.update(&(tx.outputs.len() as u64).to_le_bytes());
+        for out in &tx.outputs {
+            h.update(&(out.to.len() as u64).to_le_bytes());
+            h.update(out.to.as_bytes());
+            h.update(&out.payment_id);
+            h.update(&out.amount.to_le_bytes());
+        }
+        h.update(&tx.fee.to_le_bytes());
+        *h.finalize().as_bytes()
+    }
+
+    /// Recheck the prepared body against this simulator's current outputs,
+    /// lock heights and fee policy. The mempool changes only after all checks.
+    pub fn relay_holding(&mut self, from: &[String], tx: &SimTx) -> Result<(), String> {
+        if tx.txid != Self::holding_id(tx) || tx.inputs.is_empty() || tx.outputs.is_empty()
+            || tx.outputs.iter().any(|o| o.amount == 0 || main_and_pid(&o.to).is_none())
+            || tx.fee < self.fee_for(tx.inputs.len() as u64, tx.outputs.len() as u64)
+        {
+            return Err("relay_tx: invalid transfer or fee".into());
+        }
+        let mut available: BTreeMap<_, _> = from.iter().flat_map(|a| self.unlocked_outputs(a)).collect();
+        let mut total = 0u64;
+        for input in &tx.inputs {
+            let value = available.remove(input).ok_or("relay_tx: input unavailable")?;
+            total = total.checked_add(value).ok_or("relay_tx: input overflow")?;
+        }
+        if tx.outputs.iter().try_fold(tx.fee, |n, o| n.checked_add(o.amount)) != Some(total) {
+            return Err("relay_tx: outputs and fee do not match inputs".into());
+        }
+        self.mempool.push(tx.clone());
+        Ok(())
     }
 
     /// `get_transfers { in: true, pool: false }` for `address`.
@@ -496,7 +677,7 @@ impl SimMonero {
     /// Build the set a wallet proposes: the account's unlocked outputs in chain order until they cover the
     /// destinations and the fee the daemon's estimate prices over the transaction's bytes; the change back to the
     /// account.
-    fn build_txset(&self, account: &str, dests: &[(String, u64)]) -> Result<TxSet, String> {
+    fn build_txset(&self, account: &str, frozen: &BTreeSet<OutRef>, dests: &[(String, u64)]) -> Result<TxSet, String> {
         if dests.is_empty() {
             return Err("transfer: no destinations".into());
         }
@@ -509,7 +690,8 @@ impl SimMonero {
             }
         }
         let total = dests.iter().try_fold(0u64, |a, (_, v)| a.checked_add(*v)).ok_or("transfer: amount overflow")?;
-        let coins = self.unlocked_outputs(account);
+        // XMR-DEPOSIT-BOOK: a frozen output is never chosen by the wallet that froze it
+        let coins: Vec<(OutRef, u64)> = self.unlocked_outputs(account).into_iter().filter(|(r, _)| !frozen.contains(r)).collect();
         let n_out = dests.len() + 1;
         let mut chosen: Vec<OutRef> = Vec::new();
         let mut sum_in = 0u64;
@@ -617,7 +799,7 @@ impl SimMonero {
 
     // ───────────────────────────── the wallet-rpc surface, per wallet ─────────────────────────────
 
-    fn w_address(&self, id: u32) -> Result<String, String> {
+    pub fn w_address(&self, id: u32) -> Result<String, String> {
         Ok(self.wallet(id)?.spend_address().to_string())
     }
 
@@ -729,7 +911,8 @@ impl SimMonero {
     }
 
     fn w_balance(&self, id: u32) -> Result<(u64, u64, bool), String> {
-        let (b, u) = self.balance_of(self.wallet(id)?.spend_address());
+        let w = self.wallet(id)?;
+        let (b, u) = self.balance_of(w.spend_address(), &w.frozen);
         Ok((b, u, false))
     }
 
@@ -737,12 +920,103 @@ impl SimMonero {
         Ok(self.incoming_for(self.wallet(id)?.spend_address()))
     }
 
+    /// The sim's stand-in for an output's spend tag: a tag of its reference, known to every member (the sim has no import
+    /// step: every member's view is the chain's).
+    fn out_id(r: &OutRef) -> String {
+        crate::btc_tx::hex(&blake(b"USDMD-XMR-SIM-OUTID-v1", &[&r.0, &r.1.to_le_bytes()]))
+    }
+
+    /// XMR-DEPOSIT-BOOK: `incoming_transfers` of wallet `id`, spent or not, with its spend tags and ITS OWN freezes.
+    fn w_held_outputs(&self, id: u32) -> Result<Vec<crate::xmr_rpc::HeldOutput>, String> {
+        let w = self.wallet(id)?;
+        let spent = self.spent();
+        Ok(self
+            .outputs_to(w.spend_address())
+            .into_iter()
+            .map(|(r, amount, _, conf)| crate::xmr_rpc::HeldOutput {
+                tx_hash: crate::btc_tx::hex(&r.0),
+                amount,
+                spent: spent.contains(&r),
+                out_id: Some(Self::out_id(&r)),
+                frozen: w.frozen.contains(&r),
+                unlocked: conf >= SPEND_LOCK_BLOCKS,
+            })
+            .collect())
+    }
+
+    /// XMR-DEPOSIT-BOOK: each incoming transfer's amount over the outputs wallet `id` still holds (unspent).
+    fn w_held_incoming(&self, id: u32) -> Result<Vec<Incoming>, String> {
+        let spent = self.spent();
+        Ok(self
+            .outputs_to(self.wallet(id)?.spend_address())
+            .into_iter()
+            .map(|(r, amount, pid, confirmations)| Incoming {
+                txid: crate::btc_tx::hex(&r.0),
+                amount: if spent.contains(&r) { 0 } else { amount },
+                payment_id: crate::btc_tx::hex(&pid),
+                confirmations,
+            })
+            .collect())
+    }
+
+    /// XMR-DEPOSIT-BOOK: Monero's `freeze` / `thaw` in wallet `id` — only an output of its own account.
+    fn w_set_frozen(&mut self, id: u32, out_id: &str, frozen: bool) -> Result<(), String> {
+        let addr = self.wallet(id)?.spend_address().to_string();
+        let r = self
+            .outputs_to(&addr)
+            .into_iter()
+            .map(|(r, _, _, _)| r)
+            .find(|r| Self::out_id(r) == out_id)
+            .ok_or("freeze: no output of this wallet carries that spend tag")?;
+        let w = self.wallet_mut(id)?;
+        if frozen {
+            w.frozen.insert(r);
+        } else {
+            w.frozen.remove(&r);
+        }
+        Ok(())
+    }
+
+    /// XMR-DEPOSIT-BOOK: Monero's `sweep_all` of wallet `id`'s account: every unlocked output it does not hold frozen, into
+    /// ONE output at `dest`, the fee out of it (one destination and Monero's dummy output: two outputs, M5's set).
+    fn w_sweep_to(&mut self, id: u32, dest: &str, relay: bool) -> Result<String, String> {
+        let w = self.wallet(id)?;
+        let multisig = w.msig.as_ref().is_some_and(|m| m.ready);
+        if multisig == relay {
+            return Err(if relay { "sweep_all: a multisig wallet builds a set; it does not relay".into() } else { "sweep_all: not a final multisig wallet".into() });
+        }
+        if main_and_pid(dest).is_none() {
+            return Err(format!("sweep_all: {dest} is not a Monero address on this node's network"));
+        }
+        let account = w.spend_address().to_string();
+        let inputs: Vec<(OutRef, u64)> = self.unlocked_outputs(&account).into_iter().filter(|(r, _)| !w.frozen.contains(r)).collect();
+        let sum: u64 = inputs.iter().fold(0u64, |a, (_, v)| a.saturating_add(*v));
+        let fee = self.fee_per_byte.saturating_mul(tx_bytes(inputs.len(), 2));
+        if inputs.is_empty() || sum <= fee {
+            return Err("sweep_all: No unlocked balance in the specified account".into());
+        }
+        let set = TxSet {
+            account,
+            inputs: inputs.iter().map(|(r, _)| *r).collect(),
+            dests: vec![(dest.to_string(), sum - fee)],
+            change: 0,
+            fee,
+            pad: "0".repeat(tx_bytes(inputs.len(), 2) as usize),
+            sigs: Vec::new(),
+        };
+        if relay {
+            let txid = self.admit(&set, false)?;
+            return Ok(crate::btc_tx::hex(&txid));
+        }
+        set.encode()
+    }
+
     fn w_transfer_multisig(&self, id: u32, dests: &[(String, u64)]) -> Result<String, String> {
         let w = self.wallet(id)?;
         if !w.msig.as_ref().is_some_and(|m| m.ready) {
             return Err("transfer: the wallet returned no multisig transaction set (not a final multisig wallet)".into());
         }
-        self.build_txset(w.spend_address(), dests)?.encode()
+        self.build_txset(w.spend_address(), &w.frozen, dests)?.encode()
     }
 
     fn w_transfer_relay(&mut self, id: u32, dests: &[(String, u64)]) -> Result<String, String> {
@@ -750,7 +1024,24 @@ impl SimMonero {
         if w.msig.is_some() {
             return Err("transfer: a multisig wallet builds a set; it does not relay".into());
         }
-        let set = self.build_txset(&w.own_address.clone(), dests)?;
+        let set = self.build_txset(&w.own_address.clone(), &w.frozen.clone(), dests)?;
+        let txid = self.admit(&set, false)?;
+        Ok(crate::btc_tx::hex(&txid))
+    }
+
+    /// ⛔ A-F356 v3 — a plain wallet's payment built and not relayed (`transfer` with `do_not_relay`): its fee and the built set.
+    fn w_transfer_unrelayed(&mut self, id: u32, dests: &[(String, u64)]) -> Result<(u64, String), String> {
+        let w = self.wallet(id)?;
+        if w.msig.is_some() {
+            return Err("transfer: a multisig wallet builds a set; it does not relay".into());
+        }
+        let set = self.build_txset(&w.own_address.clone(), &w.frozen.clone(), dests)?;
+        Ok((set.fee, set.encode()?))
+    }
+
+    /// Relay a set [`Self::w_transfer_unrelayed`] built, unchanged (`relay_tx`).
+    fn w_relay_unrelayed(&mut self, built: &str) -> Result<String, String> {
+        let set = TxSet::decode(built)?;
         let txid = self.admit(&set, false)?;
         Ok(crate::btc_tx::hex(&txid))
     }
@@ -766,6 +1057,10 @@ impl SimMonero {
         let mut set = TxSet::decode(txset)?;
         if set.account != m.address {
             return Err("sign_multisig: the set spends another account".into());
+        }
+        // M5 (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §4.1): Monero's own answer, -35
+        if set.inputs.iter().any(|r| w.frozen.contains(r)) {
+            return Err("sign_multisig: Failed to sign multisig tx: Will not sign multisig tx containing frozen outputs".into());
         }
         let digest = set.digest();
         let tag = Self::sign_body(&w.secret, &digest);
@@ -824,6 +1119,48 @@ impl SimMonero {
             return Ok(None);
         }
         Ok(Some((tx.fee, self.tx_confirmations(&txid).unwrap_or(0))))
+    }
+
+    /// ⛔ A-F374 — the simulated `get_transfer_by_txid` of type `out` as Monero records a spend of this wallet's outputs: `(amount,
+    /// fee)` with `amount` = its inputs owned here less its outputs to this account less the fee; `None` for any other.
+    fn w_sent_amount(&self, id: u32, txid: &str) -> Result<Option<(u64, u64)>, String> {
+        let bytes = crate::btc_tx::unhex(txid.trim()).ok_or("get_transfer_by_txid: not a hex txid")?;
+        let txid: [u8; 32] = bytes.try_into().map_err(|_| "get_transfer_by_txid: a txid is 32 bytes".to_string())?;
+        let account = self.wallet(id)?.spend_address().to_string();
+        let Some(tx) = self.blocks.iter().flatten().find(|t| t.txid == txid) else { return Ok(None) };
+        let out_of = |r: &OutRef| self.blocks.iter().flatten().find(|t| t.txid == r.0).and_then(|t| t.outputs.get(r.1 as usize)).cloned();
+        let spent: u64 = tx.inputs.iter().filter_map(out_of).filter(|o| o.to == account).map(|o| o.amount).sum();
+        if spent == 0 {
+            return Ok(None);
+        }
+        let received: u64 = tx.outputs.iter().filter(|o| o.to == account).map(|o| o.amount).sum();
+        Ok(Some((spent.saturating_sub(received).saturating_sub(tx.fee), tx.fee)))
+    }
+
+    /// ⛔ A-F374 — the simulated `get_transfers` `out` from block `min_height` on: the MINED transactions that spend this wallet's
+    /// own outputs. O1-INFINITY-REVIEWED: the blocks from `min_height` (the caller's look-back, a day of blocks).
+    fn w_sent_since(&self, id: u32, min_height: u64) -> Result<Vec<String>, String> {
+        let account = self.wallet(id)?.spend_address().to_string();
+        let owner_of = |r: &OutRef| self.blocks.iter().flatten().find(|t| t.txid == r.0).and_then(|t| t.outputs.get(r.1 as usize)).map(|o| o.to.clone());
+        let from = usize::try_from(min_height.saturating_sub(1)).unwrap_or(usize::MAX);
+        Ok(self
+            .blocks
+            .iter()
+            .skip(from)
+            .flatten()
+            .filter(|t| t.inputs.iter().any(|r| owner_of(r).as_deref() == Some(account.as_str())))
+            .map(|t| crate::btc_tx::hex(&t.txid))
+            .collect())
+    }
+
+    /// ⛔ A-F374 — the simulated daemon's `/get_transactions`: the spend tags of `txid`'s inputs and its block's height (`None` in
+    /// the pool); `None` for a transaction neither the chain nor the pool holds.
+    fn d_tx_spend_tags(&self, txid: &str) -> Result<Option<(Vec<String>, Option<u64>)>, String> {
+        let bytes = crate::btc_tx::unhex(txid.trim()).ok_or("get_transactions: not a hex txid")?;
+        let txid: [u8; 32] = bytes.try_into().map_err(|_| "get_transactions: a txid is 32 bytes".to_string())?;
+        let Some(at) = self.locate(&txid) else { return Ok(None) };
+        let tx = self.blocks.iter().flatten().chain(self.mempool.iter()).find(|t| t.txid == txid).ok_or("get_transactions: located, then not found")?;
+        Ok(Some((tx.inputs.iter().map(Self::out_id).collect(), at)))
     }
 }
 
@@ -956,11 +1293,29 @@ impl SimWallet {
     pub fn incoming(&self) -> Result<Vec<Incoming>, String> {
         self.c().w_incoming(self.id())
     }
+    pub fn held_incoming(&self) -> Result<Vec<Incoming>, String> {
+        self.c().w_held_incoming(self.id())
+    }
+    pub fn held_outputs(&self) -> Result<Vec<crate::xmr_rpc::HeldOutput>, String> {
+        self.c().w_held_outputs(self.id())
+    }
+    pub fn set_frozen(&self, out_id: &str, frozen: bool) -> Result<(), String> {
+        self.c().w_set_frozen(self.id(), out_id, frozen)
+    }
+    pub fn sweep_to(&self, dest: &str, relay: bool) -> Result<String, String> {
+        self.c().w_sweep_to(self.id(), dest, relay)
+    }
     pub fn transfer_multisig(&self, destinations: &[(String, u64)]) -> Result<String, String> {
         self.c().w_transfer_multisig(self.id(), destinations)
     }
     pub fn transfer_relay(&self, destinations: &[(String, u64)]) -> Result<String, String> {
         self.c().w_transfer_relay(self.id(), destinations)
+    }
+    pub fn transfer_unrelayed(&self, destinations: &[(String, u64)]) -> Result<(u64, String), String> {
+        self.c().w_transfer_unrelayed(self.id(), destinations)
+    }
+    pub fn relay_unrelayed(&self, built: &str) -> Result<String, String> {
+        self.c().w_relay_unrelayed(built)
     }
     pub fn describe_multisig(&self, txset: &str) -> Result<(Vec<Recipient>, u64), String> {
         self.c().w_describe(txset)
@@ -980,6 +1335,12 @@ impl SimWallet {
     pub fn sent_fee(&self, txid: &str) -> Result<Option<(u64, u64)>, String> {
         self.c().w_sent_fee(self.id(), txid)
     }
+    pub fn sent_since(&self, min_height: u64) -> Result<Vec<String>, String> {
+        self.c().w_sent_since(self.id(), min_height)
+    }
+    pub fn sent_amount(&self, txid: &str) -> Result<Option<(u64, u64)>, String> {
+        self.c().w_sent_amount(self.id(), txid)
+    }
 }
 
 /// The daemon every custodian follows — the `Sim` arm of `xmr_rpc::DaemonRpc`.
@@ -996,6 +1357,9 @@ impl SimDaemon {
     }
     pub fn height(&self) -> Result<u64, String> {
         Ok(self.chain.lock().unwrap_or_else(|e| e.into_inner()).block_count())
+    }
+    pub fn tx_spend_tags(&self, txid: &str) -> Result<Option<(Vec<String>, Option<u64>)>, String> {
+        self.chain.lock().unwrap_or_else(|e| e.into_inner()).d_tx_spend_tags(txid)
     }
 }
 
@@ -1055,6 +1419,86 @@ mod tests {
             return Err("the account address is not a checksummed standard Monero address".into());
         }
         Ok((wallets, addrs[0].clone()))
+    }
+
+    /// ⭐⭐ XMR-DEPOSIT-BOOK (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §3 shape 4) — ON A 2-OF-3 CUSTODY WALLET, through the
+    /// production surface: (1) every member that brings its wallet to the decider (`XmrPayoutLane::hold_unminted`) holds the
+    /// UNMINTED deposit frozen and the minted one free; (2) a proposer that ignores the decider and sweeps everything gets
+    /// a signature only from a member that never held (the NEGATIVE CONTROL: without the freeze the theft signs) and is
+    /// REFUSED by a member that held (Monero's own -35, MEASURED M5); (3) the honest sweep moves the minted deposit alone into
+    /// the reserve address, leaves the reserve's own output and the unminted deposit where they were, and then the watcher's
+    /// read finds the minted deposit at 0 held (no second mint) and the unminted one whole; (4) the wallet names the
+    /// minted deposit swept (`swept_deposits`: the `ReleaseConfirm` that lets the minted book forget it, A-F114).
+    #[test]
+    fn xmr_deposit_book_an_unminted_deposit_is_held_by_every_signer_and_a_swept_minted_one_reads_zero() {
+        let _serial = serial().lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("xmr-deposit-book-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp datadir");
+        let sim = install(SimMonero::new(2_208));
+        // O1-INFINITY-REVIEWED: a test's own temp datadir for a genesis node (the A-F244 lane test's scaffold); no authority is read back from storage
+        crate::persist::with_thread_node_files_for_test(Some((dir.clone(), 47_208)), || {
+            use crate::xmr_payout::XmrPayoutLane;
+            let mut node = crate::node::Node::new(crate::block::genesis_block()).expect("a genesis node");
+            let (w, acct) = form_2_of_3().expect("a 2-of-3 custody wallet");
+            let (pid_a, pid_b) = ([0xa1u8; 8], [0xb2u8; 8]);
+            let addr_a = crate::bridge::xmr_integrated_address(&acct, &pid_a).expect("an integrated address");
+            let addr_b = crate::bridge::xmr_integrated_address(&acct, &pid_b).expect("an integrated address");
+            let (dep_a, dep_b) = (crate::peg::deposit_id_for_reserve_address(&addr_a), crate::peg::deposit_id_for_reserve_address(&addr_b));
+            {
+                let mut c = sim.chain();
+                c.fund(&addr_a, 5 * XMR).expect("deposit A");
+                c.fund(&addr_b, 3 * XMR).expect("deposit B");
+                c.fund(&acct, 7 * XMR).expect("the reserve");
+                c.mine(SPEND_LOCK_BLOCKS + 1);
+            }
+            assert!(node.peg_mut_for_test().force_confidential_deposit_id_for_audit(dep_a), "PRECONDITION: A is minted on the chain");
+            assert!(!node.peg().deposit_minted(&dep_b), "PRECONDITION: B is not");
+            // (1) members 0 and 1 bring their wallets to the decider; member 2 does not yet (the negative control)
+            for x in &w[..2] {
+                let h = XmrPayoutLane::hold_unminted(&node, x).expect("the wallet is judged");
+                assert_eq!(h.sweepable, BTreeSet::from([dep_a]), "the minted deposit, past the lock, is the sweep's work");
+                assert_eq!(h.frozen, 1, "⛔ the unminted deposit is not held frozen");
+                assert_eq!(h.reserve.len(), 1, "the reserve's own output is named");
+            }
+            let b_id = w[0].held_outputs().expect("outputs").into_iter().find(|o| o.amount == 3 * XMR).and_then(|o| o.out_id).expect("B's output");
+            // (2) a proposer that ignores the decider: member 0 releases B and sweeps everything it holds
+            w[0].set_frozen(&b_id, false).expect("thaw");
+            let theft = w[0].sweep_to(&acct, false).expect("the dishonest build");
+            assert!(w[2].sign_multisig(&theft).is_ok(), "CALIBRATION (negative control): a member that never held B signs the theft — the freeze is what refuses it");
+            let refused = w[1].sign_multisig(&theft).expect_err("⛔ a member that holds the unminted deposit frozen signed a set that spends it");
+            assert!(refused.contains("frozen outputs"), "the refusal is Monero's own: {refused}");
+            // (3) the honest sweep: every member back at the decider; the reserve held for the build; one recipient, the reserve
+            for x in &w {
+                XmrPayoutLane::hold_unminted(&node, x).expect("judged");
+            }
+            let reserve = XmrPayoutLane::hold_unminted(&node, &w[0]).expect("judged").reserve;
+            for id in &reserve {
+                w[0].set_frozen(id, true).expect("hold the reserve for the build");
+            }
+            let set = w[0].sweep_to(&acct, false).expect("the sweep of the minted deposit");
+            for id in &reserve {
+                w[0].set_frozen(id, false).expect("release the reserve");
+            }
+            let (recipients, _fee) = w[1].describe_multisig(&set).expect("described");
+            assert!(recipients.len() == 1 && recipients[0].address == acct, "the sweep pays the reserve address alone");
+            // the builder signs its own set first, as the payout lane's proposer does (the sim's model, as `transfer_multisig`'s pins)
+            let (by_builder, _) = w[0].sign_multisig(&set).expect("⛔ the builder refused its own sweep of a minted deposit");
+            let (signed, _) = w[1].sign_multisig(&by_builder).expect("⛔ an honest member refused the sweep of a minted deposit");
+            w[1].submit_multisig(&signed).expect("relayed");
+            sim.chain().mine(SPEND_LOCK_BLOCKS + 1);
+            let held: BTreeMap<String, u64> = w[2].held_incoming().expect("read").into_iter().fold(BTreeMap::new(), |mut m, t| {
+                *m.entry(t.payment_id).or_insert(0) += t.amount;
+                m
+            });
+            assert_eq!(held.get(&crate::btc_tx::hex(&pid_a)).copied(), Some(0), "⛔ the swept minted deposit still reads as held: it could mint again");
+            assert_eq!(held.get(&crate::btc_tx::hex(&pid_b)).copied(), Some(3 * XMR), "⛔ the unminted deposit moved: its owner's Monero is gone");
+            let outs = w[2].held_outputs().expect("outputs");
+            assert!(outs.iter().any(|o| o.amount == 7 * XMR && !o.spent), "⛔ the sweep moved the reserve's own output");
+            // (4) the wallet names the minted deposit swept, and only it
+            assert_eq!(XmrPayoutLane::swept_deposits(&node, &w[2]), Ok(vec![dep_a]), "⛔ the swept minted deposit is not named for the minted book's release");
+        });
+        drop(sim);
     }
 
     /// A deposit to a swap's integrated address matures under `required_confirmations` as the PRODUCTION watcher
@@ -1266,6 +1710,46 @@ mod tests {
         assert_eq!(founder.balance().expect("balance").0, 2 * XMR, "⛔ the fee came out of the reserve, not the payout");
         let (wallets, _) = form_2_of_3().expect("2-of-3");
         assert!(wallets[0].transfer_relay(&[(redeemer, XMR)]).is_err(), "⛔ a multisig wallet relayed without its quorum");
+    }
+
+    /// ⭐ A PERSON'S OWN MONERO WALLET (the holding the simulator's monero-wallet-rpc serves): its subaddresses are a function of
+    /// its primary; money paid to one is locked until Monero's lock, then spends; a send pays the destination, returns the change
+    /// and the fee is the world's size rule; the same outputs cannot be sent twice (the output set refuses the replay); a send
+    /// past what is unlocked is refused and spends nothing; a sweep moves everything less its fee; a priced (unrelayed) send
+    /// spends nothing.
+    #[test]
+    fn a_holding_receives_at_its_subaddresses_spends_once_and_returns_its_change() {
+        let mut sim = SimMonero::new(31);
+        let mine_id = sim.open_wallet();
+        let primary = sim.w_address(mine_id).expect("a standard address on this network");
+        let sub = holding_subaddress(&primary, 1, 2);
+        assert_eq!(holding_subaddress(&primary, 0, 0), primary, "(0, 0) is the primary itself");
+        assert_eq!(sub, holding_subaddress(&primary, 1, 2), "a subaddress is a function of the primary");
+        assert!(crate::bridge::is_monero_address(&sub) && sub != primary, "a distinct Monero address");
+        let addrs = vec![primary.clone(), sub.clone()];
+        sim.fund(&sub, 5 * XMR).expect("fund");
+        sim.mine(1);
+        assert_eq!(sim.holding_balance(&addrs), (5 * XMR, 0), "confirmed, still locked");
+        assert!(sim.holding_send(&addrs, Some(&[(primary.clone(), XMR)]), &primary, true).is_err(), "a locked output does not spend");
+        sim.mine(SPEND_LOCK_BLOCKS);
+        assert_eq!(sim.holding_balance(&addrs), (5 * XMR, 5 * XMR));
+        let other_id = sim.open_wallet();
+        let dest = sim.w_address(other_id).expect("another wallet");
+        let (_, priced_fee, _) = sim.holding_send(&addrs, Some(&[(dest.clone(), XMR)]), &primary, false).expect("priced");
+        assert_eq!(sim.holding_balance(&addrs), (5 * XMR, 5 * XMR), "a priced send spends nothing");
+        let (_, fee, sent) = sim.holding_send(&addrs, Some(&[(dest.clone(), 2 * XMR)]), &primary, true).expect("relayed");
+        assert_eq!((fee, sent), (priced_fee, 2 * XMR), "one input, two outputs: the same fee as priced");
+        assert!(sim.holding_send(&addrs, Some(&[(dest.clone(), XMR)]), &primary, true).is_err(), "the one output is spent in the pool");
+        sim.mine(1);
+        assert_eq!(sim.received_atomic(&dest), Some(2 * XMR), "the destination holds what was sent");
+        assert_eq!(sim.received_atomic(&primary), Some(5 * XMR - 2 * XMR - fee), "the change came home");
+        assert!(sim.holding_send(&addrs, Some(&[(dest.clone(), 10 * XMR)]), &primary, true).is_err(), "more than is held");
+        sim.mine(SPEND_LOCK_BLOCKS);
+        let before = sim.holding_balance(&addrs).1;
+        let (_, sweep_fee, swept) = sim.holding_send(&addrs, None, &dest, true).expect("sweep");
+        assert_eq!(swept + sweep_fee, before, "a sweep moves everything unlocked less its fee");
+        sim.mine(1);
+        assert_eq!(sim.holding_balance(&addrs), (0, 0), "nothing left after the sweep");
     }
 
     /// The simulated clock mines one block per interval, and a received output is locked for Monero's ten blocks.

@@ -166,7 +166,7 @@ pub fn one_time_address(name: &str, payee_address: &str, wait: Duration) -> Resu
         if started.elapsed() >= wait {
             break;
         }
-        std::thread::sleep(Duration::from_secs(3));
+        crate::sim_clock::nap(Duration::from_secs(3));
     }
     Err(if busy {
         format!("@{name}'s wallet is giving out its addresses to other payers right now. Nothing was sent. Try again in a minute.")
@@ -226,7 +226,7 @@ pub fn answer_asks(messages: &[serde_json::Value]) -> Vec<String> {
 /// no fresh index (the range above is not anchored yet).
 fn fresh_index() -> Option<u64> {
     let loc_sk = WALLET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.loc_sk)?;
-    let (j, fresh) = recv_issue(current_receive_index(&loc_sk), RECV_ANCHORED.load(Ordering::SeqCst));
+    let (j, fresh) = recv_issue(current_receive_index(&loc_sk).ok()?, RECV_ANCHORED.load(Ordering::SeqCst));
     if !fresh {
         return None;
     }
@@ -244,7 +244,7 @@ fn address_at(j: u64) -> Option<String> {
 /// later pass. Once per address; needs a spendable note for the fee, and says so when there is none.
 fn anchor_own_range() -> Option<String> {
     let loc_sk = WALLET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.loc_sk)?;
-    let j = current_receive_index(&loc_sk);
+    let j = current_receive_index(&loc_sk).ok()?;
     if j == 0 || SELF_ANCHORED.swap(j, Ordering::SeqCst) == j {
         return None; // address 0 is the wallet's base address (its first payment anchors it); or already asked for
     }

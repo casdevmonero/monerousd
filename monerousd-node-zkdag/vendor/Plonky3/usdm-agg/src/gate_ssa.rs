@@ -172,7 +172,7 @@ mod tests {
         let oob = usdm_decider::air_zerocheck::OobLatch::new();
         let gate = crate::ssa::SsaGate { gamma: Ea4::ZERO };
         for r in 0..1usize << prog.nvars {
-            let vals: Vec<Ea4> = cols.iter().map(|c| Ea4::from(c[r])).chain(prog.fixed.iter().map(|c| Ea4::from(c[r]))).collect();
+            let vals: Vec<Ea4> = cols.iter().map(|c| Ea4::from(c[r])).chain(prog.fixed().iter().map(|c| Ea4::from(c[r]))).collect();
             let row = usdm_decider::air_zerocheck::Row::new(&vals, &oob);
             assert!(gate.residuals(&row, &|_, _| Ea4::ZERO, &[]).iter().all(|v| *v == Ea4::ZERO), "⛔ row {r}: a law fails");
         }

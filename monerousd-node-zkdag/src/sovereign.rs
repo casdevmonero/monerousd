@@ -218,7 +218,7 @@ pub struct SovereignServer {
 /// launchd/systemd service, iOS in-process), so honoring it makes these routes track the node by construction.
 fn loopback_tx_node_port() -> u16 {
     let parse = |k: &str| {
-        std::env::var(k)
+        crate::penv::var(k)
             .ok()
             .and_then(|s| s.trim().parse::<u16>().ok())
             .filter(|p| *p != 0)
@@ -247,7 +247,7 @@ fn loopback_tx_node_port() -> u16 {
     if let Some(p) = parse("MONEROUSD_RPC_PORT") {
         return p;
     }
-    if let Ok(u) = std::env::var("MONEROUSD_NODE_URL") {
+    if let Ok(u) = crate::penv::var("MONEROUSD_NODE_URL") {
         // Everything after the LAST ':' is the port; digits only, so a trailing '/' or path is ignored.
         let mut tail = String::new();
         for c in u.trim().chars() {
@@ -273,26 +273,108 @@ fn loopback_tx_node_port() -> u16 {
 }
 
 fn loopback_rpc_body(path: &str) -> Option<String> {
-    use std::io::{Read, Write};
     let port: u16 = loopback_tx_node_port();
-    // Same-MACHINE loopback to our OWN tx-node — never a real network hop, so it MUST answer sub-1s. The tx-node
-    // keeps its RPC responsive under any gossip load by BOUNDING the relay pump's per-tick lock hold
-    // (`node_runtime::drain_inbound` DRAIN_BUDGET_MS) — the DAG absorbs slow-arriving blocks, the serve side never
-    // stalls. So this stays tight: a stall here means a real regression, not a busy node to wait out.
+    loopback_exchange(
+        port,
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+}
+
+/// How long a site-host call waits for its OWN node's whole answer. Every node route but `/get_info` and `/get_tip` answers
+/// under the node's runtime lock, which one fold step holds for its whole length: MEASURED (A-F213f, lap 12's cash rig on cov8
+/// 4d15285ae, 2026-12-07) own-block grafts p99 3,394 ms and max 8,990 ms with the machine at about 4x load. The bounds before
+/// this (1,500 ms for a read, 2,000 ms for a post, on the claim "it MUST answer sub-1s") sat under that tail, so a busy node read
+/// as an absent one: the Tap page showed no network for good (`app-faucet`, 07:06 on 57571d8cb: "#statNet never showed
+/// testnet"), and a drip the node went on to issue was reported to the person as "No answer from your node". 30 s is over three
+/// times the worst hold measured; its expiry answers 503, "the node's RPC did not answer" (the honest state), and a page asks
+/// again. A connect is answered by the OS's listen queue whatever the node is doing, so its 900 ms bound stays.
+/// SCALES: one thread a connection (`serve`), each waiting at most this long: a constant per call, nothing kept between calls.
+const LOOPBACK_ANSWER_MS: u64 = 30_000;
+/// The largest answer one site-host call relays from its node: what one call can make this process hold.
+const LOOPBACK_ANSWER_MAX: usize = 64 << 20;
+
+/// One request to THIS machine's node and the body of its WHOLE answer, or None when the node is not reachable in 900 ms, its
+/// whole answer did not arrive within `LOOPBACK_ANSWER_MS`, or the answer is over `LOOPBACK_ANSWER_MAX`.
+fn loopback_exchange(port: u16, req: &[u8]) -> Option<String> {
+    use std::io::Write;
     let mut s = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         std::time::Duration::from_millis(900),
     )
     .ok()?;
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
-    s.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
-            .as_bytes(),
-    )
-    .ok()?;
-    let mut raw = String::new();
-    let _ = s.read_to_string(&mut raw);
-    raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
+    let within = std::time::Duration::from_millis(LOOPBACK_ANSWER_MS);
+    s.set_write_timeout(Some(within)).ok()?;
+    let mut sent = 0;
+    while sent < req.len() {
+        match s.write(&req[sent..]) {
+            Ok(0) => return None,
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    read_whole_answer(&mut s, within)
+}
+
+/// The `Content-Length` an HTTP answer's head names, if it names one.
+fn answer_content_length(head: &[u8]) -> Option<usize> {
+    String::from_utf8_lossy(head).lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// The body of one WHOLE HTTP answer on `s`, read within `within`: complete at its `Content-Length` (the node names one on every
+/// answer, rpc_http.rs `write_response`), or at the close of an answer that names none. None for a body cut short of its length, a
+/// close before the head ends, a read past `within`, or an answer over `LOOPBACK_ANSWER_MAX`. MEASURED why: the read this replaces
+/// (`read_to_string`, its error dropped) relayed whatever had arrived when its timer ran out, so a cut answer that began with `{`
+/// went to the page as the node's own with 200.
+fn read_whole_answer(s: &mut std::net::TcpStream, within: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + within;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut head_end: Option<usize> = None;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        if head_end.is_none() {
+            head_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+        }
+        if let Some(end) = head_end {
+            if let Some(len) = answer_content_length(&raw[..end]) {
+                if len > LOOPBACK_ANSWER_MAX {
+                    return None;
+                }
+                if raw.len() >= end + 4 + len {
+                    return String::from_utf8(raw[end + 4..end + 4 + len].to_vec()).ok();
+                }
+            }
+        }
+        if raw.len() > LOOPBACK_ANSWER_MAX {
+            return None;
+        }
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())?;
+        s.set_read_timeout(Some(left)).ok()?;
+        match s.read(&mut buf) {
+            Ok(0) => {
+                // the node closed: the answer is whole only when its head ended and named no length (one that names a length
+                // returned above as soon as all of it was here)
+                let end = head_end?;
+                if answer_content_length(&raw[..end]).is_some() {
+                    return None;
+                }
+                return String::from_utf8(raw[end + 4..].to_vec()).ok();
+            }
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Loopback POST to the tx-node (:27780) with a JSON body — the sibling of `loopback_rpc_body` for write routes
@@ -312,9 +394,14 @@ fn rpc_unavailable() -> HttpResponse {
 /// the GET form echoed any alphanumeric `asset` back, unbounded); the amount must be a decimal integer. Anything else is
 /// refused 400, never quoted as zero. The ratio is the chain's public mint ratio / redeem floor — no state is read.
 fn mint_burn_quote(dir: &str, asset: &str, amount: &str) -> HttpResponse {
-    const ASSETS: [&str; 2] = ["BTC", "XMR"];
-    let Some(ticker) = ASSETS.iter().find(|t| t.eq_ignore_ascii_case(asset.trim())) else {
-        return HttpResponse::json(400, "Bad Request", r#"{"status":"REFUSED","error":"asset must be one the bridge serves: BTC or XMR"}"#);
+    // USDM-ANY-COIN: the coins that mint USDm are the table's rows with a USDm ledger (was a hand list of BTC and XMR, which
+    // refused Ether, SOL and Zcash after the owner let them mint); the answer still carries the row's canonical ticker, never the input
+    let Some(ticker) = crate::bridge_assets::COINS
+        .iter()
+        .find(|c| c.psm_ledger.is_some() && c.ticker.eq_ignore_ascii_case(asset.trim()))
+        .map(|c| c.ticker)
+    else {
+        return HttpResponse::json(400, "Bad Request", r#"{"status":"REFUSED","error":"asset must be a coin that mints USDm"}"#);
     };
     let dir = match dir.trim() {
         "mint" | "" => "mint",
@@ -330,10 +417,16 @@ fn mint_burn_quote(dir: &str, asset: &str, amount: &str) -> HttpResponse {
     };
     let ratio = crate::peg::DEFAULT_MINT_RATIO_BPS as u128;
     let floor = crate::peg::DEFAULT_REDEEM_FLOOR_BPS as u128;
-    let (quote, used_ratio) = if dir == "burn" {
-        (amount.saturating_mul(floor) / 10_000, floor)
-    } else {
-        (amount.saturating_mul(10_000) / ratio.max(1), ratio)
+    // ⌊amount·num/den⌋ EXACTLY, with no product that can overflow: amount = q·den + r gives q·num + ⌊r·num/den⌋, and r·num < den·num
+    // (both basis-point figures). Codex REVIEW a33e54480baac354: the saturating product answered 200 with a wrong quote for a
+    // u128-scale amount. `None` only when the true quote itself is past u128 — refused, never a clipped figure.
+    let mul_div = |a: u128, num: u128, den: u128| -> Option<u128> {
+        let den = den.max(1);
+        (a / den).checked_mul(num)?.checked_add((a % den) * num / den)
+    };
+    let (quote, used_ratio) = if dir == "burn" { (mul_div(amount, floor, 10_000), floor) } else { (mul_div(amount, 10_000, ratio), ratio) };
+    let Some(quote) = quote else {
+        return HttpResponse::json(400, "Bad Request", r#"{"status":"REFUSED","error":"amount is too large to quote"}"#);
     };
     HttpResponse::json(
         200,
@@ -380,7 +473,7 @@ fn veil_headers() -> String {
 #[must_use]
 pub fn veil_csp(name: &str) -> String {
     // the port the node's site host listens on, read as `main.rs` reads it
-    let port = std::env::var("MONEROUSD_SOVEREIGN_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(SOVEREIGN_DEFAULT_PORT);
+    let port = crate::penv::var("MONEROUSD_SOVEREIGN_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(SOVEREIGN_DEFAULT_PORT);
     veil_csp_at(&[format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")], name)
 }
 
@@ -493,23 +586,14 @@ i{display:block;width:34px;height:34px;margin:0 auto 14px;border-radius:50%;bord
 }
 
 fn loopback_rpc_post(path: &str, body: &str) -> Option<String> {
-    use std::io::{Read, Write};
     let port: u16 = loopback_tx_node_port();
-    // Same-machine loopback to our own tx-node (see loopback_rpc_body) — sub-1s by construction (bounded pump lock).
-    let mut s = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(900),
-    )
-    .ok()?;
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(2000)));
+    // the same exchange as loopback_rpc_body: a busy node's whole answer is waited for (LOOPBACK_ANSWER_MS), a cut one never
+    // relayed. A post that moves value (the Tap's drip) therefore answers what the node did, never "no answer" while it issued.
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    s.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    let _ = s.read_to_string(&mut raw);
-    raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
+    loopback_exchange(port, req.as_bytes())
 }
 
 impl SovereignServer {
@@ -669,6 +753,16 @@ impl SovereignServer {
         };
         // the folder may have changed under the host since it read this site (a deploy, a checkout)
         self.refresh_from_disk(dir, &asset_path);
+        // A-F208: an extension-less path may be answered by its page `<path>.html` or `<path>/index.html` below, so those are
+        // refreshed here too — HERE, before the read lock is taken (a reload takes the write lock) — so a page a deploy adds
+        // after start is served by its pretty path. cons: at most two more file stats for an extension-less request.
+        if !last_segment_has_ext(&asset_path) {
+            let page = asset_path.trim_end_matches('/');
+            if !page.is_empty() {
+                self.refresh_from_disk(dir, &format!("{page}.html"));
+                self.refresh_from_disk(dir, &format!("{page}/index.html"));
+            }
+        }
         let sites = self.read_sites();
         let site = match sites.get(dir) {
             Some(s) => s,
@@ -680,9 +774,30 @@ impl SovereignServer {
         match self.serve_asset(site, &asset_path) {
             Some(resp) => resp,
             None => {
-                // SPA deep-link fallback: a path with no file extension resolves to index.html so the
-                // app's own client-side router handles it (a real missing FILE still 404s).
+                // ⭐ A-F208 — A PAGE'S PRETTY PATH BEFORE THE SPA FALLBACK (lane eco, 2026-12-02). A multi-page site links
+                // its pages without the extension (monerousd-org: `href="/whitepaper"`, written for GitHub Pages, which
+                // serves `<path>.html`), so an extension-less miss is first the page `<path>.html`, then the folder's
+                // `<path>/index.html`, and only then the site's own index.html for a single-page app's client-side router.
+                // MEASURED before (release site host 908f878a7, the release's pages): a click on the home page's
+                // "/whitepaper" and "/run-node" answered 200 with the HOME page, so no page past the home page could be
+                // reached from a person's own node. BORROWED: nginx `try_files $uri $uri.html $uri/index.html /index.html`.
+                // Every candidate is a key of THIS site's bundle served through `serve_asset`'s merkle self-check against
+                // the chain-anchored root: nothing is read from outside the bundle, and a path with `..` never reaches
+                // here as a file (refresh_from_disk refuses it; a bundle has no such key). SPA routes are unchanged: a
+                // route with no page of its name still falls back to index.html.
+                // SAFE-FALLBACK: every candidate and the index.html answer pass the same serve_asset merkle self-check as the primary.
+                // cons: at most two more bundle map lookups
+                // for an extension-less miss; no state, no term in height. AI RESISTANT: (b) code — it chooses which of
+                // the site's own authenticated files answers; it can serve no byte the bundle root does not bind.
                 if !last_segment_has_ext(&asset_path) {
+                    let page = asset_path.trim_end_matches('/');
+                    if !page.is_empty() {
+                        for candidate in [format!("{page}.html"), format!("{page}/index.html")] {
+                            if let Some(resp) = self.serve_asset(site, &candidate) {
+                                return resp;
+                            }
+                        }
+                    }
                     if let Some(resp) = self.serve_asset(site, "/index.html") {
                         return resp;
                     }
@@ -2338,7 +2453,7 @@ pub fn serve_mirroring_tip(mut server: SovereignServer, port: u16) -> std::io::R
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            crate::process_ctx::nap(std::time::Duration::from_millis(1_000));
         });
     }
     server.set_chain_tip(tip);
@@ -2420,6 +2535,24 @@ mod tests {
         s
     }
 
+    /// A Veil page served by this node's site host may load only from its own `/mud/<name>/` path on that host (both loopback
+    /// names, at the port the host listens on), and may send nothing anywhere: no connect, frame, worker or object source.
+    /// TWO-PARTY-REVIEWED: this is the policy text one side writes; the browser that enforces it is the other side, and that
+    /// crossing is the Sovereign site flows' (`veil`, `veil-pay`), never this pure read.
+    #[test]
+    fn a_veil_page_is_held_to_its_own_path_on_the_nodes_site_host() {
+        let port = crate::penv::var("MONEROUSD_SOVEREIGN_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(SOVEREIGN_DEFAULT_PORT);
+        let csp = veil_csp("demo");
+        let own = format!("http://127.0.0.1:{port}/mud/demo/ http://localhost:{port}/mud/demo/");
+        assert!(csp.contains(&format!("script-src {own} 'unsafe-inline'")), "scripts from the page's own path only: {csp}");
+        assert!(csp.contains(&format!("form-action {own};")), "a form posts only to its own path: {csp}");
+        for shut in ["connect-src 'none'", "frame-src 'none'", "worker-src 'none'", "object-src 'none'", "default-src 'none'"] {
+            assert!(csp.contains(shut), "{shut} — a page sends nothing anywhere: {csp}");
+        }
+        assert!(!csp.contains("/mud/other/"), "another site's path is never named");
+        assert_eq!(csp, veil_csp_at(&[format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")], "demo"));
+    }
+
     #[test]
     fn node_first_index_is_served_2xx() {
         let s = server_with_ionswap();
@@ -2455,6 +2588,52 @@ mod tests {
             s.respond("GET", "/ionswap-monerousd-org/some/route").status,
             200
         );
+    }
+
+    /// ⭐ A-F208 (lane eco, 2026-12-02): a multi-page site's extension-less link opens ITS page, not the home page. RED on the code
+    /// before the fix (an extension-less miss answered index.html — MEASURED on the release's site host with the release's
+    /// monerousd-org pages); green after. A single-page app's route with no page of its name still gets index.html, a missing FILE
+    /// still 404s, and a `..` path reaches no page through the new candidates.
+    /// SAFE-FALLBACK: every pretty-path candidate and the existing index.html answer are served through serve_asset's merkle
+    /// self-check against the site's chain-anchored bundle root, exactly as the primary path is; nothing outside the bundle is read.
+    #[test]
+    fn af208_an_extensionless_link_opens_its_page_first() {
+        let mut s = SovereignServer::new();
+        s.host_site(
+            "org",
+            vec![
+                asset("/index.html", "text/html; charset=utf-8", b"<title>home</title>"),
+                asset("/whitepaper.html", "text/html; charset=utf-8", b"<title>whitepaper</title>"),
+                asset("/docs/index.html", "text/html; charset=utf-8", b"<title>docs</title>"),
+            ],
+        )
+        .unwrap();
+        let body = |p: &str| {
+            let r = s.respond("GET", p);
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        assert_eq!(body("/org/whitepaper"), (200, "<title>whitepaper</title>".into()), "⛔ an extension-less link served another page");
+        assert_eq!(body("/org/whitepaper/"), (200, "<title>whitepaper</title>".into()), "⛔ a trailing slash lost the page");
+        assert_eq!(body("/org/docs"), (200, "<title>docs</title>".into()), "⛔ a folder's index.html was not served");
+        assert_eq!(body("/org/"), (200, "<title>home</title>".into()), "⛔ the site's own index moved");
+        assert_eq!(body("/org/some/client/route"), (200, "<title>home</title>".into()), "⛔ an SPA route lost its index.html");
+        assert_eq!(s.respond("GET", "/org/missing.js").status, 404, "⛔ a missing FILE stopped 404ing");
+        assert_ne!(body("/org/../org/whitepaper").1, "<title>whitepaper</title>", "⛔ a `..` path reached a page through the candidates");
+        // SURVIVES A DEPLOY: a page added to the site's folder after the host started is served by its pretty path.
+        // LOCAL-STORAGE-REQUIRED: the test IS a deploy writing a site folder (the thing under test is a host reading one), as
+        // stale_site_the_host_serves_what_its_folder_holds_now; no proof or wire field stands in for a web page on disk.
+        // bound: two files under 32 bytes in the OS temp dir, removed at the end.
+        let base = std::env::temp_dir().join(format!("sovereign-af208-{}", std::process::id()));
+        let site_dir = base.join("org");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(site_dir.join("index.html"), b"<title>home</title>").unwrap();
+        let mut f = SovereignServer::new();
+        f.load_all(&base).unwrap();
+        assert_eq!(f.respond("GET", "/org/faq").body, b"<title>home</title>".to_vec(), "CALIBRATION: no faq page yet, the SPA index answers");
+        std::fs::write(site_dir.join("faq.html"), b"<title>faq</title>").unwrap();
+        assert_eq!(f.respond("GET", "/org/faq").body, b"<title>faq</title>".to_vec(), "⛔ a page added after start is not served by its pretty path");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2649,6 +2828,19 @@ mod tests {
         assert_eq!(post.body, get.body, "one answer for both forms");
         let text = String::from_utf8_lossy(&post.body).to_string();
         assert!(text.contains(r#""asset":"BTC""#) && text.contains(r#""quote":"100""#), "150 at the 150% ratio quotes 100: {text}");
+        // USDM-ANY-COIN: every coin with a USDm ledger is quoted under its canonical ticker, whatever case was sent
+        for c in crate::bridge_assets::COINS.iter().filter(|c| c.psm_ledger.is_some()) {
+            let r = s.native_api("GET", &format!("/api/mint-burn/quote?dir=mint&asset={}&amount=150", c.ticker.to_lowercase())).expect("answered");
+            let t = String::from_utf8_lossy(&r.body).to_string();
+            assert!(r.status == 200 && t.contains(&format!(r#""asset":"{}""#, c.ticker)), "{} is quoted: {t}", c.ticker);
+        }
+        // a u128-scale amount is quoted exactly, never a saturated figure (mint: ⌊MAX·10,000/15,000⌋; burn at the 100 % floor: MAX)
+        let max = u128::MAX;
+        for (dir, want) in [("mint", max / 15_000 * 10_000 + max % 15_000 * 10_000 / 15_000), ("burn", max)] {
+            let r = s.native_api("GET", &format!("/api/mint-burn/quote?dir={dir}&asset=BTC&amount={max}")).expect("answered");
+            let t = String::from_utf8_lossy(&r.body).to_string();
+            assert!(r.status == 200 && t.contains(&format!(r#""quote":"{want}""#)), "{dir} of u128::MAX quotes {want}: {t}");
+        }
         for (q, why) in [
             ("dir=mint&asset=DOGE&amount=1", "unknown asset"),
             ("dir=mint&asset=BTC&amount=abc", "non-numeric amount"),
@@ -2692,6 +2884,138 @@ mod tests {
         assert!(crate::rpc_http::RPC_BODY_MAX >= 4 << 20, "the cap admits every legitimate framed object with its carrier");
     }
 
+    /// The tests that point `MONEROUSD_LOOPBACK_RPC_PORT` (process-wide) at a port of their own take this first.
+    static LOOPBACK_PORT_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A stand-in for this machine's node on a port of its own: it reads ONE request (its head, and the body its
+    /// `Content-Length` names), waits `delay_ms`, writes `answer` as rpc_http.rs `write_response` would, keeps the connection
+    /// open `hold_ms`, then closes. Returns the port and the request it read.
+    /// TWO-PARTY-REVIEWED: a site host and its own node are one machine's two processes; the node's side here is a socket.
+    fn loopback_node(answer: Vec<u8>, delay_ms: u64, hold_ms: u64) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut req: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    // the request's own Content-Length, read here (this stand-in shares no code with the reader under test)
+                    let named = String::from_utf8_lossy(&req[..end])
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + named {
+                        break;
+                    }
+                }
+                let n = c.read(&mut buf).unwrap();
+                assert!(n > 0, "the site host closed before its request ended");
+                req.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            assert_eq!(c.write(&answer).unwrap(), answer.len(), "one loopback write carries the whole answer");
+            std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+            String::from_utf8(req).unwrap()
+        });
+        (port, t)
+    }
+
+    fn node_answer(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// ⛔ A BUSY NODE IS NOT AN ABSENT ONE, AND A CUT ANSWER IS NOT THE NODE'S (lane eco, 2026-12-07; app-faucet on 57571d8cb:
+    /// "#statNet never showed testnet"). The node answers under its runtime lock, which a fold step held up to 8,990 ms on a rig
+    /// (A-F213f). Before: a read gave up at 1,500 ms and a post at 2,000 ms, so an answer 3 s late was None (the page: no network,
+    /// "No answer from your node" for a drip the node went on to issue); and a timed-out read relayed whatever had arrived. Now:
+    /// the 3 s answer of a read and of a post is relayed whole, and the post's body reaches the node.
+    /// TWO-PARTY-REVIEWED: the two sides are the site host (`loopback_rpc_*`, this process) and its node, here a socket on its own
+    /// thread answering as rpc_http.rs `write_response` does; the assertion is what each side received from the other.
+    #[test]
+    fn a_busy_node_is_waited_for_on_a_read_and_on_a_post() {
+        let _port_env = LOOPBACK_PORT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let status = r#"{"status":"OK","network":"testnet","ready":true,"demo_balance":0}"#;
+        let (port, node) = loopback_node(node_answer(status), 3_000, 0);
+        std::env::set_var("MONEROUSD_LOOPBACK_RPC_PORT", port.to_string());
+        let t = std::time::Instant::now();
+        assert_eq!(loopback_rpc_body("/faucet/status").as_deref(), Some(status), "a read answered 3 s late is the node's answer");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(2_900), "CALIBRATION: the node really answered late");
+        assert!(node.join().unwrap().starts_with("GET /faucet/status HTTP/1.1\r\n"));
+
+        let issued = r#"{"status":"OK","issued":321000000}"#;
+        let ask = r#"{"to":"usdm1x","amount":321000000}"#;
+        let (port, node) = loopback_node(node_answer(issued), 3_000, 0);
+        std::env::set_var("MONEROUSD_LOOPBACK_RPC_PORT", port.to_string());
+        assert_eq!(loopback_rpc_post("/faucet/drip", ask).as_deref(), Some(issued), "a post answered 3 s late is the node's answer");
+        let req = node.join().unwrap();
+        assert!(req.starts_with("POST /faucet/drip HTTP/1.1\r\n") && req.ends_with(ask), "the node read the whole post: {req}");
+    }
+
+    /// The other half of the defect above: the read before this relayed whatever had arrived when the node closed or its timer
+    /// ran out, so an answer cut short of its `Content-Length` went to the page as the node's own. Now it is None.
+    #[test]
+    fn an_answer_cut_short_of_its_length_is_never_relayed() {
+        let _port_env = LOOPBACK_PORT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let status = r#"{"status":"OK","network":"testnet","ready":true,"demo_balance":0}"#;
+        let mut cut = node_answer(status);
+        cut.truncate(cut.len() - status.len() + 20);
+        let (port, node) = loopback_node(cut, 0, 0);
+        std::env::set_var("MONEROUSD_LOOPBACK_RPC_PORT", port.to_string());
+        assert_eq!(loopback_rpc_body("/faucet/status"), None, "an answer cut short of its Content-Length is never relayed");
+        node.join().unwrap();
+    }
+
+    /// The reader's other ends: an answer that never completes ends at its bound (nothing relayed), an answer that names no
+    /// length is whole at its close, a declared length over `LOOPBACK_ANSWER_MAX` is refused before it is read, and a close
+    /// before the head ends is None.
+    #[test]
+    fn an_answer_ends_at_its_bound_its_close_or_its_cap_and_never_relays_a_part() {
+        let dial = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let ask = |s: &mut std::net::TcpStream| {
+            use std::io::Write;
+            let req = b"GET /x HTTP/1.1\r\n\r\n";
+            assert_eq!(s.write(req).unwrap(), req.len());
+        };
+
+        let mut held = node_answer(r#"{"status":"OK","network":"testnet"}"#);
+        held.truncate(held.len() - 10);
+        let (port, node) = loopback_node(held, 0, 3_000);
+        let mut s = dial(port);
+        ask(&mut s);
+        let t = std::time::Instant::now();
+        assert_eq!(read_whole_answer(&mut s, std::time::Duration::from_millis(800)), None, "a part is never the answer");
+        let took = t.elapsed();
+        assert!(took >= std::time::Duration::from_millis(700) && took < std::time::Duration::from_millis(2_500), "ends at its bound: {took:?}");
+        node.join().unwrap();
+
+        let (port, node) = loopback_node(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"a\":1}".to_vec(), 0, 0);
+        let mut s = dial(port);
+        ask(&mut s);
+        assert_eq!(read_whole_answer(&mut s, std::time::Duration::from_secs(10)).as_deref(), Some("{\"a\":1}"), "no length: whole at its close");
+        node.join().unwrap();
+
+        let huge = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{{", LOOPBACK_ANSWER_MAX + 1).into_bytes();
+        let (port, node) = loopback_node(huge, 0, 3_000);
+        let mut s = dial(port);
+        ask(&mut s);
+        let t = std::time::Instant::now();
+        assert_eq!(read_whole_answer(&mut s, std::time::Duration::from_secs(10)), None, "an answer over the cap is refused");
+        assert!(t.elapsed() < std::time::Duration::from_millis(2_000), "refused at its head, not read or waited out");
+        node.join().unwrap();
+
+        let (port, node) = loopback_node(b"HTTP/1.1 200 OK\r\nContent-Le".to_vec(), 0, 0);
+        let mut s = dial(port);
+        ask(&mut s);
+        assert_eq!(read_whole_answer(&mut s, std::time::Duration::from_secs(10)), None, "a close inside the head is no answer");
+        node.join().unwrap();
+    }
+
     /// ⭐ SURFACE CENSUS (2026-10-04 — the route rows "door answers (proof, conservation, replay, bounded work, privacy of
     /// the answer) unmeasured"): the WHOLE native route table, read and write, answers its door with NO node behind it.
     /// Read routes: a bounded answer that never echoes the query (reflection is how a GET leaks), and a node-backed route
@@ -2701,6 +3025,7 @@ mod tests {
     /// first, so "no node" is the measured condition and no test ever reaches a live node.
     #[test]
     fn every_native_route_answers_its_door_with_no_node_bounded_and_never_a_synthetic_value() {
+        let _port_env = LOOPBACK_PORT_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let closed = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()

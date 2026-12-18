@@ -3,7 +3,7 @@
 [package]
 name = "monerousd-wallet-v2"
 default-run = "monerousd-wallet-v2"
-version = "0.3.9"
+version = "0.3.10"
 license = "Apache-2.0"
 edition = "2021"
 description = "MoneroUSD Wallet V2 — the first post-quantum private stablecoin desktop wallet (clean-room, Tauri)."
@@ -18,6 +18,7 @@ path = "src/bin/ui-harness.rs"
 required-features = ["ui-harness"]
 
 [build-dependencies]
+blake3 = "1"
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
@@ -29,6 +30,9 @@ pqcrypto-traits = "0.3.5"
 # UI pin harness only (`src/ui_pins.rs`, never shipped — resolver 2 keeps dev-dependency features out of the app
 # build): `tauri::test`'s mock runtime dispatches the shipped command list with the desktop app's argument binding.
 tauri = { version = "2", features = ["unstable", "test"] }
+# ⭐ V3 piece 1b fixtures only (`owner_in_bucket`: a test note sealed in a device claim's bucket); resolver 2 keeps the
+# feature out of the app build, as for `tauri`'s test runtime above.
+usdm-decider = { path = "../../monerousd-node-zkdag/vendor/Plonky3/usdm-decider", features = ["test-support"] }
 
 [dependencies]
 # lane d 2026-10-27: the launchd domain needs the real uid — through nix's safe wrapper, not an inline libc extern.
@@ -73,6 +77,9 @@ rayon = "1"            # parallelize the per-note ML-KEM decap across cores (ind
 # DESIGN (transparent, hashless, no ceremony, no toxic waste); the wallet proves + self-verifies in-process.
 usdm-decider = { path = "../../monerousd-node-zkdag/vendor/Plonky3/usdm-decider" }
 usdm-agg = { path = "../../monerousd-node-zkdag/vendor/Plonky3/usdm-agg" } # A-F114: the absence carrier and the spend wrapper
+# A-F212 restore half P2 (A-F237, A-F238): the bridge release's carrier, frozen over the v76 prover crates the node already links
+# (vendor/bridge-carry), so this wallet makes the carry kit for a pre-Solstice note the bridge wallet never made a kit for.
+bridge-kit-v76 = { path = "../../monerousd-node-zkdag/vendor/bridge-kit" }
 # The greenfield node, linked as a PURE-RUST library (no C dylibs) so the phone runs its OWN in-process node:
 # `usdmd_node::serve::run_in_process(port, gpc)` on a bg thread binds loopback RPC. The pure-Rust Poseidon2
 # PoUW kernel + WHIR verify are now ALWAYS-ON in usdmd-node (the classical RandomX fallback + its former
@@ -157,7 +164,12 @@ bridge-test-oracle = ["usdmd-node/bridge-test-oracle"]
 # ⭐ R7 LAYER 2 — DEV/TEST ONLY (never a shipped release): the `ui-harness` binary drives the SHIPPED front end against the
 # real core and a node the simulator serves, RUNNING value-moving commands (`unattended-test` compiles the biometric prompt
 # out) so the simulator asserts each flow's effect on the node and its peer. `tauri/test` is the mock runtime the driver uses.
-ui-harness = ["tauri/test", "unattended-test"]
+ui-harness = ["tauri/test", "unattended-test", "sim-double"] # WRAP-DOUBLE: the netsim quick proofs arm it (USDM_SIM_DOUBLE=1)
+# DEV/TEST ONLY: the simulator's prover double for a wallet process a netsim quick proof starts (`wallet-harness` in a netsim journey,
+# `ui-harness`), armed only by USDM_SIM_DOUBLE=1 (`usdm_agg::tree_ssa::arm_sim_double_process`). A release build never carries it.
+# The prover crate with the node test build's own features (sim-double and test-support), so the one target folder compiles it ONCE
+# for both builds (ONE BUILD SPEED, the pin profile above): a different feature set is a second opt-3 compile of the whole prover.
+sim-double = ["usdm-agg/sim-double", "usdm-decider/test-support"]
 
 # ⭐ DB-288 §9 — fips203 0.4.3 VENDORED with ONE addition (`DecapsKey::try_decaps_with_message`: the recovered ML-KEM
 # message, returned only after the FO re-encryption check), so a seed-only restore reads which input each of its own
@@ -183,5 +195,31 @@ inherits = "release"
 incremental = true
 codegen-units = 256
 
+# ⭐ ONE BUILD SPEED (lane speed5-tests, 2026-12-11; user that day: "if the entire ecosystem test dont build and complete within 5 mins
+# then theres still real work left"): the wallet's harness binaries are built for the netsim's ecosystem run, where every prover runs
+# its double and every wait is simulated, so code generation is the build's whole cost. The node's own crates get the node pin
+# profile's levels (its Cargo.toml: usdmd-node and usdm-node-core 0, the ledger 1) instead of this profile's release default (3),
+# and the wallet crate 0. MEASURED why (run of 68895646a, 12-11): the wallet harness build took 285 s beside the node test build's
+# 341 s, recompiling the node crates at opt-level 3. The release profile (what a person installs) is unchanged.
 [profile.pin.package.monerousd-wallet-v2]
+opt-level = 0
+
+[profile.pin.package.usdmd-node]
+opt-level = 0
+
+[profile.pin.package.usdm-node-core]
+opt-level = 0
+
+[profile.pin.package.usdm-ledger]
+opt-level = 1
+
+[profile.pin.package.usdm-ledger-base]
+opt-level = 1
+
+# the prover crates: in the pin profile every prove a netsim test reaches is its double (the real-work tripwire stops one that is
+# not), so they are compiled for compile speed (1), never for proving speed. The release profile keeps opt-level 3.
+[profile.pin.package.usdm-decider]
+opt-level = 1
+
+[profile.pin.package.usdm-agg]
 opt-level = 1

@@ -171,7 +171,7 @@ impl std::fmt::Write for ChunkSink {
 /// `(byte offset, len a, len b, context a, context b)`: up to `ctx` bytes either side of the first differing byte, led by
 /// the last field names (`name:`) before it. Raw text: a HashMap may print in another order on each side, which the
 /// canonical digest forgives — read the context with that in mind.
-pub(crate) fn first_difference(
+pub fn first_difference(
     render: &dyn Fn(bool, &mut dyn std::fmt::Write) -> bool,
     ctx: usize,
 ) -> Result<(usize, usize, usize, String, String), String> {
@@ -224,7 +224,7 @@ pub(crate) fn first_difference(
 /// `[…]` splits the same way (a ring, a recent view: `relay`, `completed_windows` read "renders no map" for 4 restarts),
 /// and a render with neither is ONE item, its whole text, so a changed scalar (`band_steps_applied`, `anchor_block_full`)
 /// names both values. `Err` only when a side renders nothing.
-pub(crate) fn set_difference(
+pub fn set_difference(
     render: &dyn Fn(bool, &mut dyn std::fmt::Write) -> bool,
     keep: usize,
     max: usize,
@@ -467,7 +467,7 @@ struct CanonSink {
 /// combines its items order-insensitively. Two renderings the canonical digest calls different but this calls equal hold
 /// the same items in a different ORDER — a node's arrival order leaking into a field that should be a function of the
 /// chain, a different defect (and a different fix) from different content.
-pub(crate) fn multiset_digest(render: &dyn Fn(&mut dyn std::fmt::Write) -> bool) -> u64 {
+pub fn multiset_digest(render: &dyn Fn(&mut dyn std::fmt::Write) -> bool) -> u64 {
     let mut sink = CanonSink::new();
     sink.all_sets = true;
     render(&mut sink);
@@ -548,7 +548,7 @@ impl std::fmt::Write for CanonSink {
 impl Node {
     /// Every `Node` field, in declaration order: its canonical digest, or `None` when its type cannot be printed or a
     /// stand-in replaces it (the stand-in's own digest is what the censuses compare for those).
-    pub(crate) fn restart_census_digest(&self) -> Vec<(&'static str, Option<(u64, usize)>)> {
+    pub fn restart_census_digest(&self) -> Vec<(&'static str, Option<(u64, usize)>)> {
         self.node_field_census(&super::restart_census_stand_ins::STOOD_IN)
     }
 }

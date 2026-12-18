@@ -20,7 +20,9 @@ pub fn apply_chain_reserve_cost(node: &mut crate::node::Node, blob: &[u8], verif
         return CostApply::NotCost;
     }
     let Some(cost) = decode(payload) else { return CostApply::NotCost };
-    match node.apply_reserve_cost(&cost, verifier) {
+    // ⭐ A-F224: the cost falls on the vault whose ledger it names; a member of that vault's live twin follows it inside the twin
+    let vault = crate::peg::ledger_vault(cost.header.ledger);
+    match node.acting_as(vault, |node| node.apply_reserve_cost(&cost, verifier)) {
         crate::peg::PegOutcome::ConfidentialRedeemed => {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a ledger id and a foreign miner fee — both public (the fee on its own chain).
             eprintln!("[reserve-cost] booked: ledger {:#x} fell by a foreign fee of {}", cost.header.ledger, cost.header.cost);

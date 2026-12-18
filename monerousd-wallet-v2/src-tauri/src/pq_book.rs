@@ -63,6 +63,8 @@ pub struct RestingOrder {
     /// rate a taker prices against, affords against and PROVES against is the one that came back with
     /// the offer it is filling.
     pub fill_fee_bps: u64,
+    /// ⭐ PERFECT-CHAIN B4: the epoch the maker's half states; a fill states it for both halves (`fill_order`).
+    pub tag_epoch: u64,
 }
 
 impl RestingOrder {
@@ -174,6 +176,14 @@ pub fn quote_buy(
     asset_b: [u64; 3],
     budget: u64,
 ) -> SwapQuote {
+    quote_orders(book, asset_a, asset_b, budget, false)
+}
+
+/// Exact trades need one indivisible order. The caller can still request
+/// several independently priced orders when each can meet its own floor.
+pub fn quote_orders(
+    book: &[RestingOrder], asset_a: [u64; 3], asset_b: [u64; 3], budget: u64, one_order: bool,
+) -> SwapQuote {
     let mut take = Vec::new();
     let (mut total_in, mut total_out) = (0u64, 0u64);
     if asset_a != asset_b && budget > 0 {
@@ -181,12 +191,15 @@ pub fn quote_buy(
             let cost = book[i].costs();
             let Some(next) = total_in.checked_add(cost) else { break };
             if next > budget {
+                // A better unit price can still require buying a larger lot.
+                if one_order { continue; }
                 break; // the next rung is past the budget; stop rather than partially taking a lot
             }
             let Some(out) = total_out.checked_add(book[i].receives()) else { break };
             total_in = next;
             total_out = out;
             take.push(i);
+            if one_order { break; }
         }
     }
     let shortfall = budget.saturating_sub(total_in);
@@ -238,7 +251,8 @@ pub fn quote_for_exact_out(
     }
 }
 
-/// ⛔ THE SUBMIT GATE — re-check a quote against the user's own floor before anything is built.
+/// Recheck the whole plan before building it. Independent submission also
+/// requires each fill to clear the floor in `accept_submission`.
 ///
 /// A quote is a snapshot; the book is shared. Between rendering and clicking, another taker can consume
 /// the rung this plan depends on. `min_out` is the user's stated floor, and a plan that no longer clears
@@ -250,6 +264,19 @@ pub fn accept_quote(quote: &SwapQuote, min_out: u64) -> Result<(), QuoteError> {
     }
     if quote.total_out < min_out {
         return Err(QuoteError::BelowMinimumOut);
+    }
+    Ok(())
+}
+
+/// The node admits orders separately. Any one may be the only fill to
+/// survive, so every nonempty subset must deliver at least the user's
+/// minimum. This is equivalent to checking every individual lot.
+pub fn accept_submission(book: &[RestingOrder], quote: &SwapQuote, min_out: u64) -> Result<(), QuoteError> {
+    accept_quote(quote, min_out)?;
+    if min_out == 0 { return Err(QuoteError::MalformedRequest); }
+    for &index in &quote.take {
+        let order = book.get(index).ok_or(QuoteError::MalformedRequest)?;
+        if order.receives() < min_out { return Err(QuoteError::BelowMinimumOut); }
     }
     Ok(())
 }
@@ -294,8 +321,46 @@ mod tests {
                 asset_a: wbtc(),
                 asset_b: usdm(),
                 expires_at_height: 1_000_000,
-            },
+            }, tag_epoch: 0,
         }
+    }
+
+    #[test]
+    fn two_independent_fills_must_each_cover_the_floor() {
+        let book = vec![ask(100, 500), ask(100, 550)];
+        let mut q = quote_buy(&book, wbtc(), usdm(), 1050);
+        assert_eq!(q.total_out, 200);
+        assert_eq!(accept_submission(&book, &q, 200), Err(QuoteError::BelowMinimumOut));
+        assert!(accept_submission(&book, &q, 100).is_ok());
+        assert_eq!(accept_submission(&book, &q, 0), Err(QuoteError::MalformedRequest));
+        q.take[1] = book.len();
+        assert_eq!(accept_submission(&book, &q, 100), Err(QuoteError::MalformedRequest));
+    }
+
+    #[test]
+    fn every_possible_nonempty_subset_of_an_accepted_plan_clears_the_floor() {
+        let book = vec![ask(120, 500), ask(60, 275), ask(110, 520), ask(100, 600)];
+        let quote = quote_buy(&book, wbtc(), usdm(), 2000);
+        assert_eq!(quote.take.len(), book.len());
+        for floor in 1..=quote.total_out+1 {
+            let safe = (1..(1usize << quote.take.len())).all(|mask| {
+                quote.take.iter().enumerate().filter(|(i,_)| mask & (1 << i) != 0)
+                    .map(|(_, &index)| book[index].receives()).sum::<u64>() >= floor
+            });
+            assert_eq!(accept_submission(&book, &quote, floor).is_ok(), safe);
+        }
+    }
+
+    #[test]
+    fn an_exact_trade_uses_one_affordable_offer_including_its_fee() {
+        let mut book = vec![ask(100, 220), ask(1000, 1000), ask(100, 200)];
+        for order in &mut book { order.fill_fee_bps = 10; }
+        let q = quote_orders(&book, wbtc(), usdm(), 600, true);
+        assert_eq!((q.take.as_slice(), q.total_in, q.total_out), (&[2usize][..], 201, 100));
+        assert!(accept_submission(&book, &q, 100).is_ok());
+        assert!(quote_orders(&book, wbtc(), usdm(), 200, true).is_empty());
+        assert_eq!(quote_orders(&book, wbtc(), usdm(), 2000, true).take, vec![1]);
+        assert_eq!(quote_buy(&book, wbtc(), usdm(), 2000).take.len(), 3);
     }
 
     /// ⭐⭐⭐ BEST PRICE FIRST — a taker always consumes the cheapest rung available, whatever order the
@@ -415,8 +480,8 @@ pub struct PlannedFill {
 
 /// ⭐⭐⭐ EXECUTE A QUOTE — build a taker half for every rung it takes.
 ///
-/// A Uniswap swap is one click even when it crosses several ticks; this is the same. The user accepted
-/// ONE quote, so they get ONE outcome: either every rung in it is built, or the swap does not happen.
+/// Construct every fill before the first submission. Construction succeeds
+/// as a unit. Each order has its own subsequent settlement verdict.
 ///
 /// ⛔⛔⛔ ALL OR NOTHING, AND THE REASON IS FUND SAFETY, NOT TIDINESS. Submitting a subset would fill the
 /// user at a price they never agreed to — they accepted the AVERAGE of the whole plan, and the cheap
@@ -484,6 +549,7 @@ pub fn execute_quote_with_records(
             &order.terms,
             order.fill_fee_bps,
             payout_records.map(|(out_sk, idx)| (out_sk, idx[rung])),
+            order.tag_epoch,
         ) {
             Ok(fill) => planned.push(PlannedFill { book_index: i, fill, spent: note }),
             // A rung that cannot be built aborts the PLAN — see the all-or-nothing note above.
@@ -535,7 +601,7 @@ mod execute_tests {
                 asset_a: wbtc(),
                 asset_b: usdm(),
                 expires_at_height: 1_000_000,
-            },
+            }, tag_epoch: 0,
         }
     }
 
@@ -682,6 +748,8 @@ pub fn decode_book_entry(
             expires_at_height: num("expires_at_height")?,
         },
         fill_fee_bps,
+        // a served order without its epoch cannot be filled under B4: it is not shown
+        tag_epoch: num("tag_epoch")?,
     };
     // ⛔⛔⛔ REFUSE AN OFFER WHOSE NOTE DOES NOT OPEN TO ITS OWN PUBLISHED COMMITMENT. The settlement gate
     // binds the credited note to `payout_cm`, so such an entry is a TRAP: it renders as a fillable offer

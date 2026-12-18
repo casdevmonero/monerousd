@@ -207,6 +207,10 @@ pub struct NullifierSnapshot {
     pub departed_custody_seats: Vec<([u8; 32], u128, u64, u64)>,
     #[serde(default)]
     pub departed_finality_seats: Vec<([u8; 32], u128, u64, u64)>,
+    /// ⭐⭐ FIN-JAIL — each seat's highest epoch with a carried vote folded in time (`ValidatorSet::voted_epochs`), certified
+    /// beside the seats so a jumped or restarted node judges the same roster.
+    #[serde(default)]
+    pub finality_voted_epochs: Vec<([u8; 32], u64)>,
     /// ⭐ §BR-3 17.3 — the SAT delegated to each custody seat (inside `bonded_validators`' weights), certified beside the
     /// seats so a jumped node keeps each seat's OWN locked weight apart from its delegations. Pre-sorted
     /// (`ValidatorSet::delegations`); bound into `sync_binding`.
@@ -233,6 +237,11 @@ pub struct NullifierSnapshot {
     /// O1-FOOTPRINT-REVIEWED: bounded by PEG_ATTEST_SEALED_MAX (one per bonded custodian)
     #[serde(default)]
     pub validator_kem_eks: Vec<([u8; 32], Vec<u8>)>,
+    /// ⭐ CERT-SETTLE-HASHSIG RL1 — every seat's lock vote key with its serial (`ValidatorSet::seated_vote_keys`, sorted), certified
+    /// beside the encapsulation keys (`put` and `sync_binding`): a jumped node verifies round locks against these, so a relay that
+    /// swapped one would let a forged vote count. O1-FOOTPRINT-REVIEWED: one row per seat (≤ `VOTE_KEY_BYTES_MAX` each).
+    #[serde(default)]
+    pub validator_vote_keys: Vec<([u8; 32], u64, Vec<u8>)>,
     /// ⭐ SAFE AT SCALE — each bonded custodian's custody SEAT (`ValidatorSet::custody_seats`, sorted by id), certified
     /// beside the seats: a jumped node reads its custody vaults from these, so it sits every custodian in the vault a
     /// node that followed the chain does. Bound into `sync_binding` (a relay that moved a seat would move a custodian to
@@ -360,6 +369,22 @@ pub struct NullifierSnapshot {
     /// a stripped or zeroed field changes the state digest, so the join door counts no voucher for it and nothing adopts.
     #[serde(default)]
     pub canon: crate::canon_chain::CanonState,
+    /// ⭐ SOLSTICE SC3b — the shard chains j ≥ 1's `(end, window digest)` in shard order, checked against `canon.shards_digest` (which
+    /// the state digest vouches) before a joiner installs any. `serde(default)`.
+    #[serde(default)]
+    pub canon_shards: Vec<([u8; 32], [u8; 32])>,
+    /// ⭐ SOLSTICE V2-i — the SUCCINCT state (`node::objects::span_proof_tx::Succinct`: the adopted chain end, the epoch tree,
+    /// the next span and the open spans' headers), vouched with the rest, so a joiner adopts it with the bundle and follows the
+    /// chain by span proofs. Bound into the state digest and the binding like `canon`.
+    #[serde(default)]
+    pub succinct: crate::node::objects::span_proof_tx::Succinct,
+    /// ⭐ SH5-CARRY (A-F169) — the bridge chain's final canonical end this chain carries pre-Solstice notes against (`None` on a chain
+    /// born under Solstice) and the bridge nullifiers already carried (a set closed at the handoff), vouched with the rest so a node
+    /// that joins after the handoff judges every carry exactly as a node that migrated. In `state_digest_parts`. `serde(default)`.
+    #[serde(default)]
+    pub pre_solstice_end: Option<crate::spend_frontier::Digest4>,
+    #[serde(default)]
+    pub carried: Vec<[u8; 32]>,
 }
 
 /// G2g-r2a step 2: the one spelling of the fold-span member list inside `sync_binding` — domain-separated, count-prefixed.
@@ -391,12 +416,12 @@ pub fn ion_pending_digest(pending: &[crate::ion_pool_tx::IonPending]) -> Hash32 
 
 /// The decode-layer default for [`NullifierSnapshot::letter_acc`] — the letter accumulator's genesis seed,
 /// so a pre-letter bundle deserializes to the exact value a fresh node initializes with.
-fn letter_acc_seed() -> [u8; 32] {
+pub fn letter_acc_seed() -> [u8; 32] {
     crate::letter::letter_acc_genesis()
 }
 
 /// Decode-layer default for [`NullifierSnapshot::dir_acc`] — the directory accumulator's genesis seed.
-fn dir_acc_seed() -> [u8; 32] {
+pub fn dir_acc_seed() -> [u8; 32] {
     crate::directory::dir_acc_genesis()
 }
 
@@ -471,7 +496,7 @@ impl WholeChainCertWire {
 /// certificate gate, never quietly admitted.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn unset_cert() -> WholeChainCertWire {
+pub fn unset_cert() -> WholeChainCertWire {
     WholeChainCertWire {
         proof: Vec::new(),
         acc: [0u64; usdm_decider::poseidon2_compress::DIGEST_LANES],
@@ -485,7 +510,7 @@ pub(crate) fn unset_cert() -> WholeChainCertWire {
 /// still refused for the reason it names rather than by the certificate gate standing in front of it.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn with_fixture_cert(mut b: SyncBundle) -> SyncBundle {
+pub fn with_fixture_cert(mut b: SyncBundle) -> SyncBundle {
     b.cert = certify_position_for_test(
         &b.decider.tip,
         b.decider.blue_score,
@@ -510,7 +535,7 @@ pub(crate) fn with_fixture_cert(mut b: SyncBundle) -> SyncBundle {
 /// certificate — `is_base` anchors at the genesis constant with zero inherited work — and it is what a
 /// one-block chain's server would legitimately hold.
 #[cfg(test)]
-pub(crate) fn certify_position_for_test(
+pub fn certify_position_for_test(
     tip: &BlockId,
     blue_score: u64,
     blue_work: u128,
@@ -586,14 +611,16 @@ pub fn state_digest_parts(
         put(&anchor_ring_digest(anchor_ring)),
         put(&member_ring_commits_digest(member_ring_commits)),
         put(&n.membership_tip),
-        put(&(&n.finality_validators, &n.custody_seat_active_from, &n.finality_seat_active_from, &n.departed_custody_seats, &n.departed_finality_seats, &n.seat_words)),
-        put(&(&n.bonded_validators, &n.slashed_validators, n.slashed_bond_burned, &n.validator_bond_commit, &n.validator_custody, &n.validator_kem_eks, &n.custody_seat_numbers)),
+        put(&(&n.finality_validators, &n.custody_seat_active_from, &n.finality_seat_active_from, &n.departed_custody_seats, &n.departed_finality_seats, &n.seat_words, &n.finality_voted_epochs)),
+        put(&(&n.bonded_validators, &n.slashed_validators, n.slashed_bond_burned, &n.validator_bond_commit, &n.validator_custody, &n.validator_kem_eks, &n.custody_seat_numbers, &n.validator_vote_keys)),
         put(&(&n.dsol_registry_peaks, n.dsol_registry_count, &n.dir_acc, &n.applied_one_time_ids)),
         put(&(&n.peg_reserve_commit, &n.peg_minted_commit, &n.peg_reserve_hwm_commit, n.peg_ratio_bps, n.peg_redeem_floor_bps, n.peg_yield_rate_bps, &n.peg_price_marks)),
         put(&(&n.bond_heights, &n.bond_locked_notes, &n.unbonding, &n.peg_wrapped_assets, &n.peg_pools)),
         put(&(ion_pending_digest(&n.peg_ion_pending), n.peg_ion_usdm_held, n.peg_ion_pools)),
         put(&(&n.peg_retention_endowment_commit, &n.l2_state_root, &n.root_history_peaks_hex, n.peg_sat_issued, &n.peg_pendulum, &n.peg_br)),
         put(&n.canon), // ⭐ A-F114 U2: the canonical chain, vouched with the rest
+        put(&n.succinct), // ⭐ SOLSTICE V2-i: the succinct state, vouched with the rest
+        put(&(&n.pre_solstice_end, &n.carried)), // ⭐ SH5-CARRY: the bridge's end and the carried set, vouched with the rest
     ]
 }
 
@@ -758,7 +785,7 @@ pub fn member_ring_commits_digest(commits: &[(u64, crate::hash::Hash32)]) -> Vec
 /// Cons: a second step waits for the first. That is 0 ms on a node (one runtime, one step in flight) and
 /// serial proving time in the suite, which the kill was already costing.
 /// A poisoned lock (a step that panicked) guards no data, so it is recovered, never propagated.
-pub(crate) fn step_certificate(
+pub fn step_certificate(
     cert: &mut usdm_decider::whole_chain_cert::WholeChainCert,
     summary: [u64; usdm_decider::poseidon2_compress::DIGEST_LANES],
     delta: u128,
@@ -868,10 +895,10 @@ mod test_cert_fixture_cache {
     fn dir() -> Option<std::path::PathBuf> {
         // K5 (lane-review 2026-09-30): the ONE final landing gate runs with the cache OFF, so it certifies fresh
         // proves and never a cache artifact. `MONEROUSD_TEST_PROOF_CACHE=off` → no directory → every step proves.
-        if std::env::var("MONEROUSD_TEST_PROOF_CACHE").is_ok_and(|v| v == "off") {
+        if crate::penv::var("MONEROUSD_TEST_PROOF_CACHE").is_ok_and(|v| v == "off") {
             return None;
         }
-        match std::env::var_os("HOME") {
+        match crate::penv::var_os("HOME") {
             Some(h) => Some(std::path::PathBuf::from(h).join(".cache").join("monerousd-test-cert-fixtures")),
             None => None, // no home, no cache: every step proves
         }
@@ -1186,11 +1213,25 @@ pub struct SyncBundle {
     pub cert: WholeChainCertWire,
 }
 
+/// Checkpoint and window sidecars have the same byte columns. Postcard stores each
+/// as length plus contents, whether supplied as one slice or one u8 at a time.
+/// Keep the outer lists, tuple order and JSON array types unchanged on every path.
+pub(crate) mod sidecar_bytes {
+    use serde_with::{As, Bytes, IfIsHumanReadable, Same};
+
+    type Column = IfIsHumanReadable<Same, Bytes>;
+    pub type Record = (Same, Same, Vec<Column>, Same);
+    pub type Pair = (Same, Same, Vec<(Same, Column)>);
+    pub type Payload = As<Column>;
+    pub type Frames = As<Vec<Column>>;
+    pub type Carried = As<Vec<(Same, Same, Vec<Column>, Vec<Column>, Vec<Column>)>>;
+}
+
 /// The carry a checkpoint and a bundle transport (see `Node::unfolded_carry`). Every vector is bounded by a
 /// fixed constant: the window by `daa_sample_len`, the ancestors by depth × DAG width, the unfolded blocks by
 /// `record_fold_depth` chain blocks and their merge sets.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct FoldCarry {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FoldCarry<B = crate::block::Block> {
     /// O1-FOOTPRINT-REVIEWED: bounded by daa_sample_len samples (fixed constant) — the (timestamp, work) pairs
     /// of the selected chain BELOW the fold root, newest first: what the difficulty and median-time walks
     /// need, 24 bytes each, never a header.
@@ -1206,7 +1247,7 @@ pub struct FoldCarry {
     pub ancestor_windows: Vec<([u8; 32], Vec<crate::dag::DaaSample>)>,
     /// O1-FOOTPRINT-REVIEWED: bounded by record_fold_depth chain blocks and their merge sets (fixed constants) —
     /// the full blocks above the fold root with the blue data their holder computed.
-    pub unfolded: Vec<(crate::block::Block, u128, u64)>,
+    pub unfolded: Vec<(B, u128, u64)>,
     /// ⛔⛔ db333-r — THE BLOCKS THE STATE THIS CARRY RIDES WITH ALREADY COUNTS, by `(id, blue_work, blue_score)`.
     /// The served bundle positions at the fold root (G11b) and clears `unfolded`, but its nullifier, letter, peg and
     /// validator state is the server's LIVE state: it counts every block it accepted above that root. Those blocks reach
@@ -1229,8 +1270,22 @@ pub struct FoldCarry {
     /// §22c: and its stated spends' transactions (`Block::tx_bodies`, the fourth element): a resumed node judges each
     /// carried body's spend anchors at its fold exactly as it would have without the restart (`spend_evidence`); a body
     /// not named by the block's own `tx_ids` is dropped on placement (`block::retain_named_tx_bodies`).
+    /// ⛔ ROOT-TABLES (lane speed5-b4, 2026-11-30): and its aggregate openings tables (`Block::agg_tables`, the FIFTH element),
+    /// `#[serde(skip)]` on the block like every other field here. MEASURED on the r10 rig (fa4c8ea7, 335d9eb1): the carry held the
+    /// first four only, so after a restart (and in a join's bundle) every carried body was served WITH its 31-32 statements and
+    /// WITHOUT its table ("[serve-tables] ⛔ … NO aggregate table"); every peer refused it ("the block carries no one aggregate
+    /// table", x57), both record folds waited on it, and no wallet saw money received after it. FORMAT: the snapshot's carry
+    /// (schema 78, this release only; the frozen schema-76 carry, `legacy_v76::FoldCarryV76`, maps in with no tables) and the
+    /// join bundle's carry gain this element.
     #[allow(clippy::type_complexity)]
-    pub sidecars: Vec<([u8; 32], Option<crate::cover::CoverKey>, Vec<Vec<u8>>, Vec<Vec<u8>>)>,
+    #[serde(with = "sidecar_bytes::Carried")]
+    pub sidecars: Vec<([u8; 32], Option<crate::cover::CoverKey>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>)>,
+}
+
+impl Default for FoldCarry {
+    fn default() -> Self {
+        Self { window: vec![], ancestors: vec![], ancestor_windows: vec![], unfolded: vec![], covered: vec![], sidecars: vec![] }
+    }
 }
 
 impl FoldCarry {
@@ -1419,8 +1474,14 @@ pub fn frontier_spine_binds(frontier: &FrontierSnapshot, anchor_ordinal: u64) ->
     let Some(f) = crate::spend_frontier::PoseidonSpendFrontier::from_peaks_hex(&frontier.peaks_hex) else {
         return false;
     };
+    // ⛔ M22-FOLD-LEAF-LAW (lane speed5-b4, 2026-11-26): under the switch the spine is retired (the record step appends no leaves,
+    // `fold_record_into_spine`), so its count never equals `anchor_ordinal · width` once a node has folded a record, and this
+    // predicate refused every Solstice join bundle on both sides. The count clause existed so a position without its spine could
+    // not wedge the adopter's fold at the leaf law; under the switch no fold gate judges the spine (fold.rs, the same row). The
+    // ROOT clause stays on every path: the carried spine must still reproduce the certified root it is bound into.
     crate::spend_frontier::leaf_to_cm_bytes(f.root()) == frontier.root
-        && f.count() == anchor_ordinal.saturating_mul(crate::cover::BLOCK_FIXED_NOTE_COUNT as u64)
+        && (crate::canon_chain::canon_live()
+            || f.count() == anchor_ordinal.saturating_mul(crate::cover::BLOCK_FIXED_NOTE_COUNT as u64))
 }
 
 pub fn sync_binding(
@@ -1584,6 +1645,14 @@ pub fn sync_binding(
         buf.extend_from_slice(&(ek.len() as u64).to_le_bytes());
         buf.extend_from_slice(ek);
     }
+    // RL1: the seats' lock vote keys, length-prefixed the same way, so a relay that swapped one breaks the binding
+    buf.extend_from_slice(&(nullifier.validator_vote_keys.len() as u64).to_le_bytes());
+    for (id, serial, k) in &nullifier.validator_vote_keys {
+        buf.extend_from_slice(id);
+        buf.extend_from_slice(&serial.to_le_bytes());
+        buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k);
+    }
     // SAFE AT SCALE: the custody seat numbers are certified with the seats (length-prefixed, pre-sorted by
     // `custody_seats`) — a relay that moves one moves a custodian into another vault's quorum, so it breaks the binding.
     buf.extend_from_slice(&(nullifier.custody_seat_numbers.len() as u64).to_le_bytes());
@@ -1720,6 +1789,8 @@ pub fn sync_binding(
     for s in [nullifier.canon.seqs.0, nullifier.canon.seqs.1, nullifier.canon.seqs.2] {
         buf.extend_from_slice(&s.to_le_bytes());
     }
+    // ⭐ SOLSTICE V2-i: the succinct state (one fixed-width digest of its encoding)
+    buf.extend_from_slice(Hash32::hash(&postcard::to_allocvec(&nullifier.succinct).unwrap_or_default()).as_bytes());
     let h = Hash32::hash(&buf);
     let mut acc = [0u8; 16];
     acc.copy_from_slice(&h.as_bytes()[..16]);
@@ -1786,6 +1857,8 @@ pub struct SyncState {
     pub finality_seat_active_from: Vec<([u8; 32], u64)>,
     pub departed_custody_seats: Vec<([u8; 32], u128, u64, u64)>,
     pub departed_finality_seats: Vec<([u8; 32], u128, u64, u64)>,
+    /// FIN-JAIL: each seat's participation, certified beside the seats (see `NullifierSnapshot`).
+    pub finality_voted_epochs: Vec<([u8; 32], u64)>,
     /// §BR-3 17.3: each custody seat's delegated weight, certified beside the seats (see `NullifierSnapshot`).
     pub seat_words: Vec<crate::validator::SeatWords>,
     pub slashed_validators: Vec<[u8; 32]>,
@@ -1795,6 +1868,8 @@ pub struct SyncState {
     /// The CERTIFIED custodian encapsulation keys the adopter installs beside the custody points.
     /// O1-FOOTPRINT-REVIEWED: bounded by PEG_ATTEST_SEALED_MAX (one per bonded custodian)
     pub validator_kem_eks: Vec<([u8; 32], Vec<u8>)>,
+    /// RL1 — the CERTIFIED seats' lock vote keys the adopter installs beside the encapsulation keys.
+    pub validator_vote_keys: Vec<([u8; 32], u64, Vec<u8>)>,
     /// SAFE AT SCALE — the CERTIFIED custody seat numbers the adopter installs beside the seats (its custody vaults are
     /// read from them). O1-FOOTPRINT-REVIEWED: one row per bonded custodian.
     pub custody_seat_numbers: Vec<([u8; 32], u64)>,
@@ -1861,6 +1936,22 @@ pub struct SyncState {
     /// ⭐ A-F114 U2 — the CERTIFIED canonical chain (see the `NullifierSnapshot` field doc); the adopter pulls its window.
     #[serde(default)]
     pub canon: crate::canon_chain::CanonState,
+    /// ⭐ SOLSTICE SC3b — the shard chains j ≥ 1's `(end, window digest)` in shard order, checked against `canon.shards_digest` (which
+    /// the state digest vouches) before a joiner installs any. `serde(default)`.
+    #[serde(default)]
+    pub canon_shards: Vec<([u8; 32], [u8; 32])>,
+    /// ⭐ SOLSTICE V2-i — the SUCCINCT state (`node::objects::span_proof_tx::Succinct`: the adopted chain end, the epoch tree,
+    /// the next span and the open spans' headers), vouched with the rest, so a joiner adopts it with the bundle and follows the
+    /// chain by span proofs. Bound into the state digest and the binding like `canon`.
+    #[serde(default)]
+    pub succinct: crate::node::objects::span_proof_tx::Succinct,
+    /// ⭐ SH5-CARRY (A-F169) — the bridge chain's final canonical end this chain carries pre-Solstice notes against (`None` on a chain
+    /// born under Solstice) and the bridge nullifiers already carried (a set closed at the handoff), vouched with the rest so a node
+    /// that joins after the handoff judges every carry exactly as a node that migrated. In `state_digest_parts`. `serde(default)`.
+    #[serde(default)]
+    pub pre_solstice_end: Option<crate::spend_frontier::Digest4>,
+    #[serde(default)]
+    pub carried: Vec<[u8; 32]>,
 }
 
 /// Outcome of an adopt attempt. `Adopted` carries the state to install; every rejection leaves the
@@ -2097,6 +2188,7 @@ pub fn adopt_sync_bundle(
         finality_seat_active_from: bundle.nullifier.finality_seat_active_from.clone(),
         departed_custody_seats: bundle.nullifier.departed_custody_seats.clone(),
         departed_finality_seats: bundle.nullifier.departed_finality_seats.clone(),
+        finality_voted_epochs: bundle.nullifier.finality_voted_epochs.clone(),
         seat_words: bundle.nullifier.seat_words.clone(),
         bonded_validators: bundle.nullifier.bonded_validators.clone(),
         slashed_validators: bundle.nullifier.slashed_validators.clone(),
@@ -2104,6 +2196,7 @@ pub fn adopt_sync_bundle(
         validator_bond_commit: bundle.nullifier.validator_bond_commit,
         validator_custody: bundle.nullifier.validator_custody.clone(),
         validator_kem_eks: bundle.nullifier.validator_kem_eks.clone(),
+        validator_vote_keys: bundle.nullifier.validator_vote_keys.clone(),
         custody_seat_numbers: bundle.nullifier.custody_seat_numbers.clone(),
         letter_acc: bundle.nullifier.letter_acc,
         dir_acc: bundle.nullifier.dir_acc,
@@ -2132,6 +2225,10 @@ pub fn adopt_sync_bundle(
         nf_fold_base_words: bundle.nullifier.nf_fold_base_words,
         nf_fold_span: bundle.nullifier.nf_fold_span.clone(),
         canon: bundle.nullifier.canon,
+        canon_shards: bundle.nullifier.canon_shards.clone(),
+        succinct: bundle.nullifier.succinct.clone(),
+        pre_solstice_end: bundle.nullifier.pre_solstice_end,
+        carried: bundle.nullifier.carried.clone(),
 })
 }
 
@@ -2223,6 +2320,10 @@ mod tests {
             nf_fold_base_words: Default::default(),
             nf_fold_span: Vec::new(),
             canon: Default::default(),
+            canon_shards: Vec::new(),
+            succinct: Default::default(),
+            pre_solstice_end: None,
+            carried: Vec::new(),
             peg_price_marks: Vec::new(),
             bond_heights: Vec::new(),
             bond_locked_notes: Vec::new(),
@@ -2240,6 +2341,7 @@ mod tests {
             finality_seat_active_from: Vec::new(),
             departed_custody_seats: Vec::new(),
             departed_finality_seats: Vec::new(),
+            finality_voted_epochs: Vec::new(),
             seat_words: Vec::new(),
             bonded_validators: Vec::new(),
             slashed_validators: Vec::new(),
@@ -2247,6 +2349,7 @@ mod tests {
             validator_bond_commit: usdm_decider::poseidon2_compress::zero_digest(),
             validator_custody: Vec::new(),
             validator_kem_eks: Vec::new(),
+            validator_vote_keys: Vec::new(),
             custody_seat_numbers: Vec::new(),
             root: *Hash32::hash(b"nf").as_bytes(),
             count: 3,
@@ -2354,6 +2457,10 @@ mod tests {
             nf_fold_base_words: Default::default(),
             nf_fold_span: Vec::new(),
             canon: Default::default(),
+            canon_shards: Vec::new(),
+            succinct: Default::default(),
+            pre_solstice_end: None,
+            carried: Vec::new(),
             peg_price_marks: Vec::new(),
             bond_heights: Vec::new(),
             bond_locked_notes: Vec::new(),
@@ -2371,6 +2478,7 @@ mod tests {
             finality_seat_active_from: Vec::new(),
             departed_custody_seats: Vec::new(),
             departed_finality_seats: Vec::new(),
+            finality_voted_epochs: Vec::new(),
             seat_words: Vec::new(),
             bonded_validators: vec![([0x11u8; 32], 5_000u128)],
             slashed_validators: Vec::new(),
@@ -2378,6 +2486,7 @@ mod tests {
             validator_bond_commit: usdm_decider::poseidon2_compress::zero_digest(),
             validator_custody: Vec::new(),
             validator_kem_eks: Vec::new(),
+            validator_vote_keys: Vec::new(),
             custody_seat_numbers: Vec::new(),
             root: *Hash32::hash(b"nf").as_bytes(),
             count: 3,
@@ -2428,7 +2537,7 @@ mod tests {
         let tip = Hash32::hash(b"br-tip");
         let frontier = FrontierSnapshot { root: *Hash32::hash(b"fr").as_bytes(), height: 9, peaks_hex: String::new() };
         let mut base = binding_fixture_nullifier();
-        base.peg_br.words = [400, 250, 250, 100, 3, 7, 11, 2, 5, 1, 9, 1, 20_001, 400, 10_000, 1_000, 500, 300, 1, 4, 60, 2, 9, 700, 80];
+        base.peg_br.words = [400, 250, 250, 100, 3, 7, 11, 2, 5, 1, 9, 1, 20_001, 400, 10_000, 1_000, 500, 300, 1, 4, 60, 2, 9, 700, 80, 33, 2]; // ⭐ SOLSTICE: the prover pool's word; BRIDGE-COVER: the cover shift (word 32)
         let bind = |n: &NullifierSnapshot| sync_binding(&tip, 9, &frontier, n, b"g", &tip, 9, &FoldCarry::default().digest(), 9, 9, 0);
         let honest = bind(&base);
         assert_eq!(bind(&base.clone()), honest, "CALIBRATION: the unmoved bundle binds to itself");
@@ -2588,6 +2697,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: BlockHeader {
             note_commitments_root: crate::hash::Hash32::hash(&[]),
@@ -2601,6 +2713,23 @@ mod tests {
                 transitions_root: crate::block::empty_transitions_root(),
                 cover_seed_commit: crate::hash::Hash32::ZERO,
                 member_ring_commit: crate::hash::Hash32::ZERO,
+                solstice_root: crate::hash::Hash32::ZERO,
+                solstice_pay: 0,
+                solstice_objects: crate::hash::Hash32::ZERO,
+                solstice_ledger_bind: 0,
+                pair_notes_root: crate::hash::Hash32::ZERO,
+                solstice_part_ios: Vec::new(),
+                solstice_part_ledger_ios: Vec::new(),
+                solstice_parts_root: Hash32::ZERO,
+                solstice_sidecars_root: Hash32::ZERO,
+                solstice_parts: 0,
+                solstice_ledger_tree_io: Hash32::ZERO,
+                solstice_part_da_roots: Vec::new(),
+                solstice_part_bodies: Vec::new(),
+                solstice_spacing_ms: 0,
+                solstice_part_sidecars: Vec::new(),
+                solstice_part_counts: Vec::new(),
+                solstice_held: 0,
                 account_targets_root: crate::block::da_sidecar_root_of(&[]),
                 bond_set_root: crate::block::da_sidecar_root_of(&[]),
                 dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -2636,6 +2765,12 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
 
@@ -2684,6 +2819,10 @@ mod tests {
             nf_fold_base_words: Default::default(),
             nf_fold_span: Vec::new(),
             canon: Default::default(),
+            canon_shards: Vec::new(),
+            succinct: Default::default(),
+            pre_solstice_end: None,
+            carried: Vec::new(),
             peg_price_marks: Vec::new(),
             bond_heights: Vec::new(),
             bond_locked_notes: Vec::new(),
@@ -2701,6 +2840,7 @@ mod tests {
             finality_seat_active_from: Vec::new(),
             departed_custody_seats: Vec::new(),
             departed_finality_seats: Vec::new(),
+            finality_voted_epochs: Vec::new(),
             seat_words: Vec::new(),
             bonded_validators: Vec::new(),
             slashed_validators: Vec::new(),
@@ -2708,6 +2848,7 @@ mod tests {
             validator_bond_commit: usdm_decider::poseidon2_compress::zero_digest(),
             validator_custody: Vec::new(),
             validator_kem_eks: Vec::new(),
+            validator_vote_keys: Vec::new(),
             custody_seat_numbers: Vec::new(),
             root: *Hash32::hash(b"nf-acc").as_bytes(),
             count: 9,
@@ -3047,178 +3188,4 @@ mod tests {
         }
     }
 
-    /// ⭐⭐⭐ THE BUNDLE-COVERAGE CENSUS — EVERY CHAIN-DERIVED FIELD A JUMPER NEEDS RIDES THE CERTIFIED BUNDLE.
-    ///
-    /// A node that joins by DSYNC holds ONLY what the certified bundle carries. The authority manifests declare which
-    /// node and peg fields are `ChainDerived` (a node fed blocks must reach the same value), but that claim is
-    /// tested for BLOCK-fed peers, never for BUNDLE-fed ones. The same miss was found three times, each by reading the
-    /// adopt path after the divergence was already possible: §DD (the peg ledger, 9/17), DB-251 (price marks), and
-    /// DB-259 (bond locks: a jumper released an immature unbond the origin refused, measured weight 0 vs 50,000).
-    ///
-    /// Every `ChainDerived` entry must be CARRIED (the bundle fields named below exist in `NullifierSnapshot` or
-    /// `SyncBundle`) or REDERIVED (a named mechanism rebuilds it on a jumper, with the reason). Anything else is listed
-    /// as uncovered, and this test is RED until it is closed. The uncovered list is the measurement.
-    #[test]
-    fn every_chain_derived_field_rides_the_certified_bundle_or_is_rebuilt_by_a_named_mechanism() {
-        use crate::harness::fuzz::authority::{Authority, AUTHORITY_MANIFEST};
-        use crate::harness::fuzz::authority_peg::PEG_AUTHORITY_MANIFEST;
-        let src = include_str!("sync.rs");
-        let fields_of = |decl: &str| -> std::collections::BTreeSet<String> {
-            let start = src.find(decl).unwrap_or_else(|| panic!("the census must find `{decl}`"));
-            let body = &src[start..];
-            let end = body.find("\n}").expect("the struct closes");
-            body[..end]
-                .lines()
-                .filter_map(|l| l.trim().strip_prefix("pub "))
-                .filter_map(|l| l.split(':').next())
-                .map(|n| n.trim().to_string())
-                // Digits are legal in a Rust field name: `l2_state_root` read as "not a bundle field" while it was
-                // declared, carried and bound (DB-357) — a census that cannot read a field reports a false gap.
-                .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
-                .collect()
-        };
-        let mut bundle = fields_of("pub struct NullifierSnapshot {");
-        bundle.extend(fields_of("pub struct SyncBundle {"));
-        assert!(bundle.len() > 20, "CALIBRATION: the census reads the bundle's fields ({})", bundle.len());
-        const CARRIED: &[(&str, &[&str])] = &[
-            ("validators", &["bonded_validators", "finality_validators", "custody_seat_active_from", "finality_seat_active_from", "departed_custody_seats", "departed_finality_seats", "slashed_validators", "slashed_bond_burned", "validator_bond_commit", "validator_custody", "validator_kem_eks", "custody_seat_numbers"]),
-            ("bond_locked", &["bond_locked_notes"]),
-            ("unbonding", &["unbonding"]),
-            ("bond_height", &["bond_heights"]),
-            ("letter_acc", &["letter_acc"]),
-            ("sparse_acc", &["sparse_root"]),
-            ("nf_unspent_acc", &["nf_unspent_acc"]),
-            ("nf_cover_conf_acc", &["nf_cover_conf_acc"]),
-            ("dsol_tokens", &["dsol_registry_peaks", "dsol_registry_count"]),
-            ("served_membership_acc", &["membership_tip"]),
-            ("membership_tip_prev", &["membership_tip"]),
-            ("membership_tip_root", &["membership_tip"]),
-            ("spend_frontier", &["frontier"]),
-            ("nf_fold_seq", &["fold_carry"]),
-            ("nf_fold_base", &["nf_fold_base_words", "nf_fold_span"]),
-            ("nf_base_prev", &["nf_fold_base_words"]),
-            ("certified_anchor_score", &["anchor_blue_score"]),
-            // peg sub-fields
-            ("reserve_commit", &["peg_reserve_commit"]),
-            ("minted_commit", &["peg_minted_commit"]),
-            ("reserve_hwm_commit", &["peg_reserve_hwm_commit"]),
-            ("ratio_bps", &["peg_ratio_bps"]),
-            ("redeem_floor_bps", &["peg_redeem_floor_bps"]),
-            ("yield_rate_bps", &["peg_yield_rate_bps"]),
-            ("price_marks", &["peg_price_marks"]),
-            // DB-357 part 1: carried + bound in sync_binding.
-            ("wrapped_assets", &["peg_wrapped_assets"]), // DB-271 carried it; the census map was stale
-            ("pools", &["peg_pools"]), // LIQUIDATION §10: carried + bound in sync_binding
-            // LIQUIDATION §10: `PegLedger::pool_census` carries every closed epoch's words INSIDE `peg_pools` (an asset's
-            // highest epoch is its pool, every lower one a close) and `adopt_certified_pools` splits them back.
-            ("pool_closes", &["peg_pools"]),
-            // A-F50: the IonSwap pool book — pending orders, USDm held, pool count — carried + bound in sync_binding.
-            ("ion_pending", &["peg_ion_pending"]),
-            ("ion_usdm_held", &["peg_ion_usdm_held"]),
-            ("ion_pools", &["peg_ion_pools"]),
-            // DB-274 (dir_set): the certified `dir_acc` is bound; the entries behind it are rebuilt by the refill door
-            // (`dir_refill_page`), which applies the certified sequence in its one order and refuses any other.
-            ("directory", &["dir_acc"]),
-            ("retention_endowment_commit", &["peg_retention_endowment_commit"]),
-            ("l2_state_root", &["l2_state_root"]),
-            ("root_history", &["root_history_peaks_hex"]),
-            // SATOSHI: carried + bound in sync_binding (the issued total and the pendulum snapshot).
-            ("sat_issued", &["peg_sat_issued"]),
-            ("pendulum_epoch_next", &["peg_pendulum"]),
-            ("pendulum_share_bps", &["peg_pendulum"]),
-            ("contract_state_root", &["peg_br"]), // §BR-12 L1: carried + bound (`PegBrWords`)
-            ("fee_pool_stakers", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("fee_pool_bonders", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("fee_pool_surplus", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("fee_pool_miner", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("miner_quarter_next", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("miner_rate", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("miner_accrual", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("miner_quarter_start", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("bond_yield_lo", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("bond_yield_hi", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("bonder_accrual", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("set_aside_applied", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("deployments", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("release_attestations", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("stake_paid_commit", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("stakers_snap_epoch_next", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("stakers_snap_pool", &["peg_br"]), // §BR: carried + bound (`PegBrWords`)
-            ("epoch_keys", &["peg_br"]), // §BR-9a: carried + bound (`PegBrWords`)
-            ("epoch_anchors", &["peg_br"]), // §19.4: carried + bound (`PegBrWords`)
-            ("price_history", &["peg_br"]), // §BR-4: carried + bound (`PegBrWords`)
-            ("repayment_sat_pot", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("theft_loss_open_sats", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("repayment_owed_atomic", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("haircut_remainder_atomic", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("haircut_events", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("decoy_epoch_next", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("decoy_credit", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("decoy_budget", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("decoy_spent", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("vault_keys", &["peg_br"]), // SAFE AT SCALE §3f R1: the custody key record, carried + bound (`PegBrWords::vault_keys`)
-            ("vault_parts", &["peg_br"]), // SAFE AT SCALE §3g.1: the parts at rest, carried + bound (`PegBrWords::vault_parts`)
-            ("custody_cost_debt", &["peg_br"]), // SAFE AT SCALE §3f R6: carried + bound (`PegBrWords`)
-            ("custody_cost_retired", &["peg_br"]), // SAFE AT SCALE §3f R6: carried + bound (`PegBrWords`)
-            ("open_decoys", &["peg_br"]), // §BR-3 17.5 / §BR-8: carried + bound (`PegBrWords`)
-            ("unit_book", &["peg_br"]), // §BR-4/§BR-7: carried + bound (`PegBrWords`)
-            ("defi_book", &["peg_br"]), // §BR-15: carried + bound (`PegBrWords`)
-        ];
-        const REDERIVED: &[(&str, &str)] = &[
-            ("relay", "the DAG is rebuilt from the bundle's anchor_block, tip_block and tips"),
-            ("account_acc", "read from the certified tip header"),
-            ("account_buckets", "the account DA lane delivers bucket rows, admitted against the certified accumulator"),
-            ("da_mem", "the DA lane: each fetched record is admitted against the certified accumulator"),
-            ("da_ladder_mem", "the DA lane (sealed ladder blobs are served, not carried)"),
-            ("da_tags_mem", "the DA lane"), ("da_targets_mem", "the DA lane"), ("da_ord_mem", "the DA lane"),
-            ("da_leafstart_mem", "the DA lane"), ("da_ord_rev_mem", "the DA lane"), ("da_ord_top", "the DA lane"),
-            ("da_macc_rev_mem", "the DA lane"), ("da_macc_fwd_mem", "the DA lane"), ("da_macc_first", "the DA lane"),
-            ("da_top", "the DA lane"), ("da_base", "the DA lane"), ("served_seq", "the DA lane"),
-            ("nf_blocks", "the nullifier warm stream rebuilds the tree store behind the certified sparse root"),
-            ("nf_leaves", "the nullifier warm stream"),
-            // DB-357 part 1 — rebuilt, each with its reason (docs/DB-357-*.md §2):
-            ("order_book", "a RAM-only matching index, refilled by gossip reflood (`reflood_page`); not an authority — a \
-                fill is authorized by the pool and by the maker note's nullifier in the CARRIED spent set, so a stale \
-                order books but can never fill"),
-            ("finality", "re-formed from the CARRIED finality votes (`Class::FinalityVote` in `Block::bond_set`, tallied at \
-                each body's graft over the CARRIED validator set — G2 2026-10-22); `None` is the designed 'no bound' \
-                state, and an uncertified carried floor would be a permanent-capture lever"),
-            // DB-274 P4b B1 — a one-time id (a burned USDm note, a deposit's key, a liquidation key) RETIRES AS A
-            // NULLIFIER in the certified spent set the bundle carries (`sparse_root` + the band); the ledger's sets are
-            // the class doors' early refusal over what THIS node applied, and a re-carried object is refused at the fold
-            // by the set rule (`respend_decide_at_fold`, measured by the db367 / db358 r3 pins). A jumper's empty set
-            // therefore admits nothing the chain refused: the fold decides before the door's answer matters.
-            ("spent_burns", "a burned note's nullifier is in the CARRIED spent set (P4b B1); the set is a local cache"),
-            ("confidential_deposit_ids", "a deposit's one-time id retires as a nullifier in the CARRIED spent set (P4b B1)"),
-            ("liquidated", "a liquidation key retires as a nullifier in the CARRIED spent set (P4b B1)"),
-        ];
-        let mut uncovered: Vec<String> = Vec::new();
-        let mut judge = |name: &str, what: &str| {
-            if let Some((_, fs)) = CARRIED.iter().find(|(n, _)| *n == name) {
-                let missing: Vec<&str> = fs.iter().copied().filter(|f| !bundle.contains(*f)).collect();
-                if !missing.is_empty() {
-                    uncovered.push(format!("{what}{name} (named carrier(s) {missing:?} are not bundle fields)"));
-                }
-            } else if !REDERIVED.iter().any(|(n, _)| *n == name) {
-                uncovered.push(format!("{what}{name}"));
-            }
-        };
-        for (name, a) in AUTHORITY_MANIFEST {
-            if matches!(a, Authority::ChainDerived) && *name != "peg" {
-                judge(name, "");
-            }
-        }
-        for (name, a) in PEG_AUTHORITY_MANIFEST {
-            if matches!(a, Authority::ChainDerived) {
-                judge(name, "peg.");
-            }
-        }
-        assert!(
-            uncovered.is_empty(),
-            "⛔⛔⛔ {} CHAIN-DERIVED FIELD(S) A NODE THAT JOINS BY DSYNC DOES NOT INHERIT — each is a value a jumper \
-             holds differently from every node that watched the chain (the DB-259 shape: measured weight 0 vs 50,000):\n  {}",
-            uncovered.len(),
-            uncovered.join("\n  ")
-        );
-    }
 }

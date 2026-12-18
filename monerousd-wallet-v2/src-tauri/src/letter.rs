@@ -28,7 +28,7 @@ const MLDSA_SIG_LEN: usize = fips204::ml_dsa_65::SIG_LEN; // 3309
 
 /// Two AEAD subkeys from the ML-KEM shared secret (domain-separated). Byte-identical to the node's
 /// `crate::letter::subkeys`, so a wallet-sealed blob and a node-sealed blob interoperate.
-fn subkeys(shared: &[u8]) -> ([u8; 32], [u8; 32]) {
+pub(crate) fn subkeys(shared: &[u8]) -> ([u8; 32], [u8; 32]) {
     let mut e = blake3::Hasher::new();
     e.update(b"MONEROUSD-LETTER-ENC");
     e.update(shared);
@@ -39,7 +39,7 @@ fn subkeys(shared: &[u8]) -> ([u8; 32], [u8; 32]) {
 }
 
 /// blake3 counter-mode keystream XOR — a quantum-safe stream cipher keyed by the ML-KEM shared secret.
-fn xor_keystream(k_enc: &[u8; 32], nonce: &[u8], data: &mut [u8]) {
+pub(crate) fn xor_keystream(k_enc: &[u8; 32], nonce: &[u8], data: &mut [u8]) {
     let mut off = 0usize;
     let mut counter: u64 = 0;
     while off < data.len() {
@@ -59,7 +59,7 @@ fn xor_keystream(k_enc: &[u8; 32], nonce: &[u8], data: &mut [u8]) {
 }
 
 /// fips203 ML-KEM-768 encapsulate to `ek_bytes` (recipient's scan_ek). Returns `(shared_secret[32], ct[1088])`.
-fn encaps(ek_bytes: &[u8]) -> Option<([u8; 32], [u8; MLKEM_CT_LEN])> {
+pub(crate) fn encaps(ek_bytes: &[u8]) -> Option<([u8; 32], [u8; MLKEM_CT_LEN])> {
     use fips203::traits::{Encaps as _, SerDes as _};
     let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(<[u8; 1184]>::try_from(ek_bytes).ok()?).ok()?;
     let (ss, ct) = ek.try_encaps().ok()?;
@@ -68,7 +68,7 @@ fn encaps(ek_bytes: &[u8]) -> Option<([u8; 32], [u8; MLKEM_CT_LEN])> {
 
 /// fips203 ML-KEM-768 decapsulate `ct` with our `dk_bytes` (scan_dk). A wrong key yields a different secret
 /// (implicit rejection) → the MAC below fails, so a not-for-us blob simply does not open.
-fn decaps(ct_bytes: &[u8], dk_bytes: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn decaps(ct_bytes: &[u8], dk_bytes: &[u8]) -> Option<[u8; 32]> {
     use fips203::traits::{Decaps as _, SerDes as _};
     let dk = fips203::ml_kem_768::DecapsKey::try_from_bytes(<[u8; 2400]>::try_from(dk_bytes).ok()?).ok()?;
     let ct = fips203::ml_kem_768::CipherText::try_from_bytes(<[u8; MLKEM_CT_LEN]>::try_from(ct_bytes).ok()?).ok()?;

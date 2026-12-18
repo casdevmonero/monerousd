@@ -647,3 +647,61 @@ fn a_waiter_already_in_the_dag_releases_its_parked_children_for_the_lane() {
     );
     assert_eq!(q.relay_buffered_len(), 0, "a refused history block parks nothing");
 }
+
+/// ⛔ A-F314 (MEASURED netsim ui-live-coin-swaps e5927d1d1, 2026-12-10): a fold reorg orphaned the block carrying a DeFi batch's
+/// slots, and the pool door kept refusing their re-sent copy "the chain already carries the object's transition" because it
+/// counted ANY held block that listed it. The one decider `Node::held_carrier` judges a held block against the selected tip as
+/// the eviction return does: in the tip's past = Merged; outside it but within the merge width = MayMerge; deeper = Orphaned.
+/// A side block from genesis is added out of band beside P's own chain: at a shallow tip it may still merge, at a tip past the
+/// merge width it is orphaned, and P's own block is merged.
+/// TWO-PARTY-REVIEWED: P's chain against a side block Q produced; the two-node proof is the netsim quick proof
+/// ui-live-coin-swaps (the re-sent slots of the hour's closing batch apply after the reorg).
+#[test]
+fn af314_a_held_block_a_reorg_orphaned_is_judged_orphaned_by_the_one_decider_the_door_and_the_return_both_ask() {
+    use crate::node::HeldCarrier;
+    let mut p = Node::new_folding_at_tip_for_test(genesis_block()).unwrap();
+    let mut params = p.params().clone();
+    params.dag_width = 4;
+    p.set_params(params);
+    let g = p.selected_tip().expect("P starts at genesis");
+    // headers only (the DAG's own test shape): no producing, no proving
+    let child = |parents: Vec<crate::block::BlockId>, n: u64| {
+        let mut b = genesis_block();
+        b.header.parents = parents;
+        b.header.nonce = n;
+        b.header.timestamp = n;
+        b.header.work = 100;
+        b
+    };
+    let judge = |p: &Node, b: &crate::block::BlockId| {
+        let tip = p.selected_tip().expect("P has a tip");
+        let merged = tip == *b || p.relay.dag().which_in_past_of(&tip, &[*b]).contains(b);
+        p.held_carrier(&tip, || merged, b)
+    };
+    let mut main = vec![g];
+    for n in 1..=2u64 {
+        let b = child(vec![*main.last().unwrap()], 1_000 + n);
+        main.push(b.id());
+        p.relay.dag_mut().add_block(b).unwrap();
+    }
+    let side = child(vec![g], 9_001);
+    let side_id = side.id();
+    p.relay.dag_mut().add_block(side).unwrap();
+    assert_eq!(p.selected_tip(), Some(main[2]), "CALIBRATION: the heavier main chain is selected");
+    assert_eq!(judge(&p, &main[1]), HeldCarrier::Merged, "CONTROL: a main-chain block is in the tip's past");
+    assert_eq!(judge(&p, &side_id), HeldCarrier::MayMerge, "⛔ a fresh side block was judged settled or orphaned before the merge width");
+    // ⛔ A-F315: the note check reads the same decider (a record of a still-mergeable block is on chain)
+    let side_rid = Node::da_record_id_for_block(&side_id, 0);
+    assert!(p.relay.dag().get(&side_id).is_some_and(|n| n.settled), "CALIBRATION: a from-genesis node settles every admitted block");
+    assert!(p.note_record_on_chain(side_rid), "⛔ a still-mergeable block's record read off the chain");
+    for n in 3..=10u64 {
+        let b = child(vec![*main.last().unwrap()], 1_000 + n);
+        main.push(b.id());
+        p.relay.dag_mut().add_block(b).unwrap();
+    }
+    assert!(!p.relay.dag().which_in_past_of(&main[10], &[side_id]).contains(&side_id), "CALIBRATION: no main block merged the side block");
+    assert_eq!(judge(&p, &side_id), HeldCarrier::Orphaned, "⛔ A-F314: a side block past the merge width still counts as carrying its objects");
+    assert!(!p.note_record_on_chain(side_rid), "⛔ A-F315: an orphaned (settled) block's record still reads ON the chain");
+    assert!(p.note_record_on_chain(Node::da_record_id_for_block(&main[3], 0)), "CONTROL: a main-chain block's record reads on chain");
+    assert_eq!(judge(&p, &Hash32::hash(b"not a block")), HeldCarrier::NotInDag);
+}

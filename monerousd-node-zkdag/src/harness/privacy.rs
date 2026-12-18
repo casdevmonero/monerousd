@@ -422,7 +422,7 @@ pub const SURFACES: &[Surface] = &[
         // READ in code (`produce_template_with`, the `block.oli_tags` fill): a pair is written only for a note this
         // producer holds a key for — clue-bearing real outputs — and "Cover slots carry no tag" (the field's own doc).
         shape: Shape::Constant(
-            "12,288 B (256 × 48) on every block: ledger blocks from uniform_ledger_filing, \
+            "20,480 B (256 × 80, A-F277: cm ‖ k ‖ body hash) on every block: ledger blocks from uniform_ledger_filing, \
              non-ledger from pad_oli_tags_to_constant (blake3 XOF seeded from real notes)",
         ),
         // ⛔ DB-329: "per-use derived" held for every index USED ONCE, and one path reused an index: a back-to-back

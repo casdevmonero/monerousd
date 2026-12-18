@@ -115,15 +115,30 @@ fn shop_post(base: &str, token: &str, what: &str, body: serde_json::Value) -> Re
 
 /// A price written as a decimal (`"12.50"`) as atomic units, exactly. `None` for anything else.
 pub fn atomic_of_decimal(s: &str) -> Option<u64> {
+    atomic_at_precision(s, 8)
+}
+
+/// Read a whole number of ledger units without a floating-point round trip.
+pub(crate) fn atomic_at_precision(s: &str, places: u32) -> Option<u64> {
     let (whole, frac) = s.trim().split_once('.').unwrap_or((s.trim(), ""));
-    if whole.is_empty() || whole.len() > 11 || frac.len() > 8 || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+    if places > 18 || whole.is_empty() || whole.len() > 20 - places as usize || frac.len() > places as usize ||
+        !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mut padded = frac.to_string();
-    while padded.len() < 8 {
-        padded.push('0');
+    let units = whole.bytes().chain(frac.bytes()).try_fold(0u64, |n, digit|
+        n.checked_mul(10)?.checked_add(u64::from(digit - b'0')))?;
+    units.checked_mul(10u64.checked_pow(places - frac.len() as u32)?).filter(|a| *a > 0)
+}
+
+#[test]
+fn pool_units_preserve_odd_deposits() {
+    assert_eq!(atomic_of_decimal("1.00000001"), Some(100_000_001));
+    assert_eq!(atomic_at_precision("1.000000001", 9), Some(1_000_000_001));
+    assert_eq!(atomic_at_precision("9007.199254740993", 12), Some(9_007_199_254_740_993));
+    assert_eq!(atomic_at_precision("18.446744073709551615", 18), Some(u64::MAX));
+    for (text, places) in [("1.0000000001",9),("0.0",8),("1e-10",12),("-1",8),("1",99),("18.446744073709551616",18)] {
+        assert_eq!(atomic_at_precision(text, places), None);
     }
-    whole.parse::<u64>().ok()?.checked_mul(100_000_000)?.checked_add(padded.parse::<u64>().ok()?).filter(|a| *a > 0)
 }
 
 fn words(v: &serde_json::Value, k: &str, n: usize) -> String {
@@ -147,7 +162,7 @@ fn read_offer(base: &str, token: &str) -> Result<(serde_json::Value, serde_json:
         "pay_now" => {
             let charge = raw.get("charge").ok_or_else(|| "the shop's offer has no charge".to_string())?;
             let (_, atomic) = verify_pos_charge(charge)?;
-            (atomic, 0u64, format!("Pay ${:.2} to {merchant} for {title}. Final the moment it lands, like cash.", atomic_to_usdm(atomic)))
+            (atomic, 0u64, format!("Pay {} to {merchant} for {title}.", crate::usd_plain(atomic)))
         }
         "protected" => {
             let atomic = raw.get("amount").and_then(|a| a.as_str()).and_then(atomic_of_decimal).ok_or_else(|| "the shop's offer names no price".to_string())?;
@@ -175,36 +190,88 @@ fn read_offer(base: &str, token: &str) -> Result<(serde_json::Value, serde_json:
                 atomic,
                 deadline_ms,
                 format!(
-                    "Pay ${:.2} to {merchant} for {title}. Held in escrow until you confirm receipt. If your order is not delivered, you can take your money back after {back}.{long}",
-                    atomic_to_usdm(atomic)
+                    "Pay {} to {merchant} for {title}. Held in escrow until you confirm receipt. If your order is not delivered, you can take your money back after {back}.{long}",
+                    crate::usd_plain(atomic)
                 ),
             )
         }
         _ => return Err("the shop's offer is of a kind this wallet does not know".to_string()),
     };
-    let shown = serde_json::json!({
+    let mut shown = serde_json::json!({
         "merchant": merchant, "title": title, "mode": mode, "status": status,
         "amount_atomic": amount, "amount_usdm": atomic_to_usdm(amount), "deadline_ms": deadline_ms, "sentence": sentence,
     });
+    if mode == "pay_now" {
+        shown["charge_id"] = hex::encode(crate::pos_charge_reference(&raw["charge"])?).into();
+    } else {
+        let costs = protected_costs(&mut shown, amount)?;
+        shown["cost_sentence"] = costs.into();
+    }
     Ok((shown, raw))
+}
+
+// A protected shop order opens exactly one vault. Keep the opening
+// debit separate from what a later refund would return after its fee.
+fn protected_costs(shown: &mut serde_json::Value, amount: u64) -> Result<String, String> {
+    let (fee, total, refund) = vault_ops::funding_costs(amount, &[amount]).ok_or("Invalid escrow amount or fee.")?;
+    shown["pieces"] = 1.into();
+    shown["fee_atomic"] = fee.to_string().into();
+    shown["total_atomic"] = total.to_string().into();
+    shown["refund_fee_atomic"] = fee.to_string().into();
+    shown["refund_atomic"] = refund.to_string().into();
+    Ok(format!("Funding fee {}. Total {}. A refund would return {} after another {} fee. Combined fees {}.",
+        crate::usd_plain(fee), crate::usd_plain(total), crate::usd_plain(refund), crate::usd_plain(fee),
+        crate::usd_plain(total - refund)))
 }
 
 /// Pay the shop's offer. `approve` is asked the one sentence before anything is spent (the app's prompt; a headless
 /// caller passes its own consent). A plain payment pays the signed charge; a protected one runs the whole handshake:
 /// request, the shop's acceptance, the lock, the notice.
 pub fn pay(link: &str, approve: &dyn Fn(String) -> Result<(), String>) -> Result<serde_json::Value, String> {
+    pay_reviewed(link, None, approve)
+}
+
+// The app reads twice. The approval uses the fresh shop response and
+// current input selection, and must match what was already shown on Pay.
+fn same_checkout(review: &serde_json::Value, shown: &serde_json::Value, quote: Option<&serde_json::Value>) -> bool {
+    if !["amount_atomic", "mode", "title", "merchant", "deadline_ms"].iter()
+        .all(|&k| shown.get(k).is_some_and(|v| !v.is_null() && Some(v) == review.get(k))) {
+        return false;
+    }
+    match (shown["mode"].as_str(), quote) {
+        (Some("protected"), None) => shown["pieces"] == 1 &&
+            ["pieces","fee_atomic","total_atomic","refund_fee_atomic","refund_atomic"].iter()
+                .all(|&k| shown.get(k).is_some_and(|v| !v.is_null() && Some(v) == review.get(k))),
+        (Some("pay_now"), Some(q)) => shown["charge_id"].is_string() && review["charge_id"] == shown["charge_id"]
+            && q["max_fee_atomic"].is_u64() && q["pieces"].is_u64()
+            && review["fee_atomic"] == q["max_fee_atomic"] && review["pieces"] == q["pieces"],
+        _ => false,
+    }
+}
+
+fn pay_reviewed(link: &str, review: Option<&serde_json::Value>, approve: &dyn Fn(String) -> Result<(), String>) -> Result<serde_json::Value, String> {
     let (host, token) = parse_link(link)?;
     let base = shop_base(&host)?;
     let (shown, raw) = read_offer(&base, &token)?;
     if !matches!(shown["status"].as_str(), Some("open" | "accepted")) {
         return Err("this order is no longer waiting for a payment — nothing was sent".to_string());
     }
-    approve(shown["sentence"].as_str().unwrap_or("Pay this shop").to_string())?;
     let amount = shown["amount_atomic"].as_u64().ok_or_else(|| "the offer names no amount".to_string())?;
+    let sentence = shown["sentence"].as_str().ok_or("Missing purchase terms")?;
+    let changed = "The shop order or fee changed. Review the order again. Nothing was sent.";
     if shown["mode"] == "pay_now" {
-        let paid = wallet_pos_pay_blocking(raw.get("charge").cloned().ok_or_else(|| "the shop's offer has no charge".to_string())?)?;
-        return Ok(serde_json::json!({ "paid": true, "mode": "pay_now", "amount_atomic": amount, "txid": paid.get("txid").cloned().unwrap_or_default() }));
+        let (tap, quote) = crate::TapReview::quote(amount)?;
+        if review.is_some_and(|r| !same_checkout(r, &shown, Some(&quote))) { return Err(changed.into()); }
+        approve(format!("{sentence} {}", tap.cost(amount)?))?;
+        let paid = wallet_pos_pay_blocking(raw.get("charge").cloned().ok_or_else(|| "the shop's offer has no charge".to_string())?, &tap)?;
+        return Ok(serde_json::json!({ "paid": true, "mode": "pay_now", "amount_atomic": amount,
+            "charge_id": paid["charge_id"],
+            "fee_atomic": paid["fee_atomic"], "total_atomic": paid["total_atomic"], "pieces": paid["pieces"],
+            "txid": paid.get("txid").cloned().unwrap_or_default() }));
     }
+    if review.is_some_and(|r| !same_checkout(r, &shown, None)) { return Err(changed.into()); }
+    let costs = shown["cost_sentence"].as_str().ok_or("Missing escrow fees.")?;
+    approve(format!("{sentence} {costs}"))?;
     let title = shown["title"].as_str().unwrap_or("order").to_string();
     let request = vault_ops::order_request(&title, amount, shown["deadline_ms"].as_u64().unwrap_or(0))?;
     let id = request["id"].as_str().unwrap_or("").to_string();
@@ -220,13 +287,22 @@ pub fn pay(link: &str, approve: &dyn Fn(String) -> Result<(), String>) -> Result
     // the money is locked whether or not this notice arrives: it is the buyer's to take back at the deadline, and the
     // notice can be sent again
     let told = shop_post(&base, &token, "funded", serde_json::json!({ "funded": funded })).is_ok();
-    Ok(serde_json::json!({ "paid": true, "mode": "protected", "id": id, "amount_atomic": amount, "shop_told": told, "funded": funded }))
+    Ok(serde_json::json!({ "submitted": true, "mode": "protected", "id": id, "amount_atomic": amount,
+        "pieces": shown["pieces"], "deadline_ms": shown["deadline_ms"], "fee_atomic": shown["fee_atomic"],
+        "total_atomic": shown["total_atomic"], "refund_fee_atomic": shown["refund_fee_atomic"],
+        "refund_atomic": shown["refund_atomic"], "shop_told": told, "funded": funded }))
 }
 
 fn link_of(id: &str) -> Result<String, String> {
     LINKS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().ok_or_else(|| {
         "this wallet no longer holds the shop's link for that purchase. Copy your code to the shop's order page instead.".to_string()
     })
+}
+
+/// Choose the shop route before asking for consent. A failed shop request
+/// never means the owner asked to reveal a code instead.
+pub(crate) fn has_link(id: &str) -> bool {
+    link_of(id).is_ok()
 }
 
 /// "I have it": send the purchase's handover code to the shop, which takes its money with it.
@@ -245,7 +321,10 @@ pub fn status(id: &str) -> Result<serde_json::Value, String> {
     let mut out = serde_json::json!({ "status": said.get("status").cloned().unwrap_or_default(), "refunded": false });
     if let Some(code) = said.get("refund_code").and_then(|c| c.as_str()) {
         if code.starts_with(&format!("{id}:")) {
-            out["refunded"] = serde_json::json!(vault_ops::order_refund(code).is_ok());
+            if let Ok(sent) = vault_ops::order_refund(code) {
+                out["refunded"] = true.into();
+                out["refund"] = sent["refund"].clone();
+            }
         }
     }
     Ok(out)
@@ -257,8 +336,39 @@ pub async fn checkout_offer(link: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-pub async fn checkout_pay(link: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || pay(&link, &require_user_approval)).await.map_err(|e| format!("checkout_pay task failed: {e}"))?
+pub async fn checkout_pay(link: String, review: serde_json::Value) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || pay_reviewed(&link, Some(&review), &require_user_approval)).await.map_err(|e| format!("checkout_pay task failed: {e}"))?
+}
+
+#[test]
+fn checkout_requires_displayed_order_and_fee() {
+    let mut shown = serde_json::json!({"amount_atomic":125000001,"mode":"pay_now","merchant":"shop","title":"item",
+        "deadline_ms":0,"charge_id":"a","fee_atomic":200000,"pieces":2});
+    let q = serde_json::json!({"max_fee_atomic":200000,"pieces":2});
+    assert!(same_checkout(&shown, &shown, Some(&q)));
+    assert!(!same_checkout(&shown, &shown, None));
+    for key in ["amount_atomic","mode","merchant","title","deadline_ms","charge_id","fee_atomic","pieces"] {
+        let mut other = shown.clone();
+        other[key] = serde_json::json!("other");
+        assert!(!same_checkout(&other, &shown, Some(&q)), "{key}");
+    }
+    shown["mode"] = serde_json::json!("protected");
+    assert!(!same_checkout(&shown, &shown, None));
+    let price = protected_costs(&mut shown, 125_000_001).expect("valid escrow price");
+    assert!(price.contains("$1.25100001") && price.contains("$1.24900001") && price.contains("$0.002"));
+    assert!(same_checkout(&shown, &shown, None));
+    for key in ["pieces","fee_atomic","total_atomic","refund_fee_atomic","refund_atomic"] {
+        let mut other = shown.clone();
+        other[key] = "changed".into();
+        assert!(!same_checkout(&other, &shown, None), "{key}");
+        other.as_object_mut().unwrap().remove(key);
+        assert!(!same_checkout(&other, &shown, None), "{key}");
+    }
+    assert!(protected_costs(&mut shown, u64::MAX).is_err());
+    assert!(protected_costs(&mut shown, 100_000).is_err());
+    let mut earlier = shown.clone();
+    earlier["deadline_ms"] = serde_json::json!(10);
+    assert!(!same_checkout(&earlier, &shown, None));
 }
 
 #[tauri::command]
@@ -314,6 +424,10 @@ mod tests {
         assert_eq!(atomic_of_decimal("12.5"), Some(1_250_000_000));
         assert_eq!(atomic_of_decimal("0.00000001"), Some(1));
         assert_eq!(atomic_of_decimal("7"), Some(700_000_000));
+        assert_eq!(atomic_of_decimal("90071992.54740993"), Some(9_007_199_254_740_993));
+        assert_eq!(atomic_of_decimal("184467440737.09551615"), Some(u64::MAX));
+        assert_eq!(atomic_of_decimal("184467440737.09551616"), None);
+        assert_eq!(atomic_of_decimal("184467440738"), None);
         for bad in ["", "0", "0.0", "-1", "1e3", "1.123456789", ".5", "1,5", "99999999999999999999"] {
             assert_eq!(atomic_of_decimal(bad), None, "{bad} was read as a price");
         }

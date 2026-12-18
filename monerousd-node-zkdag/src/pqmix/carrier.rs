@@ -18,6 +18,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 const KIND_RELAY: u8 = 1;
 const KIND_UNIX: u8 = 2;
 const KIND_VIA: u8 = 3;
+const KIND_ONION: u8 = 4;
+const ONION_MAX: usize = 72;
+/// ⭐⭐ FIN-ASK-INBOX — the onion port a relay face takes mix links on (one beside the bulk lane's, `net::ONION_BULK_PORT` + 1).
+pub const ONION_MIX_PORT: u16 = 27783;
 const RELAY_MAX: usize = 64;
 const UNIX_MAX: usize = 200;
 
@@ -30,7 +34,28 @@ pub enum CarrierAddr {
     /// relay's id. A packet for it goes to the gateway, which forwards it down the node's own link. It names no address: only the
     /// gateway, which already sees the node's IP as its first hop, learns where the hop is. Never dialled.
     Via([u8; 32]),
+    /// ⭐⭐ FIN-ASK-INBOX (lane speed5-b4, 2026-11-25) — a relay face reachable as a v3 ONION (`<56 chars>.onion:<port>`), dialled
+    /// through Tor on a circuit of its own a link: whoever dials it is never seen by its IP, and the face names no IP either. A
+    /// committee member registers its ask inbox over such a link (design doc 'FIN-ASK-INBOX'), so no gateway ever ties its inbox to
+    /// an address. One kept circuit a link, never one an ask.
+    Onion(String),
 }
+
+fn is_onion_addr(s: &str) -> bool {
+    let Some((host, port)) = s.rsplit_once(':') else { return false };
+    s.len() <= ONION_MAX
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+        && host.len() == 62
+        && host.ends_with(".onion")
+        && host[..56].bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+}
+
+/// ⭐⭐ FIN-ASK-INBOX — the onion dialler the Tor lane installs at start (`arti_transport`): `host:port` to a stream on a circuit of
+/// its own. Unset (no Tor lane in this process), an onion carrier is not dialled.
+#[allow(clippy::type_complexity)]
+pub static ONION_DIAL: std::sync::OnceLock<
+    Box<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BoxStream>> + Send>> + Send + Sync>,
+> = std::sync::OnceLock::new();
 
 fn is_relay_addr(s: &str) -> bool {
     s.len() <= RELAY_MAX && s.parse::<std::net::SocketAddr>().is_ok_and(|a| a.port() != 0)
@@ -50,6 +75,9 @@ impl CarrierAddr {
         if let Some(p) = text.strip_prefix("unix:") {
             return is_unix_path(p).then(|| CarrierAddr::Unix(p.to_string()));
         }
+        if let Some(a) = text.strip_prefix("onion:") {
+            return is_onion_addr(a).then(|| CarrierAddr::Onion(a.to_string()));
+        }
         None
     }
 
@@ -58,6 +86,7 @@ impl CarrierAddr {
             CarrierAddr::Relay(a) => (KIND_RELAY, a.as_bytes()),
             CarrierAddr::Unix(p) => (KIND_UNIX, p.as_bytes()),
             CarrierAddr::Via(g) => (KIND_VIA, &g[..]),
+            CarrierAddr::Onion(a) => (KIND_ONION, a.as_bytes()),
         };
         out.push(kind);
         out.extend_from_slice(&(body.len() as u16).to_le_bytes());
@@ -72,6 +101,7 @@ impl CarrierAddr {
         match kind {
             KIND_RELAY if is_relay_addr(s) => Some(CarrierAddr::Relay(s.to_string())),
             KIND_UNIX if is_unix_path(s) => Some(CarrierAddr::Unix(s.to_string())),
+            KIND_ONION if is_onion_addr(s) => Some(CarrierAddr::Onion(s.to_string())),
             _ => None,
         }
     }
@@ -110,6 +140,10 @@ pub async fn dial(addr: &CarrierAddr, own_unix: Option<&PathBuf>) -> Option<BoxS
             None
         }
         CarrierAddr::Via(_) => None, // a hop through its gateway is never dialled
+        CarrierAddr::Onion(a) => match ONION_DIAL.get() {
+            Some(d) => d(a.clone()).await,
+            None => None,
+        },
     }
 }
 
@@ -179,6 +213,31 @@ mod tests {
             assert_eq!(CarrierAddr::decode(b[0], &b[3..]).unwrap(), a);
         }
         assert_eq!(CarrierAddr::parse("relay:192.0.2.1:9443"), Some(CarrierAddr::Relay("192.0.2.1:9443".into())));
+    }
+
+    /// ⭐ FIN-ASK-INBOX — an onion carrier is exactly a v3 hidden service and a real port: 56 base32 characters, `.onion`, a port
+    /// of 1 to 65535; anything else (a short or upper-case name, a bare IP, a port of 0, no port) is no onion carrier, so the dialler
+    /// is never handed a clearnet name.
+    // TWO-PARTY-REVIEWED: a parser over one string; the second party (the onion service the dialler reaches) is crossed on real nodes
+    // by every rig check, whose nodes reach each other only over Tor (`arti_transport::run_onion`).
+    #[test]
+    fn an_onion_carrier_is_a_v3_service_and_a_real_port_only() {
+        let v3 = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion";
+        assert_eq!(v3.len(), 62);
+        assert!(is_onion_addr(&format!("{v3}:9443")), "a v3 service with a port is an onion carrier");
+        assert_eq!(CarrierAddr::parse(&format!("onion:{v3}:9443")), Some(CarrierAddr::Onion(format!("{v3}:9443"))), "parsed as one");
+        for bad in [
+            v3.to_string(),                                            // no port
+            format!("{v3}:0"),                                         // port 0
+            format!("{v3}:65536"),                                     // past a port
+            format!("{}:9443", v3.to_uppercase()),                     // not base32's lower case
+            format!("{}:9443", &v3[1..]),                              // 55 characters
+            format!("{}.onion:9443", "a".repeat(57)),                  // 57 characters
+            "192.0.2.1:9443".to_string(),                              // a bare IP
+            format!("{}1.onion:9443", &v3[..55]),                      // '1' is not base32
+        ] {
+            assert!(!is_onion_addr(&bad), "⛔ {bad} was taken as an onion carrier");
+        }
     }
 
     /// The census: an internet socket exists only in this file, and no file on the layer can hold a peer's address taken from a

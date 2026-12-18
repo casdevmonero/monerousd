@@ -1301,6 +1301,60 @@ pub(crate) fn pcs_point(r_w: &[Ea4]) -> Point<Ea4> {
 
 /// PROVE the committed argument. `None` when the instance is malformed, too small to commit, or the witness does
 /// not satisfy it — a prover that cannot prove says so instead of producing bytes a verifier must refuse.
+/// ⛔⛔ THE SPARTAN DOUBLE (lane speed5-tests, 2026-12-09; netsim test builds only, [`crate::sim_double`]). MEASURED why
+/// (`sample` of the slash and ui-live-btc-exit quick proofs, 12-09): a DeFi cover order's share proof (`defi_custody::cover_order`
+/// → [`prove_committed`] → the WHIR commit's `base_coset_rows`) held a simulated node's DeFi worker for seconds every batch, so the
+/// quick proofs ran past their bound. With the arm set, at the LIVE parameters only, the prover still lays `z` and checks EVERY
+/// constraint of the relation natively (an unsatisfied witness is refused exactly as before) and returns this mark in place of
+/// the WHIR argument: a keyed hash of the statement words both sides already hash ([`statement_word_list`]: the dimensions and
+/// the public io, what the real transcript binds; the verifier's own matrices are the relation, as for the real proof). The
+/// verifier, armed, accepts exactly the mark of ITS statement. It PROVES NOTHING to the verifier: honest meshes only, as every
+/// double (`usdm_agg::tree_ssa`). Unarmed, a mark is postcard garbage to the real verifier and is refused (fails closed), and no
+/// release binary has the feature. AI RESISTANT: (b) a test instrument; soundness is never claimed from it. The contract:
+/// `the_spartan_double_marks_only_a_satisfied_statement_and_every_door_holds_it_to_its_own`.
+const SPARTAN_MARK_TAG: &[u8] = b"SIMDBL-SPARTAN"; // never `MUSD…`: a chain object's magic
+
+/// Is the Spartan double in force for a prove or verify at `params`? Only armed, only at the LIVE carrier (a recursion pin's or
+/// certificate's own parameters always prove for real).
+fn spartan_double(params: CarrierParams) -> bool {
+    params == CarrierParams::LIVE && crate::sim_double::armed()
+}
+
+/// The double's mark for the statement `(shape, io)`; `None` when `io` is not the shape's (the real verifier refuses that too).
+fn spartan_mark(shape: &R1cs, io: &[Fa4]) -> Option<Vec<u8>> {
+    use p3_field::PrimeField32;
+    if !shape.committable() || io.len() != shape.io_len {
+        return None;
+    }
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim-only Spartan double: one committed R1CS statement (proves nothing)");
+    for f in statement_word_list(shape.m_vars, shape.n_vars, shape.io_len, io) {
+        h.update(&f.as_canonical_u32().to_le_bytes());
+    }
+    let mut out = SPARTAN_MARK_TAG.to_vec();
+    out.extend_from_slice(h.finalize().as_bytes());
+    Some(out)
+}
+
+/// ⭐ AUDIT-ONE-PASS (lane speed5-tests, 2026-12-10): the double's mark for a streamed statement `(shape, io)` whose EVERY
+/// constraint the caller has already checked natively (a values-only run with [`crate::spartan_gadgets::R1csBuilder::
+/// unsatisfied`] at 0), so the second, streamed build [`prove_committed_streamed`] would make only to reach the same mark is
+/// skipped. `None` when the double is not in force (the caller proves for real) or `io` is not the shape's. The verifier is
+/// unchanged: it accepts exactly its own statement's mark. MEASURED why (`sample` of ui-live-coin-swaps, 5479e8a00): one
+/// custody audit formed its 133 M-entry circuit twice under the prove gate (sizing 331 + streamed 300 samples), 10–45 s a batch.
+#[must_use]
+pub fn double_mark_checked(shape: &R1cs, io: &[Fa4]) -> Option<Vec<u8>> {
+    if !spartan_double(CarrierParams::LIVE) {
+        return None;
+    }
+    spartan_mark(shape, io)
+}
+
+/// The armed verifier's answer on `bytes`: `Some(verdict)` when `bytes` is a mark (its statement's, or not), `None` when it is
+/// not a mark at all (the real verifier judges it).
+fn spartan_mark_verdict(shape: &R1cs, io: &[Fa4], bytes: &[u8], params: CarrierParams) -> Option<bool> {
+    (spartan_double(params) && bytes.starts_with(SPARTAN_MARK_TAG)).then(|| spartan_mark(shape, io).is_some_and(|m| m == bytes))
+}
+
 #[must_use]
 pub fn prove_committed(r1cs: &R1cs, io: &[Fa4], w: &[Fa4]) -> Option<Vec<u8>> {
     prove_committed_with(r1cs, io, w, CarrierParams::LIVE)
@@ -1315,6 +1369,9 @@ pub fn prove_committed_with(r1cs: &R1cs, io: &[Fa4], w: &[Fa4], params: CarrierP
     let z = r1cs.lay_z(io, w)?;
     if !r1cs.is_satisfied(&z) {
         return None;
+    }
+    if spartan_double(params) {
+        return spartan_mark(r1cs, io); // every constraint was checked just above; the WHIR argument is the double's to skip
     }
     let w_half = z[r1cs.w_off()..].to_vec();
     let mut profile = ProveProfile::default();
@@ -1706,8 +1763,7 @@ pub(crate) fn committed_pcs(r1cs: &R1cs) -> crate::committed_air::Pcs {
     committed_pcs_with(r1cs, CarrierParams::LIVE)
 }
 pub(crate) fn committed_pcs_with(r1cs: &R1cs, params: CarrierParams) -> crate::committed_air::Pcs {
-    let t = Table::new(vec![Poly::<Fa4>::new(vec![Fa4::ZERO; r1cs.w_off()])]);
-    let stacked = PrefixProver::<Fa4, Ea4>::new_witness(vec![t], params.first_fold).num_variables();
+    let stacked = crate::committed_air::prefix_variables(r1cs.w_vars(), 1, params.first_fold);
     pcs_with(stacked, params)
 }
 
@@ -1719,6 +1775,9 @@ pub fn verify_committed(r1cs: &R1cs, io: &[Fa4], bytes: &[u8]) -> bool {
 /// [`verify_committed`] at explicit carrier parameters — the pair of [`prove_committed_with`].
 #[must_use]
 pub fn verify_committed_with(r1cs: &R1cs, io: &[Fa4], bytes: &[u8], params: CarrierParams) -> bool {
+    if let Some(v) = spartan_mark_verdict(r1cs, io, bytes, params) {
+        return v;
+    }
     verify_committed_inner(r1cs, io, bytes, params, None, &|eq_x, eq_y, coef| Some(stored_mle(r1cs, &eq_x, &eq_y, coef)))
 }
 
@@ -1729,7 +1788,13 @@ pub fn verify_committed_with(r1cs: &R1cs, io: &[Fa4], bytes: &[u8], params: Carr
 /// replay's assignment, never the entries (MEASURED: one custody audit's matrices are 3.1 GB, 133 M entries).
 #[must_use]
 pub fn verify_committed_streamed(shape: &R1cs, io: &[Fa4], bytes: &[u8], mle_of: MleOf<'_>) -> bool {
-    shape.a.is_empty() && shape.b.is_empty() && shape.c.is_empty() && verify_committed_inner(shape, io, bytes, CarrierParams::LIVE, None, mle_of)
+    if !(shape.a.is_empty() && shape.b.is_empty() && shape.c.is_empty()) {
+        return false;
+    }
+    if let Some(v) = spartan_mark_verdict(shape, io, bytes, CarrierParams::LIVE) {
+        return v;
+    }
+    verify_committed_inner(shape, io, bytes, CarrierParams::LIVE, None, mle_of)
 }
 
 /// ⭐ PROVE A PLAIN INSTANCE WHOSE MATRICES ARE NEVER LAID (lane vaults, 2026-11-15): `shape` carries only the dimensions,
@@ -1754,6 +1819,9 @@ pub fn prove_committed_streamed(shape: &R1cs, io: &[Fa4], w: &[Fa4], abc: [Vec<F
         return None;
     }
     let z = shape.lay_z(io, w)?;
+    if spartan_double(CarrierParams::LIVE) {
+        return spartan_mark(shape, io); // every row was checked just above; the WHIR argument is the double's to skip
+    }
     let w_half = z[shape.w_off()..].to_vec();
     let cols = shape.cols();
     let mut profile = ProveProfile::default();
@@ -1973,6 +2041,55 @@ mod tests {
     fn prove_core_only(r1cs: &R1cs, io: &[Fa4], z: &[Fa4]) -> SpartanCore {
         let mut ch = transcript(r1cs, io);
         run_core(&mut ch, r1cs, z, None).0
+    }
+
+    /// ⭐ THE SPARTAN DOUBLE'S CONTRACT (netsim builds only): armed, the prover still refuses an unsatisfied witness and marks a
+    /// satisfied one; the armed verifier (laid or streamed) accepts exactly its own statement's mark and refuses another public,
+    /// another shape, a flipped byte and a mark of another statement; a REAL proof still verifies armed (the double never shadows
+    /// it); unarmed, the mark meets the real verifier and is refused, and the prover proves for real; a recursion pin's own
+    /// parameters are never doubled.
+    #[cfg(feature = "sim-double")]
+    #[test]
+    fn the_spartan_double_marks_only_a_satisfied_statement_and_every_door_holds_it_to_its_own() {
+        struct Disarm;
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                crate::sim_double::arm(false);
+            }
+        }
+        let (r1cs, io, w) = squaring_chain(40);
+        let real = prove_committed(&r1cs, &io, &w).expect("CALIBRATION: unarmed, the honest chain proves for real");
+        assert!(!real.starts_with(SPARTAN_MARK_TAG), "unarmed, the prover never marks");
+        crate::sim_double::arm(true);
+        let _disarm = Disarm;
+        let mark = prove_committed(&r1cs, &io, &w).expect("armed, the honest chain is marked");
+        assert!(mark.starts_with(SPARTAN_MARK_TAG) && mark.len() < 64, "armed, the LIVE prover returns the mark");
+        let mut bad_w = w.clone();
+        bad_w[3] += Fa4::ONE;
+        assert_eq!(prove_committed(&r1cs, &io, &bad_w), None, "armed, an unsatisfied witness is still refused by the native check");
+        assert!(verify_committed(&r1cs, &io, &mark), "armed, the mark of this statement verifies");
+        assert!(verify_committed(&r1cs, &io, &real), "armed, a REAL proof still verifies (the double never shadows it)");
+        let mut other_io = io.clone();
+        other_io[1] += Fa4::ONE;
+        assert!(!verify_committed(&r1cs, &other_io, &mark), "another public refuses the mark");
+        let (r2, io2, w2) = squaring_chain(200);
+        assert!(!verify_committed(&r2, &io2, &mark), "another shape refuses the mark");
+        let mark2 = prove_committed(&r2, &io2, &w2).expect("marked");
+        assert!(!verify_committed(&r1cs, &io, &mark2), "a mark of another statement is refused");
+        let mut flipped = mark.clone();
+        *flipped.last_mut().expect("a mark has bytes") ^= 1;
+        assert!(!verify_committed(&r1cs, &io, &flipped), "a flipped byte refuses");
+        let shape = R1cs { a: Vec::new(), b: Vec::new(), c: Vec::new(), ..r1cs.clone() };
+        let never = |_: Vec<Ea4>, _: Vec<Ea4>, _: [Ea4; 3]| -> Option<Ea4> { None };
+        assert!(verify_committed_streamed(&shape, &io, &mark, &never), "the streamed door holds the mark to the same statement");
+        assert!(!verify_committed_streamed(&shape, &other_io, &mark, &never), "… and refuses another public");
+        let other = CarrierParams { pow_bits: CarrierParams::LIVE.pow_bits - 1, ..CarrierParams::LIVE };
+        let at_other = prove_committed_with(&r1cs, &io, &w, other).expect("armed, a non-LIVE set proves");
+        assert!(!at_other.starts_with(SPARTAN_MARK_TAG), "armed, a recursion pin's own parameters are never doubled");
+        assert!(!verify_committed_with(&r1cs, &io, &mark, other), "… and its verifier never reads a mark");
+        crate::sim_double::arm(false);
+        assert!(!verify_committed(&r1cs, &io, &mark), "unarmed, the mark meets the real verifier and is refused");
+        assert!(!verify_committed_streamed(&shape, &io, &mark, &never), "unarmed, the streamed door refuses it too");
     }
 
     #[test]

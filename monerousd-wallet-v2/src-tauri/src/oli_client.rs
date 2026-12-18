@@ -37,14 +37,46 @@ pub struct Params {
     pub epoch_blocks: u64,
 }
 
+/// ⭐⭐ SC8-restore-by-part — POST `route` with `body`, for restore source `source` (0: this node; ≥ 1: a covering peer the node
+/// forwards to, answering 503 PENDING while it asks). A pending answer is asked again a bounded number of times
+/// ([`SOURCE_ASKS`], [`SOURCE_ASK_MS`] apart); past them the source is reported unanswered (the next pass asks it again).
+fn post_src(agent: &ureq::Agent, node_url: &str, route: &str, mut body: serde_json::Value, source: u64) -> Result<serde_json::Value, String> {
+    if source > 0 {
+        body["source"] = serde_json::json!(source);
+    }
+    for _ in 0..SOURCE_ASKS {
+        match agent.post(&format!("{node_url}{route}")).send_json(body.clone()) {
+            Ok(r) => return r.into_json().map_err(|e| format!("{route} json: {e}")),
+            Err(ureq::Error::Status(503, _)) if source > 0 => crate::sim_clock::nap(std::time::Duration::from_millis(SOURCE_ASK_MS)),
+            Err(e) => return Err(format!("{route}: {e}")),
+        }
+    }
+    Err(format!("{route}: restore source {source} did not answer"))
+}
+/// How many times a pending source answer is asked again, and how far apart (a source a subnet stream away: one round trip).
+pub const SOURCE_ASKS: usize = 30;
+pub const SOURCE_ASK_MS: u64 = 500;
+
+/// ⭐ SC8-restore-by-part — how many restore SOURCES the node names beside itself (`/oli_sources`; 0 on any failure: this node
+/// alone, the behaviour of a one-part chain).
+pub fn fetch_source_count(agent: &ureq::Agent, node_url: &str) -> u64 {
+    agent
+        .post(&format!("{node_url}/oli_sources"))
+        .send_json(serde_json::json!({}))
+        .ok()
+        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+        .and_then(|v| v.get("sources")?.as_u64())
+        .unwrap_or(0)
+}
+
 /// Fetch `/oli_params`. These are identical for every caller and carry no wallet data.
 pub fn fetch_params(agent: &ureq::Agent, node_url: &str) -> Result<Params, String> {
-    let v: serde_json::Value = agent
-        .post(&format!("{node_url}/oli_params"))
-        .send_json(serde_json::json!({}))
-        .map_err(|e| format!("oli_params: {e}"))?
-        .into_json()
-        .map_err(|e| format!("oli_params json: {e}"))?;
+    fetch_params_src(agent, node_url, 0)
+}
+
+/// [`fetch_params`] of restore source `source`.
+pub fn fetch_params_src(agent: &ureq::Agent, node_url: &str, source: u64) -> Result<Params, String> {
+    let v = post_src(agent, node_url, "/oli_params", serde_json::json!({}), source)?;
     let shard_bits = v.get("shard_bits").and_then(|x| x.as_u64()).ok_or("oli_params: no shard_bits")? as u32;
     let epoch_blocks = v.get("epoch_blocks").and_then(|x| x.as_u64()).unwrap_or(0);
     let seed_hex = v.get("epoch_seed").and_then(|x| x.as_str()).ok_or("oli_params: no epoch_seed")?;
@@ -67,12 +99,12 @@ pub fn fetch_params(agent: &ureq::Agent, node_url: &str) -> Result<Params, Strin
 ///
 /// A reply that is not exactly one table is an ERROR — never a short table read as "no entry here".
 pub fn fetch_table(agent: &ureq::Agent, node_url: &str, shard: u64) -> Result<(u32, Vec<u8>), String> {
-    let v: serde_json::Value = agent
-        .post(&format!("{node_url}/oli_table"))
-        .send_json(serde_json::json!({ "shard": shard }))
-        .map_err(|e| format!("oli_table: {e}"))?
-        .into_json()
-        .map_err(|e| format!("oli_table json: {e}"))?;
+    fetch_table_src(agent, node_url, shard, 0)
+}
+
+/// [`fetch_table`] of restore source `source`.
+pub fn fetch_table_src(agent: &ureq::Agent, node_url: &str, shard: u64, source: u64) -> Result<(u32, Vec<u8>), String> {
+    let v = post_src(agent, node_url, "/oli_table", serde_json::json!({ "shard": shard }), source)?;
     let bits = v.get("shard_bits").and_then(|x| x.as_u64()).ok_or("oli_table: no shard_bits")?;
     let bits = u32::try_from(bits).map_err(|_| format!("oli_table: shard_bits {bits} is not a width"))?;
     let hex_table = v.get("table_hex").and_then(|x| x.as_str()).ok_or("oli_table: no table_hex")?;
@@ -101,11 +133,20 @@ pub struct ShardTables {
     secret: [u8; 32],
     tables: std::collections::BTreeMap<u64, Vec<u8>>,
     waves: u64,
+    /// ⭐ SC8-restore-by-part: the restore source these tables are fetched from (0: the wallet's own node).
+    source: u64,
 }
 
 impl ShardTables {
     pub fn new(shard_bits: u32, secret: [u8; 32]) -> Self {
-        Self { shard_bits, secret, tables: std::collections::BTreeMap::new(), waves: 0 }
+        Self { shard_bits, secret, tables: std::collections::BTreeMap::new(), waves: 0, source: 0 }
+    }
+
+    /// ⭐ SC8-restore-by-part — these tables, fetched from restore source `source`.
+    #[must_use]
+    pub fn with_source(mut self, source: u64) -> Self {
+        self.source = source;
+        self
     }
 
     pub fn shard_bits(&self) -> u32 {
@@ -154,10 +195,10 @@ impl ShardTables {
                 return Err(format!("oli: {} needed shard(s) but no shard left to fetch", missing.len()));
             }
             for sid in &wave {
-                let (bits, table) = fetch_table(agent, node_url, *sid)?;
+                let (bits, table) = fetch_table_src(agent, node_url, *sid, self.source)?;
                 if bits != self.shard_bits {
                     return Err(format!(
-                        "oli: the index changed shard width mid-pass ({} -> {bits}) — its epoch rolled; this \
+                        "oli: the index changed shard width mid-pass ({} -> {bits}) — {EPOCH_ROLLED}; this \
                          pass stops here and the next one re-reads /oli_params",
                         self.shard_bits
                     ));
@@ -186,6 +227,17 @@ impl ShardTables {
     pub(crate) fn hold_for_test(&mut self, sid: u64, table: Vec<u8>) {
         self.tables.insert(sid, table);
     }
+}
+
+/// The words a pass's error carries when the index rolled its epoch under it (its shard width changed): the ONE spelling
+/// [`epoch_rolled`] reads, so a caller that may ask again tells this transient from every refusal that is final.
+pub const EPOCH_ROLLED: &str = "its epoch rolled";
+
+/// Whether a pass ended only because the index rolled its epoch mid-pass (A-F286): the same pass made again from fresh
+/// parameters reads one consistent epoch.
+#[must_use]
+pub fn epoch_rolled(e: &str) -> bool {
+    e.contains(EPOCH_ROLLED)
 }
 
 /// The index key a locator resolves to — the same value the node computed from the tag the sender
@@ -466,12 +518,12 @@ mod tests {
             keys.push(key_for(&wallet.loc_sk, "recv", j));
         }
         let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(120)).build();
-        let params_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let params_deadline = crate::sim_clock::Instant::now() + std::time::Duration::from_secs(180);
         let params = loop {
             match fetch_params(&agent, &url) {
                 Ok(p) => break p,
-                Err(e) if e.contains("503") && std::time::Instant::now() < params_deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(500))
+                Err(e) if e.contains("503") && crate::sim_clock::Instant::now() < params_deadline => {
+                    crate::sim_clock::nap(std::time::Duration::from_millis(500))
                 }
                 Err(e) => panic!("/oli_params never answered: {e}"),
             }
@@ -548,12 +600,12 @@ mod tests {
         let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(120)).build();
         // DB-107: an epoch's index is built off the runtime lock and `/oli_params` answers 503 BUILDING until it
         // lands — ask again on wall-clock exactly as the production client does; any other error still fails.
-        let params_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let params_deadline = crate::sim_clock::Instant::now() + std::time::Duration::from_secs(180);
         let params = loop {
             match fetch_params(&agent, &url) {
                 Ok(p) => break p,
-                Err(e) if e.contains("503") && std::time::Instant::now() < params_deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(500))
+                Err(e) if e.contains("503") && crate::sim_clock::Instant::now() < params_deadline => {
+                    crate::sim_clock::nap(std::time::Duration::from_millis(500))
                 }
                 Err(e) => panic!("/oli_params never answered: {e}"),
             }

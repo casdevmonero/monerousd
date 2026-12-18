@@ -102,14 +102,14 @@ fn note_for(cm: crate::spend_frontier::Digest4) -> Vec<u8> {
 fn a_swap_leaves_its_proof_in_chain_state_not_in_a_server() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
     let tw = TakerHalfWitness {
         value_in: 10_000_000,
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])),
         change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]),
         payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (tc, tp) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
 
@@ -135,7 +135,7 @@ fn a_swap_leaves_its_proof_in_chain_state_not_in_a_server() {
         &note_for(tp.payout_cm),
         &note_for(tp.change_cm),
         [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(v, OrderFillOutcome::Settled);
 
     // ⭐ DB-325: WHILE POOLED, the in-flight double-fill gate is the POOL, not a local marking: the same order,
@@ -143,7 +143,7 @@ fn a_swap_leaves_its_proof_in_chain_state_not_in_a_server() {
     let again = node.execute_order_fill(&mc, &mp, &tc, &tp, &t, &note_for(mp.payout_cm), &note_for(tp.payout_cm),
         &note_for(tp.change_cm),
         [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]],
-        binds);
+        binds, 0);
     assert_eq!(again, OrderFillOutcome::OrderAlreadyFilled, "the pooled fill's order refuses a second fill");
 
     // ⭐⭐⭐ THE SECOND PARTY — "in chain state, not in a server" is only PROVEN across a boundary.
@@ -207,7 +207,7 @@ fn db325_while_pooled_the_pool_refuses_a_second_fill_of_either_input() {
     let t = terms();
     let mut node = a_node();
     // A SECOND maker order on the same terms, planted FIRST so the pair's binds below are the newest.
-    let mw2 = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[31, 32, 33, 34])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[41, 42, 43, 44]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw2 = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[31, 32, 33, 34])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[41, 42, 43, 44]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc2, mp2) = prove_order_maker_half(&mw2, &t).unwrap();
     let cm2 = crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::whir_rec_block::asset_note_cm(
         t.lot, t.asset_a, mw2.owner.opening(),
@@ -215,24 +215,24 @@ fn db325_while_pooled_the_pool_refuses_a_second_fill_of_either_input() {
     let bind2 = node
         .plant_note_and_bind_for_test(&cm2, mp2.nullifier, b"db325-maker-2", 59_600)
         .map(|(c, tip, _)| (c, tip));
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
-    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (tc, tp) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
     let (binds, _planted) = plant_both(&mut node, &t, &mw, &tw, &mp, &tp);
     let notes = [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]];
     let v = node.execute_order_fill(&mc, &mp, &tc, &tp, &t, &note_for(mp.payout_cm), &note_for(tp.payout_cm),
-        &note_for(tp.change_cm), notes.clone(), binds.clone());
+        &note_for(tp.change_cm), notes.clone(), binds.clone(), 0);
     assert_eq!(v, OrderFillOutcome::Settled, "setup: the first fill settles and its settlement is POOLED");
     let again = node.execute_order_fill(&mc, &mp, &tc, &tp, &t, &note_for(mp.payout_cm), &note_for(tp.payout_cm),
-        &note_for(tp.change_cm), notes.clone(), binds.clone());
+        &note_for(tp.change_cm), notes.clone(), binds.clone(), 0);
     assert_eq!(
         again,
         OrderFillOutcome::OrderAlreadyFilled,
         "⛔ DB-325: a second fill of the SAME order was not refused while the first is pooled"
     );
     let other = node.execute_order_fill(&mc2, &mp2, &tc, &tp, &t, &note_for(mp2.payout_cm),
-        &note_for(tp.payout_cm), &note_for(tp.change_cm), notes, [bind2, binds[1].clone()]);
+        &note_for(tp.payout_cm), &note_for(tp.change_cm), notes, [bind2, binds[1].clone()], 0);
     assert_eq!(
         other,
         OrderFillOutcome::TakerNoteSpent,
@@ -249,16 +249,16 @@ fn db325_while_pooled_the_pool_refuses_a_second_fill_of_either_input() {
 fn db325_a_fill_dropped_from_the_pool_unlanded_leaves_no_phantom_spend() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
-    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (tc, tp) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
     let (binds, planted) = plant_both(&mut node, &t, &mw, &tw, &mp, &tp);
     let mnf = crate::spend_frontier::leaf_to_cm_bytes(mp.nullifier);
     let tnf = crate::spend_frontier::leaf_to_cm_bytes(tp.nullifier);
     let v = node.execute_order_fill(&mc, &mp, &tc, &tp, &t, &note_for(mp.payout_cm), &note_for(tp.payout_cm),
         &note_for(tp.change_cm),
-        [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]], binds);
+        [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]], binds, 0);
     assert_eq!(v, OrderFillOutcome::Settled, "setup: the fill settles and its settlement is POOLED");
     let pooled: Vec<Hash32> = node.mempool.all_tx_ids().into_iter().map(Hash32).collect();
     assert!(!pooled.is_empty(), "CALIBRATION: the settlement is in the pool before it is dropped");
@@ -304,14 +304,14 @@ fn db325_a_fill_dropped_from_the_pool_unlanded_leaves_no_phantom_spend() {
 fn db330_a_fill_settlement_files_the_takers_two_clues_and_never_the_makers() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
-    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (tc, tp) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
     let (binds, _planted) = plant_both(&mut node, &t, &mw, &tw, &mp, &tp);
     let v = node.execute_order_fill(&mc, &mp, &tc, &tp, &t, &note_for(mp.payout_cm), &note_for(tp.payout_cm),
         &note_for(tp.change_cm),
-        [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]], binds);
+        [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]], binds, 0);
     assert_eq!(v, OrderFillOutcome::Settled, "setup: the fill settles and its settlement is POOLED");
     let ids = node.mempool.all_tx_ids();
     assert_eq!(ids.len(), 1, "CALIBRATION: exactly the settlement is pooled");
@@ -357,15 +357,15 @@ fn db330_a_fill_settlement_files_the_takers_two_clues_and_never_the_makers() {
 fn the_spentness_assertion_actually_discriminates_on_an_executing_node() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
-    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let tw = TakerHalfWitness { value_in: 10_000_000, owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8])), change_opening: usdm_decider::poseidon2_compress::lanes_of(&[15, 16, 17, 18]), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (tc, tp) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
     // DB-150: a settlement may not credit notes the chain never held.
     let (binds, planted) = plant_both(&mut node, &t, &mw, &tw, &mp, &tp);
     let v = node.execute_order_fill(&mc, &mp, &tc, &tp, &t,
         &note_for(mp.payout_cm), &note_for(tp.payout_cm), &note_for(tp.change_cm),
-        [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]], binds);
+        [vec![1u8; 8], vec![2u8; 8], vec![3u8; 8]], binds, 0);
     assert_eq!(v, OrderFillOutcome::Settled);
     // Measured through the spent-set READER every cross-node value pin uses (`is_nullifier_spent`: the fold-point
     // set ∪ unfolded blocks). `sparse_acc` is the band's APPLIED root: it moves only when a proven band step lands
@@ -448,7 +448,7 @@ fn the_spentness_assertion_actually_discriminates_on_an_executing_node() {
 fn resting_orders_are_offers_and_never_move_value_by_themselves() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[11, 12, 13, 14]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
 
     let resting = crate::order_book::RestingOrder {

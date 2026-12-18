@@ -82,7 +82,7 @@ pub(crate) fn position_blocking(token_hex: String) -> Result<serde_json::Value, 
         .and_then(|r| r.pointer("/pool/locks").and_then(|v| v.as_array()).cloned())
         .unwrap_or_default()
         .iter()
-        .filter_map(|e| e.get("week").and_then(serde_json::Value::as_u64).and_then(|w| u32::try_from(w).ok()))
+        .filter_map(|e| e.get("unit").and_then(serde_json::Value::as_u64).and_then(|w| u32::try_from(w).ok()))
         .collect();
     let share_tag = it::ion_tag(&token, it::IonAsset::Share);
     let token_tag = it::ion_tag(&token, it::IonAsset::Token);
@@ -108,9 +108,9 @@ pub(crate) fn position_blocking(token_hex: String) -> Result<serde_json::Value, 
             notes.sort_unstable_by(|a, b| b.cmp(a));
             (held > 0).then(|| {
                 serde_json::json!({
-                    "week": w,
-                    "unlock_secs": it::lock_week_start_secs(*w),
-                    "unlock_date": week_date(*w),
+                    "unit": w,
+                    "unlock_secs": it::lock_unit_start_secs(*w),
+                    "unlock_date": unit_date(*w),
                     "shares": held.to_string(),
                     "notes": notes.iter().map(u64::to_string).collect::<Vec<_>>(),
                 })
@@ -159,11 +159,15 @@ pub(crate) fn is_creator(token_hex: &str) -> bool {
     token_of(token_hex).ok().and_then(|t| creator_facts(&t).ok()).is_some_and(|f| f.4)
 }
 
+/// The claim brings this much USDm in addition to the network fee.
+/// Both approval screens read the same amount the order uses.
+pub(crate) const CLAIM_RETURN_ATOMIC: u64 = 1;
+
 /// ⭐ THE CREATOR TAKES THE FEE PARTS THE POOL HOLDS FOR IT: an order of kind `ION_CLAIM`, signed by this wallet's key
 /// as the token's creator. It burns one atomic unit of USDm (0.00000001) beside the network fee, which comes back with
 /// what the pool pays. Refused here, with nothing spent, when this wallet's key did not create the token.
 pub(crate) fn claim_blocking(token_hex: String) -> Result<serde_json::Value, String> {
-    order_blocking(it::ION_CLAIM, token_hex, 0, 1, 0, 0)
+    order_blocking(it::ION_CLAIM, token_hex, 0, CLAIM_RETURN_ATOMIC, 0, 0)
 }
 
 /// ⭐ THE POOL ORDERS THIS RUN OF THE WALLET SENT, for the Activity page: what each was, and what it has been PAID so
@@ -181,6 +185,8 @@ struct SentOrder {
     kind: u8,
     token: [u8; 32],
     hop: [u8; 32],
+    min_out: u64,
+    hop_min_out: u64,
     x: u64,
     y: u64,
     shares: u64,
@@ -201,17 +207,76 @@ fn wallet_mark(spend_pk: &[u8]) -> [u8; 32] {
     *usdmd_node::hash::Hash32::hash(spend_pk).as_bytes()
 }
 
-/// The pool orders this run of the wallet sent, newest first, each with the notes it has been paid (by asset: the
-/// pool's token, USDm, the pool's shares, or a swap's second token). `settled` is true once at least one payout note
-/// of the order is in this wallet.
+// A matching opening alone can be a refund or only one side of a withdrawal.
+// Require all observed notes to be distinct, final and available in this scan.
+// Losing the session or the evidence leaves the result unconfirmed.
+fn payout_outcome(o: &SentOrder, rows: &[(&str,u64,bool)]) -> &'static str {
+    let mut seen = std::collections::BTreeMap::new();
+    for &(name, amount, final_credit) in rows {
+        if !final_credit || amount == 0 || seen.insert(name,amount).is_some() { return "pending"; }
+    }
+    let got = |asset: &str| seen.get(asset).copied().unwrap_or(0);
+    let only = |names: &[&str]| seen.keys().all(|name| names.contains(name));
+    let one = |asset: &str| seen.len() == 1 && got(asset) > 0;
+    let back = if o.lock_from == 0 { "share" } else { "locked_back" };
+    match o.kind {
+        it::ION_BUY if one("token") && got("token") >= o.min_out => "delivered",
+        it::ION_BUY if one("usdm") && got("usdm") == o.y => "refunded",
+        it::ION_SELL if one("token") && got("token") == o.x => "refunded",
+        it::ION_SELL if o.hop != [0;32] && one("hop_token") && got("hop_token") >= o.hop_min_out => "delivered",
+        it::ION_SELL if one("usdm") && got("usdm") >= o.min_out =>
+            if o.hop == [0;32] { "delivered" } else { "fallback" },
+        it::ION_ADD if only(&["share","token","usdm"]) && got("share") > 0 &&
+            got("token") < o.x && got("usdm") < o.y => "delivered",
+        it::ION_ADD if seen.len() == 2 && got("token") == o.x && got("usdm") == o.y => "refunded",
+        it::ION_REMOVE if seen.len() == 2 && got("token") > 0 && got("usdm") > 0 => "delivered",
+        it::ION_LOCK if one("locked") && got("locked") == o.shares => "delivered",
+        it::ION_UNLOCK if one("share") && got("share") == o.shares => "delivered",
+        it::ION_REMOVE | it::ION_LOCK | it::ION_UNLOCK if one(back) && got(back) == o.shares => "refunded",
+        it::ION_LAUNCH if one("token") && got("token") == o.x => "refunded",
+        it::ION_CLAIM if only(&["token","usdm"]) && got("usdm") >= o.y &&
+            (got("token") > 0 || got("usdm") > o.y) => "delivered",
+        _ => "pending",
+    }
+}
+
+#[test]
+fn order_activity_requires_the_requested_final_asset() {
+    let mut o = SentOrder { wallet:[0;32],id:[0;32],kind:it::ION_SELL,token:[1;32],hop:[2;32],
+        min_out:5,hop_min_out:9,x:7,y:0,shares:11,lock_from:0,lock_until:0,opening:Default::default(),at:0 };
+    assert_eq!(payout_outcome(&o,&[("hop_token",9,true)]),"delivered");
+    assert_eq!(payout_outcome(&o,&[("usdm",5,true)]),"fallback");
+    assert_eq!(payout_outcome(&o,&[("token",7,true)]),"refunded");
+    for row in [("hop_token",8,true),("hop_token",9,false),("token",6,true),("usdm",4,true),("other",9,true)] {
+        assert_eq!(payout_outcome(&o,&[row]),"pending");
+    }
+    assert_eq!(payout_outcome(&o,&[("hop_token",9,true);2]),"pending");
+    o.kind=it::ION_REMOVE;
+    assert_eq!(payout_outcome(&o,&[("token",4,true)]),"pending");
+    assert_eq!(payout_outcome(&o,&[("token",4,true),("usdm",2,false)]),"pending");
+    assert_eq!(payout_outcome(&o,&[("token",4,true),("usdm",2,true)]),"delivered");
+    assert_eq!(payout_outcome(&o,&[("share",11,true)]),"refunded");
+    o.kind=it::ION_ADD;
+    o.y=5;
+    assert_eq!(payout_outcome(&o,&[("share",2,true)]),"delivered");
+    assert_eq!(payout_outcome(&o,&[("token",7,true),("usdm",5,true)]),"refunded");
+}
+
+/// Session-local payout observations. No order is credited from a generic balance change.
 pub(crate) fn orders_blocking() -> Result<serde_json::Value, String> {
-    let me = {
+    let (me,scope) = {
         let g = locked(&WALLET);
-        wallet_mark(&g.as_ref().ok_or_else(|| "no wallet open".to_string())?.spend_pk)
+        let wallet = g.as_ref().ok_or("no wallet open")?;
+        (wallet_mark(&wallet.spend_pk),scan_scope_id(&wallet.scan_ek))
     };
     let sent: Vec<SentOrder> = locked(&SENT).iter().filter(|o| o.wallet == me).cloned().collect();
+    if sent.is_empty() { return Ok(serde_json::json!({"orders":[]})); }
+    let balance = wallet_balance_impl()?;
+    let verified = balance["balance_verified"] == true && balance["verdict"] == "verified";
     let s = locked(&SCAN);
-    let st = s.as_ref().ok_or("the wallet has not scanned yet")?;
+    let st = s.as_ref().filter(|st| st.key_id == scope).ok_or("Wallet scan changed while reading pool orders.")?;
+    let spent = locked(&PROVEN_SPENT);
+    let finals = locked(&FINAL_CMS);
     let orders: Vec<serde_json::Value> = sent
         .iter()
         .rev()
@@ -235,8 +300,14 @@ pub(crate) fn orders_blocking() -> Result<serde_json::Value, String> {
                     "other"
                 }
             };
-            let paid: Vec<serde_json::Value> =
-                st.owned.iter().filter(|n| n.opening == o.opening).map(|n| serde_json::json!({ "asset": name(n.asset), "atomic": n.amount.to_string() })).collect();
+            let rows: Vec<_> = st.owned.iter().filter(|n| n.opening == o.opening).map(|n| {
+                let available = verified && note_cm_of(n).is_some_and(|cm| final_in_balance(finals.as_ref(), &scope, &cm)) &&
+                    spendable_now(&st.spent,&st.pending_change,&spent,n.amount,n.seed,&n.nf);
+                (name(n.asset),n.amount,available)
+            }).collect();
+            let outcome = payout_outcome(o,&rows);
+            let paid: Vec<_> = rows.iter().filter(|r| r.2).map(|(asset,amount,_)|
+                serde_json::json!({"asset":asset,"atomic":amount.to_string()})).collect();
             serde_json::json!({
                 "order_id": hex::encode(o.id),
                 "kind": o.kind,
@@ -247,10 +318,12 @@ pub(crate) fn orders_blocking() -> Result<serde_json::Value, String> {
                 "shares": o.shares.to_string(),
                 "lock_from": o.lock_from,
                 "lock_until": o.lock_until,
-                "lock_from_date": if o.lock_from == 0 { String::new() } else { week_date(o.lock_from) },
-                "lock_until_date": if o.lock_until == 0 { String::new() } else { week_date(o.lock_until) },
+                "lock_from_date": if o.lock_from == 0 { String::new() } else { unit_date(o.lock_from) },
+                "lock_until_date": if o.lock_until == 0 { String::new() } else { unit_date(o.lock_until) },
                 "at": o.at,
-                "settled": !paid.is_empty(),
+                "outcome": outcome,
+                "final": outcome != "pending",
+                "settled": outcome == "delivered",
                 "paid": paid,
             })
         })
@@ -283,95 +356,116 @@ pub(crate) fn order_blocking(kind: u8, token_hex: String, x: u64, y: u64, shares
 /// batch rule makes the parts one deposit in effect: a pool opened by the first part takes every later part at its own
 /// ratio, refunding to the provider any side a part brings in excess (`ion_pool::step`, additions). One approval covers
 /// every part (the IPC door approves the call; the parts are this call's own work).
-/// SCALE: parts = the USDm notes the amount spans (a wallet's own notes); each waits at most one landing of its change.
+/// The plan uses the spendable notes of both assets, charging one fee for
+/// each pair. Each split exhausts at least one note. Only spendable change
+/// can fund subsequent orders, and the reviewed count cannot grow.
 /// AI RESISTANT: (b) code — each part is an ordinary order the chain checks in full; nothing here widens what one proves.
 /// cons: a deposit spanning n notes takes about n blocks to complete; if the price moves between parts, a later part is
 /// added at the pool's price then and its excess side comes back as a note.
-pub(crate) fn add_any_blocking(token_hex: String, x: u64, y: u64) -> Result<serde_json::Value, String> {
-    let token = token_of(&token_hex)?;
-    if x == 0 || y == 0 {
-        return Err("adding liquidity brings both assets — nothing was sent".into());
-    }
-    let fee = wr::PROTOCOL_FEE_ATOMIC;
-    let (tok_tag, usdm_tag) = (it::ion_tag(&token, it::IonAsset::Token), it::ion_tag(&token, it::IonAsset::Usdm));
-    // (largest spendable note, sum of spendable notes) of one asset, read from this wallet's scan now
-    let held = |tag: [u64; 3]| -> (u64, u128) {
-        let s = locked(&SCAN);
-        let Some(st) = s.as_ref() else { return (0, 0) };
-        let proven: HashSet<[u8; 32]> = PROVEN_SPENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let notes: Vec<u64> = st
-            .owned
-            .iter()
-            .filter(|n| n.asset == tag && spendable_now(&st.spent, &st.pending_change, &proven, n.amount, n.seed, &n.nf))
-            .map(|n| n.amount)
-            .collect();
-        (notes.iter().copied().max().unwrap_or(0), notes.iter().map(|a| u128::from(*a)).sum())
-    };
-    land_in_flight_change_once();
-    let (u_max, u_sum) = held(usdm_tag);
-    let (t_max, t_sum) = held(tok_tag);
-    if u_max >= y.saturating_add(fee) && t_max >= x {
-        return order_blocking(it::ION_ADD, token_hex, x, y, 0, 0); // one note of each covers it: one order
-    }
-    // every part pays its own network fee from its USDm note
-    let usdm_usable: u128 = {
-        let s = locked(&SCAN);
-        let st = s.as_ref().ok_or("the wallet has not scanned yet")?;
-        let proven: HashSet<[u8; 32]> = PROVEN_SPENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        st.owned
-            .iter()
-            .filter(|n| n.asset == usdm_tag && spendable_now(&st.spent, &st.pending_change, &proven, n.amount, n.seed, &n.nf))
-            .map(|n| u128::from(n.amount.saturating_sub(fee)))
-            .sum()
-    };
-    if usdm_usable < u128::from(y) {
-        return Err(format!(
-            "this wallet's USDm spendable now ({}) does not cover that amount with a network fee for each note it spans — nothing was sent",
-            u_sum
-        ));
-    }
-    if t_sum < u128::from(x) {
-        return Err("this wallet does not hold that many of the token spendable now — nothing was sent".into());
-    }
-    let mut orders: Vec<serde_json::Value> = Vec::new();
-    let (mut left_x, mut left_y) = (x, y);
-    while left_y > 0 && left_x > 0 {
-        // wait (bounded) for a USDm note above the fee and a token note: the previous part's token change lands with its block
-        let t0 = std::time::Instant::now();
-        let (u, t) = loop {
-            land_in_flight_change_once();
-            let (u, _) = held(usdm_tag);
-            let (t, _) = held(tok_tag);
-            if u > fee && t > 0 {
-                break (u, t);
+fn deposit_notes(token: &[u8; 32]) -> Result<(Vec<u64>, Vec<u64>), String> {
+    let tok = it::ion_tag(token, it::IonAsset::Token);
+    let usd = it::ion_tag(token, it::IonAsset::Usdm);
+    let s = locked(&SCAN);
+    let st = s.as_ref().ok_or("The wallet has not scanned yet.")?;
+    let proven = PROVEN_SPENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (mut tokens, mut cash) = (Vec::new(), Vec::new());
+    for n in &st.owned {
+        if (n.asset == tok || n.asset == usd)
+            && spendable_now(
+                &st.spent,
+                &st.pending_change,
+                &proven,
+                n.amount,
+                n.seed,
+                &n.nf,
+            )
+        {
+            if n.asset == tok {
+                tokens.push(n.amount);
+            } else {
+                cash.push(n.amount);
             }
-            if t0.elapsed() > std::time::Duration::from_secs(600) {
-                return Ok(serde_json::json!({
-                    "status": "PARTIAL",
-                    "parts_sent": orders.len(),
-                    "orders": orders,
-                    "left_token_atomic": left_x.to_string(),
-                    "left_usdm_atomic": left_y.to_string(),
-                    "detail": "the change of the last part has not landed within 10 minutes; what was sent is added, and the rest can be added again",
-                }));
-            }
-            std::thread::sleep(std::time::Duration::from_secs(3));
-        };
-        // this part: as much USDm as one note allows, and the tokens at the deposit's ratio (the last part takes what is left)
-        let mut yi = left_y.min(u - fee);
-        let ratio = |a: u64| -> u64 { u64::try_from((u128::from(a) * u128::from(x)).div_ceil(u128::from(y))).unwrap_or(u64::MAX) };
-        let mut xi = if yi == left_y { left_x } else { ratio(yi).min(left_x) };
-        if xi > t {
-            // the token note limits this part: take what it holds, and the USDm at the same ratio
-            xi = t;
-            yi = u64::try_from(u128::from(xi) * u128::from(y) / u128::from(x)).unwrap_or(0).min(left_y).max(1);
         }
-        let r = order_blocking(it::ION_ADD, token_hex.clone(), xi, yi, 0, 0)?;
-        orders.push(r);
-        left_x = left_x.saturating_sub(xi);
-        left_y = left_y.saturating_sub(yi);
     }
-    Ok(serde_json::json!({ "status": "OK", "parts_sent": orders.len(), "orders": orders }))
+    Ok((tokens, cash))
+}
+
+pub(crate) fn deposit_plan(
+    token_hex: &str,
+    x: u64,
+    y: u64,
+) -> Result<(u32, Vec<(u64, u64)>), String> {
+    let token = token_of(token_hex)?;
+    land_in_flight_change_once();
+    let (tokens, cash) = deposit_notes(&token)?;
+    let plan = crate::ion_deposit::plan(&tokens, &cash, x, y, wr::PROTOCOL_FEE_ATOMIC)?;
+    let count = u32::try_from(plan.len()).map_err(|_| "Too many deposit orders.")?;
+    y.checked_add(share_fee(count))
+        .ok_or("Deposit with fees exceeds the amount range.")?;
+    Ok((count, plan))
+}
+
+pub(crate) fn add_any_blocking(
+    token_hex: String,
+    x: u64,
+    y: u64,
+    reviewed: u32,
+) -> Result<serde_json::Value, String> {
+    let token = token_of(&token_hex)?;
+    let (parts, plan) = deposit_plan(&token_hex, x, y)?;
+    if reviewed != parts {
+        return Err("Deposit fees changed. Review the deposit again. Nothing was sent.".into());
+    }
+    if parts == 1 {
+        return order_blocking(it::ION_ADD, token_hex, x, y, 0, 0);
+    }
+    let mut orders = Vec::new();
+    let (mut left_x, mut left_y) = (x, y);
+    for (a, b) in plan {
+        // A previous part may still hold the change this order needs.
+        // Never grow the reviewed plan in response to a smaller note.
+        if !orders.is_empty() {
+            let t0 = crate::sim_clock::Instant::now();
+            loop {
+                let Ok((tokens, cash)) = deposit_notes(&token) else {
+                    return Ok(
+                        serde_json::json!({"status":"UNCERTAIN","parts_sent":orders.len(),"orders":orders}),
+                    );
+                };
+                if tokens.iter().any(|n| *n >= a)
+                    && cash.iter().any(|n| *n >= b + wr::PROTOCOL_FEE_ATOMIC)
+                {
+                    break;
+                }
+                if t0.elapsed() > std::time::Duration::from_secs(600) {
+                    return Ok(serde_json::json!({
+                        "status":"PARTIAL", "parts_sent":orders.len(), "orders":orders,
+                        "left_token_atomic":left_x.to_string(), "left_usdm_atomic":left_y.to_string(),
+                        "detail":"Waiting for change. Check Activity and balances before submitting any remainder."
+                    }));
+                }
+                crate::sim_clock::nap(std::time::Duration::from_secs(3));
+                land_in_flight_change_once();
+            }
+        }
+        match order_blocking(it::ION_ADD, token_hex.clone(), a, b, 0, 0) {
+            Ok(receipt) => orders.push(receipt),
+            Err(why) if orders.is_empty() => return Err(why),
+            // A lost acknowledgement cannot tell us if the next part moved.
+            Err(_) => {
+                return Ok(serde_json::json!({
+                    "status":"UNCERTAIN", "parts_sent":orders.len(), "orders":orders,
+                    "detail":"Some orders were submitted. Check Activity and balances before trying again."
+                }))
+            }
+        }
+        left_x -= a;
+        left_y -= b;
+    }
+    Ok(serde_json::json!({ "status":"OK", "parts_sent":orders.len(), "orders":orders }))
 }
 
 /// ⭐ ONE TOKEN FOR ANOTHER, IN ONE ORDER (the swap): a sale of `x` of `from` whose USDm the chain itself spends on `to` in
@@ -496,9 +590,9 @@ pub(crate) fn order_full_blocking(
     let input_nfs: Vec<[u8; 32]> = picks.iter().map(|(asset, _, value, seed, _)| pq_spend::note_nullifier_asset(*value, &keys.owner(*seed), it::ion_tag(&token, *asset))).collect();
     let changes: Vec<u64> = picks.iter().map(|(asset, amount, value, _, _)| value - amount - if *asset == it::IonAsset::Usdm { fee } else { 0 }).collect();
     // this wallet's own locators: three for the payout notes, one for each change that holds something
-    let reservation = reserve_chg_indices(3 + changes.iter().filter(|c| **c > 0).count(), &input_nfs)?;
-    let dom = chg_domain();
-    let idx = &reservation.indices;
+    // ⭐ A-F201-CLASS (lane o1, 2026-12-02): from the one slot-aware door (decided: dense `chg` indices as before; undecided: the inputs'
+    // own input-owned locators, which a seed-only restore probes), so a restored install trades in a pool at once
+    let (idx, reservation) = self_note_locators(3 + changes.iter().filter(|c| **c > 0).count(), &input_nfs)?;
     if idx.len() < 3 {
         return Err("this wallet could not reserve the payout's locators — nothing was spent".into());
     }
@@ -513,7 +607,7 @@ pub(crate) fn order_full_blocking(
         shell_ct: shell_ct.to_vec(),
         shell_pad,
         shell_vt,
-        locators: [locator_word(&loc_sk, &dom, idx[0]), locator_word(&loc_sk, &dom, idx[1]), locator_word(&loc_sk, &dom, idx[2])],
+        locators: [locator_word(&loc_sk, &idx[0].0, idx[0].1), locator_word(&loc_sk, &idx[1].0, idx[1].1), locator_word(&loc_sk, &idx[2].0, idx[2].1)],
         hop,
         hop_min_out,
         lock_from,
@@ -524,19 +618,30 @@ pub(crate) fn order_full_blocking(
     let agent = agent();
     let mut next_change = 3usize;
     let mut legs = Vec::with_capacity(picks.len());
+    // ⭐ PERFECT-CHAIN B4: the ONE epoch the order states, read before any leg proves: every leg publishes its note's TAG for it
+    let leg_notes: Vec<(Digest4, Digest4)> = picks
+        .iter()
+        .zip(&input_nfs)
+        .map(|((asset, _, value_in, seed, _), nf)| {
+            (pq_spend::cm_bytes_to_leaf(nf), wr::asset_note_cm(*value_in, it::ion_tag(&token, *asset), keys.owner(*seed).opening()))
+        })
+        .collect();
+    let tag_epoch = crate::object_spend_epoch(&leg_notes, "order")?;
+    // ⭐ A-F114 (audit D2): each leg's `(private nullifier, leaf, lc_blind)`, for the wrappers the order's call carries
+    let mut canon_legs: Vec<(Digest4, Digest4, Digest4)> = Vec::with_capacity(picks.len());
     for (k, ((asset, amount, value_in, seed, in_note), (input_nf, change))) in picks.iter().zip(input_nfs.iter().zip(&changes)).enumerate() {
         let tag = it::ion_tag(&token, *asset);
         let in_owner = keys.owner(*seed);
         // the change: its own locator when it holds something, a throwaway one when it is nothing
-        let j_change = if *change > 0 {
-            let j = idx.get(next_change).copied().ok_or("this wallet could not reserve the change's locator — nothing was spent")?;
+        let l_change = if *change > 0 {
+            let l = idx.get(next_change).cloned().ok_or("this wallet could not reserve the change's locator — nothing was spent")?;
             next_change += 1;
-            Some(j)
+            Some(l)
         } else {
             None
         };
-        let (change_note, change_opening) = match j_change {
-            Some(j) => pq::seal_change_with_record(&my_ek, &keys.spk, in_note, &my_dk, *change, &out_sk, input_nf, &dom, j),
+        let (change_note, change_opening) = match &l_change {
+            Some((d, j)) => pq::seal_change_with_record(&my_ek, &keys.spk, in_note, &my_dk, *change, &out_sk, input_nf, d, *j),
             None => pq::seal_note_full_asset(&my_ek, &keys.spk, 0, tag),
         }
         .ok_or("could not seal the change — nothing was spent")?;
@@ -547,6 +652,7 @@ pub(crate) fn order_full_blocking(
         let cm_in = leaf4_to_bytes(wr::asset_note_cm(*value_in, tag, in_owner.opening()));
         let nf_in = usdmd_node::spend_frontier::cm_bytes_to_root(input_nf).ok_or("refusing: a spent note's nullifier is not a canonical digest — nothing was spent")?;
         let (mem, tip) = membership_bind_for(&agent, &cm_in, nf_in, lc_blind).ok_or(MEMBERSHIP_UNPROVABLE_YET)?;
+        canon_legs.push((nf_in, wr::asset_note_cm(*value_in, tag, in_owner.opening()), lc_blind));
         let burn = it::ion_burn_opening(&bind, k);
         let (carrier, cms, nf, lc) = if *asset == it::IonAsset::Usdm {
             let w = wr::SpendValidityWitness {
@@ -560,7 +666,7 @@ pub(crate) fn order_full_blocking(
                 out1_value: *change,
                 out1_opening: change_opening,
             };
-            wr::prove_bond_validity_carrier_with_commit_bytes(&w, *amount).ok_or("the USDm spend did not prove — nothing was spent")?
+            wr::prove_bond_validity_carrier_with_commit_bytes(&w, *amount, tag_epoch).ok_or("the USDm spend did not prove — nothing was spent")?
         } else {
             let w = wr::AssetSpendValidityWitness {
                 value_in: *value_in,
@@ -573,23 +679,26 @@ pub(crate) fn order_full_blocking(
                 out1_value: *change,
                 out1_opening: change_opening,
                 asset: tag,
+                epoch: tag_epoch,
             };
             wr::prove_asset_bond_validity_carrier_bytes(&w, *amount).ok_or("the spend did not prove — nothing was spent")?
         };
-        if leaf4_to_bytes(nf) != *input_nf || change_note[..32] != leaf4_to_bytes(cms[1])[..] {
+        if !wr::tag_is_of(&nf, &nf_in, tag_epoch) || change_note[..32] != leaf4_to_bytes(cms[1])[..] {
             return Err("refusing: a spend's nullifier or change is not this order's — nothing was spent".into());
         }
         let change_cm = leaf4_to_bytes(cms[1]);
-        let recs = self_note_clue_records(&loc_sk, &[change_cm], &[j_change]);
+        let recs = self_note_clue_records_at(&loc_sk, &[change_cm], &[l_change]);
         let change_clue = recs.get(34..).filter(|c| !c.is_empty()).map(<[u8]>::to_vec).ok_or("the change's clue could not be derived — nothing was spent")?;
         legs.push(usdmd_node::asset_tx::CreationFee {
-            nullifier: *input_nf,
+            // ⭐ B4: the leg's published TAG for the order's epoch
+            nullifier: leaf4_to_bytes(nf),
             leaf_commit: leaf4_to_bytes(lc),
             carrier,
             membership_carrier: hex::decode(&mem).map_err(|e| format!("member leg hex: {e}"))?,
             membership_tip: hex::decode(&tip).map_err(|e| format!("member tip hex: {e}"))?,
             change_note: change_note.to_vec(),
             change_clue,
+            tag_epoch,
         });
     }
     // a claim carries its creator's word: this wallet's key, as the key the token's id binds, signs THIS order
@@ -611,7 +720,8 @@ pub(crate) fn order_full_blocking(
     }
     let reply: serde_json::Value = agent
         .post(&format!("{}/submit_ion_order", node_url()))
-        .send_json(serde_json::json!({ "order_hex": hex::encode(order.encode()) }))
+        // ⭐ A-F114 (audit D2): the legs' absence wrappers, in leg order (the pool reads each leg by its wrapper)
+        .send_json(serde_json::json!({ "order_hex": hex::encode(order.encode()), "canon_absence_hex": crate::object_canon_hex(&canon_legs, "order", tag_epoch)? }))
         .map_err(|e| format!("the node refused the order: {}", node_refusal(e)))
         .and_then(|r| r.into_json().map_err(|e| format!("order reply json: {e}")))?;
     if reply.get("verdict").and_then(|v| v.as_str()) != Some("PUBLISHED") {
@@ -625,7 +735,7 @@ pub(crate) fn order_full_blocking(
     {
         let mut sent = locked(&SENT);
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        sent.push(SentOrder { wallet: mark, id: order.id(), kind, token, hop, x, y, shares, lock_from, lock_until, opening, at });
+        sent.push(SentOrder { wallet: mark, id: order.id(), kind, token, hop, min_out, hop_min_out, x, y, shares, lock_from, lock_until, opening, at });
         let extra = sent.len().saturating_sub(SENT_KEPT);
         sent.drain(..extra);
     }
@@ -659,70 +769,74 @@ pub(crate) fn order_full_blocking(
 const MEMBERSHIP_UNPROVABLE_YET: &str = "MEMBERSHIP_UNPROVABLE: the membership of a note this order spends cannot be proved yet (the note is not final on the chain) — ask again shortly; nothing was spent";
 
 /// REMOVE LIQUIDITY: hand back `shares` of this wallet's PLAIN shares of a pool ([`share_orders_blocking`]); `0` hands back
-/// every plain share this wallet holds.
-pub(crate) fn remove_blocking(token_hex: String, shares: u64) -> Result<serde_json::Value, String> {
+/// every plain share this wallet holds at the time of review.
+pub(crate) fn remove_blocking(token_hex: String, shares: ShareReview) -> Result<serde_json::Value, String> {
     share_orders_blocking(it::ION_REMOVE, token_hex, shares, 0, 0)
 }
 
 /// REMOVE LOCKED LIQUIDITY (spec §14): hand back shares locked until `week`. The chain pays them out only from that
 /// Monday on (before it, the order is handed back whole, the locked shares with it), so the wallet refuses to send it
 /// earlier and says the date.
-pub(crate) fn remove_locked_blocking(token_hex: String, shares: u64, week: u32) -> Result<serde_json::Value, String> {
-    let now = lock_now_week(&token_hex)?;
-    if week == 0 || now < week {
-        return Err(format!("these shares are locked until {} — they can be taken out from that day on, and earn fees until then; nothing was sent", week_date(week)));
+pub(crate) fn remove_locked_blocking(token_hex: String, shares: ShareReview, unit: u32) -> Result<serde_json::Value, String> {
+    let now = lock_now_unit(&token_hex)?;
+    if unit == 0 || now < unit {
+        return Err(format!("these shares are locked until {} — they can be taken out from that minute on, and earn fees until then; nothing was sent", unit_date(unit)));
     }
-    share_orders_blocking(it::ION_REMOVE, token_hex, shares, week, 0)
+    share_orders_blocking(it::ION_REMOVE, token_hex, shares, unit, 0)
 }
 
 /// LOCK LIQUIDITY (spec §14; user 2026-11-12: "the optional ability to lock their liquidity … with the ability to select
-/// the amount of time/unlock date"): turn `shares` of this wallet's plain shares (`from_week == 0`), or of its shares
-/// locked until `from_week` (an extension), into shares locked until `until_week`. The date must be a Monday after this
-/// week and at most [`it::ION_LOCK_WEEKS_MAX`] weeks on; an extension only lengthens. The shares keep earning fees.
-pub(crate) fn lock_blocking(token_hex: String, shares: u64, from_week: u32, until_week: u32) -> Result<serde_json::Value, String> {
-    let now = lock_now_week(&token_hex)?;
-    if until_week <= now || until_week > now.saturating_add(it::ION_LOCK_WEEKS_MAX) {
+/// the amount of time/unlock date"; user 2026-11-29: "a custom amount of time locked that can be any time"): turn `shares` of
+/// this wallet's plain shares (`from_unit == 0`), or of its shares locked until `from_unit` (an extension), into shares locked
+/// until `until_unit`. A unit is one minute of the chain clock: the moment must be after the chain's current minute and at
+/// most [`it::ION_LOCK_UNITS_MAX`] minutes (four years) on; an extension only lengthens. The shares keep earning fees.
+pub(crate) fn lock_blocking(token_hex: String, shares: ShareReview, from_unit: u32, until_unit: u32) -> Result<serde_json::Value, String> {
+    let now = lock_now_unit(&token_hex)?;
+    if until_unit <= now || until_unit > now.saturating_add(it::ION_LOCK_UNITS_MAX) {
         return Err(format!(
-            "a lock's unlock date is a Monday after this week and at most four years away (the latest is {}) — nothing was sent",
-            week_date(now.saturating_add(it::ION_LOCK_WEEKS_MAX))
+            "a lock's unlock time is a minute after the chain's current one and at most four years away (the latest is {}) — nothing was sent",
+            unit_date(now.saturating_add(it::ION_LOCK_UNITS_MAX))
         ));
     }
-    if until_week <= from_week {
-        return Err(format!("a lock can only be made longer: these shares are already locked until {} — nothing was sent", week_date(from_week)));
+    if until_unit <= from_unit {
+        return Err(format!("a lock can only be made longer: these shares are already locked until {} — nothing was sent", unit_date(from_unit)));
     }
-    share_orders_blocking(it::ION_LOCK, token_hex, shares, from_week, until_week)
+    share_orders_blocking(it::ION_LOCK, token_hex, shares, from_unit, until_unit)
 }
 
 /// UNLOCK (spec §14): from the unlock date on, turn shares locked until `week` back into plain shares (a provider who
 /// stays in the pool; to leave it, remove them directly).
-pub(crate) fn unlock_blocking(token_hex: String, shares: u64, week: u32) -> Result<serde_json::Value, String> {
-    let now = lock_now_week(&token_hex)?;
-    if week == 0 || now < week {
-        return Err(format!("these shares are locked until {} — nothing was sent", week_date(week)));
+pub(crate) fn unlock_blocking(token_hex: String, shares: ShareReview, unit: u32) -> Result<serde_json::Value, String> {
+    let now = lock_now_unit(&token_hex)?;
+    if unit == 0 || now < unit {
+        return Err(format!("these shares are locked until {} — nothing was sent", unit_date(unit)));
     }
-    share_orders_blocking(it::ION_UNLOCK, token_hex, shares, week, 0)
+    share_orders_blocking(it::ION_UNLOCK, token_hex, shares, unit, 0)
 }
 
 /// The lock week of this wallet's node's chain clock, as its pool route reads it (what the chain will judge a lock
 /// order against is the settling block's own clock, a block or two later; a date right at the edge is the chain's call,
 /// and an order it does not take is handed back whole).
-fn lock_now_week(token_hex: &str) -> Result<u32, String> {
+fn lock_now_unit(token_hex: &str) -> Result<u32, String> {
     let token = token_of(token_hex)?;
     let r = node_json("/ion/pool", serde_json::json!({ "token": hex::encode(token) }))?;
     if r.get("found").and_then(|v| v.as_bool()) != Some(true) {
         return Err("that token has no pool on this wallet's node yet — nothing was sent".into());
     }
-    r.pointer("/pool/lock/now_week").and_then(serde_json::Value::as_u64).and_then(|w| u32::try_from(w).ok()).ok_or_else(|| "this wallet's node did not say the chain's week — nothing was sent".into())
+    r.pointer("/pool/lock/now_unit").and_then(serde_json::Value::as_u64).and_then(|w| u32::try_from(w).ok()).ok_or_else(|| "this wallet's node did not say the chain's minute — nothing was sent".into())
 }
 
-/// A lock week as the date a person reads, for an approval sheet: [`week_date`].
-pub(crate) fn week_words(week: u32) -> String {
-    week_date(week)
+/// A lock unit as the moment a person reads, for an approval sheet: [`unit_date`].
+pub(crate) fn unit_words(unit: u32) -> String {
+    unit_date(unit)
 }
 
-/// A lock week as the date a person reads: the Monday it begins on (UTC).
-fn week_date(week: u32) -> String {
-    let days = i64::try_from(it::lock_week_start_secs(week) / 86_400).unwrap_or(0);
+/// A lock unit (one minute of the chain clock, `ion_pool_tx::lock_unit_of`) as the moment a person reads: its weekday, date
+/// and time to the minute, UTC.
+fn unit_date(unit: u32) -> String {
+    let secs = it::lock_unit_start_secs(unit);
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let (hh, mm) = ((secs % 86_400) / 3_600, (secs % 3_600) / 60);
     // civil-from-days (Howard Hinnant's algorithm): the proleptic Gregorian date of a day count since 1970-01-01
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -734,47 +848,131 @@ fn week_date(week: u32) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    format!("Monday {d} {} {y}", MONTHS[usize::try_from(m - 1).unwrap_or(0)])
+    const DAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]; // 1970-01-01 was a Thursday
+    format!("{} {d} {} {y}, {hh:02}:{mm:02} UTC", DAYS[usize::try_from(days.rem_euclid(7)).unwrap_or(0)], MONTHS[usize::try_from(m - 1).unwrap_or(0)])
 }
 
-/// ⭐ ONE ORDER KIND OVER THIS WALLET'S SHARE NOTES of one share asset (plain when `lock_from == 0`, else locked until
-/// it): a removal, a lock or an unlock of `shares` (`0`: every share of that asset this wallet holds). One share note
-/// covers one order, so an amount that spans several notes is sent as several orders, the largest note first.
-fn share_orders_blocking(kind: u8, token_hex: String, shares: u64, lock_from: u32, lock_until: u32) -> Result<serde_json::Value, String> {
-    let token = token_of(&token_hex)?;
+/// A review is for an exact share quantity and number of fee-paying
+/// orders. Rebuild from the current wallet after approval. No cached
+/// selection survives a rescan, a restart, or a change of lock unit.
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+pub(crate) struct ShareReview {
+    pub(crate) amount: u64,
+    pub(crate) parts: u32,
+}
+
+pub(crate) fn share_fee(parts: u32) -> u64 {
+    u64::from(parts) * wr::PROTOCOL_FEE_ATOMIC
+}
+
+fn split_shares(mut notes: Vec<u64>, shares: u64) -> Result<(ShareReview, Vec<u64>), String> {
+    notes.retain(|n| *n > 0);
+    notes.sort_unstable_by(|a,b| b.cmp(a));
+    let held = notes.iter().try_fold(0u64, |a,b| a.checked_add(*b)).ok_or("Invalid share total.")?;
+    let amount = if shares == 0 { held } else { shares };
+    if amount == 0 || amount > held { return Err("Insufficient pool shares. Nothing was sent.".into()); }
+    let mut left = amount;
+    for n in &mut notes {
+        *n = (*n).min(left);
+        left -= *n;
+    }
+    notes.retain(|n| *n > 0);
+    let parts = u32::try_from(notes.len()).map_err(|_| "Invalid share count.")?;
+    Ok((ShareReview { amount, parts }, notes))
+}
+
+#[test]
+fn share_fee_follows_the_exact_approved_quantity() {
+    let plan = |n| split_shares(vec![2, 7, 0, 5], n).unwrap();
+    assert_eq!(plan(0), (ShareReview {amount:14, parts:3}, vec![7,5,2]));
+    assert_eq!(share_fee(plan(7).0.parts),100000);
+    assert_eq!(share_fee(plan(8).0.parts),200000);
+    assert_eq!(plan(8).1,vec![7,1]);
+    assert_ne!(plan(8).0,split_shares(vec![8],8).unwrap().0);
+    assert!(split_shares(vec![7],8).is_err());
+    assert!(split_shares(vec![],0).is_err());
+    assert!(split_shares(vec![u64::MAX,1],0).is_err());
+}
+
+/// Estimate the wallet's removal orders in submission order using the ledger
+/// rule. Recompute from the displayed reserves and the current local notes on
+/// each review. No note sizes are persisted here or returned to the site.
+/// Other orders can change the actual fill before the withdrawal settles.
+pub(crate) fn removal_estimate(reserves: [u64;4], parts: &[u64]) -> Result<(u64,u64), String> {
+    use usdmd_node::ion_pool::{step,Order,Pool};
+    let [x,y,shares,locked] = reserves.map(u128::from);
+    let invalid = "Cannot verify this pool withdrawal. Refresh the pool and try again.";
+    if x == 0 || y == 0 || shares <= locked || parts.is_empty() { return Err(invalid.into()); }
+    let pool = Pool { x, y, shares, locked };
+    let orders: Vec<_> = parts.iter().map(|&amount| Order::Remove { shares:u128::from(amount) }).collect();
+    let (after, paid, _) = step(&pool,&orders).ok_or(invalid)?;
+    if paid.len() != parts.len() || paid.iter().any(|p| p.returned) { return Err(invalid.into()); }
+    let token = x.checked_sub(after.x).and_then(|v| u64::try_from(v).ok()).ok_or(invalid)?;
+    let cash = y.checked_sub(after.y).and_then(|v| u64::try_from(v).ok()).ok_or(invalid)?;
+    Ok((token,cash))
+}
+
+#[test]
+fn removal_uses_each_share_note_and_remaining_reserves() {
+    let state = [10001,10003,11000,1000];
+    assert_eq!(removal_estimate(state,&[5000,1000]),Ok((5454,5455)));
+    assert_eq!(removal_estimate(state,&[6000]),Ok((5455,5456)));
+    assert_eq!(removal_estimate([u64::MAX,u64::MAX,u64::MAX,1000],&[u64::MAX-1000]),
+        Ok((u64::MAX-1000,u64::MAX-1000)));
+    assert!(removal_estimate(state,&[5000,5001]).is_err());
+    assert!(removal_estimate(state,&[0]).is_err());
+    assert!(removal_estimate(state,&[]).is_err());
+    assert!(removal_estimate([10001,10003,1000,1000],&[1]).is_err());
+}
+
+#[test]
+fn withdrawal_display_bounds_hold_across_splits() {
+    // A rounded-down unit stays with the remaining shares. Across k
+    // payments the total loss is strictly below k units of each asset.
+    for x in 1..=45u64 {
+        for n in 1..=6u64 {
+            let parts: Vec<_> = (1..=n).rev().collect();
+            let total = parts.iter().sum::<u64>();
+            for spare in 1..=13 {
+                let supply = total + spare;
+                let y = 49 - x;
+                let (tx, cash) = removal_estimate([x,y,supply,1], &parts).unwrap();
+                for (reserve, paid) in [(x,tx),(y,cash)] {
+                    let upper = reserve * total / supply;
+                    assert!(paid <= upper && upper - paid < n);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn share_plan(token_hex: &str, shares: u64, lock_from: u32) -> Result<(ShareReview,Vec<u64>),String> {
+    let token = token_of(token_hex)?;
     let share_tag = it::ion_tag(&token, if lock_from == 0 { it::IonAsset::Share } else { it::IonAsset::Locked(lock_from) });
-    let mut notes: Vec<u64> = {
+    let notes: Vec<u64> = {
         let s = locked(&SCAN);
         let st = s.as_ref().ok_or("the wallet has not scanned yet")?;
         st.owned.iter().filter(|n| n.asset == share_tag && n.amount > 0 && !st.spent.contains(&(n.amount, n.seed))).map(|n| n.amount).collect()
     };
-    notes.sort_unstable_by(|a, b| b.cmp(a));
-    let held: u128 = notes.iter().map(|n| u128::from(*n)).sum();
-    if held == 0 {
-        return Err(if lock_from == 0 {
-            "this wallet holds no part of that pool — nothing was sent".to_string()
-        } else {
-            format!("this wallet holds no shares of that pool locked until {} — nothing was sent", week_date(lock_from))
-        });
+    split_shares(notes, shares)
+}
+
+fn share_orders_blocking(kind: u8, token_hex: String, shares: ShareReview, lock_from: u32, lock_until: u32) -> Result<serde_json::Value, String> {
+    let (current, notes) = share_plan(&token_hex, shares.amount, lock_from)?;
+    if current != shares {
+        return Err("Pool shares or fees changed. Review again. Nothing was sent.".into());
     }
-    let mut left: u128 = if shares == 0 { held } else { u128::from(shares) };
-    if left > held {
-        return Err("this wallet holds fewer of those shares than that — nothing was sent".into());
-    }
+    let mut left = shares.amount;
     let mut ids = Vec::new();
     // Each order pays the network fee from a USDm note of this wallet, and a wallet with ONE USDm note has none to
     // spend again until the first order's change arrives (a block or two). So an order over several share notes can
     // be accepted in part: what was sent is said, what was not is said, and nothing is reported as done that is not.
     let mut stopped: Option<String> = None;
-    for n in notes {
-        if left == 0 {
-            break;
-        }
-        let take = u64::try_from(left.min(u128::from(n))).map_err(|_| "the amount does not fit")?;
+    for take in notes {
         match order_full_blocking(kind, token_hex.clone(), 0, 0, take, 0, [0u8; 32], 0, lock_from, lock_until) {
             Ok(r) => {
                 ids.push(r.get("order_id").cloned().unwrap_or(serde_json::Value::Null));
-                left -= u128::from(take);
+                left -= take;
             }
             Err(why) if ids.is_empty() => return Err(why),
             Err(why) => {
@@ -784,7 +982,7 @@ fn share_orders_blocking(kind: u8, token_hex: String, shares: u64, lock_from: u3
         }
     }
     let what = match kind {
-        it::ION_LOCK => format!("Your lock was accepted. The shares come back to this wallet locked until {} and keep earning fees until then.", week_date(lock_until)),
+        it::ION_LOCK => format!("Your lock was accepted. The shares come back to this wallet locked until {} and keep earning fees until then.", unit_date(lock_until)),
         it::ION_UNLOCK => "Your unlock was accepted. The shares come back to this wallet as ordinary shares you can take out at any time.".to_string(),
         _ => "Your removal was accepted. Both assets arrive in this wallet on their own, usually within a minute.".to_string(),
     };
@@ -799,16 +997,21 @@ fn share_orders_blocking(kind: u8, token_hex: String, shares: u64, lock_from: u3
 }
 
 #[cfg(test)]
-mod week_date_tests {
-    /// A lock week reads as the Monday it begins on, the chain's own grid (`ion_pool_tx::lock_week_start_secs`): week 0 is
-    /// Monday 5 January 1970, and the date is checked against two known Mondays.
+mod unit_date_tests {
+    /// A lock unit reads as the minute it begins on, the chain's own grid (`ion_pool_tx::lock_unit_start_secs`): unit 0 is the
+    /// Unix epoch (a Thursday), and the rendering is checked against a known Monday midnight and the minute after it.
     /// TWO-PARTY-REVIEWED: a pure date rendering of one public number; no second party.
     #[test]
-    fn a_lock_week_reads_as_its_monday() {
-        assert_eq!(super::week_date(0), "Monday 5 January 1970");
-        // Monday 16 November 2026 = 1,794,787,200 s; its week is (that − 345,600) / 604,800
-        let w = u32::try_from((1_794_787_200u64 - 345_600) / 604_800).expect("fits");
-        assert_eq!(super::week_date(w), "Monday 16 November 2026");
-        assert_eq!(super::week_date(w + 1), "Monday 23 November 2026");
+    fn a_lock_unit_reads_as_its_minute() {
+        assert_eq!(super::unit_date(0), "Thursday 1 January 1970, 00:00 UTC");
+        // Monday 16 November 2026 00:00 UTC = 1,794,787,200 s; its unit is that / 60
+        let u = u32::try_from(1_794_787_200u64 / 60).expect("fits");
+        assert_eq!(super::unit_date(u), "Monday 16 November 2026, 00:00 UTC");
+        assert_eq!(super::unit_date(u + 1), "Monday 16 November 2026, 00:01 UTC");
+        assert_eq!(super::unit_date(u + 24 * 60 + 90), "Tuesday 17 November 2026, 01:30 UTC");
+        // the approval sheet's words ARE the rendering (one spelling for the sheet and the pool's own pages)
+        for unit in [0, u, u + 1, u + 24 * 60 + 90, u32::MAX] {
+            assert_eq!(super::unit_words(unit), super::unit_date(unit), "unit_words({unit}) is unit_date");
+        }
     }
 }

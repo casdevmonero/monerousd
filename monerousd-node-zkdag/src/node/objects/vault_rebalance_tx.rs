@@ -20,7 +20,14 @@ pub fn apply_chain_vault_rebalance(node: &mut crate::node::Node, blob: &[u8], ca
     }
     let Some(r) = decode(payload) else { return RebalanceApply::NotRebalance };
     let Some(tick) = carrying_tick else { return RebalanceApply::Refused(crate::peg::PegOutcome::BadRequest) };
-    match node.apply_vault_rebalance(&r, tick, verifier) {
+    // ⭐ A-F224: the step's openings are the giver's on a carve or a cancel and the receiver's on a take; a member of both a vault
+    // and its live twin follows the step inside the vault whose role it plays
+    use crate::vault_rebalance_tx::VaultRebalanceHeader as H;
+    let acting = match r.header {
+        H::Carve { from, .. } | H::Cancel { from } => from,
+        H::Take { from } => node.peg().vault_part(from).map_or(from, |s| s.into),
+    };
+    match node.acting_as(acting, |node| node.apply_vault_rebalance(&r, tick, verifier)) {
         crate::peg::PegOutcome::ConfidentialMinted => {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a step name, a vault index and a leg count — public chain structure; no
             // amount, key or owner.

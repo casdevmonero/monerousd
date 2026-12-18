@@ -51,7 +51,19 @@ pub struct PeerRecord {
     pub ek: Vec<u8>,
     /// Monotonic freshness stamp (announcer's `now_unix_ms` at signing). Newer wins.
     pub seq: u64,
+    /// ⭐⭐ SOLSTICE LEAF-TO-PROVER (design §9.24) — the proving threads this node offers the payments pushed to it (its own and
+    /// the market workers it runs beside it, `MUSD_PROVER_THREADS`), at most [`PROVE_THREADS_MAX`]; 0 for a node that offers
+    /// none. A payer's leafed push is aimed at a prover by this weight (`NodeRuntime::route_leaf_to_prover`), so the leaf is merged
+    /// where the cores are and never ships out of a holder's link. Signed with the record (one encoding). AI RESISTANT (b): a node
+    /// that claims threads it does not run only draws pushes it then fails to merge — each re-pushed to another pick after the
+    /// push's own retry period, its share bounded by the cap; it never learns more than any holder (a tree form and its leaf,
+    /// public data, from nobody it can name). FORMAT (Solstice).
+    #[serde(default)]
+    pub prove_threads: u32,
 }
+
+/// The most proving threads one record may claim (a lying record's share of the pushes is bounded by it). A constant.
+pub const PROVE_THREADS_MAX: u32 = 256;
 
 /// A self-attested, gossipable peer record: the [`PeerRecord`] + the announcer's ML-DSA-65 pubkey + a
 /// signature over [`peer_record_msg`]. Owner id = `H(pubkey)`.
@@ -75,9 +87,11 @@ pub enum PeerOutcome {
 
 /// The exact bytes a node signs to attest its own peer record. Length-prefixes the variable fields so no two
 /// distinct records can collide onto the same preimage.
-pub fn peer_record_msg(peer_id: &str, addr: &str, x_pk: &[u8], ek: &[u8], seq: u64) -> Vec<u8> {
-    let mut m = Vec::with_capacity(64 + peer_id.len() + addr.len() + x_pk.len() + ek.len());
-    m.extend_from_slice(b"musdm-peer-record-v1\0");
+pub fn peer_record_msg(rec: &PeerRecord) -> Vec<u8> {
+    let (peer_id, addr, x_pk, ek, seq) = (&rec.peer_id, &rec.addr, &rec.x_pk, &rec.ek, rec.seq);
+    let mut m = Vec::with_capacity(68 + peer_id.len() + addr.len() + x_pk.len() + ek.len());
+    // ⭐ LEAF-TO-PROVER: v2 signs the offered proving threads too (one encoding: every record states them, 0 included)
+    m.extend_from_slice(b"musdm-peer-record-v2\0");
     m.extend_from_slice(&(peer_id.len() as u32).to_le_bytes());
     m.extend_from_slice(peer_id.as_bytes());
     m.extend_from_slice(&(addr.len() as u32).to_le_bytes());
@@ -87,6 +101,7 @@ pub fn peer_record_msg(peer_id: &str, addr: &str, x_pk: &[u8], ek: &[u8], seq: u
     m.extend_from_slice(&(ek.len() as u32).to_le_bytes());
     m.extend_from_slice(ek);
     m.extend_from_slice(&seq.to_le_bytes());
+    m.extend_from_slice(&rec.prove_threads.to_le_bytes());
     m
 }
 
@@ -107,6 +122,102 @@ pub fn onion_host_of(addr: &str) -> Option<String> {
         .map(|o| o.as_str().to_string())
 }
 
+impl PeerDirectory {
+    /// ⭐⭐ FIN-CERT-DIRECT D1 — the address the node with owner id `owner` attested (its node key IS its vote key, DB-341, so a
+    /// lock committee member, drawn by vote-key id, is found by its own id). One map read.
+    #[must_use]
+    pub fn addr_of_owner(&self, owner: &[u8; 32]) -> Option<String> {
+        self.by_owner.get(owner).map(|g| g.record.addr.clone())
+    }
+
+    /// ⭐⭐ LF-6 — the hidden service address (`mix:<hex>`) the node with owner id `owner` attested on our own network. One map read.
+    #[must_use]
+    pub fn mix_of_owner(&self, owner: &[u8; 32]) -> Option<String> {
+        self.mix_by_owner.get(owner).map(|g| crate::pqmix::service_addr_string(&g.record.addr))
+    }
+
+    /// ⭐⭐ LF-6 — verify and adopt a node's signed hidden-service record: a new owner or a strictly newer `seq` is `Adopted` (the
+    /// caller re-gossips it) and its KEM key and intros are filed where the mix leg reads them (`pqmix::note_service`); this node's
+    /// own record is never filed. Bounded by [`MAX_PEERS`]. Not persisted: every node re-announces its own each `announce` period.
+    pub fn adopt_mix(&mut self, g: &MixServiceGossip) -> PeerOutcome {
+        let Some(owner) = g.verify() else { return PeerOutcome::BadSig };
+        if self.is_self(&owner) {
+            return PeerOutcome::Unchanged;
+        }
+        match self.mix_by_owner.get(&owner) {
+            Some(cur) if cur.record.seq >= g.record.seq => return PeerOutcome::Unchanged,
+            None if self.mix_by_owner.len() >= MAX_PEERS => return PeerOutcome::Unchanged,
+            _ => {}
+        }
+        crate::pqmix::note_service(g.record.addr, g.record.kem_pk.clone(), g.record.intros.clone());
+        // O1-INFINITY-REVIEWED: one entry per peer NODE (never per note, spend or block), refused past MAX_PEERS = 4,096 just above, the
+        // same bound the onion directory holds: at most 4,096 × ≈ 6.5 KB ≈ 27 MB, f(fixed constants), whatever the height.
+        self.mix_by_owner.insert(owner, g.clone());
+        PeerOutcome::Adopted
+    }
+}
+
+/// ⭐⭐ LF-6 (lane o1, 2026-12-02; docs/LOCK-FINAL-DEEP-AUDIT-20261202.md LF-6) — A NODE'S HIDDEN SERVICE ON OUR OWN NETWORK: its address
+/// (a hash of its mix service key, never an IP, a relay face or a hop id), its ML-KEM key (asks are sealed to it), and its intro relays
+/// (mix ids). Signed by the NODE key (the vote key, DB-341), so a lock committee member drawn by its id is reached on our network by the
+/// record it signed. Gossiped as its own appended message (`WireMsg::MixService`), so an older peer ignores it and nothing about the
+/// onion record changes. AI RESISTANT (a)+(c): a forged record fails the ML-DSA check; a node naming someone else's address only
+/// misdirects asks for ITSELF, and every answer is a signed lock verified at the asker's door. SCALE: one ≈ 6.5 KB record a node,
+/// at most MAX_PEERS held. PRIVACY: what an observer learns is "validator V is reachable at hidden address A through intros I" — no IP.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MixServiceRecord {
+    pub addr: [u8; 32],
+    pub kem_pk: Vec<u8>,
+    pub intros: Vec<[u8; 32]>,
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MixServiceGossip {
+    pub record: MixServiceRecord,
+    pub pubkey: Vec<u8>,
+    pub sig: Vec<u8>,
+}
+
+/// The exact bytes a node signs for its hidden-service record (length-prefixed, its own domain).
+#[must_use]
+pub fn mix_service_msg(r: &MixServiceRecord) -> Vec<u8> {
+    let mut m = Vec::with_capacity(64 + r.kem_pk.len() + 32 * r.intros.len());
+    m.extend_from_slice(b"musdm-mix-service-v1\0");
+    m.extend_from_slice(&r.addr);
+    m.extend_from_slice(&(r.kem_pk.len() as u32).to_le_bytes());
+    m.extend_from_slice(&r.kem_pk);
+    m.extend_from_slice(&(r.intros.len() as u32).to_le_bytes());
+    for i in &r.intros {
+        m.extend_from_slice(i);
+    }
+    m.extend_from_slice(&r.seq.to_le_bytes());
+    m
+}
+
+impl MixServiceGossip {
+    #[must_use]
+    pub fn to_wire(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).unwrap_or_default()
+    }
+    #[must_use]
+    pub fn from_wire(bytes: &[u8]) -> Option<MixServiceGossip> {
+        crate::chain_object::decode_exact(bytes)
+    }
+    /// The owner id `H(pubkey)` when the record is well formed (a valid KEM key, at most the mix's intro count) and its
+    /// signature verifies; `None` (refused) otherwise.
+    #[must_use]
+    pub fn verify(&self) -> Option<[u8; 32]> {
+        if !crate::pqmix::packet::kem_pk_is_valid(&self.record.kem_pk) || self.record.intros.len() > crate::pqmix::runtime::SERVICE_INTROS {
+            return None;
+        }
+        if !ml_dsa_verify(&mix_service_msg(&self.record), &self.pubkey, &self.sig) {
+            return None;
+        }
+        Some(pubkey_id(&self.pubkey))
+    }
+}
+
 impl PeerGossip {
     /// Postcard wire bytes for gossip over the fixed cell transport.
     pub fn to_wire(&self) -> Vec<u8> {
@@ -125,13 +236,10 @@ impl PeerGossip {
         if onion_host_of(&self.record.addr).is_none() {
             return None; // rejects IPs / non-onion / malformed multiaddr
         }
-        let msg = peer_record_msg(
-            &self.record.peer_id,
-            &self.record.addr,
-            &self.record.x_pk,
-            &self.record.ek,
-            self.record.seq,
-        );
+        if self.record.prove_threads > PROVE_THREADS_MAX {
+            return None; // a claim past the cap is refused whole, never clamped (one record, one meaning)
+        }
+        let msg = peer_record_msg(&self.record);
         if !ml_dsa_verify(&msg, &self.pubkey, &self.sig) {
             return None;
         }
@@ -162,6 +270,8 @@ pub struct PeerDirectory {
     /// The dialer-side skip catches it at the last moment; this stops it being RECORDED at all, which is the
     /// correct layer — nothing downstream can then act on a peer entry that should never have existed.
     self_owner: Option<[u8; 32]>,
+    /// ⭐⭐ LF-6: each owner's signed hidden-service record (`MixServiceGossip`). Bounded by [`MAX_PEERS`]; in RAM only.
+    mix_by_owner: HashMap<[u8; 32], MixServiceGossip>,
 }
 
 impl PeerDirectory {
@@ -171,6 +281,7 @@ impl PeerDirectory {
             by_owner: HashMap::new(),
             persist_path: None,
             self_owner: None,
+            mix_by_owner: HashMap::new(),
         }
     }
 
@@ -181,6 +292,7 @@ impl PeerDirectory {
             by_owner: HashMap::new(),
             persist_path: Some(path),
             self_owner: None,
+            mix_by_owner: HashMap::new(),
         };
         d.load();
         d
@@ -312,12 +424,6 @@ impl PeerDirectory {
     }
 
     /// Every known dialable peer record — the (re-)dial set for the auto-peer loop on boot + on each adopt.
-    /// The address the node with owner id `owner` attested (its self-signed record), if this node holds it. One map read.
-    #[must_use]
-    pub fn addr_of_owner(&self, owner: &[u8; 32]) -> Option<String> {
-        self.by_owner.get(owner).map(|g| g.record.addr.clone())
-    }
-
     pub fn peers(&self) -> Vec<PeerRecord> {
         self.by_owner.values().map(|g| g.record.clone()).collect()
     }
@@ -349,6 +455,11 @@ impl PeerDirectory {
     /// Number of distinct known peers.
     pub fn len(&self) -> usize {
         self.by_owner.len()
+    }
+
+    /// The owner ids (`H(pubkey)`) of the known peers — LOCK-ASK-IDS diagnostics (lane o1, 2026-12-02). Bounded by [`MAX_PEERS`].
+    pub fn owner_ids(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.by_owner.keys()
     }
     pub fn is_empty(&self) -> bool {
         self.by_owner.is_empty()
@@ -461,6 +572,7 @@ mod sampler_tests {
                 x_pk: vec![],
                 ek: vec![],
                 seq: 0,
+                prove_threads: 0,
             })
             .collect()
     }
@@ -532,7 +644,7 @@ mod sampler_tests {
 /// Exposed (test-only) rather than copied: a hand-rolled record in another module drifts from what the wire
 /// actually carries, and then the test passes on a shape the network never produces.
 #[cfg(test)]
-pub(crate) fn signed_record_for_test(
+pub fn signed_record_for_test(
     pk: &[u8],
     sk: &[u8],
     onion: &str,
@@ -546,8 +658,9 @@ pub(crate) fn signed_record_for_test(
         x_pk: vec![1u8; 32],
         ek: vec![2u8; 64],
         seq,
+        prove_threads: 0,
     };
-    let msg = peer_record_msg(&rec.peer_id, &rec.addr, &rec.x_pk, &rec.ek, rec.seq);
+    let msg = peer_record_msg(&rec);
     let sig = crate::pqauth::ml_dsa_sign(&msg, sk).unwrap();
     PeerGossip {
         record: rec,

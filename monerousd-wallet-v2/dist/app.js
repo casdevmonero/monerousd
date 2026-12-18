@@ -34,9 +34,25 @@ const WARN_IRREVERSIBLE = 'This cannot be undone: a payment on MonerousD is fina
 function usdText(v) { const n = Number(v); const sub = n > 0 && n < 0.01; return '$' + n.toLocaleString('en-US', { minimumFractionDigits: sub ? 3 : 2, maximumFractionDigits: sub ? 3 : 2 }); }
 // A COST is shown rounded UP to the shown precision: what the user is charged never exceeds what the dialog said (0.25 % of
 // $2.50 is $0.00625 — shown $0.007, never $0.006). Amounts received keep usdText's ordinary rounding.
-function usdCostText(v) { const n = Number(v); const d = n > 0 && n < 0.01 ? 1000 : 100; return usdText(Math.max(0, Math.ceil(n * d - 1e-9)) / d); }
-// §BR-14: every USDm spend pays the flat network fee once per spend (a cash-out pays it once per piece); an SAT transfer or
-// bond, a reward claim and a validator unbond spend no USDm note and pay none — shown as $0.00, never hidden.
+function usdCostText(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return 'No dollar price available';
+  // Ceil the decimal quote itself. A fixed epsilon can erase tiny fees
+  // or round a charge just above a cent boundary down to the lower cent.
+  if (n === 0) return '$0.00';
+  const digits = n <= 0.009 ? 3 : 2;
+  const { significant, power } = paymentDecimal(String(n));
+  const shift = power + digits;
+  const divisor = 10n ** BigInt(Math.max(0, -shift));
+  const scaled = BigInt(significant) * 10n ** BigInt(Math.max(0, shift));
+  const quote = ((scaled + divisor - 1n) / divisor).toString().padStart(digits + 1, '0');
+  return '$' + BigInt(quote.slice(0, -digits)).toLocaleString('en-US') + '.' + quote.slice(-digits);
+}
+// SEND-DOLLARS-EXACT (lane eco, 2026-12-07): a USDm amount IS dollars, so a confirmation shows it to its last digit (always at least
+// the cents, at most USDm's eight places): what you send, the fee and the total then add up on screen. MEASURED (fd13 lap 16f,
+// ui-live-send-max): Max sent 29.999 USDm and the dialog read "You send $30.00 · Network fee $0.001 · Total $30.00".
+function usdExactText(v) { const n = Math.round(Number(v) * 1e8) / 1e8; return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8 }); }
+// Asset transfers quote their USDm cost for the selected inputs.
 // ⭐ §BR-12 — the wallet's own interface fee, shown in dollars before the user acts (paid to the wallet's publisher with
 // the other app fees in one ordinary transfer each week; the same action through another app pays none).
 const APP_FEE_DETAIL = 'goes to the wallet\'s publisher with your other app fees, once a week';
@@ -47,16 +63,610 @@ async function assetUsdPrice(asset) {
   try { const p = await walletCore('wallet_asset_price', { asset }); const u = Number(p && p.usd); return u > 0 ? u : null; }
   catch (_) { return null; }
 }
-function confirmCost({ title, lines, warning, confirmLabel }) {
+// ⭐ PRICE-INSTANT (lane o1, 2026-12-02; user that day: "imagine opening metamask and having to wait for dollar prices to show up"):
+// a held coin's dollars never wait on that coin's own chain. MEASURED before (run 27, `ui-live-*-holding`; app.js `coinHolding`):
+// the card wrote its dollars only after `wallet_<coin>_holding` returned (the coin's chain read through Tor, seconds), and every
+// open started blank. Now: the PRICE is the chain's mark read from this wallet's own node once a minute per coin, shared by every
+// card (one read in flight per coin); the AMOUNT before the chain answers, and the price before the node answers, are the last
+// ones this wallet saw on this network (owner-approved storage: ~/.claude/hooks/user-approved-local-storage.txt `app.js:heldRemember`,
+// `app.js:priceRemember`). Each is replaced the moment its source answers. Five amounts per saved wallet and network. A send never reads
+// them: its confirmation re-reads the chain and the mark (`wallet_<coin>_send_quote`).
+// DIGITAL-CASH-PRIVACY-REVIEWED: public prices and this device's own amounts, kept on this device only.
+const _px = {};
+function priceRemembered(ticker) {
+  try { const v = JSON.parse(localStorage.getItem('musd.px.' + ticker) || 'null'); return v && Number(v.usd) > 0 ? Number(v.usd) : null; } catch (_) { return null; }
+}
+function priceRemember(ticker, usd) { try { localStorage.setItem('musd.px.' + ticker, JSON.stringify({ usd, at: Date.now() })); } catch (_) { /* private mode: this session only */ } }
+// Only the open id reported by the core can select a remembered amount.
+// Never assign a legacy device-wide amount to whichever wallet opens first.
+function heldKey(id, session = state.holdings) {
+  return session && typeof session.owner === 'string' && /^[0-9a-f]{16}$/.test(session.owner) &&
+    /^(testnet|mainnet)$/.test(session.net) ? 'musd.held.' + session.net + '.' + session.owner + '.' + id : null;
+}
+function heldRemembered(id) {
+  const key = heldKey(id);
+  if (!key) return null;
+  try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return Number.isFinite(v?.amt) && v.amt >= 0 ? v.amt : null; } catch (_) { return null; }
+}
+function heldRemember(id, amt) {
+  const key = heldKey(id);
+  if (!key || !Number.isFinite(amt) || amt < 0) return;
+  try { localStorage.setItem(key, JSON.stringify({ amt, at: Date.now() })); } catch (_) { /* private mode: this session only */ }
+}
+// All native cards share one read per coin per open session. Old reads
+// finish in their own slot, even when the same wallet has since reopened.
+function holdingCurrent(session) {
+  return !!session && session === state.holdings && session.net === state.net;
+}
+function readHolding(key, force, ttl, render) {
+  const session = state.holdings;
+  if (!holdingCurrent(session)) return Promise.resolve(null);
+  const slot = session.reads[key] || (session.reads[key] = {});
+  if (slot.read) return slot.read;
+  if (!force && state[key] && Date.now() - slot.at < ttl) return Promise.resolve(state[key]);
+  slot.read = render(session).then(h => {
+    if (!holdingCurrent(session)) return null;
+    if (h) slot.at = Date.now();
+    // Keep open forms tied to the same read that just painted Home.
+    // A failed read must also clear the earlier spendable amount.
+    for (const f of document.querySelectorAll('.amt-field[data-ticker]:not([data-tag])')) {
+      if (AMT_HOLDING[f.dataset.ticker]?.[0] === key) amtAvail(f);
+    }
+    return h;
+  }).finally(() => { slot.read = null; });
+  return slot.read;
+}
+// The chain's dollars per `ticker`: the remembered one at once, the node's within one read (one in flight, reused for a minute).
+function coinPrice(ticker) {
+  const p = _px[ticker] || (_px[ticker] = { usd: priceRemembered(ticker), at: 0, inflight: null, read: false });
+  if (p.inflight) return p.inflight;
+  if (p.at && Date.now() - p.at < 60000) return Promise.resolve(p.usd);
+  p.inflight = walletCore('wallet_asset_price', { asset: ticker })
+    .then((r) => { const u = Number(r && r.usd); if (u > 0) { p.usd = u; p.at = Date.now(); priceRemember(ticker, u); } return p.usd; })
+    .catch(() => p.usd)
+    .finally(() => { p.read = true; p.inflight = null; });
+  return p.inflight;
+}
+// What a holding card's dollar line says for `amt` of `ticker`: the dollars when any price is known, live progress while the first
+// read is out, and a plain statement once the node has answered with no mark — never a blank.
+function holdingUsdLine(ticker, amt) {
+  const p = _px[ticker];
+  if (p && p.usd != null) return usdText(Number(amt || 0) * p.usd);
+  if (p && !p.read) return 'Reading the dollar price…';
+  return 'No dollar price on the chain yet';
+}
+// Paint a holding card from what is known NOW, then from each source as it answers: the amount (remembered, then the chain's) and the
+// price (remembered, then the node's). `read` is the coin's own holding read; returns its answer (or throws its error).
+async function paintHolding(o, read) {
+  const session = state.holdings;
+  const n = (v) => Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: o.digits });
+  let amt = o.known != null ? o.known : (o.scanPending ? null : heldRemembered(o.id));
+  if (amt != null && o.known == null) o.amtEl.textContent = n(amt) + ' ' + o.ticker;
+  const paintUsd = () => {
+    if (!holdingCurrent(session) || amt == null) return;
+    o.usdEl.textContent = holdingUsdLine(o.ticker, amt);
+    // TOTAL-USD: this row's own dollars, handed to the total (null while the coin has no price: named, never guessed)
+    const p = _px[o.ticker];
+    if (typeof setTotalPart === 'function') setTotalPart(o.id, p && p.usd != null ? Number(amt) * p.usd : null, Number(amt) > 0);
+  };
+  coinPrice(o.ticker).then(paintUsd);
+  paintUsd();
+  let h;
+  try {
+    h = await read();
+  } catch (e) {
+    // A late price cannot turn a failed balance read back into a dollar total.
+    amt = null;
+    throw e;
+  }
+  if (!holdingCurrent(session)) return null;
+  amt = Number(h[o.key] || 0);
+  heldRemember(o.id, amt);
+  o.amtEl.textContent = n(h[o.key]) + ' ' + o.ticker;
+  paintUsd();
+  // COIN-SHELF: a coin that holds or is receiving anything stands under "Your coins"
+  if (typeof shelveCoin === 'function') shelveCoin(o.id, amt, Number(h['arriving_' + o.key] || 0) + Number(h.arriving_sats || 0));
+  return h;
+}
+
+// ⭐ TOTAL-USD (lane o1, 2026-12-02; user that day: "the value of of all assets whether held, usdm, tokens etc should show up as the total
+// balance in the amount of dollars"): the hero's big figure is EVERYTHING this wallet holds, in dollars — USDm at a dollar each, every
+// held coin at the chain's mark (`coinPrice`), SAT and any priced token at their last price — summed from the same figures each row
+// shows (one source: each painter hands its own row's dollars here, so the total can never disagree with the rows under it). A holding
+// with no dollar price yet is named beside the label, never guessed. `#homeBalance` stays the USDm figure, on its own line under it.
+// DIGITAL-CASH-PRIVACY-REVIEWED: this wallet's own holdings times public prices, painted on this device only.
+const _totalParts = new Map(); // key -> { usd: number|null }
+function setTotalPart(key, usd, held) {
+  if (!held) _totalParts.delete(key); else _totalParts.set(key, { usd: usd == null || !Number.isFinite(Number(usd)) ? null : Number(usd) });
+  paintTotal();
+}
+function paintTotal() {
+  const el = document.getElementById('homeTotal');
+  if (!el) return;
+  let sum = 0, unpriced = 0, any = false;
+  for (const p of _totalParts.values()) { any = true; if (p.usd == null) unpriced++; else sum += p.usd; }
+  const note = document.getElementById('homeTotalNote');
+  if (_totalParts.get('usdm')?.usd === null) {
+    el.textContent = '$—';
+    if (note) note.textContent = ' · checking balance';
+    return;
+  }
+  if (note) note.textContent = unpriced ? ' · ' + unpriced + ' holding' + (unpriced === 1 ? '' : 's') + ' not priced yet' : '';
+  if (!any) return;
+  el.textContent = usdText(sum);
+}
+
+// ⭐ AMOUNT-BOX (lane o1, 2026-12-02; user that day: "add a "max" button to the amount boxes for all assets that allows you to send the
+// max for that asset minus fees" · "add a usd conversion for sending held assets so they can send in usd instead of entering 0.01" ·
+// "the amount spendable should also show the live usd value" · "the wallet should be able to send your max usdm balance"). ONE amount
+// box for every asset, built by `amountBox` and driven by one page-level handler, so every send, swap and provide form behaves the same:
+//   • the coin box keeps its form's own id (every form reads it as before); a ⇅ flip swaps in a DOLLAR box whose figure is turned into
+//     the coin amount at the chain's own price as the person types (rounded DOWN to the coin's last digit, never more than they typed);
+//   • under it, live, "≈ $…" of what is typed, and "Spendable N COIN ≈ $…" of what is held, at the coin's own text size, not a footnote;
+//   • Max uses max_send_atomic for USDm, SAT and tokens. The send quote names the fee for just the notes used. Small notes
+//     that cannot pay their own fee stay in the wallet. For a held coin use
+//     `wallet_coin_max` (its own chain's fee rule — holdings.rs `coin_max_blocking`). The send's own confirmation still re-reads every cost.
+// One balance and at most one send quote, or one native maximum per press.
+const AMT_DIGITS = { USDm: 8, SAT: 8, BTC: 8, XMR: 12, ETH: 9, SOL: 9, ZEC: 8 };
+const AMT_NAMES = { USDm: 'USDm', SAT: 'SAT', BTC: 'Bitcoin', XMR: 'Monero', ETH: 'Ether', SOL: 'SOL', ZEC: 'Zcash' };
+const AMT_HOLDING = { BTC: ['btcHolding', 'spendable_btc'], XMR: ['xmrHolding', 'spendable_xmr'], ETH: ['eth', 'spendable_eth', 18], SOL: ['sol', 'spendable_sol'], ZEC: ['zec', 'spendable_zec'] };
+function amtDigits(t, purpose) {
+  return (purpose === 'send' && AMT_HOLDING[t]?.[2]) || AMT_DIGITS[t] || 8;
+}
+const FLIP_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v14m0 0-3-3m3 3 3-3M17 20V6m0 0-3 3m3-3 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+function amtText(v, d) { const s = Number(v || 0).toFixed(d); return s.indexOf('.') < 0 ? s : s.replace(/0+$/, '').replace(/\.$/, ''); }
+function amountBox(o) {
+  const t = o.ticker, d = amtDigits(t, o.purpose || 'send'), usdm = t === 'USDm';
+  return '<div class="amt-field' + (usdm ? ' amt-dollars' : '') + '" data-ticker="' + t + '" data-purpose="' + (o.purpose || 'send') + '">' +
+    '<div class="amt-box">' +
+      '<input class="amt-input amt-coin" id="' + o.id + '" type="number" min="0" step="' + (1 / Math.pow(10, d)).toFixed(d) + '" inputmode="decimal" placeholder="' + (o.placeholder || '0.00') + '" aria-label="Amount in ' + t + '">' +
+      '<input class="amt-input amt-usd" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" aria-label="Amount in US dollars" hidden>' +
+      '<span class="amt-unit">' + t + '</span>' +
+      '<button class="amt-max" type="button" title="The most you can ' + (o.purpose === 'swap' ? 'swap' : 'send') + ', after its fees">Max</button>' +
+    '</div>' +
+    '<div class="amt-foot">' +
+      (usdm ? '' : '<button class="amt-flip" type="button" title="Enter the amount in dollars">' + FLIP_SVG + '<span class="amt-alt">≈ $0.00</span></button>') +
+      '<span class="amt-avail">Reading what you hold…</span>' +
+    '</div>' +
+  '</div>';
+}
+function amtPriceNow(t) {
+  if (t === 'USDm') return 1;
+  if (t === 'SAT') { const e = typeof _heldPx !== 'undefined' && _heldPx.get('SAT'); return e && e.usd != null ? e.usd : null; }
+  const p = _px[t]; return p && p.usd != null ? p.usd : null;
+}
+function amtPrice(t) {
+  if (t === 'USDm') return Promise.resolve(1);
+  // SAT: the held list's own cached price (`heldUsdPer`), else one market read that fills that same cache
+  if (t === 'SAT') {
+    const now = amtPriceNow('SAT');
+    return now != null ? Promise.resolve(now) : earnSatUsdMarket().then((u) => { if (u != null) _heldPx.set('SAT', { usd: u, at: Date.now(), busy: false }); return u; });
+  }
+  return coinPrice(t);
+}
+function satTagHex() {
+  if (_satStatus && _satStatus.sat_tag_hex) return _satStatus.sat_tag_hex;
+  const m = window.__ASSET_SYMBOLS || {}; return Object.keys(m).find((k) => m[k] === 'SAT') || null;
+}
+// Total assets can include reserved inputs. Only max_send_atomic sums the
+// selectable non-cash notes. An absent entry in that map means none.
+function selectableAsset(b, tag) {
+  if (!verifiedHomeRead(b) || !b.assets_atomic || !b.max_send_atomic) return null;
+  const key = tag || satTagHex();
+  if (!key) return null;
+  const held = b.assets_atomic[key] ?? 0, available = b.max_send_atomic[key] ?? 0;
+  if (![held, available].every(n => Number.isSafeInteger(n) && n >= 0) || available > held) return null;
+  if (!tag && b.spendable_sat_atomic !== undefined && b.spendable_sat_atomic !== String(available)) return null;
+  return available;
+}
+// The Send form and Home use one ordered balance read. An asset's symbol
+// never determines its units when a directory tag is present.
+function paintSendAvailable(b, field = document.getElementById('sendAmountField')) {
+  const line = field?.querySelector('.amt-avail');
+  if (!line) return;
+  const {tag, ticker} = field.dataset;
+  const cash = !tag && ticker === 'USDm', nft = tag && field.classList.contains('amt-nft');
+  const units = cash ? (verifiedHomeRead(b) ? b.atomic : null) : selectableAsset(b, tag);
+  if (units == null || (nft && units > 1)) {
+    line.dataset.max = '';
+    line.textContent = 'Checking spendable balance…';
+  } else if (line.dataset.max !== '1') {
+    const amount = atomicDecimal(units, nft ? 0 : 8);
+    const px = !tag && ticker === 'SAT' ? amtPriceNow(ticker) : null;
+    line.innerHTML = 'Spendable <b>' + escapeHtml(amount + ' ' + ticker) + '</b>' +
+      (px == null ? '' : ' <span class="amt-avail-usd">≈ ' + escapeHtml(usdText(Number(amount) * px)) + '</span>');
+  }
+}
+// The most one send (or swap) of `t` moves after its fees: { max, feeUsd, pieces }.
+// Max and approval must price the same selection. The core chooses the notes
+// again at approval. Never use the Max result to authorize a later send.
+async function quotedAssetFee(b, tag, atomic, verifiedCharge = null) {
+  const unit = tag === 'USDM' ? NETWORK_FEE_USD : b?.asset_send_fee_usdm;
+  const perInput = unit === 0 ? 0 : paymentUnits(String(unit));
+  if (typeof unit !== 'number' || perInput === null || !Number.isFinite(b.usdm) || b.usdm < 0 ||
+      !Number.isSafeInteger(atomic) || atomic < 1) throw new Error('Cannot verify the network fee.');
+  const q = verifiedCharge ? verifiedCharge.network_quote :
+    await walletCore('wallet_asset_send_quote', { asset_tag_hex: tag, atomic });
+  if (!walletReplyOk(q) || q.asset !== tag || q.atomic !== atomic || !Number.isSafeInteger(q.pieces) || q.pieces < 1 || q.pieces > atomic ||
+      !Number.isSafeInteger(q.max_fee_atomic) || q.max_fee_atomic !== perInput * q.pieces) {
+    throw new Error('Cannot verify the network fee.');
+  }
+  return q;
+}
+async function amtMax(t, purpose, tag) {
+  if (t === 'USDm' || t === 'SAT' || tag) {
+    const b = await walletCore('wallet_balance');
+    // each note the send spends pays its own network fee: what Max leaves behind IS those fees
+    if (!tag && t === 'USDm') {
+      // A leftover note is not a fee. Bind the quote to the exact payable
+      // amount and require a lossless round trip through the Send control.
+      const units = b?.max_send_atomic?.['0'.repeat(48)];
+      if (!verifiedHomeRead(b) || !Number.isSafeInteger(units) || units < 0 || units > b.atomic) {
+        throw Error('Cannot verify the spendable USDm amount.');
+      }
+      if (units === 0) return { max: 0 };
+      const text = atomicDecimal(units, 8);
+      if (paymentUnits(text) !== units) throw Error('The send amount cannot be entered exactly.');
+      const q = await quotedAssetFee(b, 'USDM', units);
+      if (q.max_fee_atomic > b.atomic - units) throw Error('The balance changed. Check Max again.');
+      return { max: Number(text), text, notes: q.pieces, feeAtomic: q.max_fee_atomic };
+    }
+    // SAT and every token: nothing of the asset is held back (its network fee is paid in USDm, SAT-PRIV's fee stamp), and the send moves
+    // across all their notes (ANY-AMOUNT): everything held
+    const atomic = selectableAsset(b, tag);
+    if (atomic == null) throw Error('Cannot verify the spendable asset balance.');
+    if (!atomic) return { max: 0 };
+    if (purpose !== 'send') return { max: atomic / 1e8 };
+    const text = atomicDecimal(atomic, 8);
+    if (paymentUnits(text) !== atomic) throw Error('The asset amount cannot be entered exactly.');
+    const q = await quotedAssetFee(b, tag || 'SAT', atomic).catch(() => { throw new Error('Cannot verify the network fee.'); });
+    return { max: Number(text), text, feeAtomic: q.max_fee_atomic, notes: q.pieces };
+  }
+  const btcSwap = t === 'BTC' && purpose === 'swap';
+  const target = btcSwap ? state.btcSwapTo : null;
+  const kind = btcSwap && target && target !== 'USDm' ? 'pool' : purpose === 'swap' ? 'swap' : 'send';
+  const r = await walletCore('wallet_coin_max', { coin: t, purpose: kind });
+  if (btcSwap && target !== state.btcSwapTo) throw new Error('Swap destination changed. Check Max again.');
+  if (purpose === 'send' || btcSwap) {
+    const d = amtDigits(t, purpose);
+    const exact = v => typeof v === 'string' && /^(0|[1-9]\d{0,38})$/.test(v) && BigInt(v) < (1n << 128n);
+    if (r?.coin !== t || r.purpose !== purpose || r.atomic_unit !== '1' + '0'.repeat(d) ||
+        !exact(r.max_units) || !exact(r.fee_units) || (r.max_units !== '0' && r.fee_units === '0')) {
+      throw new Error('The network amount or fee is inconsistent.');
+    }
+    const text = atomicDecimal(r.max_units, d);
+    return { max: Number(text), text, feeUsd: r.fee_usd, feeText: atomicDecimal(r.fee_units, d) };
+  }
+  return { max: Number(r.max || 0), feeUsd: r.fee_usd, fee: Number(r.fee || 0), pieces: r.pieces_n };
+}
+function amtFieldOf(node) { return node && node.closest ? node.closest('.amt-field') : null; }
+function amtLeaveMax(f) { const av = f.querySelector('.amt-avail'); if (av && av.dataset.max === '1') { av.dataset.max = ''; amtAvail(f); } }
+function amtAlt(f) {
+  const t = f.dataset.ticker, alt = f.querySelector('.amt-alt');
+  if (!alt) return;
+  const coin = parseFloat(f.querySelector('.amt-coin').value || '0'), px = amtPriceNow(t);
+  if (f.dataset.mode === 'usd') alt.textContent = '≈ ' + (f.querySelector('.amt-coin').value || '0') + ' ' + t;
+  else alt.textContent = px == null ? 'No dollar price yet' : '≈ ' + usdText((coin || 0) * px);
+  const flip = f.querySelector('.amt-flip');
+  if (flip) flip.disabled = px == null;
+}
+function readAtomic128(text) {
+  if (typeof text !== 'string' || !/^(0|[1-9]\d{0,38})$/.test(text)) return null;
+  const n = BigInt(text);
+  return n < (1n << 128n) ? n : null;
+}
+// The spendable line and the review use the same exact holding. A rounded
+// coin total may include incoming funds and cannot authorize a payment.
+function holdingUnits(ticker, places) {
+  const key = AMT_HOLDING[ticker]?.[0], h = key && state[key];
+  if (h?.coin !== ticker || h.atomic_unit !== '1' + '0'.repeat(places)) return null;
+  return readAtomic128(h.spendable_atomic);
+}
+async function amtAvail(f) {
+  const t = f.dataset.ticker, el = f.querySelector('.amt-avail');
+  if (!el || el.dataset.max === '1') return;
+  const session = state.holdings, tag = f.dataset.tag;
+  const current = () => el.dataset.max !== '1' && t === f.dataset.ticker &&
+    tag === f.dataset.tag && session === state.holdings && f.isConnected;
+  const show = (amount, value) => {
+    if (!current()) return;
+    const px = tag || t === 'USDm' ? null : amtPriceNow(t);
+    el.innerHTML = 'Spendable <b>' + escapeHtml(amount + ' ' + t) + '</b>' +
+      (px == null ? '' : ' <span class="amt-avail-usd">≈ ' + escapeHtml(usdText(value * px)) + '</span>');
+    amtAlt(f);
+  };
+  try {
+    // Show the exact native amount even if the price is still loading.
+    // A late price must use the latest balance for both displayed units.
+    if (!tag && AMT_HOLDING[t]) {
+      const native = () => {
+        if (!current()) return;
+        const places = amtDigits(t, 'send'), units = holdingUnits(t, places);
+        if (units == null) { el.textContent = 'Checking spendable balance…'; return; }
+        const amount = atomicDecimal(units, places);
+        show(amount, Number(amount));
+      };
+      native();
+      await amtPrice(t);
+      native();
+      return;
+    }
+    el.textContent = 'Checking spendable balance…';
+    const result = await renderUsdBalance();
+    if (current() && result?.read === _balancePaint && f.id !== 'sendAmountField') paintSendAvailable(result.balance, f);
+  } catch (_) { if (current()) el.textContent = ''; }
+}
+function amtInit(f) {
+  if (f.dataset.init === '1') return;
+  f.dataset.init = '1';
+  if (state.amtUsd && f.dataset.ticker !== 'USDm') amtSetMode(f, 'usd');
+  if (f.id !== 'sendAmountField') amtAvail(f);
+}
+function amtSetMode(f, mode) {
+  const coin = f.querySelector('.amt-coin'), usd = f.querySelector('.amt-usd'), unit = f.querySelector('.amt-unit'), t = f.dataset.ticker;
+  if (mode === 'usd' && amtPriceNow(t) == null) mode = 'coin';
+  f.dataset.mode = mode;
+  coin.hidden = mode === 'usd'; usd.hidden = mode !== 'usd';
+  unit.textContent = mode === 'usd' ? 'USD' : t;
+  if (mode === 'usd') { const px = amtPriceNow(t), c = parseFloat(coin.value || ''); usd.value = c > 0 && px ? (c * px).toFixed(2) : ''; }
+  amtAlt(f);
+}
+document.addEventListener('input', (ev) => {
+  const f = amtFieldOf(ev.target);
+  if (!f) return;
+  const t = f.dataset.ticker, d = amtDigits(t, f.dataset.purpose);
+  if (ev.target.classList.contains('amt-usd')) {
+    // dollars typed: the coin box gets the coin amount at the chain's price, rounded DOWN, and its own listeners run (quotes, gates)
+    const px = amtPriceNow(t);
+    const coin = f.querySelector('.amt-coin');
+    coin.value = dollarsToCoin(ev.target.value, px, d);
+    amtLeaveMax(f);
+    coin.dispatchEvent(new Event('input', { bubbles: true }));
+    return;
+  }
+  if (ev.target.classList.contains('amt-coin')) {
+    // the person typed over a Max: the line goes back to what they hold (Max's own fill is a synthetic event and keeps its line)
+    if (ev.isTrusted) amtLeaveMax(f);
+    amtAlt(f);
+  }
+});
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest && ev.target.closest('.amt-max, .amt-flip');
+  const f = amtFieldOf(btn);
+  if (!btn || !f) return;
+  ev.preventDefault();
+  if (btn.classList.contains('amt-flip')) {
+    const to = f.dataset.mode === 'usd' ? 'coin' : 'usd';
+    state.amtUsd = to === 'usd';
+    amtSetMode(f, to);
+    (to === 'usd' ? f.querySelector('.amt-usd') : f.querySelector('.amt-coin')).focus();
+    return;
+  }
+  const t = f.dataset.ticker, d = AMT_DIGITS[t] || 8, el = f.querySelector('.amt-avail'), coin = f.querySelector('.amt-coin');
+  const tag = f.dataset.tag, purpose = f.dataset.purpose, network = state.net;
+  const session = _activitySession;
+  if (state.openingWallet) return;
+  const revision = _paymentRevision, original = coin.value;
+  const current = () => f.isConnected && revision === _paymentRevision && coin.value === original && state.net === network && f.dataset.ticker === t &&
+    f.dataset.tag === tag && f.dataset.purpose === purpose && el.dataset.max === '1';
+  btn.disabled = true; btn.classList.add('busy');
+  el.dataset.max = '1'; el.textContent = 'Working out the most you can ' + (f.dataset.purpose === 'swap' ? 'swap' : 'send') + ' after fees…';
+  try {
+    const m = await amtMax(t, purpose, tag);
+    if (session !== _activitySession) return;
+    if (!current()) { if (f.isConnected) amtLeaveMax(f); return; }
+    if (!(m.max > 0)) { el.textContent = 'Nothing to ' + (f.dataset.purpose === 'swap' ? 'swap' : 'send') + ' once the network fee is paid'; return; }
+    coin.value = m.text ?? amtText(m.max, d);
+    if (f.dataset.mode === 'usd') { const px = amtPriceNow(t); f.querySelector('.amt-usd').value = px ? (m.max * px).toFixed(2) : ''; }
+    coin.dispatchEvent(new Event('input', { bubbles: true }));
+    const px = amtPriceNow(t);
+    const fee = m.notes ? ' · Network fee up to ' + usdAtomicText(m.feeAtomic) + ' in USDm for ' + m.notes + (m.notes === 1 ? ' note' : ' notes')
+      : m.feeUsd != null && Number(m.feeUsd) > 0 ? ' · ' + usdCostText(m.feeUsd) + ' in network fees' : '';
+    el.innerHTML = 'Max <b>' + escapeHtml((m.text ?? amtText(m.max, d)) + ' ' + t) + '</b>' +
+      (px != null && t !== 'USDm' ? ' <span class="amt-avail-usd">≈ ' + escapeHtml(usdText(m.max * px)) + '</span>' : '') + escapeHtml(fee) +
+      (m.feeText ? escapeHtml(' · Network fee up to ' + m.feeText + ' ' + t) : '') +
+      (m.pieces ? escapeHtml(' · ' + m.pieces + ' standard piece' + (m.pieces === 1 ? '' : 's')) : '');
+  } catch (e) {
+    if (session !== _activitySession) return;
+    if (current()) el.textContent = 'Could not read the most you can send. ' + String((e && e.message) || e).slice(0, 140);
+    else if (f.isConnected) amtLeaveMax(f);
+  } finally {
+    if (session === _activitySession || f.id !== 'sendAmountField') {
+      btn.disabled = false;
+      btn.classList.remove('busy');
+    }
+  }
+});
+// every amount box the page draws is set up the moment it appears (forms are drawn into panels on demand)
+new MutationObserver((muts) => {
+  for (const m of muts) for (const n of m.addedNodes) {
+    if (n.nodeType !== 1) continue;
+    if (n.classList && n.classList.contains('amt-field')) amtInit(n);
+    else if (n.querySelectorAll) n.querySelectorAll('.amt-field').forEach(amtInit);
+  }
+}).observe(document.documentElement, { childList: true, subtree: true });
+// the boxes already in the page are set up once this whole file has run (`state` and the readers below it exist by then)
+queueMicrotask(() => document.querySelectorAll('.amt-field').forEach(amtInit));
+
+// ⭐ COIN-SHELF (lane o1, 2026-12-02; user that day: "make the supported native assets collapsable so it looks more clean and when a user
+// wants to receive a new coin they can simply tap the arrow"). The coins this wallet holds or is receiving stand under "Your coins"; every
+// other supported coin sits in ONE "Add a coin" row (their logos stacked), opened by its arrow (Phantom's and Rainbow's shape: what you
+// hold first, the rest one tap away). A coin's place is what it holds: the remembered amount places it before any read answers
+// (`heldRemembered`), each holding read moves it (`paintHolding` → `shelveCoin`). A coin moves UP at once (its money arriving is the
+// news); it moves DOWN only when the person is not acting on it (its panel is empty), so a Send or a Receive is never pulled out from
+// under them. Nothing is stored: open or shut lasts this session. Bounded: five coins, a handful of DOM moves a read.
+const COIN_SHELF = [
+  { id: 'btc', name: 'Bitcoin', logo: 'assets/coins/BTC.svg' },
+  { id: 'xmr', name: 'Monero', logo: 'assets/coins/XMR.svg' },
+  { id: 'eth', name: 'Ether', logo: 'assets/coins/ETH.svg' },
+  { id: 'sol', name: 'SOL', logo: 'assets/coins/SOL.svg' },
+  { id: 'zec', name: 'Zcash', logo: 'assets/coins/ZEC.svg' },
+];
+const _shelfHeld = {}; // id -> true (holds or is receiving) | false (holds nothing) | absent (not known yet)
+// THE ONE RULE: which coins stand up and which sit in the "Add a coin" list, in the shelf's own order. `busy(id)` names a coin the
+// person is acting on and `isUp(id)` where it stands now: a busy coin that stands up stays up.
+function coinShelfSplit(held, busy, isUp) {
+  const up = [], down = [];
+  for (const c of COIN_SHELF) ((held[c.id] === true || (busy(c.id) && isUp(c.id))) ? up : down).push(c.id);
+  return { up, down };
+}
+function coinItem(id) { return document.querySelector('.coin-item[data-coin="' + id + '"]'); }
+function coinPanelBusy(id) { const it = coinItem(id); const p = it && it.querySelector('[id$="Panel"]'); return !!(p && p.innerHTML.trim()); }
+function placeCoinItems(box, ids) {
+  ids.forEach((id, i) => { const it = coinItem(id); if (it && box.children[i] !== it) box.insertBefore(it, box.children[i] || null); });
+}
+function setCoinShelfOpen(open) {
+  const more = document.getElementById('coinsMore'), list = document.getElementById('coinsMoreList'), inner = document.getElementById('coinsMoreInner');
+  if (!more || !list || !inner) return;
+  more.setAttribute('aria-expanded', String(open));
+  list.classList.toggle('open', open);
+  inner.inert = !open;
+}
+function applyCoinShelf() {
+  const up = document.getElementById('coinsHeld'), inner = document.getElementById('coinsMoreInner'), more = document.getElementById('coinsMore');
+  if (!up || !inner || !more) return;
+  const s = coinShelfSplit(_shelfHeld, coinPanelBusy, (id) => { const it = coinItem(id); return !!(it && it.parentNode === up); });
+  placeCoinItems(up, s.up);
+  placeCoinItems(inner, s.down);
+  up.hidden = s.up.length === 0;
+  more.hidden = s.down.length === 0;
+  if (!s.down.length) setCoinShelfOpen(false);
+  const names = s.down.map((id) => COIN_SHELF.find((c) => c.id === id).name);
+  const list = names.length > 1 ? names.slice(0, -1).join(', ') + ' or ' + names[names.length - 1] : (names[0] || '');
+  document.getElementById('coinsMoreTitle').textContent = s.up.length ? 'Add a coin' : 'Add your first coin';
+  document.getElementById('coinsMoreSub').textContent = list + ' · under your own keys';
+  const stack = document.getElementById('coinsMoreStack'), want = s.down.join(',');
+  if (stack && stack.dataset.coins !== want) {
+    stack.dataset.coins = want;
+    stack.innerHTML = s.down.map((id, i) => '<img src="' + COIN_SHELF.find((c) => c.id === id).logo + '" alt="" width="28" height="28" style="--i:' + i + '">').join('');
+  }
+}
+// What a holding read learned: holds or is receiving anything → up.
+function shelveCoin(id, amt, arriving) {
+  const was = _shelfHeld[id];
+  _shelfHeld[id] = Number(amt) > 0 || Number(arriving) > 0;
+  applyCoinShelf();
+  // HELD-NOTICE (2026-12-02; user that day: "held assets/tokens etc should appear automatically in a noticeable way"): a coin that
+  // was known to hold nothing and now holds or is receiving something rises into "Your coins" with a glow the eye catches once
+  if (was === false && _shelfHeld[id]) {
+    const it = coinItem(id);
+    if (it) { it.classList.remove('coin-arrived'); void it.offsetWidth; it.classList.add('coin-arrived'); setTimeout(() => it.classList.remove('coin-arrived'), 2600); }
+  }
+}
+// Open the "Add a coin" list when another part of the page needs one of its coins shown.
+function showShelfCoin(id) { const it = coinItem(id); if (it && it.closest('#coinsMoreInner')) setCoinShelfOpen(true); }
+function initCoinShelf() {
+  for (const c of COIN_SHELF) {
+    try { localStorage.removeItem('musd.held.' + c.id); } catch (_) {}
+    const r = heldRemembered(c.id);
+    if (r != null) _shelfHeld[c.id] = r > 0;
+  }
+  const more = document.getElementById('coinsMore');
+  if (more && !more.dataset.wired) {
+    more.dataset.wired = '1';
+    more.addEventListener('click', () => setCoinShelfOpen(more.getAttribute('aria-expanded') !== 'true'));
+  }
+  applyCoinShelf();
+}
+function resetNativeHoldings() {
+  resetBorrowPositions();
+  posReset();
+  setPosCart(0);
+  if (_presenting) dismissCard(); else _tapPayToken++;
+  document.getElementById('payMsg').textContent = '';
+  const previous = state.holdings;
+  clearTimeout(previous?.homeTimer);
+  clearTimeout(previous?.balanceTimer);
+  state.holdings = null;
+  for (const id of ['delegateStatus','delegateList','delegateValidators','delegateAvail']) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  for (const id of ['delegateAmount','delegateValidator']) {
+    const input = document.getElementById(id);
+    if (input) input.value = '';
+  }
+  for (const id of ['homeConn','homeStatus','mtbBlock','mtbNetLabel']) {
+    const el = document.getElementById(id);
+    if (el) { el.textContent = '—'; el.title = ''; }
+  }
+  resetPotOrders();
+  earnBalanceRead++;
+  stakeAction = null;
+  for (const id of ['stakeStatus','claimStatus','earnStakePending']) document.getElementById(id).textContent = '';
+  for (const id of ['earnStaked','earnYieldUsd','earnClaimable','earnApr']) document.getElementById(id).textContent = '—';
+  document.getElementById('stakeAmount').value = '';
+  for (const id of ['btnUnstake','btnClaimReward']) document.getElementById(id).disabled = true;
+  document.getElementById('stakeAvail').textContent = 'Spendable: —';
+  _satWhole = {notes:[], usdm:0};
+  wholeNoteRead++;
+  satSale = null;
+  document.getElementById('btnSatGo').disabled = false;
+  for (const id of ['satAmount','satPayout']) document.getElementById(id).value = '';
+  for (const id of ['satRows','satReceive']) document.getElementById(id).replaceChildren();
+  for (const id of ['satWholeNotes','earnWholeNotes']) {
+    const box = document.getElementById(id);
+    if (box) { box.replaceChildren(); box.classList.add('hidden'); }
+  }
+  document.getElementById('earnHeld').textContent = '';
+  stopEarnPoll();
+  _lpHeroSeq++;
+  _earnRead++;
+  pendingEarnExit = null;
+  earnExitReview = null;
+  state.earnPositions = [];
+  for (const id of ['lpHeroMine','lpHeroFees','earnPositionRows','earnRows','earnFlight']) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  earnPreview++;
+  state.myUsername = null;
+  for (const id of ['homeAddress', 'recvQr', 'recvUsername', 'myUsernameBox', 'dcHolder']) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  document.getElementById('recvName').hidden = true;
+  document.getElementById('recvClaimName').hidden = true;
+  document.getElementById('myUsernameBox').style.display = 'none';
+  document.getElementById('btnCopyAddr').disabled = true;
+  for (const { id } of COIN_SHELF) {
+    const key = AMT_HOLDING[id.toUpperCase()][0];
+    delete state[key];
+    delete _shelfHeld[id];
+    _totalParts.delete(id);
+    for (const part of ['Amt', 'Sub', 'Usd', 'Panel']) document.getElementById(key + part)?.replaceChildren();
+  }
+  setCoinShelfOpen(false);
+  applyCoinShelf();
+}
+async function openNativeHoldings() {
+  const session = _activitySession, net = state.net;
+  const saved = await walletCore('wallet_saved').catch(() => null);
+  if (session !== _activitySession || net !== state.net) return false;
+  state.holdings = { net, owner:saved?.open, reads:{} };
+  initCoinShelf();
+  return true;
+}
+// SF1 (AGENTS.md §2 SELF-FUNDING): the wallet's 0.25 % swap fee on a held coin's swap, in dollars before the swap, taken in the SAT the
+// first leg buys (never a payment on the coin's own chain). A quote without the line (a swap to USDm) owes none.
+function pushAppFee(lines, q) {
+  if (q && q.app_fee_usd != null) lines.push(appFeeLine('Wallet swap fee (0.25 %, taken in SAT)', q.app_fee_usd));
+}
+
+function confirmCost({ title, lines, warning, confirmLabel, signal, trade = false }) {
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     const prevFocus = document.activeElement;
     const back = document.createElement('div');
     back.className = 'confirm-backdrop';
     const rows = (lines || []).map((l) => '<div class="confirm-row"><span>' + escapeHtml(l.label) + '</span><b>' +
-      (l.usd != null && isFinite(l.usd) ? escapeHtml(l.cost ? usdCostText(l.usd) : usdText(l.usd)) : 'No dollar price available') + '</b></div>' +
-      (l.detail ? '<div class="confirm-detail">' + escapeHtml(l.detail) + '</div>' : '')).join('');
+      (l.usdAtomic != null ? escapeHtml(l.exact ? usdAtomicText(l.usdAtomic) : '$' + potDecimal(l.usdAtomic)) : l.usd != null && isFinite(l.usd) ? escapeHtml(l.cost ? usdCostText(l.usd) : l.exact ? usdExactText(l.usd) : l.estimate ? usdEstimateText(l.usd) : usdText(l.usd)) : 'No dollar price available') + '</b></div>' +
+      (l.detail ? '<div class="confirm-detail">' + escapeHtml(l.detail) + '</div>' : '') +
+      (l.validator ? '<div class="confirm-detail confirm-validator">Validator ' + escapeHtml(l.validator) + '</div>' : '') +
+      (l.recipient ? '<div class="confirm-payee">Recipient<bdi dir="ltr" class="confirm-recipient" tabindex="0" aria-label="Full recipient">' +
+        escapeHtml(l.recipient) + '</bdi></div>' : '')).join('');
+    const body = trade || lines?.some(line=>line.recipient)
+      ? '<div class="confirm-payment' + (trade ? ' confirm-trade' : '') + '" role="region" aria-label="Payment details" tabindex="0">' + rows + '</div>'
+      : rows;
     back.innerHTML = '<div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirmCostTitle" aria-describedby="confirmCostWarning">' +
-      '<h3 id="confirmCostTitle">' + escapeHtml(title) + '</h3>' + rows +
+      '<h3 id="confirmCostTitle">' + escapeHtml(title) + '</h3>' + body +
       '<p class="confirm-warning' + (String(warning || '').length > 220 ? ' is-clamped' : '') + '" id="confirmCostWarning">⚠ ' + escapeHtml(warning) + '</p>' +
       // CONFIRM-FITS: a long warning (an update's notes) starts collapsed with Read more; expanded it scrolls inside the dialog, and
       // the buttons below it stay on screen at any window size (styles.css .confirm-dialog)
@@ -64,11 +674,15 @@ function confirmCost({ title, lines, warning, confirmLabel }) {
       '<div class="confirm-actions"><button type="button" class="btn btn-ghost" data-confirm="no">Cancel</button>' +
       '<button type="button" class="btn btn-primary" data-confirm="yes">' + escapeHtml(confirmLabel || 'Confirm') + '</button></div></div>';
     const close = (yes) => {
+      if (!back.isConnected) return;
+      signal?.removeEventListener('abort', cancel);
       document.removeEventListener('keydown', onKey, true);
       back.remove();
-      if (prevFocus && prevFocus.focus) prevFocus.focus();
+      if (!signal?.aborted && prevFocus?.focus) prevFocus.focus();
       resolve(yes);
     };
+    const cancel = () => close(false);
+    signal?.addEventListener('abort', cancel, {once:true});
     const onKey = (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); close(false); } };
     back.addEventListener('click', (ev) => {
       if (ev.target === back) return close(false);
@@ -88,7 +702,12 @@ function confirmCost({ title, lines, warning, confirmLabel }) {
   });
 }
 function settingsLine(k, val) { return `<div class="settings-row"><span class="settings-k">${escapeHtml(k)}</span><span class="settings-v">${escapeHtml(val)}</span></div>`; }
-const SANITIZE_SAFE_TAGS = new Set(['div', 'span', 'b', 'i', 'em', 'strong', 'p', 'br', 'h1', 'h2', 'h3', 'h4', 'pre', 'code', 'button', 'a', 'img', 'small', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'label', 'input', 'select', 'option', 'section', 'header', 'footer', 'nav', 'hr', 'svg', 'path', 'circle', 'ellipse', 'rect', 'g', 'defs', 'lineargradient', 'radialgradient', 'stop', 'text', 'title', 'use', 'polygon', 'polyline', 'line', 'clippath', 'mask', 'filter', 'fegaussianblur', 'feoffset', 'feblend', 'femerge', 'femergenode']);
+// ⛔ S-SANITIZE-DROPS (lane eco, 2026-12-03): every tag a template passed to `sanitizeHtml` writes must be here, or the element is
+// REMOVED without a word. MEASURED (lap eco-lap2-btcexit, build 5daae00bd, 06:10): the minted swap card's `<textarea id="redeemTo">`
+// was dropped, so a person who bought USDm with Bitcoin had no field to redeem it back ("the minted card shows the redeem field":
+// exists false). `textarea` is as safe as `input`: its content is text to the parser (no element can hide in it) and its
+// attributes pass the same `on*` / `javascript:` filter below. Census: `scratchpad/secure.py` census_sanitize_drops.
+const SANITIZE_SAFE_TAGS = new Set(['div', 'span', 'b', 'i', 'em', 'strong', 'p', 'br', 'h1', 'h2', 'h3', 'h4', 'pre', 'code', 'button', 'a', 'img', 'small', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'label', 'input', 'textarea', 'select', 'option', 'section', 'header', 'footer', 'nav', 'hr', 'svg', 'path', 'circle', 'ellipse', 'rect', 'g', 'defs', 'lineargradient', 'radialgradient', 'stop', 'text', 'title', 'use', 'polygon', 'polyline', 'line', 'clippath', 'mask', 'filter', 'fegaussianblur', 'feoffset', 'feblend', 'femerge', 'femergenode']);
 function sanitizeHtml(markup) {
   const doc = new DOMParser().parseFromString('<body>' + String(markup == null ? '' : markup) + '</body>', 'text/html');
   const walk = (node) => {
@@ -148,10 +767,10 @@ async function chainAssetRecord(tag) {
     if (r && r.found === true) {
       // a pool's share notes are named by the wallet's node from its pools (kind `share`: no id of its own, and `pool`
       // is the token whose pool they are a part of)
-      // (a LOCKED share, spec §14, is a share too, with the Monday it unlocks on: `lock_week` 0 is a plain share)
+      // (a LOCKED share, spec §14, is a share too, with the Monday it unlocks on: `lock_unit` 0 is a plain share)
       const share = r.kind === 'pool_share' || r.kind === 'pool_share_locked';
       const rec = { symbol: String(r.symbol || ''), name: String(r.name || ''), kind: r.kind === 'nft' ? 'nft' : share ? 'share' : 'token', id: String(r.id || ''), collection: String(r.collection || ''), pool: String(r.pool_token || ''),
-        lock_week: share ? Math.max(0, Math.floor(Number(r.lock_week) || 0)) : 0, unlock_secs: share ? Math.max(0, Math.floor(Number(r.unlock_secs) || 0)) : 0 };
+        lock_unit: share ? Math.max(0, Math.floor(Number(r.lock_unit) || 0)) : 0, unlock_secs: share ? Math.max(0, Math.floor(Number(r.unlock_secs) || 0)) : 0 };
       _chainAssetRecords.set(t, rec);
       return rec;
     }
@@ -273,6 +892,7 @@ async function walletCore(cmd, args) {
 const MAINNET_OPEN = false;
 const NET_OPEN = (net) => net !== 'mainnet' || MAINNET_OPEN;
 const state = {
+  holdings: null,
   net: (() => {
     let stored = 'testnet';
     try { stored = localStorage.getItem('monerousd.net') || 'testnet'; } catch (_) { /* private mode: testnet */ }
@@ -280,6 +900,7 @@ const state = {
   })(),
   view: 'wallet',
 };
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initCoinShelf); else initCoinShelf();
 // Each Mainnet button says why it is greyed out, on the welcome toggle and in the top-bar menu alike.
 for (const b of document.querySelectorAll('button[data-net]')) {
   if (NET_OPEN(b.dataset.net)) continue;
@@ -357,34 +978,64 @@ async function probeNode() {
 // this device; without this the app asked for the 24 words again at every launch. Create on a device that already holds
 // a wallet replaces that saved wallet, so it now says so in plain words first (ADOPTABLE: nothing lost by surprise).
 let _hasSavedWallet = false;
-(async function offerSavedWallet() {
+// ⭐ MANY SEEDS, ANY DEVICE (lane o1, 2026-12-02; AGENTS.md pillar 6, user that day: "users should be able to restore many different
+// seeds on the same device or any different device as long as they have the seed with different balances just like you can on
+// ethereum and btc"). Every wallet saved on this device opens in one tap; Create and Restore ADD a wallet (the core saves each under
+// its own key id, `wallet_saved` lists them), so the old "a new one replaces it here" warning is gone because it is no longer true.
+let _savedWallets = [];
+function walletName(w) { return (w && w.label) ? w.label : 'Wallet ' + String((w && w.address_short) || '').slice(0, 10) + '…'; }
+async function openSavedWallet(id, subEl) {
+  if (state.openingWallet) return;
+  const wasOpen = !!state.holdings;
+  // Hide the previous wallet before the first wait, even if the next
+  // wallet cannot supply a verified balance on its first read.
+  resetWalletSessionState();
+  const {signal} = _activitySession;
+  state.openingWallet = true;
+  if (subEl) subEl.textContent = 'Opening…';
+  try {
+    await walletCore('wallet_open_saved', id ? { id } : {});
+    if (!signal.aborted) await openHome();
+  } catch (e) {
+    if (signal.aborted) return;
+    if (wasOpen && await openNativeHoldings()) { renderBalance(); homeStatusPoll(); }
+    if (!signal.aborted && subEl) subEl.textContent = 'Could not open: ' + String((e && e.message) || e);
+  } finally {
+    if (!signal.aborted) state.openingWallet = false;
+  }
+}
+async function offerSavedWallets() {
   try {
     const r = await walletCore('wallet_saved');
+    _savedWallets = (r && r.wallets) || [];
     _hasSavedWallet = !!(r && r.saved);
-  } catch (_) { _hasSavedWallet = false; }
-  const open = document.getElementById('btnOpenSaved'), create = document.getElementById('btnCreate');
+  } catch (_) { _savedWallets = []; _hasSavedWallet = false; }
+  const open = document.getElementById('btnOpenSaved'), create = document.getElementById('btnCreate'), list = document.getElementById('savedWallets');
   if (!open || !create) return;
-  if (_hasSavedWallet) {
-    open.classList.remove('hidden');
-    create.classList.add('demoted');
+  const first = _savedWallets.find((w) => w.last) || _savedWallets[0];
+  open.classList.toggle('hidden', !first);
+  create.classList.toggle('demoted', !!first);
+  if (first) {
+    open.dataset.id = first.id;
+    const label = open.querySelector('span');
+    if (label && label.firstChild) label.firstChild.textContent = _savedWallets.length > 1 ? 'Open ' + walletName(first) : 'Open my wallet';
   }
-})();
+  if (!list) return;
+  const others = _savedWallets.filter((w) => !first || w.id !== first.id);
+  list.innerHTML = '';
+  for (const w of others) {
+    const b = document.createElement('button');
+    b.className = 'btn btn-ghost full saved-wallet'; b.type = 'button'; b.dataset.id = w.id; b.setAttribute('role', 'listitem');
+    b.innerHTML = '<span>Open ' + escapeHtml(walletName(w)) + '<span class="sub">' + escapeHtml(String(w.address_short || '')) + '…</span></span>';
+    b.onclick = () => openSavedWallet(w.id, b.querySelector('.sub'));
+    list.appendChild(b);
+  }
+  list.classList.toggle('hidden', others.length === 0);
+}
+offerSavedWallets();
 const _openSavedBtn = document.getElementById('btnOpenSaved');
-if (_openSavedBtn) _openSavedBtn.addEventListener('click', async () => {
-  const sub = _openSavedBtn.querySelector('.sub');
-  if (sub) sub.textContent = 'Opening…';
-  try {
-    await walletCore('wallet_open_saved');
-    resetWalletSessionState();
-    openHome();
-  } catch (e) {
-    if (sub) sub.textContent = 'Could not open: ' + String((e && e.message) || e);
-  }
-});
+if (_openSavedBtn) _openSavedBtn.addEventListener('click', () => openSavedWallet(_openSavedBtn.dataset.id || null, _openSavedBtn.querySelector('.sub')));
 document.getElementById('btnCreate').addEventListener('click', async () => {
-  if (_hasSavedWallet && !(await confirmCost({ title: 'Replace the wallet on this device?', lines: [],
-      warning: 'This device already holds a wallet. A new one replaces it here. If you have not written down its 24 words, you lose access to its funds.',
-      confirmLabel: 'Create a new wallet' }))) return;
   showScreen('screen-create');
   const seed = document.getElementById('createSeed');
   const gen = document.getElementById('btnDoGenerate');
@@ -823,31 +1474,86 @@ function _trayDraw(it) {
   const waitedS = Math.round((Date.now() - it.t0) / 1000);
   const word = it.state === 'landed' ? '✓ ' + it.done : it.state === 'refused' ? '✗ ' + (it.why || 'refused by the chain') : (waitedS > 180 ? 'still waiting for the chain' : 'waiting for the chain…');
   it.el.className = 'pt-item pt-' + it.state;
-  it.el.textContent = it.label + ' — ' + word;
+  it.el.textContent = it.label + ' — ' + (it.state === 'observed' ? it.done : word);
 }
 // trackPending(label, check, done): `check()` answers 'landed', 'refused' (or { refused: why }), or null for not yet.
 function trackPending(label, check, done) {
+  const session = _activitySession, net = state.net;
   const it = { label, check, done: done || 'done', state: 'pending', t0: Date.now(), el: null, why: '' };
   _tray.push(it); _trayDraw(it);
+  const remove = () => {
+    const index = _tray.indexOf(it);
+    if (index >= 0) _tray.splice(index,1);
+    it.el?.remove();
+  };
+  const current = () => session === _activitySession && net === state.net && !session.signal.aborted;
   const tick = async () => {
+    if (!current()) return remove();
     let v = null;
     try { v = await it.check(); } catch (_) { v = null; }
-    if (v === 'landed') { it.state = 'landed'; _trayDraw(it); if (typeof renderBalance === 'function') renderBalance(); setTimeout(() => { if (it.el) it.el.remove(); }, 9000); return; }
-    if (v === 'refused' || (v && v.refused)) { it.state = 'refused'; it.why = (v && v.refused) || ''; _trayDraw(it); setTimeout(() => { if (it.el) it.el.remove(); }, 20000); return; }
+    if (!current()) return remove();
+    if (v === 'observed' || v?.observed) {
+      if (v?.observed) it.done = v.observed;
+      it.state = 'observed'; _trayDraw(it);
+      setTimeout(remove, 9000);
+      return;
+    }
+    if (v === 'landed') { it.state = 'landed'; _trayDraw(it); if (typeof renderBalance === 'function') renderBalance(); setTimeout(remove, 9000); return; }
+    if (v === 'refused' || (v && v.refused)) { it.state = 'refused'; it.why = (v && v.refused) || ''; _trayDraw(it); setTimeout(remove, 20000); return; }
     _trayDraw(it);
     setTimeout(tick, 4000);
   };
   setTimeout(tick, 2500);
 }
+// Bound a single observation, never the payment. The next poll can read fresh
+// state. Losing a reply does not resubmit the request or decide its outcome.
+async function pendingWalletRead(read, signal, ms = 25000) {
+  if (signal.aborted || ms <= 0) return null;
+  let timer, cancel;
+  const expired = new Promise(resolve => {
+    cancel = () => resolve(null);
+    signal.addEventListener('abort',cancel,{once:true});
+    timer = setTimeout(cancel,Math.min(ms,25000));
+  });
+  try {
+    return await Promise.race([read(),expired]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort',cancel);
+  }
+}
 // The chain-decided checks every action uses.
 const chainCheck = {
-  send: (nf) => async () => { if (!nf) return null; const s = await walletCore('wallet_send_status', { nullifier_hex: nf }); return s && s.confirmed === true ? 'landed' : null; },
-  stakeAbove: (before) => async () => { const m = await walletCore('wallet_my_stake'); return Number((m && m.usdm) || 0) + Number((m && m.pending_usdm) || 0) > before + 1e-9 ? 'landed' : null; },
-  stakeBelow: (before) => async () => { const m = await walletCore('wallet_my_stake'); return Number((m && m.usdm) || 0) + Number((m && m.pending_usdm) || 0) < before - 1e-9 ? 'landed' : null; },
+  send: (nf, inputs, units) => {
+    const session = _activitySession, net = state.net;
+    const current = () => session === _activitySession && !session.signal.aborted && net === state.net;
+    let pending;
+    return async () => {
+      if (!nf || !current()) return null;
+      // Send and the tray observe one submission. Share only a read in flight.
+      if (!pending) pending = pendingWalletRead(
+        () => walletCore('wallet_send_status', { nullifier_hex: nf }),session.signal
+      ).finally(() => { pending = null; });
+      const s = await pending;
+      if (!current() || !confirmedWalletRead(s) ||
+          s.inputs !== inputs || s.sent_atomic !== String(units)) return null;
+      if (s.conflicting === true) {
+        if (inputs !== 1 || s.confirmed !== false || s.verdict !== false) return null;
+        return { refused: 'This payment didn’t go through. Another payment spent the same funds.' };
+      }
+      if (Object.hasOwn(s, 'conflicting') && s.conflicting !== false) return null;
+      return s.confirmed === true && s.verdict === true ? 'landed' : null;
+    };
+  },
+  stakePosition: target => async () => (await _stakeTotalNow()) === target ? 'observed' : null,
   assetHeld: (tag) => async () => { const b = await walletCore('wallet_balance'); return tag && Number(((b && b.assets_atomic) || {})[String(tag).toLowerCase()] || 0) > 0 ? 'landed' : null; },
-  changeBack: () => async () => { const b = await walletCore('wallet_balance'); return Number((b && b.pending_change_usdm) || 0) === 0 ? 'landed' : null; },
 };
-async function _stakeTotalNow() { try { const m = await walletCore('wallet_my_stake'); return Number((m && m.usdm) || 0) + Number((m && m.pending_usdm) || 0); } catch (_) { return 0; } }
+async function _stakeTotalNow() {
+  const m = await walletCore('wallet_my_stake');
+  // Pending notes are a subset of owned stake. A local total is never FINAL.
+  if (!bondUnits(m?.staked_atomic)) throw Error('The wallet could not read your current stake.');
+  return BigInt(m.staked_atomic);
+}
 
 // --- create: the Rust core draws a fresh CSPRNG PQ seed (never a fixed/derived-from-nothing key) ---
 const genBtn = document.getElementById('btnDoGenerate');
@@ -898,17 +1604,45 @@ if (_btnContinue) _btnContinue.addEventListener('click', () => { const cb = docu
 
 // Render one activity row from a served PQ note (local ML-KEM decap — scan key never leaves).
 function activityRowHtml(it) {
-  const usdm = (typeof it.usdm === 'number')
-    ? it.usdm.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 })
-    : '0';
-  const h = Number(it.height || 0).toLocaleString();
+  const exact = validPaymentAmount(it.amount_atomic);
+  let usdm = '—';
+  if (exact || it.amount_atomic === '0') {
+    usdm = cashBalanceText(it.amount_atomic);
+  } else if (it.amount_atomic == null && Number.isFinite(it.usdm)) {
+    usdm = it.usdm.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+  }
+  const h = it.height;
+  if (it.kind === 'coin_deposit' || it.kind === 'deposit_recovery') {
+    const recovery = it.kind === 'deposit_recovery';
+    const q = it.coin_quote;
+    const quoted = q && q.asset === it.asset && validPaymentAmount(q.atomic) &&
+      Number.isInteger(q.decimals) && q.decimals >= 0 && q.decimals <= 19;
+    const amount = recovery ? 'refund unverified' :
+      quoted ? atomicDecimal(q.atomic, q.decimals) + ' ' + it.asset : 'amount unavailable';
+    const stage = recovery ? (it.swap_status === 'reclaimed' ? 'reclaim recorded' : 'reclaim requested') :
+      it.swap_status === 'minted' ? 'mint recorded · delivery unverified' : 'delivery unverified';
+    return `<div class="activity-row"><div class="activity-left"><span class="activity-kind k-swap">` +
+      `${escapeHtml(it.asset)} ${recovery ? 'recovery' : 'deposit'}</span>` +
+      `<span class="activity-meta">${escapeHtml(it.swap_id)} · ${stage}</span></div>` +
+      `<span class="activity-amt swap pending">${escapeHtml(amount)}</span></div>`;
+  }
+  if (it.kind === 'coin_swap') {
+    const route = (it.from_asset || 'Unknown') + ' → ' + (it.to_asset || 'Unknown');
+    const credit = it.intermediate_final === true && validPaymentAmount(it.intermediate_atomic)
+      ? 'Intermediate credit ' + potDecimal(it.intermediate_atomic) + ' USDm' : 'Intermediate credit unverified';
+    return `<div class="activity-row"><div class="activity-left"><span class="activity-kind k-swap">Swap</span>` +
+      `<span class="activity-meta">${escapeHtml(route)} · ${escapeHtml(credit)}</span></div>` +
+      '<span class="activity-amt swap pending">Payout unverified</span></div>';
+  }
   if (it.kind === 'swap') {
     // CHAIN-AWARE: swap history is scoped per-(seed,chain) on the backend (swaps_path_scoped), so every row here
     // belongs to THIS wallet on THIS chain — a cross-seed / cross-chain row can never reach the front end (no
     // "not on current chain" annotation, no struck-through leak). Status is a pure live mirror of the node.
     const st = it.swap_status || 'pending';
-    const label = ({ awaiting_reserve: 'reserve forming', awaiting_deposit: 'awaiting deposit', deposit_detected: 'deposit seen', minting: 'minting', gathering_quorum: 'quorum signing', published: 'in the next block', minted: 'minted', redeemed: 'redeemed' })[st] || st;
-    const done = (st === 'minted' || st === 'redeemed');
+    const done = st === 'minted' && it.status === 'confirmed';
+    const label = ({ awaiting_reserve: 'reserve forming', awaiting_deposit: 'awaiting deposit', deposit_detected: 'deposit seen',
+      minting: 'minting', gathering_quorum: 'quorum signing', published: 'published · awaiting settlement',
+      minted: done ? 'USDm credit final' : 'USDm credit unverified', redeemed: 'USDm burned · payout unverified' })[st] || st;
     const from = it.from_asset || it.asset || 'BTC';
     const to = it.to_asset || 'USDm';
     // ONE unified swap row: [fromLogo] FROM → [toLogo] TO with BOTH assets' real logos. The node suppresses the
@@ -933,14 +1667,25 @@ function activityRowHtml(it) {
   const staked = it.kind === 'staked';
   const kind = staked ? 'Staked' : (out ? 'Sent' : 'Received');
   const sign = out ? '−' : '+';
-  const pending = it.status === 'pending';
-  // A send no block ever carried: its money came back. Anything but these words would tell the user it was delivered.
+  // Token precision is not implied by a cash balance. Show exact atoms
+  // for an unknown asset, and the indivisible item for a verified NFT.
+  const tag = it.asset_tag_hex;
+  let shown = usdm + ' ' + (it.unit || 'USDm');
+  if (tag != null && it.unit !== 'SAT') {
+    const card = assetCards()[tag];
+    shown = !exact ? 'Amount unavailable' :
+      card?.kind === 'nft' && it.amount_atomic === '1' ? assetAmountText(tag,1) :
+      card?.kind === 'token' ? potDecimal(it.amount_atomic) + ' ' + assetLabel(tag) :
+      it.amount_atomic + ' atomic units · ' + assetLabel(tag);
+  }
+  const pending = out ? it.status === 'pending' : !(exact && it.settled === true && it.status === 'confirmed');
   const dropped = it.status === 'dropped';
-  // Sent/Staked carry a LIVE status (pending until the input note's nullifier is spent on-chain, then confirmed);
-  // received notes are already on-chain. The status is re-read from the node each render — never cached.
+  // A known placement height alone cannot establish finality.
   const spent = !out && it.spent === true; // a received note that has since been spent on-chain (restart-proof)
+  const feeLine = out && it.kind === 'sent' && it.status === 'confirmed' && validPaymentAmount(it.network_fee_atomic)
+    ? ' · Network fee ' + usdAtomicText(it.network_fee_atomic) : '';
   const meta = out
-    ? (staked ? 'into the stake pool' : ('to ' + (it.to || '—'))) + (dropped ? ' · did not go through — your money is back, send it again' : pending ? ' · pending' : ' · confirmed')
+    ? (staked ? 'into the stake pool' : ('to ' + (it.to || '—'))) + (dropped ? ' · input dropped · check the full payment with the recipient before resending' : pending ? ' · pending' : ' · sender input spent') + feeLine
     // A received note whose height is UNKNOWN must not be labelled with a block number it is not in.
     // The backend now sends `null` when the height is unknown (the node serves a RECORD ordinal under the
     // name "height", so storing it as a height would strand the wallet's cursor past the end of the chain).
@@ -948,11 +1693,12 @@ function activityRowHtml(it) {
     // real wallet after a live faucet drip: two `Received +1,000.00 USDm` rows both read `block 0`, and before
     // the backend fix they read `block 18,446,744,073,709,552,000`. The funds were correct both times; the
     // block was not. Say "on chain" when the position is not known, and only print a block when there is one.
-    : ((h == null || !Number.isFinite(Number(h)) || Number(h) === 0 ? 'on chain' : 'block ' + Number(h).toLocaleString()) + (spent ? ' · spent' : ''));
+    : ((Number.isSafeInteger(h) && h > 0 ? 'block ' + h.toLocaleString() + ' · ' : '') +
+       (pending ? 'pending finality' : 'FINAL') + (spent ? ' · spent' : ''));
   return `<div class="activity-row"><div class="activity-left">` +
          `<span class="activity-kind ${out ? 'k-out' : 'k-in'}">${escapeHtml(kind)}</span>` +
          `<span class="activity-meta">${escapeHtml(meta)}</span></div>` +
-         `<span class="activity-amt ${out ? 'out' : 'in'}${pending ? ' pending' : ''}${spent || dropped ? ' spent' : ''}">${dropped ? '' : escapeHtml(sign)}${escapeHtml(usdm)} ${escapeHtml(it.unit || 'USDm')}</span></div>`;
+         `<span class="activity-amt ${out ? 'out' : 'in'}${pending ? ' pending' : ''}${spent || dropped ? ' spent' : ''}">${dropped ? '' : escapeHtml(sign)}${escapeHtml(shown)}</span></div>`;
 }
 
 // ROWS UPDATE IN PLACE (wallet audit D3, lane speed5 2026-11-18; user: the lists "shouldnt flicker at every receive it should
@@ -981,18 +1727,34 @@ function patchRows(box, htmlList) {
 }
 function setRowsOrEmpty(box, htmlList, emptyHtml) {
   if (!box) return;
-  if (htmlList.length) { box.dataset.emptyHtml = ''; patchRows(box, htmlList); return; }
+  if (htmlList.length) { delete box.dataset.emptyHtml; patchRows(box, htmlList); return; }
   if (box.dataset.emptyHtml !== emptyHtml) { box.innerHTML = emptyHtml; box.dataset.emptyHtml = emptyHtml; }
 }
 
 // The live balance — NO cache/store: every load RE-READS fresh (fetch-all served notes → local
 // ML-KEM decap → sum owned). O(served notes), sub-1s.
-let _lastPendingUsdm = 0; // prior render's pending amount — used to TIME the pending→confirmed settle render
-let _rbLaterArmed = false;
+let _balanceRead = 0, _balancePaint = 0, _paymentRevision = 0;
+// Formatting a whole USDm Number can merge adjacent atomic balances. Give
+// Intl the decimal string directly, including for change still in flight.
+const cashBalanceFormat = new Intl.NumberFormat(undefined, {minimumFractionDigits:2, maximumFractionDigits:8});
+function cashBalanceText(units) { return cashBalanceFormat.format(potDecimal(units)); }
+function verifiedHomeRead(b) {
+  if (!confirmedWalletRead(b) || b.balance_verified !== true || b.verdict !== 'verified') return false;
+  const amounts = [b.atomic, b.final_atomic, b.settling_atomic, b.pending_atomic, b.confirming_atomic, b.pending_change_atomic];
+  return amounts.every(n => Number.isSafeInteger(n) && n >= 0) &&
+    b.atomic - b.settling_atomic === b.final_atomic && b.confirming_atomic <= b.pending_atomic &&
+    b.usdm === b.atomic / 1e8 && b.settling_usdm === b.settling_atomic / 1e8 &&
+    b.pending_usdm === b.pending_atomic / 1e8 && b.pending_change_usdm === b.pending_change_atomic / 1e8;
+}
+// Combine only background notifications that arrive together. A payment
+// review or manual refresh always starts its own fresh balance read.
 function renderBalanceLater() {
-  if (_rbLaterArmed) return;
-  _rbLaterArmed = true;
-  setTimeout(() => { _rbLaterArmed = false; renderBalance(); }, 50);
+  const session = state.holdings;
+  if (!holdingCurrent(session) || session.balanceTimer != null) return;
+  session.balanceTimer = setTimeout(() => {
+    session.balanceTimer = null;
+    if (holdingCurrent(session)) renderBalance();
+  }, 50);
 }
 // Every non-USDm asset this wallet holds, one row each, into the home card "Your assets". Returns how many.
 // Amounts come in atomic units (`assets_atomic`): an NFT is ONE unit and reads "the only one", never 0.00000001.
@@ -1006,7 +1768,24 @@ function renderHeldAssets(b) {
   // a stake position ([STKE, epoch, REWD]: limbs 0 and 2 read 454b5453… and 44574552… little-endian) is shown under Earn (D2)
   const isStakePos = (t) => String(t).toLowerCase().startsWith('454b5453') && String(t).toLowerCase().slice(32, 40) === '44574552';
   const held = Object.keys(atomic).filter((tag) => tag !== USDM_ASSET_TAG_HEX && Number(atomic[tag]) > 0 && !isStakePos(tag));
-  card.hidden = held.length === 0;
+  // ⭐⭐ NW1-KIND-e: a bridge coin is held as an ORDER LEAF (`bridge_coins_atomic`), never a payment: shown here as the coin in the
+  // bridge (being swapped, or on its way back to the person's own coin address), and never offered by the Send picker
+  const bridge = (b && b.bridge_coins_atomic) || {};
+  const inBridge = Object.keys(bridge).filter((tag) => Number(bridge[tag]) > 0);
+  card.hidden = held.length === 0 && inBridge.length === 0;
+  // TOTAL-USD: each held asset's row dollars go to the total; an asset no longer held leaves it (an NFT has no dollar figure: not counted)
+  for (const k of [..._totalParts.keys()]) if (k.startsWith('a:') && !held.includes(k.slice(2))) _totalParts.delete(k);
+  for (const k of [..._totalParts.keys()]) if (k.startsWith('b:') && !inBridge.includes(k.slice(2))) _totalParts.delete(k);
+  const bridgeRows = inBridge.map((tag) => {
+    const coin = (window.__ASSET_SYMBOLS || {})[tag] || 'coin';
+    const units = Number(bridge[tag]) / 1e8;
+    const px = heldUsdPer(coin);
+    setTotalPart('b:' + tag, px != null ? units * px : null, true);
+    const usdLine = px != null ? '<span class="held-asset-usd">' + escapeHtml(usdText(units * px)) + '</span>' : '';
+    return '<div class="held-asset">' + sanitizeHtml(assetLogo(coin, '')) +
+      '<div class="held-asset-name"><b>' + escapeHtml(coin) + '</b><span>in the bridge: being swapped, or on its way to your own ' + escapeHtml(coin) + ' address</span></div>' +
+      '<div class="held-asset-amt">' + escapeHtml(units.toLocaleString(undefined, { maximumFractionDigits: 8 })) + usdLine + '</div></div>';
+  });
   const cards = assetCards();
   patchRows(box, held.map((tag) => {
     const coin = (window.__ASSET_SYMBOLS || {})[tag];            // SAT and any other coin the core names
@@ -1018,42 +1797,184 @@ function renderHeldAssets(b) {
     const title = coin || (c ? c.symbol : 'asset ' + String(tag).slice(0, 6) + '…');
     const under = coin ? '' : c ? c.name + ' · ' + String(tag).slice(0, 6) + '…' : 'reading its name from the chain';
     const amount = nft ? (Number(atomic[tag]) >= 1 ? 'the only one' : '') : (Number(atomic[tag]) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 });
+    // UI-USD (user 2026-11-28: "the sat balance and all of our supported assets should show the live usd value"): the dollars beside
+    // each priced holding, from the chain's own marks (a coin) or the SAT/BTC pool's last clearing price times Bitcoin's mark (SAT)
+    const px = !nft && coin ? heldUsdPer(coin) : null;
+    const usdLine = px != null ? '<span class="held-asset-usd">' + escapeHtml(usdText(Number(atomic[tag]) / 1e8 * px)) + '</span>' : '';
+    if (!nft) setTotalPart('a:' + tag, px != null ? Number(atomic[tag]) / 1e8 * px : null, true);
+    // UI-SATTICK: the SAT row carries the live total of this wallet's mining rewards (one line, never a row a block); its number
+    // is written by `tickSatRewards`, so the row's markup stays the same while it ticks
+    const tick = coin === 'SAT' ? '<span class="sat-rewards-tick" id="satRewardsTick" hidden></span>' : '';
     return '<div class="held-asset">' + sanitizeHtml(assetLogo(coin || (c && c.symbol) || '?', coin ? '' : tag)) +
-      '<div class="held-asset-name"><b>' + escapeHtml(title) + (nft ? ' <span class="held-asset-kind">NFT</span>' : '') + '</b><span>' + escapeHtml(under) + '</span></div>' +
-      '<div class="held-asset-amt">' + escapeHtml(amount) + '</div></div>';
+      '<div class="held-asset-name"><b>' + escapeHtml(title) + (nft ? ' <span class="held-asset-kind">NFT</span>' : '') + '</b><span>' + escapeHtml(under) + '</span>' + tick + '</div>' +
+      '<div class="held-asset-amt">' + escapeHtml(amount) + usdLine + '</div></div>';
+  }).concat(bridgeRows));
+  tickSatRewards();
+  if (held.some((tag) => (window.__ASSET_SYMBOLS || {})[tag] === 'SAT')) refreshSatRewards();
+  return held.length + inBridge.length;
+}
+// ⭐ ANY-AMOUNT (2026-12-02; user that day: "Our tokens, sat, nfts etc should be able to be sent easily"): the Send screen's picker offers
+// USDm, SAT and EVERY other asset this wallet holds (each token by its name, each NFT marked), drawn from the same balance read as the
+// "Your assets" list, so what can be sent is what is held. A token is sent by `wallet_send_asset` (any amount up to all of it). The
+// choice the person made stays chosen while it is still held.
+function syncSendAssets(b) {
+  const sel = document.getElementById('sendAsset');
+  if (!sel) return;
+  const atomic = (b && b.assets_atomic) || {};
+  const sat = satTagHex();
+  const isStakePos = (t) => String(t).toLowerCase().startsWith('454b5453') && String(t).toLowerCase().slice(32, 40) === '44574552';
+  const cards = assetCards();
+  const tokens = Object.keys(atomic).filter((t) => t !== USDM_ASSET_TAG_HEX && t !== sat && Number(atomic[t]) > 0 && !isStakePos(t));
+  // A directory response can arrive after the balance. The same tag can
+  // acquire its name and NFT unit while a confirmation is already open.
+  const want = [{ value: 'USDM', label: 'USDm' }, { value: 'SAT', label: 'SAT · Satoshi' }];
+  for (const t of tokens) {
+    const c = cards[String(t).toLowerCase()] || _chainAssetRecords.get(String(t).toLowerCase());
+    const sym = (window.__ASSET_SYMBOLS || {})[t] || (c ? c.symbol : 'asset ' + String(t).slice(0, 6) + '…');
+    const nft = c?.kind === 'nft';
+    want.push({ value: 'tag:' + t, symbol: sym, nft, label: sym + (nft ? ' · NFT' : c?.name ? ' · ' + c.name : '') });
+  }
+  const matches = (o, item) => !!o && !!item && o.value === item.value && o.textContent === item.label &&
+    o.dataset.symbol === item.symbol && !!o.dataset.nft === !!item.nft;
+  if (sel.options.length === want.length && want.every((item, i) => matches(sel.options[i], item))) return;
+  const selected = want.find(item => item.value === sel.value);
+  const changed = !matches(sel.selectedOptions[0], selected);
+  sel.replaceChildren(...want.map(item => {
+    const option = new Option(item.label, item.value);
+    if (item.symbol !== undefined) option.dataset.symbol = item.symbol;
+    if (item.nft) option.dataset.nft = '1';
+    return option;
   }));
-  return held.length;
+  sel.value = selected?.value || 'USDM';
+  if (changed) sel.dispatchEvent(new Event('change'));
+}
+// UI-USD: one dollar price a held coin, read at most every 30 s; a price that arrives draws the list again. A coin with no price
+// on this chain shows no dollar line (never a guess).
+const _heldPx = new Map();
+function heldUsdPer(coin) {
+  const e = _heldPx.get(coin);
+  if (!e || Date.now() - e.at > 30000) {
+    if (!e || !e.busy) {
+      _heldPx.set(coin, Object.assign(e || { usd: null }, { busy: true, at: (e && e.at) || 0 }));
+      (coin === 'SAT' ? earnSatUsdMarket() : assetUsdPrice(coin)).then((u) => {
+        const was = (_heldPx.get(coin) || {}).usd;
+        _heldPx.set(coin, { usd: u, at: Date.now(), busy: false });
+        if (u !== was) renderBalanceLater();
+      }).catch(() => { _heldPx.set(coin, { usd: was0(coin), at: Date.now(), busy: false }); });
+    }
+  }
+  return (_heldPx.get(coin) || {}).usd ?? null;
+}
+function was0(coin) { return (_heldPx.get(coin) || {}).usd ?? null; }
+// UI-SATTICK: the rewards total comes with every activity read (`wallet_activity` sums the reward notes the wallet's own sweep
+// located); on the home screen it is read at most every 15 s while SAT is held. The figure counts up to each new total.
+state.satRewards = state.satRewards || { total: 0, shown: 0, at: 0, busy: false };
+function noteSatRewards(r) {
+  if (r && typeof r.sat_rewards === 'number') { state.satRewards.total = r.sat_rewards; state.satRewards.n = Number(r.sat_rewards_n || 0); tickSatRewards(); }
+}
+function refreshSatRewards() {
+  const sr = state.satRewards;
+  if (sr.busy || Date.now() - sr.at < 15000) return;
+  sr.busy = true;
+  walletCore('wallet_activity').then(r => { if (sr === state.satRewards) noteSatRewards(r); }).catch(() => {}).finally(() => { sr.busy = false; sr.at = Date.now(); });
+}
+let _tickRaf = 0;
+function tickSatRewards() {
+  const el = document.getElementById('satRewardsTick');
+  const sr = state.satRewards;
+  if (!el) return;
+  if (!(sr.total > 0)) { el.hidden = true; return; }
+  el.hidden = false;
+  const draw = (v) => {
+    const usd = heldUsdPer('SAT');
+    el.textContent = '▲ ' + v.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 8 }) + ' SAT rewards' + (usd != null ? ' · ' + usdText(v * usd) : '');
+  };
+  if (sr.shown >= sr.total || !sr.shown) { sr.shown = sr.total; draw(sr.total); return; }
+  cancelAnimationFrame(_tickRaf);
+  const from = sr.shown, to = sr.total, t0 = performance.now(), dur = 1200;
+  el.classList.add('ticking');
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / dur), v = from + (to - from) * (1 - Math.pow(1 - k, 3));
+    sr.shown = v; draw(v);
+    if (k < 1) _tickRaf = requestAnimationFrame(step); else { sr.shown = to; el.classList.remove('ticking'); }
+  };
+  _tickRaf = requestAnimationFrame(step);
 }
 // ⭐⭐ NATIVE HOLDINGS H1 (AGENTS.md §1 TRUE NORTH STAR, user 2026-11-28: "deposit btc and hold it non custodially … The held assets
 // must show up in the wallet with their exact correct logos and prices and be spendable"): the Bitcoin under this wallet's own vault
 // keys, read through its own node (`wallet_btc_holding`) at most every 20 s (a read walks the vault's addresses), shown with the
 // Bitcoin logo, its amount and its dollars; Receive shows an address of the person's own and its QR, Send pays on Bitcoin.
-let _btcHoldingAt = 0, _btcHoldingBusy = false;
-async function renderBtcHolding(force) {
+// ⛔ COIN-RECEIVE-RACE (lane o1, 2026-12-01): the same rule as `coinHolding` — a render in flight is awaited, never skipped, so Receive
+// tapped while the first render waits on the wallet core shows the address it brings (pin ui-pins/coin_receive_race.test.mjs).
+function renderBtcHolding(force) {
   const amt = document.getElementById('btcHoldingAmt');
-  if (!amt || _btcHoldingBusy || (!force && Date.now() - _btcHoldingAt < 20000)) return state.btcHolding;
-  _btcHoldingBusy = true;
+  if (!amt) return Promise.resolve(state.btcHolding);
+  return readHolding('btcHolding', force, 20000, session => renderBtcHoldingNow(amt, session));
+}
+async function renderBtcHoldingNow(amt, session) {
   const sub = document.getElementById('btcHoldingSub'), usd = document.getElementById('btcHoldingUsd');
   try {
-    const h = await walletCore('wallet_btc_holding');
-    state.btcHolding = h; _btcHoldingAt = Date.now();
-    amt.textContent = Number(h.btc || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC';
-    usd.textContent = h.usd != null ? usdText(h.usd) : 'No dollar price available';
+    // PRICE-INSTANT: the remembered amount and price paint before Bitcoin answers (`paintHolding`)
+    const h = await paintHolding({ id: 'btc', ticker: 'BTC', key: 'btc', digits: 8, amtEl: amt, usdEl: usd,
+      scanPending: state.btcHolding === null,
+      known: state.btcHolding ? Number(state.btcHolding.btc || 0) : null }, () => walletCore('wallet_btc_holding'));
+    if (!holdingCurrent(session)) return null;
+    state.btcHolding = h;
     sub.textContent = Number(h.arriving_sats) > 0
       ? (Number(h.arriving_sats) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC arriving — spendable at its first Bitcoin confirmation'
       : (Number(h.sats) > 0 ? 'On Bitcoin, held by the keys of your 24 words' : 'Hold Bitcoin under your own keys — nothing to pay to hold it');
   } catch (e) {
+    // Receive retries by itself. Never reuse the previous scan's address
+    // or present its inputs as spendable while this scan is incomplete.
+    if (!holdingCurrent(session)) return null;
+    state.btcHolding = null;
+    amt.textContent = '— BTC';
+    usd.textContent = 'Checking Bitcoin balance…';
+    if (typeof setTotalPart === 'function') setTotalPart('btc', null, true);
     sub.textContent = 'Your node could not read Bitcoin right now: ' + String((e && e.message) || e).slice(0, 140);
-  } finally { _btcHoldingBusy = false; }
+  }
   return state.btcHolding;
+}
+// ⛔ RECEIVE-WAITS-BY-ITSELF (lane eco, 2026-12-07; pillar 9 NOTHING MANUAL). One tap on Receive ends showing the person's own
+// address, however long the coin's own wallet takes to answer. Before, every coin's Receive read its holding ONCE and, with no
+// address yet, said "try ↻ Refresh" and never asked again: a step the person had to take. MEASURED: lap14_a ui-live-native-swaps
+// (1d81063e0, 2026-12-07 10:51) "Receive XMR shows the person's own address" FAILED with no address in 180 s while the wallet core
+// started Monero's own wallet program (it waits ≤ 60 s for it, holdings.rs `xmr_wallet`). Pin: ui-pins/receive_waits.test.mjs (red
+// on the page before this, green after).
+// The rule, one site for every coin (Bitcoin, Monero, and every `coinHolding` row):
+// - while no address is known the panel says what it waits on, in the wallet core's own words, and asks again RECEIVE_RETRY_MS after
+//   each answer (one read in flight at a time; a read that itself waits, as Monero's ≤ 60 s start does, is never stacked on);
+// - it ends the moment the holding names an address (the address and its QR show), or the moment the panel is no longer its own:
+//   the person tapped Send or Receive again (a second tap takes over; the first loop stops), or the panel left the page.
+// Cost: one holding read per RECEIVE_RETRY_MS while a Receive panel waits on screen; nothing once it shows an address or is left.
+// Hides: nothing new leaves the device (the same local wallet-core read the tap already made).
+const RECEIVE_RETRY_MS = 5000;
+let _receiveWaits = 0;
+async function receiveWhenReady(panel, render, head, detail, show) {
+  if (!panel) return;
+  const id = 'rw' + (++_receiveWaits);
+  let asked = 0;
+  const line = () => '<div class="settings-empty" data-receive-wait="' + id + '">' +
+    escapeHtml(asked ? head + ' — ' + detail() + ' · asking again by itself' : head + '…') + '</div>';
+  const ours = () => panel.isConnected !== false && panel.innerHTML.includes('data-receive-wait="' + id + '"');
+  panel.innerHTML = line();
+  for (;;) {
+    const h = await render(true);
+    asked++;
+    if (!ours()) return;
+    if (h && h.receive_address) { show(h); return; }
+    panel.innerHTML = line();
+    await new Promise((r) => setTimeout(r, RECEIVE_RETRY_MS));
+    if (!ours()) return;
+  }
 }
 async function btcReceive() {
   const panel = document.getElementById('btcHoldingPanel');
-  const h = await renderBtcHolding(true);
-  if (!h || !h.receive_address) { panel.innerHTML = '<div class="settings-empty">Your node has no Bitcoin address to show yet — try ↻ Refresh.</div>'; return; }
-  panel.innerHTML = depositBlockHtml('Send Bitcoin (' + escapeHtml(String(h.network || '')) + ') to your own address', h.receive_address,
-    'It stays yours, on Bitcoin, under the keys of your 24 words. Holding it costs nothing; it shows here at its first confirmation.');
-  fillDepositBlock(panel, 'BTC', h.receive_address);
+  await receiveWhenReady(panel, renderBtcHolding, 'Getting your Bitcoin address', () => document.getElementById('btcHoldingSub').textContent, (h) => {
+    panel.innerHTML = depositBlockHtml('Send Bitcoin (' + escapeHtml(String(h.network || '')) + ') to your own address', h.receive_address,
+      'It stays yours, on Bitcoin, under the keys of your 24 words. Holding it costs nothing; it shows here at its first confirmation.');
+    fillDepositBlock(panel, 'BTC', h.receive_address);
+  });
 }
 function btcSendForm() {
   const panel = document.getElementById('btcHoldingPanel');
@@ -1061,24 +1982,109 @@ function btcSendForm() {
   // the Send page's own layout (field label, the address box, the amount, one primary button, the status line)
   panel.innerHTML = '<div class="field-label">Pay to</div>' +
     '<textarea class="addr-input" id="btcSendTo" rows="2" spellcheck="false" placeholder="A Bitcoin address"></textarea>' +
-    '<div class="field-label">Amount (BTC) · ' + Number(h.spendable_btc || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' spendable</div>' +
-    '<input class="amt-input" id="btcSendAmt" type="number" min="0" step="0.00000001" placeholder="0.00000000">' +
+    '<div class="field-label">Amount</div>' + amountBox({ id: 'btcSendAmt', ticker: 'BTC', purpose: 'send', placeholder: '0.00000000' }) +
     '<button class="btn btn-primary full" id="btcSendGo">Send BTC</button><div class="send-status" id="btcSendStatus"></div>';
   document.getElementById('btcSendGo').onclick = btcSendGo;
 }
 // ⭐⭐ S1 — SWAP the Bitcoin this wallet holds over the bridge, paid from the person's own keys: to USDm (the private deposit) or to
 // SAT (the SAT market's deposit order). One segmented choice, one amount, and every cost in dollars before anything moves.
-const COIN_LOGO = { USDm: 'assets/coins/USDm.svg', SAT: 'assets/coins/SAT.png', BTC: 'assets/coins/BTC.svg', XMR: 'assets/coins/XMR.svg' };
-function btcSwapForm() {
+const COIN_LOGO = { USDm: 'assets/coins/USDm.svg', SAT: 'assets/coins/SAT.png', BTC: 'assets/coins/BTC.svg', XMR: 'assets/coins/XMR.svg', ETH: 'assets/coins/ETH.svg', SOL: 'assets/coins/SOL.svg', ZEC: 'assets/coins/ZEC.svg' };
+// ⭐⭐ ANY-TO-ANY (2026-12-02): every held coin swaps to every other through the SAT pools, paid to the person's own holding of it
+// (holdings.rs `own_payout`). One "you receive" line for every two-leg swap, from the core's `receive_coin` / `receive_ticker`.
+const COIN_INFO = { BTC: ['Bitcoin', 8], XMR: ['Monero', 12], ETH: ['Ether', 8], SOL: ['SOL', 9], ZEC: ['Zcash', 8] };
+function receivedText(q) {
+  const t = q.receive_ticker || q.to, info = COIN_INFO[t] || [t, 8];
+  const n = q.receive_coin != null ? q.receive_coin : q['receive_' + String(t).toLowerCase()];
+  return '≈ ' + Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: info[1] }) + ' ' + t + ' in your own ' + info[0] + ', through the SAT pools (two batches)';
+}
+// Hold one action from the quote through the reply. An interruption after approval can
+// leave a transfer on the foreign chain. Never replay that action on a second tap.
+function bindSwapAction(id, submit) {
+  const button = document.getElementById(id);
+  button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await submit(); } finally { button.disabled = false; }
+  };
+}
+
+function matchesPieceQuote(quote, amount, deposit, kept, fee, digits) {
+  const unit = 10 ** digits;
+  const atomic = x => Math.round(x * unit);
+  return Number.isFinite(amount) && amount > 0 && Number.isSafeInteger(atomic(amount))
+    && Number.isFinite(deposit) && deposit > 0 && Number.isFinite(kept) && kept >= 0
+    && Number.isFinite(fee) && fee >= 0 && Array.isArray(quote.pieces) && quote.pieces.length > 0
+    && quote.pieces.length === quote.pieces_n
+    && quote.pieces.every(x => Number.isFinite(x) && x > 0 && atomic(x) > 0)
+    && quote.pieces.reduce((sum, x) => sum + atomic(x), 0) === atomic(deposit)
+    && Math.abs(deposit + kept - amount) <= 0.5 / unit + Number.EPSILON * amount;
+}
+function receiptId(x) { return typeof x === 'string' && x.length > 0 && x === x.trim(); }
+function publishedPieces(r, quote) {
+  return r?.verdict === 'PUBLISHED' && Array.isArray(r.pieces) && r.pieces.length === quote.pieces_n
+    && r.pieces.every((p, i) => p?.piece === quote.pieces[i] && receiptId(p.txid) && receiptId(p.swap_id))
+    && new Set(r.pieces.map(p => p.txid)).size === quote.pieces_n
+    && new Set(r.pieces.map(p => p.swap_id)).size === quote.pieces_n;
+}
+// A pieced quote names one piece's network fee in the chain's units (`piece_fee_atomic`, and whether it is a maximum): the figure the
+// confirmation shows, which the submission carries and which bounds every piece (Codex review of 786501c2b).
+// TWO-PARTY-REVIEWED: the other side is the core's quote (holdings.rs `rungs_quote`); tools/net/held_usdm_direct.py feeds this check
+// the core's own compiled reply.
+function approvedPieceFee(q) {
+  return typeof q?.piece_fee_atomic === 'string' && /^[1-9]\d{0,38}$/.test(q.piece_fee_atomic) && typeof q.piece_fee_is_max === 'boolean';
+}
+function checkedSwapQuote(q, to, key, amount, digits) {
+  const valid = q?.to === to && Number.isFinite(amount) && amount > 0 && (digits == null
+    ? q[key] === amount && q.pieces === undefined && q.pieces_n === undefined
+    : matchesPieceQuote(q, amount, q['swap_' + key], q['kept_' + key], q['fee_' + key], digits) && approvedPieceFee(q));
+  if (!valid) throw new Error('The swap quote does not match your request. Nothing was submitted.');
+  return q;
+}
+// A holding may be repainted or edited during the price or fee read. Only the
+// same visible form can approve those numbers, including after the dialog closes.
+function currentSwapForm(id, status, to, amount) {
+  const field = document.getElementById(id + 'SwapAmt');
+  const choice = document.querySelector('#' + id + 'SwapSeg .seg-btn.active');
+  if (status.isConnected && choice?.dataset.to === to && Number(field?.value) === amount) return true;
+  status.className = 'send-status err';
+  status.textContent = 'The swap changed. Review the updated amount and destination. Nothing was submitted.';
+  return false;
+}
+// A publication receipt describes the source transfer only. Each pooled piece has
+// its own order. A private Bitcoin deposit instead opens a mixing plan.
+async function submitHoldingSwap(command, key, amount, quote, privatePlan = false, transfer = null) {
+  const unknown = 'Submission uncertain. Transfers may already have been sent. Check your history before trying again.';
+  let r;
+  const fee = Array.isArray(quote.pieces) ? { piece_fee_atomic: quote.piece_fee_atomic } : {};
+  try { r = await walletCore(command, { to: quote.to, [key]: amount, ...fee, ...transfer }); }
+  catch (_) { throw new Error(unknown); }
+  // A-F357: a swap to USDm through a coin's own reserve that stopped partway says, from its saved order, where each piece stands
+  if (r?.verdict === 'PARTIAL' && r.to === quote.to && directReportMatches(r, quote)) throw Object.assign(new Error(unknown), { report: r });
+  if (r?.verdict !== 'PUBLISHED' || r.to !== quote.to) throw new Error(unknown);
+  if (transfer && (r.sent_sats !== transfer.send_sats || r.fee_sats !== transfer.fee_sats)) throw new Error(unknown);
+  if (Array.isArray(quote.pieces)) {
+    if (!publishedPieces(r, quote) || r['kept_' + key] !== quote['kept_' + key]) throw new Error(unknown);
+  } else if (!receiptId(r.txid) || !receiptId(privatePlan ? r.plan?.plan_id : r.swap_id)) {
+    throw new Error(unknown);
+  }
+  return r;
+}
+async function btcSwapForm() {
   const panel = document.getElementById('btcHoldingPanel');
-  const h = state.btcHolding || {};
-  state.btcSwapTo = state.btcSwapTo || 'USDm';
-  panel.innerHTML = '<div class="seg" id="btcSwapSeg">' +
-      ['USDm', 'SAT', 'XMR'].map((t) => '<button class="seg-btn' + (state.btcSwapTo === t ? ' active' : '') + '" data-to="' + t + '">' +
-        '<img class="seg-coin" src="' + COIN_LOGO[t] + '" alt="" width="16" height="16"> To ' + t + '</button>').join('') +
+  const visible = panel.firstChild;
+  const targets = await swapTargets('BTC');
+  // A delayed registry reply must not replace another form opened in the meantime.
+  if (!panel.isConnected || panel.firstChild !== visible) return;
+  if (!targets.length) {
+    panel.textContent = 'No swap routes are available for this coin.';
+    return;
+  }
+  if (!targets.includes(state.btcSwapTo)) state.btcSwapTo = targets.includes('USDm') ? 'USDm' : targets[0];
+  panel.innerHTML = '<div class="field-label eth-swap-to">Swap to</div><div class="seg seg-coins" id="btcSwapSeg">' +
+      targets.map((t) => '<button class="seg-btn' + (state.btcSwapTo === t ? ' active' : '') + '" data-to="' + t + '" aria-label="To ' + t + '">' +
+        '<img class="seg-coin" src="' + COIN_LOGO[t] + '" alt="" width="16" height="16">' + t + '</button>').join('') +
     '</div>' +
-    '<div class="field-label">Amount (BTC) · ' + Number(h.spendable_btc || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' spendable</div>' +
-    '<input class="amt-input" id="btcSwapAmt" type="number" min="0" step="0.00000001" placeholder="0.00000000">' +
+    '<div class="field-label">Amount</div>' + amountBox({ id: 'btcSwapAmt', ticker: 'BTC', purpose: 'swap', placeholder: '0.00000000' }) +
     '<div class="card-note" id="btcSwapQuote"></div>' +
     '<button class="btn btn-primary full" id="btcSwapGo">Swap</button><div class="send-status" id="btcSwapStatus"></div>';
   panel.querySelectorAll('#btcSwapSeg .seg-btn').forEach((b) => b.addEventListener('click', () => {
@@ -1087,19 +2093,20 @@ function btcSwapForm() {
     btcSwapPreview();
   }));
   document.getElementById('btcSwapAmt').addEventListener('input', () => btcSwapPreview());
-  document.getElementById('btcSwapGo').onclick = btcSwapGo;
+  bindSwapAction('btcSwapGo', btcSwapGo);
 }
 let _btcSwapSeq = 0;
 async function btcSwapPreview() {
   const el = document.getElementById('btcSwapQuote');
-  const btc = parseFloat((document.getElementById('btcSwapAmt') || {}).value || '0');
-  if (!el) return;
-  if (!(btc > 0)) { el.textContent = ''; return; }
   const seq = ++_btcSwapSeq;
+  const sats = paymentUnits(document.getElementById('btcSwapAmt')?.value || '');
+  if (!el) return;
+  if (!sats) { el.textContent = ''; return; }
+  const btc = sats / 1e8;
   try {
     const q = await walletCore('wallet_btc_swap_quote', { to: state.btcSwapTo, btc });
     if (seq !== _btcSwapSeq) return;
-    if (q.to === 'XMR') { el.textContent = 'You receive ≈ ' + Number(q.receive_xmr || 0).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR in your Monero, through the SAT pools at the batches\' prices'; return; }
+    if (q.to !== 'USDm' && q.to !== 'SAT') { el.textContent = 'You receive ' + receivedText(q) + ', at the batches\' prices'; return; }
     el.textContent = q.to === 'USDm'
       ? 'You receive ≈ ' + Number(q.receive_usdm || 0).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm, privately, in about ' + Math.ceil(Number(q.minutes || 0)) + ' min' + (q.backing_usd ? ' · ' + usdText(q.backing_usd) + ' stays as reserve backing' : '')
       : 'You receive ≈ ' + Number(q.receive_sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the last price';
@@ -1107,118 +2114,401 @@ async function btcSwapPreview() {
 }
 async function btcSwapGo() {
   const to = state.btcSwapTo || 'USDm';
-  const btc = parseFloat(document.getElementById('btcSwapAmt').value || '0');
-  const st = document.getElementById('btcSwapStatus'), btn = document.getElementById('btcSwapGo');
-  if (!(btc > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a Bitcoin amount above 0.'; return; }
-  let q, fee;
+  const sats = paymentUnits(document.getElementById('btcSwapAmt').value);
+  const st = document.getElementById('btcSwapStatus');
+  if (!sats) { st.className = 'send-status err'; st.textContent = 'Enter a positive Bitcoin amount in whole satoshis.'; return; }
+  const btc = sats / 1e8;
+  let q, fee, terms;
   try {
-    q = await walletCore('wallet_btc_swap_quote', { to, btc });
+    q = checkedSwapQuote(await walletCore('wallet_btc_swap_quote', { to, btc }), to, 'btc', btc);
     // the Bitcoin leg's own fee, read the way a send reads it (the deposit address is the bridge's; a placeholder of the same shape
     // prices it: one taproot output and change)
-    fee = await walletCore('wallet_btc_send_quote', { to: (state.btcHolding || {}).receive_address, btc });
+    if (!Number.isSafeInteger(q.sweep_sats) || q.sweep_sats < 0 || (to === 'USDm') !== (q.sweep_sats === 0) ||
+        !Number.isSafeInteger(q.deposit_sats) || q.deposit_sats !== sats + q.sweep_sats) {
+      throw new Error('Cannot verify the Bitcoin deposit and sweep. Nothing was submitted.');
+    }
+    fee = await walletCore('wallet_btc_send_quote', { to: (state.btcHolding || {}).receive_address, btc: q.deposit_sats / 1e8 });
+    terms = bitcoinSpendTerms(fee, q.deposit_sats, q.usd_per_btc);
   } catch (e) { st.className = 'send-status err'; st.textContent = String((e && e.message) || e); return; }
-  const lines = [{ label: 'You swap', usd: q.send_usd, detail: btc.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC from your own keys, on Bitcoin' }];
+  const { total, showBtc, dollars } = terms;
+  const lines = [{ label: 'You swap', usd: dollars(sats), cost: true, detail: showBtc(sats) + ' from your own keys, on Bitcoin' }];
   if (to === 'USDm') {
     lines.push({ label: 'You receive', usd: q.receive_usdm, detail: 'USDm, minted privately to this wallet after the deposit rounds (~' + Math.ceil(Number(q.minutes || 0)) + ' min)' });
     lines.push({ label: 'Held as USDm\'s reserve backing', usd: q.backing_usd, cost: true, detail: 'USDm is minted at the chain\'s backing ratio: this share of your Bitcoin stays in the reserve' });
     lines.push({ label: 'Bitcoin fees of the private rounds', usd: q.bridge_fees_usd, cost: true, detail: 'paid to Bitcoin miners; the mixing itself is free' });
     if (Number(q.stays_btc) > 0) lines.push({ label: 'Stays in your Bitcoin', usd: q.stays_usd, detail: 'under the smallest deposit piece; it stays yours' });
-  } else if (to === 'XMR') {
-    lines.push({ label: 'You receive', usd: q.receive_usd, detail: '≈ ' + Number(q.receive_xmr || 0).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR in your own Monero, through the SAT pools (two batches)' });
+  } else if (to !== 'SAT') {
+    lines.push({ label: 'You receive', usd: q.receive_usd, detail: receivedText(q) });
   } else {
     lines.push({ label: 'You receive', usd: q.send_usd, detail: '≈ ' + Number(q.receive_sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the last price; the batch clearing price decides' });
   }
-  lines.push({ label: 'Bitcoin network fee', usd: fee.fee_usd, cost: true, detail: Number(fee.fee_sats).toLocaleString() + ' sats at ' + fee.fee_rate_sat_vb + ' sat/vB' });
+  if (q.sweep_sats) lines.push({ label: 'Bitcoin sweep fee', usd: dollars(q.sweep_sats), cost: true,
+    detail: q.sweep_sats.toLocaleString() + ' sats included in the ' + showBtc(q.deposit_sats) + ' deposit' });
+  lines.push({ label: 'Bitcoin network fee', usd: dollars(fee.fee_sats), cost: true,
+    detail: fee.fee_sats.toLocaleString() + ' sats at ' + fee.fee_rate_sat_vb + ' sat/vB. Change to this wallet is ' + fee.change_sats.toLocaleString() + ' sats.' });
+  lines.push({ label: 'Total Bitcoin spent', usd: dollars(total), cost: true, detail: showBtc(total) + ' including the deposit and network fee' });
+  pushAppFee(lines, q);
+  if (!currentSwapForm('btc', st, to, btc)) return;
   if (!(await confirmCost({ title: 'Swap ' + btc.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC to ' + to, confirmLabel: 'Swap', lines,
-    warning: 'The Bitcoin leaves your keys for the bridge\'s reserve and cannot be called back. ' + (to === 'SAT' ? 'If the batch does not fill, your Bitcoin comes back to this wallet on its own.' : to === 'XMR' ? 'It settles in two batches, each at its clearing price; a batch that does not fill gives back what went in (your Bitcoin, or the SAT it bought). No USDm is minted, so nothing is held as backing.' : 'Keep the wallet open while the private rounds run; closing it pauses them and loses nothing.') }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Signing with your own Bitcoin keys and sending to the bridge…';
+    warning: 'The Bitcoin leaves your keys for the bridge\'s reserve and cannot be called back. ' + (to === 'SAT' ? 'If the batch does not fill, your Bitcoin comes back to this wallet on its own.' : to !== 'USDm' ? 'It settles in two batches, each at its clearing price; a batch that does not fill gives back what went in (your Bitcoin, or the SAT it bought). No USDm is minted, so nothing is held as backing.' : 'Keep the wallet open while the private rounds run; closing it pauses them and loses nothing.') }))) return;
+  if (!currentSwapForm('btc', st, to, btc)) return;
+  st.className = 'send-status'; st.textContent = 'Signing with your own Bitcoin keys and sending to the bridge…';
   try {
-    const r = await walletCore('wallet_btc_swap', { to, btc });
+    const r = await submitHoldingSwap('wallet_btc_swap', 'btc', btc, q, to === 'USDm',
+      { send_sats: q.deposit_sats, fee_sats: fee.fee_sats, change_sats: fee.change_sats });
     st.className = 'send-status ok';
-    st.textContent = '✓ Swap to ' + to + ' sent on Bitcoin · ' + String(r.txid || '').slice(0, 16) + '… · ' + (to === 'USDm' ? 'USDm arrives after the private rounds' : to === 'XMR' ? 'your Monero arrives after its two batches' : 'your SAT arrives when the batch fills');
+    st.textContent = '✓ Swap to ' + to + ' sent on Bitcoin · ' + r.txid.slice(0, 16) + '… · Settlement pending.';
     setTimeout(() => { renderBtcHolding(true); renderBalance(); }, 1500);
   } catch (e) {
-    st.className = 'send-status err'; st.textContent = 'Not swapped: ' + String((e && e.message) || e);
-  } finally { btn.disabled = false; }
+    st.className = 'send-status err'; st.textContent = String((e && e.message) || e);
+  }
 }
 { const w = document.getElementById('btnBtcSwap'); if (w) w.addEventListener('click', () => { renderBtcHolding(true).then(btcSwapForm); }); }
+
+// ⭐ B3-MIX / UI-SWAP — SWAP HELD ETHER: the one swap form for a coin cut into standard pieces (`coinSwapForm`; ONE ROW, lane eco
+// 2026-12-07: this was its own copy, as SOL's was). The core cuts it into Ether's pieces (0.001 to 100 ETH), each sent from the
+// person's own key to its own one-time deposit address.
+{ const w = document.getElementById('ethSwap'); if (w) w.addEventListener('click', () => { renderEthHolding(true).then(() => coinSwapForm({ id: 'eth', coin: 'ETH', chain: 'Ethereum', key: 'eth', digits: 9, quote: 'wallet_eth_swap_quote', swap: 'wallet_eth_swap', render: renderEthHolding })); }); }
+
+// ⭐ ONE ROW (lane eco, 2026-12-07) — the targets a held coin's swap offers, read from the coin table (`wallet_bridge_coins`): SAT, USDm,
+// and every other coin with a SAT pool. A coin added as one row of `bridge_assets::COINS` is offered here with no page edit.
+async function swapTargets(sym) {
+  await loadBridgeCoins().catch(() => {});
+  if (!hasSatPool(satCoinRow(sym))) return reserveCoin(sym) ? ['USDm'] : [];
+  return ['SAT', 'USDm'].concat(BRIDGE_COINS.filter((c) => hasSatPool(c) && c.sym !== sym).map((c) => c.sym));
+}
+
+// The wallet's cash-in fee on a reserve mint (0.10 % of the USDm, owed when it mints), where a quote names it.
+function pushCashInFee(lines, q) {
+  if (q && q.cash_in_fee_usd != null) lines.push(appFeeLine('Wallet cash-in fee (0.10 %, owed when it mints)', q.cash_in_fee_usd));
+}
+// ⭐ A-F357 — a pieced coin's swap preview. To USDm from a coin with a reserve of its own (the quote names it, `via`), every piece is
+// its own deposit to that reserve; otherwise the pieces go through the SAT pools (to USDm, on to Monero's reserve).
+function pieceSwapText(q, coin, key, to, n) {
+  const direct = to === 'USDm' && !!q.via;
+  const route = direct ? ', each deposited to ' + q.via
+    : ' through the SAT pools' + (q.receive_usdm != null ? ' and ' + (q.via_coin || 'Monero') + '\'s reserve' : '');
+  return n(q['swap_' + key]) + ' ' + coin + ' in ' + q.pieces_n + ' standard piece' + (q.pieces_n === 1 ? '' : 's') + ' to ' + to + route +
+    (q.receive_usdm != null ? ' · ≈ ' + Number(q.receive_usdm).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm' : '') +
+    (Number(q['kept_' + key]) > 0 ? ' · ' + n(q['kept_' + key]) + ' ' + coin + ' stays held' : '');
+}
+// ⭐ A-F357 — a swap to USDm through a coin's own reserve that stopped partway (`verdict: 'PARTIAL'`) or was reopened, read from its
+// saved order (`holdings::usdm_direct_report`). The report must name every piece of the quote, in order, each in one state.
+// Each piece also names where it ends (`outcome`), and the report's flags must agree with them: `delivered` only when every piece is
+// final, `settled` only when nothing is pending or unresolved (Codex review of 786501c2b).
+function directReportMatches(r, quote) {
+  const states = ['submitted', 'uncertain', 'not_sent'];
+  const outcomes = ['final', 'pending', 'recovered', 'unresolved', 'not_sent'];
+  const count = (f, v) => r.pieces.filter((p) => p[f] === v).length;
+  return Array.isArray(r?.pieces) && Array.isArray(quote?.pieces) && r.pieces.length === quote.pieces_n && r.pieces_n === quote.pieces_n
+    && r.pieces.every((p, i) => p?.piece === quote.pieces[i] && states.includes(p.state) && outcomes.includes(p.outcome)
+      && (p.state !== 'submitted' || (receiptId(p.txid) && receiptId(p.swap_id))) && (p.state === 'not_sent') === (p.outcome === 'not_sent'))
+    && states.every((s) => count('state', s) === r[s + '_n']) && outcomes.slice(0, 4).every((o) => count('outcome', o) === r[o + '_n'])
+    && r.delivered === (r.pieces_n > 0 && r.final_n === r.pieces_n) && r.settled === (r.pending_n === 0 && r.unresolved_n === 0)
+    && r.done === (r.settled && r.fee_open_n === 0);
+}
+// Where the swap stands, then what was submitted, what is uncertain and what was never sent, in the coin and in USDm, the network fees
+// (paid, and for Ether fees awaiting finality their maximum), every unresolved piece with why, and every piece that differs from its order.
+function directSwapText(r, coin, key, n) {
+  const usd = (v) => Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: 8 });
+  const pieces = (m) => m + ' piece' + (m === 1 ? '' : 's');
+  const out = [];
+  if (r.stopped) out.push('Stopped after ' + (r.submitted_n + r.uncertain_n) + ' of ' + r.pieces_n + ' pieces: ' + String(r.stopped).replace(/\.$/, '') + '.');
+  if (r.delivered) out.push('Every piece delivered: ' + usd(r.usdm_final) + ' USDm credited for good.');
+  else if (r.settled) out.push(r.final_n + ' of ' + r.pieces_n + ' pieces delivered (' + usd(r.usdm_final) + ' USDm credited for good)'
+    + (r.recovered_n > 0 ? ', ' + r.recovered_n + ' returned to you' : '') + (r.not_sent_n > 0 ? ', ' + r.not_sent_n + ' never left your key' : '') + '.');
+  else out.push(r.final_n + ' of ' + r.pieces_n + ' pieces delivered so far' + (r.pending_n > 0 ? ', ' + r.pending_n + ' waiting for their USDm to settle' : '')
+    + (r.recovered_n > 0 ? ', ' + r.recovered_n + ' returned to you' : '')
+    + (r.unresolved_n > 0 ? ', ' + r.unresolved_n + ' unresolved' : '') + '.');
+  if (r.submitted_n > 0) out.push('Sent: ' + n(r['submitted_' + key]) + ' ' + coin + ' in ' + pieces(r.submitted_n) + ', originally quoted for ' + usd(r.usdm_submitted) + ' USDm'
+    + (r.final_n > 0 ? ' (' + r.final_n + ' of ' + r.submitted_n + ' credited for good, ' + usd(r.usdm_final) + ' USDm)' : '') + '.');
+  if (r.uncertain_n > 0) out.push('Uncertain: ' + n(r['uncertain_' + key]) + ' ' + coin + ' in ' + pieces(r.uncertain_n) + ' may have left your key; its deposit stays open in Swap history.');
+  if (r.not_sent_n > 0) out.push('Not sent: ' + n(r['not_sent_' + key]) + ' ' + coin + ' in ' + pieces(r.not_sent_n) + ' stays in your ' + coin + '.');
+  if (r.submitted_n > 0) out.push('Network fees: ' + n(r['fee_paid_' + key]) + ' ' + coin + ' paid'
+    + (r.fee_open_n > 0 ? ', at most ' + n(r['fee_open_' + key]) + ' ' + coin + ' more for ' + pieces(r.fee_open_n) + ' awaiting final fee confirmation' : '') + '.');
+  const open = r.pieces.filter((p) => p.outcome === 'unresolved' && p.matches !== false && p.why);
+  if (open.length) out.push('Unresolved: ' + open.map((p) => n(p.piece) + ' ' + coin + ' (' + p.why + ')').join('; ') + '.');
+  const wrong = r.pieces.filter((p) => p.state === 'submitted' && p.matches === false);
+  if (wrong.length) out.push('Does not match its order: ' + wrong.map((p) => n(p.piece) + ' ' + coin + ' (' + p.why + ')').join('; ') + '.');
+  return out.join(' ');
+}
+// One piece's network fee line of a pieced coin's confirmation: the quote's own figure, named a maximum where it is one (Ether's).
+function pieceFeeLine(q, coin, key, chain, n) {
+  return { label: chain + ' network fees', usd: q.fee_usd, cost: true,
+    detail: (q.piece_fee_is_max ? 'at most ' : '') + n(q['fee_' + key]) + ' ' + coin + ', one send a piece, paid to ' + chain };
+}
+// Reopening the swap: every saved swap of this coin to USDm that is still settling, piece by piece against its records.
+async function showDirectSwaps(c, n) {
+  const el = document.getElementById(c.id + 'SwapOpen');
+  if (!el) return;
+  let r;
+  try { r = await walletCore('wallet_usdm_direct_swaps', { coin: c.coin }); }
+  catch (e) { el.textContent = 'Your earlier swaps to USDm could not be read: ' + String((e && e.message) || e); return; }
+  el.replaceChildren(...(r?.swaps || []).filter((s) => Array.isArray(s?.pieces)).map((s) => {
+    const line = document.createElement('div');
+    line.textContent = 'Swap to USDm on ' + new Date(s.opened_ms).toLocaleString() + ': ' + directSwapText(s, c.coin, c.key, n);
+    return line;
+  }));
+}
+// ⭐⭐ B5-WALLET — ONE SWAP FORM FOR EVERY HELD COIN CUT INTO STANDARD PIECES (Ether, SOL and Zcash; ONE ROW): the core cuts the amount
+// into the coin's standard pieces, each sent from the person's own key to its own deposit address; every cost in dollars first where
+// the coin has a dollar figure. To USDm, each piece is its own deposit to the coin's own reserve, which mints the USDm (A-F357,
+// `holdings::usdm_direct_swap`); a coin with no reserve goes through the pools to Monero's (`usdm_hops_tick`), whatever screen is open.
+// `c`: { id, coin, chain, key, digits, quote, swap, render }.
+async function coinSwapForm(c) {
+  const panel = document.getElementById(c.id + 'Panel');
+  const h = state[c.id] || {};
+  const pick = c.id + 'SwapTo';
+  c.targets = await swapTargets(c.coin);
+  if (!c.targets.length) {
+    panel.textContent = 'No swap routes are available for this coin.';
+    return;
+  }
+  if (!c.targets.includes(state[pick])) state[pick] = c.targets[0];
+  const n = (v) => Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: c.digits });
+  panel.innerHTML = '<div class="card-note" id="' + c.id + 'SwapOpen"></div>' +
+    '<div class="field-label eth-swap-to">Swap to</div><div class="seg seg-coins" id="' + c.id + 'SwapSeg">' +
+      c.targets.map((t) => '<button class="seg-btn' + (state[pick] === t ? ' active' : '') + '" data-to="' + t + '" aria-label="To ' + t + '">' +
+        '<img class="seg-coin" src="' + COIN_LOGO[t] + '" alt="" width="16" height="16">' + t + '</button>').join('') +
+    '</div>' +
+    '<div class="field-label">Amount</div>' + amountBox({ id: c.id + 'SwapAmt', ticker: c.coin, purpose: 'swap' }) +
+    '<div class="card-note" id="' + c.id + 'SwapQuote"></div>' +
+    '<button class="btn btn-primary full" id="' + c.id + 'SwapGo">Swap</button><div class="send-status" id="' + c.id + 'SwapStatus"></div>';
+  showDirectSwaps(c, n);
+  let seq = 0;
+  async function preview() {
+    const el = document.getElementById(c.id + 'SwapQuote');
+    const amt = parseFloat((document.getElementById(c.id + 'SwapAmt') || {}).value || '0');
+    if (!el) return;
+    if (!(amt > 0)) { el.textContent = ''; return; }
+    const my = ++seq;
+    try {
+      const q = await walletCore(c.quote, { to: state[pick], [c.key]: amt });
+      if (my !== seq) return;
+      el.textContent = pieceSwapText(q, c.coin, c.key, state[pick], n);
+    } catch (e) { if (my === seq) el.textContent = String((e && e.message) || e); }
+  }
+  async function go() {
+    const to = state[pick];
+    const amt = parseFloat(document.getElementById(c.id + 'SwapAmt').value || '0');
+    const st = document.getElementById(c.id + 'SwapStatus');
+    if (!(amt > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a ' + c.coin + ' amount above 0.'; return; }
+    let q;
+    try { q = checkedSwapQuote(await walletCore(c.quote, { to, [c.key]: amt }), to, c.key, amt, c.digits); } catch (e) { st.className = 'send-status err'; st.textContent = String((e && e.message) || e); return; }
+    const usdm = to === 'USDm';
+    const direct = usdm && !!q.via;
+    const via = q.via_coin || 'Monero';
+    const usdmText = '≈ ' + Number(q.receive_usdm || 0).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm in this wallet: ';
+    const lines = [
+      { label: 'You swap', usd: q.swap_usd, detail: n(q['swap_' + c.key]) + ' ' + c.coin + ' from your own key, in ' + q.pieces_n + ' standard piece' + (q.pieces_n === 1 ? '' : 's') + ', each to its own deposit address' },
+      direct
+        ? { label: 'You receive', usd: q.receive_usdm, detail: usdmText + 'each piece is its own deposit to ' + q.via + ', which mints your USDm once the deposit confirms' }
+        : usdm
+        ? { label: 'You receive', usd: q.receive_usdm, detail: usdmText + 'the pools pay ' + via + ' to a fresh address of your own, then ' + via + '\'s reserve mints your USDm (two batches, then the reserve)' }
+        : { label: 'You receive', usd: q.swap_usd, detail: to === 'SAT' ? 'SAT at the batch clearing price' : to + ' in your own ' + to + ' holding, through the SAT pools (two batches, each at its clearing price)' },
+      pieceFeeLine(q, c.coin, c.key, c.chain, n),
+    ];
+    if (usdm) lines.push({ label: 'Held as USDm\'s reserve backing', usd: q.backing_usd, cost: true, detail: 'USDm is minted at the chain\'s backing ratio: this share of the ' + (direct ? c.coin : via) + ' stays in the reserve' });
+    pushAppFee(lines, q);
+    pushCashInFee(lines, q);
+    if (Number(q['kept_' + c.key]) > 0) lines.push({ label: 'Stays in your ' + c.coin, usd: null, detail: n(q['kept_' + c.key]) + ' ' + c.coin + ' under the smallest piece; it stays yours' });
+    if (!currentSwapForm(c.id, st, to, amt)) return;
+    if (!(await confirmCost({ title: 'Swap ' + n(q['swap_' + c.key]) + ' ' + c.coin + ' to ' + to, confirmLabel: 'Swap', lines,
+      warning: (q.swap_usd != null ? '' : 'No dollar price available for ' + c.coin + ' on this chain yet: the amounts above are in ' + c.coin + '. ') +
+        'The ' + c.coin + ' leaves your key for the bridge\'s vault and cannot be called back. ' + (direct
+          ? 'Each piece mints at the chain\'s price once its deposit confirms.'
+          : 'Each piece settles in its batch at the clearing price; a batch that does not fill gives back what went in.') }))) return;
+    if (!currentSwapForm(c.id, st, to, amt)) return;
+    st.className = 'send-status'; st.textContent = 'Sending each piece from your own ' + c.coin + ' key to the bridge…';
+    try {
+      const r = await submitHoldingSwap(c.swap, c.key, amt, q);
+      st.className = 'send-status ok';
+      st.textContent = '✓ ' + r.pieces.length + ' piece' + (r.pieces.length === 1 ? '' : 's') + ' sent · Settlement pending for ' + to + '.';
+      setTimeout(() => { c.render(true); renderBalance(); }, 1500);
+    } catch (e) {
+      st.className = 'send-status err';
+      st.textContent = e && e.report ? directSwapText(e.report, c.coin, c.key, n) : String((e && e.message) || e);
+      if (e && e.report) setTimeout(() => { c.render(true); renderBalance(); }, 1500);
+    }
+  }
+  panel.querySelectorAll('#' + c.id + 'SwapSeg .seg-btn').forEach((b) => b.addEventListener('click', () => {
+    state[pick] = b.dataset.to;
+    panel.querySelectorAll('#' + c.id + 'SwapSeg .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+    preview();
+  }));
+  document.getElementById(c.id + 'SwapAmt').addEventListener('input', preview);
+  bindSwapAction(c.id + 'SwapGo', go);
+}
+
+// ⭐ UI-SOL-SWAP — SWAP HELD SOL: the one swap form for a coin cut into standard pieces (`coinSwapForm`; ONE ROW, lane eco 2026-12-07:
+// this was its own copy). SOL's pieces run 0.01 to 1,000 SOL, each sent from the person's own key to its own one-time deposit account;
+// where the chain marks no SOL price the confirmation says the amounts are in SOL.
+{ const w = document.getElementById('solSwap'); if (w) w.addEventListener('click', () => { renderSolHolding(true).then(() => coinSwapForm({ id: 'sol', coin: 'SOL', chain: 'Solana', key: 'sol', digits: 9, quote: 'wallet_sol_swap_quote', swap: 'wallet_sol_swap', render: renderSolHolding })); }); }
 
 // ⭐⭐ NATIVE HOLDINGS H2 — the Monero this wallet holds under keys from its own 24 words, kept by Monero's own wallet program (the
 // core starts it): the same row, Receive (an address of the person's own and its `monero:` QR) and Send as Bitcoin's, every cost in
 // dollars first. A wait says what it waits on (the Monero wallet starting, the route to Monero), never a bare spinner.
-let _xmrHoldingAt = 0, _xmrHoldingBusy = false;
-async function renderXmrHolding(force) {
+// ⛔ COIN-RECEIVE-RACE (lane o1, 2026-12-01): a render in flight is awaited, never skipped (as `coinHolding` and `renderBtcHolding`).
+function renderXmrHolding(force) {
   const amt = document.getElementById('xmrHoldingAmt');
-  if (!amt || _xmrHoldingBusy || (!force && Date.now() - _xmrHoldingAt < 30000)) return state.xmrHolding;
-  _xmrHoldingBusy = true;
+  if (!amt) return Promise.resolve(state.xmrHolding);
+  return readHolding('xmrHolding', force, 30000, session => renderXmrHoldingNow(amt, session));
+}
+async function renderXmrHoldingNow(amt, session) {
   const sub = document.getElementById('xmrHoldingSub'), usd = document.getElementById('xmrHoldingUsd');
   if (!state.xmrHolding) sub.textContent = 'Starting your Monero wallet…';
   try {
-    const h = await walletCore('wallet_xmr_holding');
-    state.xmrHolding = h; _xmrHoldingAt = Date.now();
-    amt.textContent = Number(h.xmr || 0).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR';
-    usd.textContent = h.usd != null ? usdText(h.usd) : 'No dollar price available';
+    // PRICE-INSTANT: the remembered amount and price paint before Monero answers (`paintHolding`)
+    const h = await paintHolding({ id: 'xmr', ticker: 'XMR', key: 'xmr', digits: 12, amtEl: amt, usdEl: usd,
+      known: state.xmrHolding ? Number(state.xmrHolding.xmr || 0) : null }, () => walletCore('wallet_xmr_holding'));
+    if (!holdingCurrent(session)) return null;
+    state.xmrHolding = h;
     sub.textContent = Number(h.arriving_xmr) > 0
       ? Number(h.arriving_xmr).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR unlocking — Monero spends it after 10 confirmations'
       : (Number(h.xmr) > 0 ? 'On Monero, held by the keys of your 24 words' : 'Hold Monero under your own keys — nothing to pay to hold it');
   } catch (e) {
+    if (!holdingCurrent(session)) return null;
+    state.xmrHolding = null;
+    amt.textContent = '— XMR';
+    usd.textContent = 'Checking Monero balance…';
+    if (typeof setTotalPart === 'function') setTotalPart('xmr', null, true);
     sub.textContent = String((e && e.message) || e).slice(0, 160);
-  } finally { _xmrHoldingBusy = false; }
+  }
   return state.xmrHolding;
 }
 async function xmrReceive() {
   const panel = document.getElementById('xmrHoldingPanel');
-  const h = await renderXmrHolding(true);
-  if (!h || !h.receive_address) { panel.innerHTML = '<div class="settings-empty">Your Monero wallet has no address to show yet — try ↻ Refresh.</div>'; return; }
-  panel.innerHTML = depositBlockHtml('Send Monero to your own address', h.receive_address,
-    'It stays yours, on Monero, under the keys of your 24 words. Holding it costs nothing; Monero unlocks it after 10 confirmations.');
-  fillDepositBlock(panel, 'XMR', h.receive_address);
+  // RECEIVE-WAITS-BY-ITSELF: Monero's own wallet program may still be starting (the core waits ≤ 60 s for it); the panel says so and asks again
+  await receiveWhenReady(panel, renderXmrHolding, 'Getting your Monero address', () => document.getElementById('xmrHoldingSub').textContent, (h) => {
+    panel.innerHTML = depositBlockHtml('Send Monero to your own address', h.receive_address,
+      'It stays yours, on Monero, under the keys of your 24 words. Holding it costs nothing; Monero unlocks it after 10 confirmations.');
+    fillDepositBlock(panel, 'XMR', h.receive_address);
+  });
 }
 function xmrSendForm() {
   const panel = document.getElementById('xmrHoldingPanel');
   const h = state.xmrHolding || {};
   panel.innerHTML = '<div class="field-label">Pay to</div>' +
     '<textarea class="addr-input" id="xmrSendTo" rows="2" spellcheck="false" placeholder="A Monero address"></textarea>' +
-    '<div class="field-label">Amount (XMR) · ' + Number(h.spendable_xmr || 0).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' spendable</div>' +
-    '<input class="amt-input" id="xmrSendAmt" type="number" min="0" step="0.000000000001" placeholder="0.000000000000">' +
+    '<div class="field-label">Amount</div>' + amountBox({ id: 'xmrSendAmt', ticker: 'XMR', purpose: 'send', placeholder: '0.000000000000' }) +
     '<button class="btn btn-primary full" id="xmrSendGo">Send XMR</button><div class="send-status" id="xmrSendStatus"></div>';
   document.getElementById('xmrSendGo').onclick = xmrSendGo;
 }
-async function xmrSendGo() {
-  const to = (document.getElementById('xmrSendTo').value || '').trim();
-  const xmr = parseFloat(document.getElementById('xmrSendAmt').value || '0');
-  const st = document.getElementById('xmrSendStatus'), btn = document.getElementById('xmrSendGo');
-  if (!to || !(xmr > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a Monero address and an amount above 0.'; return; }
-  let q;
-  st.className = 'send-status'; st.textContent = 'Asking Monero for this payment\'s fee…';
-  try { q = await walletCore('wallet_xmr_send_quote', { to, xmr }); }
-  catch (e) { st.className = 'send-status err'; st.textContent = String((e && e.message) || e); return; }
-  st.textContent = '';
-  if (!(await confirmCost({ title: 'Send ' + xmr.toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR', confirmLabel: 'Send',
-    lines: [{ label: 'You send', usd: q.send_usd, detail: xmr.toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR to ' + to.slice(0, 18) + '…, on Monero' },
-      { label: 'Monero network fee', usd: q.fee_usd, cost: true, detail: Number(q.fee_xmr).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR, paid to Monero miners' }],
-    warning: 'This cannot be undone: a Monero payment is final, and a payment to a wrong address cannot be taken back. Check the address.' }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Monero is signing and sending it from your own keys…';
-  try {
-    const r = await walletCore('wallet_xmr_send', { to, xmr });
-    st.className = 'send-status ok';
-    st.textContent = '✓ ' + xmr.toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR sent on Monero · ' + String(r.txid || '').slice(0, 16) + '…';
-    setTimeout(() => renderXmrHolding(true), 1500);
-  } catch (e) {
-    st.className = 'send-status err'; st.textContent = 'Not sent: ' + String((e && e.message) || e);
-  } finally { btn.disabled = false; }
+function xmrSendGo() {
+  const ids = {To:'xmrSendTo', SendAmt:'xmrSendAmt', Go:'xmrSendGo', Status:'xmrSendStatus'};
+  return reviewedNativeSend({ coin:'XMR', chain:'Monero', places:12, txid:/^(?!0{64}$)[0-9a-f]{64}$/i,
+    quote:'wallet_xmr_send_quote', send:'wallet_xmr_send' }, k => document.getElementById(ids[k]), renderXmrHolding);
 }
-// ⭐⭐ S1b — SWAP the Monero this wallet holds, through the SAT pools: to SAT, or to Bitcoin (paid to the person's own Bitcoin vault).
-function xmrSwapForm() {
+// A user can reopen the card while its native command is still pending.
+// Keep the active choice until its reply, independent of the button's
+// lifetime. This is local to the open wallet and never a payment receipt.
+const activeNativeSends = new Set();
+async function reviewedNativeSend(c, el, render) {
+  const btn = el('Go'), st = el('Status'), dest = el('To'), input = el('SendAmt');
+  if (btn.disabled) return;
+  const to = dest.value.trim(), text = input.value, d = paymentDecimal(text);
+  const scale = d && c.places + d.power;
+  const error = message => { st.className = 'send-status err'; st.textContent = message; };
+  if (!to || !d || scale < 0 || d.significant.length + scale > 39) {
+    return error('Enter the complete address and a positive amount in whole network units.');
+  }
+  const units = d.significant + '0'.repeat(scale);
+  const format = n => atomicDecimal(n, c.places);
+  const shown = format(units) + ' ' + c.coin;
+  const network = state.net, revision = _paymentRevision, view = state.view;
+  const session = state.holdings;
+  const current = () => btn.isConnected && session === state.holdings && network === state.net && view === state.view &&
+    revision === _paymentRevision && input.value === text && dest.value.trim() === to;
+  const changed = 'The payment changed. Review it again. Nothing was sent.';
+  const uncertain = 'Payment status uncertain. Check your history before sending again.';
+  for (const pending of activeNativeSends) {
+    if (pending.session === session && pending.network === network && pending.command === c.send &&
+        pending.to === to && pending.units === units) {
+      return error('This payment is already being reviewed or submitted. Check its status before sending again.');
+    }
+  }
+  const intent = { session, network, command:c.send, to, units };
+  activeNativeSends.add(intent);
+  let submitted = false;
+  btn.disabled = true;
+  st.className = 'send-status';
+  st.textContent = 'Checking the network fee…';
+  try {
+    const q = await walletCore(c.quote, { to, send_atomic: units });
+    if (!current()) return error(changed);
+    if (!walletReplyOk(q) || q.send_atomic !== units || typeof q.fee_atomic !== 'string' || !/^[1-9]\d{0,38}$/.test(q.fee_atomic) ||
+        [q.send_usd,q.fee_usd].some(v => v != null && (!Number.isFinite(v) || v <= 0))) {
+      return error('Cannot verify the amount or fee. Nothing was sent.');
+    }
+    const fee = q.fee_atomic;
+    const debit = BigInt(units) + BigInt(fee);
+    const limit = 1n << BigInt(c.bits || 64);
+    if (debit >= limit) return error('The total is outside the supported range. Nothing was sent.');
+    const maximum = format(debit) + ' ' + c.coin;
+    const affordable = () => {
+      const available = holdingUnits(c.coin, c.places);
+      if (available == null || available >= limit) {
+        error('Cannot verify the spendable ' + c.coin + ' balance. Nothing was sent.');
+      } else if (available < debit) {
+        error('This payment needs up to ' + maximum + ' including the network fee. Only ' +
+          format(available) + ' ' + c.coin + ' is spendable. Nothing was sent.');
+      } else return true;
+      return false;
+    };
+    if (!affordable()) return;
+    const dollars = q.send_usd == null || q.fee_usd == null ? null : q.send_usd + q.fee_usd;
+    st.textContent = '';
+    const approved = await confirmCost({ title: 'Send ' + shown, confirmLabel: 'Send',
+      lines: [{ label: 'You send', usd: q.send_usd, detail: shown + ' to ' + to + ' on ' + c.chain },
+        { label: c.chain + ' network fee', usd: q.fee_usd, cost: true, detail: 'At most ' + format(fee) + ' ' + c.coin },
+        { label: 'Maximum debit', usd: dollars, cost: true, detail: maximum + ' including the network fee' }],
+      warning: 'Check the full address. This transfer cannot be undone.' });
+    if (!approved) return;
+    if (!current()) return error(changed);
+    if (!affordable()) return;
+    st.textContent = 'Signing and submitting the payment…';
+    submitted = true;
+    const r = await walletCore(c.send, { to, send_atomic: units, fee_atomic: fee });
+    if (!walletReplyOk(r) || r.verdict !== 'PUBLISHED' || r.sent_atomic !== units || r.fee_atomic !== fee ||
+        typeof r.txid !== 'string' || !c.txid.test(r.txid)) return error(uncertain);
+    st.textContent = shown + ' submitted on ' + c.chain + ' · confirmation pending · ' + r.txid.slice(0, 18) +
+      '… · Maximum debit ' + maximum + ' including the network fee';
+    setTimeout(() => { if (session === state.holdings && network === state.net) render(true); }, 1500);
+  } catch (e) {
+    error(submitted ? uncertain : 'Cannot quote the payment. ' + String(e?.message || e));
+  } finally {
+    activeNativeSends.delete(intent);
+    btn.disabled = false;
+    // A missing reply may still have moved money. Clear only the submitted
+    // draft and preserve edits the user made while waiting for a reply.
+    if (submitted && current()) {
+      input.value = '';
+      const field = amtFieldOf(input);
+      if (field) {
+        field.querySelector('.amt-usd').value = '';
+        amtLeaveMax(field);
+        amtAlt(field);
+      }
+    }
+  }
+}
+// ⭐⭐ S1b — SWAP the Monero this wallet holds: to SAT or another coin through the SAT pools (paid to the person's own holding of it),
+// or to USDm through Monero's own reserve (ONE ROW, lane eco 2026-12-07: the Buy card's deposit, paid from the person's own Monero keys,
+// minted by the wallet's runner whatever screen is open). The targets come from the coin table (`swapTargets`).
+async function xmrSwapForm() {
   const panel = document.getElementById('xmrHoldingPanel');
   const h = state.xmrHolding || {};
-  state.xmrSwapTo = state.xmrSwapTo || 'BTC';
-  panel.innerHTML = '<div class="seg" id="xmrSwapSeg">' +
-      ['BTC', 'SAT'].map((t) => '<button class="seg-btn' + (state.xmrSwapTo === t ? ' active' : '') + '" data-to="' + t + '">' +
-        '<img class="seg-coin" src="' + COIN_LOGO[t] + '" alt="" width="16" height="16"> To ' + t + '</button>').join('') +
+  const targets = await swapTargets('XMR');
+  if (!targets.length) {
+    panel.textContent = 'No swap routes are available for this coin.';
+    return;
+  }
+  if (!targets.includes(state.xmrSwapTo)) state.xmrSwapTo = targets.includes('BTC') ? 'BTC' : targets[0];
+  panel.innerHTML = '<div class="field-label eth-swap-to">Swap to</div><div class="seg seg-coins" id="xmrSwapSeg">' +
+      targets.map((t) => '<button class="seg-btn' + (state.xmrSwapTo === t ? ' active' : '') + '" data-to="' + t + '" aria-label="To ' + t + '">' +
+        '<img class="seg-coin" src="' + COIN_LOGO[t] + '" alt="" width="16" height="16">' + t + '</button>').join('') +
     '</div>' +
-    '<div class="field-label">Amount (XMR) · ' + Number(h.spendable_xmr || 0).toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' spendable</div>' +
-    '<input class="amt-input" id="xmrSwapAmt" type="number" min="0" step="0.000000000001" placeholder="0.000000000000">' +
+    '<div class="field-label">Amount</div>' + amountBox({ id: 'xmrSwapAmt', ticker: 'XMR', purpose: 'swap', placeholder: '0.000000000000' }) +
     '<div class="card-note" id="xmrSwapQuote"></div>' +
     '<button class="btn btn-primary full" id="xmrSwapGo">Swap</button><div class="send-status" id="xmrSwapStatus"></div>';
   panel.querySelectorAll('#xmrSwapSeg .seg-btn').forEach((b) => b.addEventListener('click', () => {
@@ -1227,7 +2517,7 @@ function xmrSwapForm() {
     xmrSwapPreview();
   }));
   document.getElementById('xmrSwapAmt').addEventListener('input', () => xmrSwapPreview());
-  document.getElementById('xmrSwapGo').onclick = xmrSwapGo;
+  bindSwapAction('xmrSwapGo', xmrSwapGo);
 }
 let _xmrSwapSeq = 0;
 async function xmrSwapPreview() {
@@ -1239,37 +2529,52 @@ async function xmrSwapPreview() {
   try {
     const q = await walletCore('wallet_xmr_swap_quote', { to: state.xmrSwapTo, xmr });
     if (seq !== _xmrSwapSeq) return;
-    el.textContent = q.to === 'BTC'
-      ? 'You receive ≈ ' + Number(q.receive_btc || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC in your own Bitcoin, through the SAT pools'
-      : 'You receive ≈ ' + Number(q.receive_sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the last price';
+    el.textContent = q.to === 'USDm'
+      ? 'You receive ' + Number(q.receive_usdm || 0).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm, minted by Monero\'s reserve' + (q.backing_usd ? ' · ' + usdText(q.backing_usd) + ' stays as reserve backing' : '')
+      : q.to !== 'SAT'
+        ? 'You receive ' + receivedText(q)
+        : 'You receive ≈ ' + Number(q.receive_sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the last price';
   } catch (e) { if (seq === _xmrSwapSeq) el.textContent = String((e && e.message) || e); }
 }
 async function xmrSwapGo() {
   const to = state.xmrSwapTo || 'BTC';
   const xmr = parseFloat(document.getElementById('xmrSwapAmt').value || '0');
-  const st = document.getElementById('xmrSwapStatus'), btn = document.getElementById('xmrSwapGo');
+  const st = document.getElementById('xmrSwapStatus');
   if (!(xmr > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a Monero amount above 0.'; return; }
   let q;
   st.className = 'send-status'; st.textContent = 'Reading the SAT pools\' prices…';
-  try { q = await walletCore('wallet_xmr_swap_quote', { to, xmr }); }
+  try { q = checkedSwapQuote(await walletCore('wallet_xmr_swap_quote', { to, xmr }), to, 'xmr', xmr); }
   catch (e) { st.className = 'send-status err'; st.textContent = String((e && e.message) || e); return; }
   st.textContent = '';
-  const lines = [{ label: 'You swap', usd: q.send_usd, detail: xmr.toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR from your own keys, on Monero' },
-    to === 'BTC'
-      ? { label: 'You receive', usd: q.receive_usd, detail: '≈ ' + Number(q.receive_btc || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC in your own Bitcoin, through the SAT pools (two batches)' }
-      : { label: 'You receive', usd: q.send_usd, detail: '≈ ' + Number(q.receive_sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the last price; the batch clearing price decides' },
-    { label: 'Monero network fee', usd: null, detail: 'Monero\'s own fee, shown by Monero when it sends' }];
+  const x12 = (v) => Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: 12 });
+  const lines = to === 'USDm'
+    ? [{ label: 'You swap', usd: q.send_usd, detail: x12(q.deposit_xmr) + ' XMR from your own keys to Monero\'s reserve, on Monero' },
+      { label: 'You receive', usd: q.receive_usdm, detail: Number(q.receive_usdm || 0).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm, minted to this wallet once Monero confirms the deposit, with the wallet open on any screen' },
+      { label: 'Held as USDm\'s reserve backing', usd: q.backing_usd, cost: true, detail: 'USDm is minted at the chain\'s backing ratio: this share of your Monero stays in the reserve' },
+      { label: 'Monero network fee', usd: q.network_fee_usd, cost: true, detail: x12(q.network_fee_xmr) + ' XMR, paid to Monero miners' }]
+    : [{ label: 'You swap', usd: q.send_usd, detail: xmr.toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR from your own keys, on Monero' },
+      to !== 'SAT'
+        ? { label: 'You receive', usd: q.receive_usd, detail: receivedText(q) }
+        : { label: 'You receive', usd: q.send_usd, detail: '≈ ' + Number(q.receive_sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the last price; the batch clearing price decides' },
+      { label: 'Monero network fee', usd: null, detail: 'Monero\'s own fee, shown by Monero when it sends' }];
+  if (to === 'USDm' && Number(q.stays_xmr) > 0) lines.push({ label: 'Stays in your Monero', usd: null, detail: x12(q.stays_xmr) + ' XMR the deposit does not need; it stays yours' });
+  if (to !== 'USDm') pushAppFee(lines, q);
+  else pushCashInFee(lines, q);
+  if (!currentSwapForm('xmr', st, to, xmr)) return;
   if (!(await confirmCost({ title: 'Swap ' + xmr.toLocaleString(undefined, { maximumFractionDigits: 12 }) + ' XMR to ' + to, confirmLabel: 'Swap', lines,
-    warning: 'The Monero leaves your keys for the bridge\'s reserve. Monero has no self-refund: a deposit that never mints cannot be taken back. A batch that does not fill gives back the SAT it bought, never loses it.' }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Monero is signing and sending it to the bridge from your own keys…';
+    warning: to === 'USDm'
+      ? 'The Monero leaves your keys for the bridge\'s reserve. If the deposit never mints, you can take it back to your own Monero from Swap history at any time — its address commits to your own wallet, so nobody can send it anywhere else.'
+      : 'The Monero leaves your keys for the bridge\'s reserve. If the deposit never mints, you can take it back to your own Monero from Swap history at any time. A batch that does not fill sends your Monero back to your own Monero keys on its own, never loses it.' }))) return;
+  if (!currentSwapForm('xmr', st, to, xmr)) return;
+  st.className = 'send-status'; st.textContent = 'Monero is signing and sending it to the bridge from your own keys…';
   try {
-    const r = await walletCore('wallet_xmr_swap', { to, xmr });
+    const r = await submitHoldingSwap('wallet_xmr_swap', 'xmr', xmr, q);
     st.className = 'send-status ok';
-    st.textContent = '✓ Swap to ' + to + ' sent on Monero · ' + String(r.txid || '').slice(0, 16) + '… · ' + (to === 'BTC' ? 'your Bitcoin arrives after its two batches' : 'your SAT arrives when the batch fills');
-    setTimeout(() => renderXmrHolding(true), 1500);
+    st.textContent = '✓ Swap to ' + to + ' sent on Monero · ' + r.txid.slice(0, 16) + '… · Settlement pending.';
+    setTimeout(() => { renderXmrHolding(true); renderBalance(); }, 1500);
   } catch (e) {
-    st.className = 'send-status err'; st.textContent = 'Not swapped: ' + String((e && e.message) || e);
-  } finally { btn.disabled = false; }
+    st.className = 'send-status err'; st.textContent = String((e && e.message) || e);
+  }
 }
 { const w = document.getElementById('btnXmrSwap'); if (w) w.addEventListener('click', () => { renderXmrHolding(true).then(xmrSwapForm); }); }
 // ⭐⭐ NATIVE HOLDINGS H3+ — ONE ROW SHAPE FOR EVERY COIN HELD UNDER THE PERSON'S OWN KEYS (Ether now; Solana and Zcash reuse it): the
@@ -1277,91 +2582,119 @@ async function xmrSwapGo() {
 // Bitcoin and Monero rows keep their own code (their swaps); a new coin is one entry here, never a copy of a row.
 function coinHolding(c) {
   const el = (k) => document.getElementById(c.id + k);
-  let at = 0, busy = false;
-  async function render(force) {
-    if (!el('Amt') || busy || (!force && Date.now() - at < 30000)) return state[c.id];
-    busy = true;
+  // ⛔ COIN-RECEIVE-RACE (lane o1, 2026-12-01): a render already in flight is AWAITED, never skipped. It returned the not-yet-filled
+  // state, so Receive tapped while the card's first render waited on the wallet core showed "No … address to show yet" for good
+  // (MEASURED: run 26's ui-live-sol-holding — no address in 120 s, no QR asked for; pin ui-pins/coin_receive_race.test.mjs, red before).
+  function render(force) {
+    if (!el('Amt')) return Promise.resolve(state[c.id]);
+    return readHolding(c.id, force, 30000, renderNow);
+  }
+  async function renderNow(session) {
     try {
-      const h = await walletCore(c.cmd);
-      state[c.id] = h; at = Date.now();
+      // PRICE-INSTANT: the remembered amount and price paint before the coin's chain answers (`paintHolding`)
+      const h = await paintHolding({ id: c.id, ticker: c.coin, key: c.key, digits: c.digits, amtEl: el('Amt'), usdEl: el('Usd'),
+        known: state[c.id] ? Number(state[c.id][c.key] || 0) : null }, () => walletCore(c.cmd));
+      if (!holdingCurrent(session)) return null;
+      state[c.id] = h;
       const n = (v) => Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: c.digits });
-      el('Amt').textContent = n(h[c.key]) + ' ' + c.coin;
-      el('Usd').textContent = h.usd != null ? usdText(h.usd) : 'No dollar price available';
-      el('Sub').textContent = Number(h['arriving_' + c.key]) > 0 ? n(h['arriving_' + c.key]) + ' ' + c.coin + ' arriving — spendable once ' + c.chain + ' finalizes it'
+      el('Sub').textContent = h.outgoing_pending === true ? 'Outgoing payment pending · spendable ' + atomicDecimal(h.spendable_atomic, c.places) + ' ' + c.coin
+        : Number(h['arriving_' + c.key]) > 0 ? n(h['arriving_' + c.key]) + ' ' + c.coin + ' arriving — spendable once ' + c.chain + ' finalizes it'
         : (Number(h[c.key]) > 0 ? 'On ' + c.chain + ', held by the key of your 24 words' : 'Hold ' + c.name + ' under your own key — nothing to pay to hold it');
-    } catch (e) { el('Sub').textContent = String((e && e.message) || e).slice(0, 160); }
-    finally { busy = false; }
+    } catch (e) {
+      if (!holdingCurrent(session)) return null;
+      state[c.id] = null;
+      el('Amt').textContent = '— ' + c.coin;
+      el('Usd').textContent = 'Checking ' + c.chain + ' balance…';
+      if (typeof setTotalPart === 'function') setTotalPart(c.id, null, true);
+      el('Sub').textContent = String((e && e.message) || e).slice(0, 160);
+    }
     return state[c.id];
   }
   async function receive() {
     const panel = el('Panel');
-    const h = await render(true);
-    if (!h || !h.receive_address) { panel.innerHTML = '<div class="settings-empty">No ' + c.name + ' address to show yet — ' + escapeHtml(el('Sub').textContent) + '</div>'; return; }
-    panel.innerHTML = depositBlockHtml('Send ' + c.name + ' to your own address', h.receive_address, 'It stays yours, on ' + c.chain + ', under the key of your 24 words. Holding it costs nothing.');
-    fillDepositBlock(panel, c.coin, h.receive_address);
+    // RECEIVE-WAITS-BY-ITSELF: one tap ends on the address; while the coin's chain has not answered the panel says why and asks again
+    await receiveWhenReady(panel, render, 'Getting your ' + c.name + ' address', () => el('Sub').textContent, (h) => {
+      panel.innerHTML = depositBlockHtml('Send ' + c.name + ' to your own address', h.receive_address, 'It stays yours, on ' + c.chain + ', under the key of your 24 words. Holding it costs nothing.');
+      fillDepositBlock(panel, c.coin, h.receive_address);
+    });
   }
   function sendForm() {
+    if (el('Go')?.disabled) return;
     const panel = el('Panel'), h = state[c.id] || {};
     panel.innerHTML = '<div class="field-label">Pay to</div><textarea class="addr-input" id="' + c.id + 'To" rows="2" spellcheck="false" placeholder="A ' + c.name + ' address"></textarea>' +
-      '<div class="field-label">Amount (' + c.coin + ') · ' + Number(h['spendable_' + c.key] || 0).toLocaleString(undefined, { maximumFractionDigits: c.digits }) + ' spendable</div>' +
-      '<input class="amt-input" id="' + c.id + 'SendAmt" type="number" min="0" step="any" placeholder="0">' +
+      '<div class="field-label">Amount</div>' + amountBox({ id: c.id + 'SendAmt', ticker: c.coin, purpose: 'send' }) +
       '<button class="btn btn-primary full" id="' + c.id + 'Go">Send ' + c.coin + '</button><div class="send-status" id="' + c.id + 'Status"></div>';
-    el('Go').onclick = go;
+    el('Go').onclick = reviewedSend;
   }
-  async function go() {
-    const to = (el('To').value || '').trim(), amt = parseFloat(el('SendAmt').value || '0');
-    const st = el('Status'), btn = el('Go');
-    if (!to || !(amt > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a ' + c.name + ' address and an amount above 0.'; return; }
-    let q;
-    st.className = 'send-status'; st.textContent = 'Reading ' + c.chain + '\'s fee…';
-    try { q = await walletCore(c.quote, { to, [c.arg]: amt }); } catch (e) { st.className = 'send-status err'; st.textContent = String((e && e.message) || e); return; }
-    st.textContent = '';
-    const shown = amt.toLocaleString(undefined, { maximumFractionDigits: c.digits });
-    if (!(await confirmCost({ title: 'Send ' + shown + ' ' + c.coin, confirmLabel: 'Send',
-      lines: [{ label: 'You send', usd: q.send_usd, detail: shown + ' ' + c.coin + ' to ' + to.slice(0, 18) + '…, on ' + c.chain },
-        { label: c.chain + ' network fee', usd: q.fee_usd, cost: true, detail: 'at most ' + Number(q['fee_' + c.key]).toLocaleString(undefined, { maximumFractionDigits: c.digits }) + ' ' + c.coin + ', paid to ' + c.chain }],
-      warning: 'This cannot be undone: a ' + c.chain + ' payment is final, and a payment to a wrong address cannot be taken back. Check the address.' }))) return;
-    btn.disabled = true; st.className = 'send-status'; st.textContent = 'Signing with your own ' + c.name + ' key and sending…';
-    try {
-      const r = await walletCore(c.send, { to, [c.arg]: amt });
-      st.className = 'send-status ok'; st.textContent = '✓ ' + shown + ' ' + c.coin + ' sent on ' + c.chain + ' · ' + String(r.txid || '').slice(0, 18) + '…';
-      setTimeout(() => render(true), 1500);
-    } catch (e) { st.className = 'send-status err'; st.textContent = 'Not sent: ' + String((e && e.message) || e); }
-    finally { btn.disabled = false; }
-  }
+  function reviewedSend() { return reviewedNativeSend(c, el, render); }
   const r = el('Receive'), sd = el('Send');
   if (r) r.addEventListener('click', () => { receive(); });
   if (sd) sd.addEventListener('click', () => { render(true).then(sendForm); });
   return render;
 }
 const renderEthHolding = coinHolding({ id: 'eth', coin: 'ETH', name: 'Ether', chain: 'Ethereum', key: 'eth', arg: 'eth', digits: 8,
+  places: 18, bits: 128, txid: /^0x(?!0{64}$)[0-9a-f]{64}$/i,
   cmd: 'wallet_eth_holding', quote: 'wallet_eth_send_quote', send: 'wallet_eth_send' });
 const renderSolHolding = coinHolding({ id: 'sol', coin: 'SOL', name: 'SOL', chain: 'Solana', key: 'sol', arg: 'sol', digits: 9,
+  places: 9, txid: /^(?!1+$)[1-9A-HJ-NP-Za-km-z]{64,88}$/,
   cmd: 'wallet_sol_holding', quote: 'wallet_sol_send_quote', send: 'wallet_sol_send' });
 const renderZecHolding = coinHolding({ id: 'zec', coin: 'ZEC', name: 'Zcash', chain: 'Zcash', key: 'zec', arg: 'zec', digits: 8,
+  places: 8, txid: /^(?!0{64}$)[0-9a-f]{64}$/i,
   cmd: 'wallet_zec_holding', quote: 'wallet_zec_send_quote', send: 'wallet_zec_send' });
+{ const w = document.getElementById('zecSwap'); if (w) w.addEventListener('click', () => { renderZecHolding(true).then(() => coinSwapForm({ id: 'zec', coin: 'ZEC', chain: 'Zcash', key: 'zec', digits: 8, quote: 'wallet_zec_swap_quote', swap: 'wallet_zec_swap', render: renderZecHolding })); }); }
 { const r = document.getElementById('btnXmrReceive'); if (r) r.addEventListener('click', () => { xmrReceive(); }); }
 { const s = document.getElementById('btnXmrSend'); if (s) s.addEventListener('click', () => { renderXmrHolding(true).then(xmrSendForm); }); }
+// Price the actual debit once, in satoshis. Change returns to the wallet.
+function bitcoinSpendTerms(q, sats, price) {
+  if (q?.send_sats !== sats || !Number.isSafeInteger(q.fee_sats) || q.fee_sats <= 0 ||
+      !Number.isSafeInteger(q.change_sats) || q.change_sats < 0 ||
+      !Number.isSafeInteger(q.fee_rate_sat_vb) || q.fee_rate_sat_vb <= 0 ||
+      !Number.isSafeInteger(sats + q.change_sats + q.fee_sats)) {
+    throw new Error('Cannot verify the Bitcoin amount, fee or change. Nothing was sent.');
+  }
+  const showBtc = n => (n / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC';
+  const dollars = n => Number.isFinite(price) && price > 0 ? price * n / 1e8 : null;
+  return { total: sats + q.fee_sats, showBtc, dollars };
+}
 async function btcSendGo() {
-  const to = (document.getElementById('btcSendTo').value || '').trim();
-  const btc = parseFloat(document.getElementById('btcSendAmt').value || '0');
+  const dest = document.getElementById('btcSendTo'), input = document.getElementById('btcSendAmt');
   const st = document.getElementById('btcSendStatus'), btn = document.getElementById('btcSendGo');
-  if (!to || !(btc > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a Bitcoin address and an amount above 0.'; return; }
-  let q;
-  try { q = await walletCore('wallet_btc_send_quote', { to, btc }); }
-  catch (e) { st.className = 'send-status err'; st.textContent = String((e && e.message) || e); return; }
-  if (!(await confirmCost({ title: 'Send ' + btc.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC', confirmLabel: 'Send',
-    lines: [{ label: 'You send', usd: q.send_usd, detail: btc.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC to ' + to.slice(0, 18) + '…, on Bitcoin' },
-      { label: 'Bitcoin network fee', usd: q.fee_usd, cost: true, detail: Number(q.fee_sats).toLocaleString() + ' sats at ' + q.fee_rate_sat_vb + ' sat/vB, paid to Bitcoin miners' }],
-    warning: 'This cannot be undone: a Bitcoin payment is final, and a payment to a wrong address cannot be taken back. Check the address.' }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Signing with your own Bitcoin keys and sending…';
+  if (btn.disabled) return;
+  const to = dest.value.trim(), text = input.value, sats = paymentUnits(text), btc = Number(text);
+  const network = state.net, revision = _paymentRevision, view = state.view;
+  const current = () => btn.isConnected && state.net === network && state.view === view &&
+    revision === _paymentRevision && dest.value.trim() === to && input.value === text;
+  const error = message => { st.className = 'send-status err'; st.textContent = message; };
+  const changed = 'Bitcoin payment details changed. Review them again. Nothing was sent.';
+  const uncertain = 'Bitcoin payment status uncertain. Check your history before sending again.';
+  if (!to || sats === null) return error('Enter a Bitcoin address and a positive whole number of satoshis in BTC.');
+  btn.disabled = true;
+  st.className = 'send-status';
+  st.textContent = 'Checking the Bitcoin network fee…';
+  let submitted = false;
   try {
-    const r = await walletCore('wallet_btc_send', { to, btc });
-    st.className = 'send-status ok';
-    st.textContent = '✓ ' + btc.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC sent on Bitcoin · ' + String(r.txid || '').slice(0, 16) + '…';
+    const q = await walletCore('wallet_btc_send_quote', { to, btc });
+    if (!current()) return error(changed);
+    const { total, showBtc, dollars } = bitcoinSpendTerms(q, sats, q?.usd_per_btc);
+    const shown = showBtc(sats);
+    st.textContent = '';
+    const approved = await confirmCost({ title: 'Send ' + shown, confirmLabel: 'Send',
+      lines: [{ label: 'You send', usd: dollars(sats), cost: true, detail: shown + ' to ' + to + ' on Bitcoin' },
+        { label: 'Bitcoin network fee', usd: dollars(q.fee_sats), cost: true,
+          detail: q.fee_sats.toLocaleString() + ' sats at ' + q.fee_rate_sat_vb + ' sat/vB. Change to this wallet is ' + q.change_sats.toLocaleString() + ' sats.' },
+        { label: 'Total spent', usd: dollars(total), cost: true, detail: showBtc(total) + ' including the fee' }],
+      warning: 'A Bitcoin transfer cannot be undone. Check the address before sending.' });
+    if (!approved) return;
+    if (!current()) return error(changed);
+    st.textContent = 'Signing and submitting the Bitcoin payment…';
+    submitted = true;
+    const r = await walletCore('wallet_btc_send', { to, btc, send_sats: sats, fee_sats: q.fee_sats, change_sats: q.change_sats });
+    if (r?.verdict !== 'PUBLISHED' || r.sent_sats !== sats || r.fee_sats !== q.fee_sats || r.change_sats !== q.change_sats ||
+        typeof r.txid !== 'string' || !/^[a-f0-9]{64}$/i.test(r.txid) || /^0+$/.test(r.txid)) return error(uncertain);
+    st.textContent = shown + ' submitted on Bitcoin · confirmation pending · ' + r.txid.slice(0, 16) + '…';
     setTimeout(() => renderBtcHolding(true), 1500);
   } catch (e) {
-    st.className = 'send-status err'; st.textContent = 'Not sent: ' + String((e && e.message) || e);
+    error(submitted ? uncertain : 'Could not quote the Bitcoin payment. ' + String(e?.message || e));
   } finally { btn.disabled = false; }
 }
 { const r = document.getElementById('btnBtcReceive'); if (r) r.addEventListener('click', () => { btcReceive(); }); }
@@ -1376,27 +2709,59 @@ async function renderBalance() {
     window.__SAT_STATUS_LOADED = true;
     loadSatStatus().then(() => renderBalanceLater()).catch(() => { window.__SAT_STATUS_LOADED = false; });
   }
+  return renderUsdBalance();
+}
+
+// One verified snapshot drives Home and Pay. Pay only shows spendable
+// cash. Home also itemizes change that is still confirming.
+async function renderUsdBalance({ refreshOwner = false } = {}) {
+  const session = state.holdings;
+  if (state.openingWallet && !session) return;
+  if (refreshOwner && holdingCurrent(session)) session.ownerDue = true;
+  const read = ++_balanceRead;
+  const cardBalance = document.getElementById('dcBal');
   const el = document.getElementById('homeBalance');
   const sub = document.getElementById('homeBalanceSub');
+  const uncertain = message => {
+    paintSendAvailable(null);
+    paintSendGate(null);
+    if (cardBalance) cardBalance.textContent = '—';
+    el.textContent = '—';
+    sub.textContent = '';
+    const warning = document.createElement('span');
+    warning.className = 'bal-pending';
+    warning.textContent = message;
+    sub.appendChild(warning);
+    setTotalPart('usdm', null, true);
+  };
   const t0 = performance.now();
   try {
-    const b = await walletCore('wallet_balance');
+    const b = await balanceWithPotReceipt();
+    if (read < _balancePaint) return;
+    _balancePaint = read;
+    if (!verifiedHomeRead(b)) {
+      uncertain('Checking USDm balance. Wait for confirmation before accepting a payment.');
+      return { read, balance: b };
+    }
+    paintSendGate(b);
     const ms = Math.round(performance.now() - t0); // press→backend-read wall-clock; the paint is synchronous after
-    const usdm = (b && typeof b.usdm === 'number') ? b.usdm : 0;
+    if (cardBalance) cardBalance.textContent = cashBalanceText(b.atomic);
     // PENDING-MINT (user 2026-07-11): USDm from a Buy whose BTC/XMR deposit is SEEN on-chain (has confirmations)
     // but not yet minted shows as PENDING — visible in the balance yet NOT spendable (Send gates on `usdm`, the
     // confirmed amount only). `pending_usdm` comes straight from the backend (deposit_detected/minting status), so
     // the pending line is keyed on REAL deposit confirmations, not on swap creation. The instant the deposit
     // confirms, the mint note lands in `usdm` and pending drops to 0 → the amount settles into the spendable total
     // automatically. One backend call (no extra swap_history fetch) keeps the render sub-1s.
-    const pending = (b && typeof b.pending_usdm === 'number') ? b.pending_usdm : 0;
+    const pending = b.pending_atomic;
     // CHANGE IN FLIGHT (owner 2026-09-21): right after a send the input note has left the spendable set while
     // the change note has not landed yet. The backend reports that change as `pending_change_usdm`; the headline
     // shows spendable + change in flight, so a send of 0.50 from 25.00 reads 24.50 at once and never 0. Send
     // still gates on `usdm` (the spendable figure) exactly as before.
-    const pendingChange = (b && typeof b.pending_change_usdm === 'number') ? b.pending_change_usdm : 0;
-    const headline = usdm + pendingChange;
-    el.textContent = headline.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+    const pendingChange = b.pending_change_atomic;
+    const headline = BigInt(b.atomic) + BigInt(pendingChange);
+    el.textContent = cashBalanceText(headline);
+    // Only the approximate portfolio total is priced as a floating-point value.
+    setTotalPart('usdm', Number(potDecimal(headline)), true);
     // ⛔⛔⛔ EVERY ASSET THIS WALLET HOLDS MUST BE VISIBLE. The headline figure is USDm ONLY — the backend
     // stopped summing across assets, because at the atomic level a wrapped note and a USDm note are the
     // same integer and a combined total is units of nothing. That fix makes the headline honest, but on
@@ -1408,105 +2773,244 @@ async function renderBalance() {
     // held and is absent from the next drawing once it is not; nothing here remembers a holding. The one-line summary
     // beside the balance stays as the count, so a holding is never out of sight even with the list scrolled away.
     const heldN = renderHeldAssets(b);
+    syncSendAssets(b);
+    paintSendAvailable(b);
     const otherLine = heldN ? ` · ${heldN} other asset${heldN === 1 ? '' : 's'} below` : '';
     // Spendable is not final: money that arrived a moment ago can be spent now, and the chain finishes settling it within minutes.
-    const settling = (b && typeof b.settling_usdm === 'number') ? b.settling_usdm : 0;
-    const settlingLine = settling > 0
-      ? ` · <span class="bal-pending" title="You can spend this now. Wait for it to finish settling before handing over goods for it.">${settling.toLocaleString(undefined, { maximumFractionDigits: 8 })} still settling</span>`
-      : '';
-    const changeLine = pendingChange > 0
-      ? ` · <span class="bal-pending">${pendingChange.toLocaleString(undefined, { maximumFractionDigits: 8 })} change confirming</span> · ${usdm.toLocaleString(undefined, { maximumFractionDigits: 8 })} spendable now`
-      : '';
-    sub.innerHTML = pending > 0
-      ? `USDm · <span class="bal-pending">+${pending.toLocaleString(undefined, { maximumFractionDigits: 8 })} pending</span> · confirming deposit (not yet spendable)${changeLine} · ${Number(b.scanned_notes ?? 0)} notes in ${ms}ms${otherLine}`
-      : `USDm · live${settlingLine}${changeLine} · scanned ${Number(b.scanned_notes ?? 0)} notes in ${Number(ms)}ms${otherLine}`;
-    // TIME the settle: when pending falls to 0 and the confirmed balance has absorbed it, log the render latency so
-    // we can confirm the pending→confirmed transition renders fast (sub-1s) the moment the on-chain condition is met.
-    if (_lastPendingUsdm > 0 && pending === 0) {
-      console.log('[home] pending→confirmed SETTLED — balance render ' + ms + 'ms (paint ' + Math.round(performance.now() - t0) + 'ms), now spendable ' + usdm);
-    }
-    _lastPendingUsdm = pending;
-    console.log('[home] wallet_balance ' + ms + 'ms · spendable ' + usdm + ' · pending ' + pending, b);
+    const settling = b.settling_atomic;
+    const details = ['<span class="bal-final">' + escapeHtml(cashBalanceText(b.final_atomic)) + ' USDm final</span>'];
+    if (!settling && !pending && !pendingChange) details.push('live');
+    if (settling) details.push('<span class="bal-pending" title="You can spend this now. Wait for it to finish settling before handing over goods for it.">' +
+      escapeHtml(cashBalanceText(settling)) + ' still settling</span>');
+    if (pending) details.push('<span class="bal-pending">+' + escapeHtml(cashBalanceText(pending)) +
+      ' pending</span> · confirming deposit (not yet spendable)');
+    if (pendingChange) details.push('<span class="bal-pending">' + escapeHtml(cashBalanceText(pendingChange)) +
+      ' change confirming</span> · ' + escapeHtml(cashBalanceText(b.atomic)) + ' spendable now');
+    sub.innerHTML = details.join(' · ') + ' · scanned ' + Number(b.scanned_notes ?? 0) + ' notes in ' + ms + 'ms' + otherLine;
     // ARRIVING (speed lane 2026-11-10): a payment to this wallet that has reached the network and passed the node's own
     // checks, before any block has settled it. Shown seconds after it is sent, never added to the balance, and it
     // cannot be spent yet. Read after the balance has painted, so it never delays the headline; a failed read shows nothing.
     walletCore('wallet_incoming').then((inc) => {
-      const arriving = (inc && typeof inc.usdm === 'number') ? inc.usdm : 0;
+      if (read !== _balancePaint) return;
       const old = document.getElementById('homeArriving');
       if (old) old.remove();
-      if (arriving > 0) {
+      // Only the exact USDm subtotal belongs on this line. Older replies
+      // carry a rounded estimate and a total that can include other assets.
+      if (!confirmedWalletRead(inc)) return;
+      const arriving = readAtomic128(inc.usdm_atomic);
+      const total = readAtomic128(inc.atomic);
+      if (arriving && total !== null && arriving <= total &&
+          Number.isInteger(inc.locked_bp) && inc.locked_bp >= 0 && inc.locked_bp <= 10000) {
         const s = document.createElement('span');
         s.id = 'homeArriving';
         s.className = 'bal-pending';
         // LOCKED (speed lane 2026-11-10): the share of validator stake that has signed "no other spend of these notes".
         // ⛔ It is shown as a share and never as "final": the chain does not yet refuse a second spend because of it.
-        const lockedPct = (inc && typeof inc.locked_bp === 'number') ? Math.floor(inc.locked_bp / 100) : 0;
+        const lockedPct = Math.floor(inc.locked_bp / 100);
         s.title = 'This payment has reached the network and is being settled. It is not part of your balance yet and cannot be spent yet.'
           + (lockedPct > 0 ? ' Validators holding ' + lockedPct + '% of the stake have signed that they will accept no other spend of these notes.' : '');
-        s.textContent = ' · ' + arriving.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' arriving, not spendable yet'
+        s.textContent = ' · ' + cashBalanceText(arriving) + ' USDm arriving, not spendable yet'
           + (lockedPct > 0 ? ' (' + lockedPct + '% locked)' : '');
         sub.appendChild(s);
       }
     }).catch(() => {});
+    // ⛔ A PAID ADDRESS IS NEVER SHOWN AGAIN (lane speed5-tests, 2026-12-11; pillar 8): the core moves its receive address once
+    // detection finds a payment to it (`lib.rs` observed_locator_index), and detection runs AFTER the screen first asked. MEASURED
+    // (ecosystem run of 3c54789b7, ui-live-restore): a restored wallet handed out index 0 before its first scan, the scan then found
+    // the payment to index 0, and the home screen kept showing the paid address ("REUSED"). Every balance read re-asks the ONE
+    // decider (`wallet_address`) and redraws only when it moved.
+    return { read, balance: b };
   } catch (e) {
-    el.textContent = '—';
-    sub.textContent = (e && e.notInApp) ? 'Open the MoneroUSD app to read your balance.'
-      : ('Balance unavailable: ' + (e && e.message || e));
+    if (read < _balancePaint) return;
+    _balancePaint = read;
+    uncertain(e?.notInApp ? 'Open the MoneroUSD app to read your balance.' : 'Balance unavailable. Wait for verification.');
+  } finally {
+    // Each current scan still rechecks the receive address. Pay can reuse
+    // that response for the card. Cash reviews never wait for a name lookup.
+    if (read === _balancePaint && holdingCurrent(session)) {
+      const updated = loadReceive(true).catch(() => {});
+      if (refreshOwner) await updated;
+    }
   }
 }
 
 // Per-view loaders — each reads LIVE from the backend on entry, so the pane is a live mirror.
-async function loadWallet() {
-  renderBalance();
-  const peek = document.getElementById('walletActivityPeek');
+// Payment recovery is local. It may be available while node history is offline.
+// A recorded prefix is neither a new debit nor evidence of recipient finality.
+const validPaymentAmount = n => typeof n === 'string' && /^[1-9]\d{0,19}$/.test(n) && BigInt(n) <= 0xffffffffffffffffn;
+function paymentAdmission(p, principal, reviewedFee) {
+  if (!validPaymentAmount(principal) || !validPaymentAmount(reviewedFee) || !validPaymentAmount(p?.atomic) || !validPaymentAmount(p?.fee_atomic) ||
+      !Number.isSafeInteger(p?.pieces) || p.pieces < 1) return null;
+  const unit = BigInt(Math.round(NETWORK_FEE_USD * 1e8));
+  const fee = BigInt(p.pieces) * unit;
+  if (BigInt(p.atomic) < BigInt(p.pieces) || BigInt(p.atomic) > BigInt(principal) ||
+      fee !== BigInt(p.fee_atomic) || fee > BigInt(reviewedFee) || BigInt(reviewedFee) % unit) return null;
+  // A final saved admission must exhaust both the principal and the
+  // reviewed input count. Neither a prefix nor a full admission is FINAL.
+  if ((p.atomic === principal) !== (fee === BigInt(reviewedFee))) return null;
+  const full = p.atomic === principal;
+  const total = (full ? '' : 'at least ') + '$' + potDecimal(p.atomic) +
+    ' with $' + potDecimal(p.fee_atomic) + ' in network fees.';
+  return {full, total};
+}
+function interruptedPaymentText(p, principal, reviewedFee) {
+  const saved = paymentAdmission(p, principal, reviewedFee);
+  return saved ? 'Payment interrupted. The node accepted ' + saved.total + ' Recipient finality is unknown.'
+    : 'Payment interrupted. The outcome is unknown.';
+}
+const checkRecipient = 'Do not resend until you check Activity and confirm with the recipient.';
+
+// Local messages never add to the balance or count as activity history.
+// Only a complete, matching admission can document a local submission.
+function localPaymentText(row) {
+  if (row.state === 'interrupted') return interruptedPaymentText(row.admitted, row.atomic, row.max_fee_atomic);
+  if (row.state === 'failed') return 'This device reported a send error. The outcome is unknown.';
+  if (row.state === 'queued') return 'Payment queued. The wallet can send it automatically.';
+  const saved = paymentAdmission(row.admitted, row.atomic, row.max_fee_atomic);
+  if (row.state === 'sending') {
+    return 'Sending. The wallet can continue automatically.' +
+      (saved ? ' The node accepted ' + saved.total + ' Recipient finality is unknown.' : '');
+  }
+  if (row.state === 'sent' && saved?.full) return 'Submitted on this device. The node accepted ' +
+      saved.total + ' Recipient finality is unknown.';
+  return 'No matching submission receipt on this device. The outcome is unknown.';
+}
+function recoveryRow(row) {
+  const exact = validPaymentAmount(row?.atomic);
+  const amount = exact ? 'Requested $' + potDecimal(row.atomic) : 'Requested amount unknown';
+  const recipient = typeof row?.to === 'string' && row.to ? ' to ' + row.to : '';
+  const time = Number.isSafeInteger(row?.at_ms) && row.at_ms > 0 && row.at_ms <= 8640000000000000
+    ? ' · ' + new Date(row.at_ms).toLocaleString() : '';
+  const message = localPaymentText(row);
+  return '<div class="payment-recovery"><strong>' + escapeHtml(amount + recipient + time) + '</strong>' +
+    '<span>' + escapeHtml(message + ' ' + checkRecipient) + '</span></div>';
+}
+
+// Object identity separates successive opens, even of the same wallet.
+// Closing a session also dismisses its payment dialogs synchronously.
+let _activitySession = new AbortController(), _activityRead = 0;
+const _activityReads = new WeakMap();
+function activityRead(box) {
+  const session = _activitySession, network = state.net;
+  // Track the last reply displayed for each box. A slow peer may take longer
+  // than the refresh interval while the local payment queue is already fresh.
+  const request = ++_activityRead;
+  return () => {
+    if (session !== _activitySession || network !== state.net || request < (_activityReads.get(box) || 0)) return false;
+    _activityReads.set(box, request);
+    return true;
+  };
+}
+
+async function loadPaymentNotices(id, preview) {
+  const box = document.getElementById(id);
+  if (!box) return;
+  const current = activityRead(box);
   try {
-    const r = await walletCore('wallet_activity');
-    const items = (r && r.activity) || [];
-    setRowsOrEmpty(peek, items.slice(0, 4).map(activityRowHtml), '<div class="activity-empty">No activity yet.</div>');
-  } catch (e) {
-    peek.innerHTML = '<div class="activity-empty">' + ((e && e.notInApp)
-      ? 'Open the MoneroUSD app to see activity.' : ('Unavailable: ' + escapeHtml(e && (e.message || e)))) + '</div>';
+    const r = await walletCore('wallet_queued_sends', { recovery_only: true });
+    if (!current()) return;
+    const group = (key, states) => Array.isArray(r?.[key]) &&
+      r[key].every(row => walletReplyOk(row) && states.includes(row.state));
+    if (!walletReplyOk(r) || !group('recovery', ['interrupted']) ||
+        !group('active', ['queued','sending']) || !group('recent', ['sent','failed'])) {
+      throw Error('Inconsistent payment summary');
+    }
+    const rows = preview ? [...r.active.slice(0,1), ...r.recovery.slice(0,1)] : [...r.active, ...r.recovery];
+    const markup = rows.map(recoveryRow);
+    if (!preview && r.recent.length) {
+      markup.push('<details class="local-payments"><summary>Recent payment requests on this device</summary>' +
+        '<p>These local records can also appear in your activity. Confirm receipt with the recipient.</p>' +
+        r.recent.map(recoveryRow).join('') + '</details>');
+    }
+    setRowsOrEmpty(box, markup, '');
+  } catch (_) {
+    if (current()) setRowsOrEmpty(box, [], '<div class="payment-recovery">Payment recovery unavailable. Check with the recipient before repeating a payment.</div>');
   }
 }
-async function loadReceive() {
+
+async function loadTimeline(listId, recoveryId, preview) {
+  const list = document.getElementById(listId);
+  if (!list) return;
+  const current = activityRead(list);
+  const notices = loadPaymentNotices(recoveryId, preview);
+  try {
+    const r = await walletCore('wallet_activity');
+    if (!current()) return;
+    if (!Array.isArray(r?.activity)) throw Error('Missing payment history');
+    noteSatRewards(r);
+    const items = preview ? r.activity.slice(0, 4) : r.activity;
+    setRowsOrEmpty(list, items.map(activityRowHtml), '<div class="activity-empty">No chain activity to show.</div>');
+  } catch (e) {
+    if (current()) setRowsOrEmpty(list, [], '<div class="activity-empty">' + (e?.notInApp
+      ? 'Open the MoneroUSD app to see activity.' : 'Activity unavailable.') + '</div>');
+  }
+  await notices;
+}
+
+function loadWallet(background = false) {
+  if (background === true) renderBalanceLater();
+  else renderBalance();
+  return loadTimeline('walletActivityPeek', 'walletRecovery', true);
+}
+// One reply supplies Receive, Pay and the merchant label together. A lost
+// name must disappear everywhere, including hidden text and copy targets.
+function showWalletIdentity(name, canClaim) {
+  const el = id => document.getElementById(id);
+  const address = el('btnCopyAddr').disabled ? '' : el('homeAddress').textContent;
+  state.myUsername = name;
+  el('recvName').hidden = !name;
+  el('recvUsername').textContent = name ? '@' + name : '';
+  el('recvClaimName').hidden = !!name || !canClaim;
+  el('myUsernameBox').style.display = name ? 'inline' : 'none';
+  el('myUsernameBox').textContent = name ? '✓ @' + name + ' · yours' : '';
+  el('dcHolder').textContent = name ? '@' + name : address ? address.slice(0, 6) + '…' + address.slice(-4) : '@—';
+}
+
+async function loadReceive(onlyIfMoved) {
+  const session = state.holdings;
+  if (!holdingCurrent(session)) return;
+  // A newer address read can overtake the explicit one. Keep the ownership
+  // refresh due until a current response is available, even for the same address.
+  if (!onlyIfMoved) session.ownerDue = true;
+  const request = session.receive = (session.receive || 0) + 1;
+  const current = () => holdingCurrent(session) && session.receive === request;
   const box = document.getElementById('homeAddress');
   const qrBox = document.getElementById('recvQr');
+  const copy = document.getElementById('btnCopyAddr');
   try {
     const a = await walletCore('wallet_address');
-    const addr = (a && a.address) || '—';
-    box.textContent = addr;
-    // Render a phone-scannable QR of the PQ receive address (same node-side SVG generator the Buy deposit QR uses).
-    // Scanning yields exactly what "Copy address" copies — the raw ML-KEM/ML-DSA address. Sub-1s, node-local.
-    if (qrBox) {
-      if (a && a.address) {
-        walletCore('wallet_qr_svg', { data: a.address })
-          .then((svg) => { if (qrBox) qrBox.innerHTML = sanitizeHtml(svg); })
-          .catch(() => { if (qrBox) qrBox.innerHTML = ''; });
-      } else {
-        qrBox.innerHTML = '';
+    if (!current()) return;
+    const addr = typeof a?.address === 'string' && a.address.trim() ? a.address : '';
+    const moved = !addr || copy.disabled || box.textContent !== addr;
+    if (onlyIfMoved && !moved && !session.ownerDue) return;
+    if (moved || !onlyIfMoved) {
+      box.textContent = addr || '—';
+      copy.disabled = !addr;
+      qrBox?.replaceChildren();
+      if (addr && qrBox) {
+        walletCore('wallet_qr_svg', { data: addr })
+          .then(svg => {
+            if (holdingCurrent(session) && !copy.disabled && box.textContent === addr) qrBox.innerHTML = sanitizeHtml(svg);
+          }).catch(() => {});
       }
     }
   } catch (e) {
+    if (!current()) return;
+    copy.disabled = true;
     box.textContent = (e && e.notInApp) ? 'Open the MoneroUSD app to see your address.'
       : ('Address unavailable: ' + (e && (e.message || e)));
-    if (qrBox) qrBox.innerHTML = '';
+    qrBox?.replaceChildren();
   }
-  // This wallet's claimed @username, shown on this page above the address: live-verified that it STILL resolves to this
-  // address (never a stale claim). With no name, one line leads to claiming one.
-  const nameBox = document.getElementById('recvName');
-  const claim = document.getElementById('recvClaimName');
-  const un = document.getElementById('myUsernameBox');
-  let mine = null;
-  let inApp = true;
-  try { mine = await walletCore('wallet_my_username'); } catch (e) { mine = null; inApp = !(e && e.notInApp); }
-  const owned = !!(mine && mine.name && mine.owned);
-  if (nameBox) {
-    nameBox.hidden = !owned;
-    if (owned) document.getElementById('recvUsername').textContent = '@' + mine.name;
-  }
-  if (claim) claim.hidden = owned || !inApp;
-  if (owned) state.myUsername = mine.name;
-  if (un) { if (owned) { un.style.display = 'block'; un.textContent = 'You are @' + mine.name; } else un.style.display = 'none'; }
+  // An unchanged background address check must not discard a pending name
+  // lookup. A new ownership request or a wallet switch does supersede it.
+  session.ownerDue = false;
+  session.ownerRead = request;
+  showWalletIdentity(null, false);
+  let mine = null, inApp = true;
+  try { mine = await walletCore('wallet_my_username'); } catch (e) { inApp = !e?.notInApp; }
+  if (!holdingCurrent(session) || session.ownerRead !== request) return;
+  const name = mine?.owned === true && typeof mine.name === 'string' && mine.name.trim() ? mine.name : null;
+  showWalletIdentity(name, inApp);
 }
 document.getElementById('btnCopyUsername')?.addEventListener('click', async (e) => {
   const name = (document.getElementById('recvUsername') || {}).textContent || '';
@@ -1537,9 +3041,14 @@ function clearActiveCharge() {
 // Return the POS panel to the amount-entry state (also stops any running monitor / countdown).
 function posReset() {
   _posToken++; // supersede any running monitor
+  if (state.posCharge || _posExpiryTimer) clearActiveCharge();
   state.posCharge = null;
   if (_posExpiryTimer) { clearInterval(_posExpiryTimer); _posExpiryTimer = null; }
-  clearActiveCharge();
+  for (const id of ['posAmount','posMerchant','posFeeAmount','posExpiry','posStatus','posEntryError']) {
+    document.getElementById(id).textContent = '';
+  }
+  document.getElementById('posEntryError').hidden = true;
+  document.getElementById('posTap').classList.remove('paid');
   const entry = document.getElementById('posEntry');
   const term = document.getElementById('posTerminal');
   if (entry) entry.style.display = '';
@@ -1550,44 +3059,62 @@ function posReset() {
 // pos_charge_tamper_rejected), show the Apple-Pay-style terminal, and live-monitor the chain for the incoming
 // confidential note. The scan key never leaves the wallet — wallet_await_payment reuses the local delta owned-note
 // scan; each poll is a live read of the chain, not a one-shot.
+function posAmountText(atomic) { return usdAtomicText(atomic).slice(1); }
+// The merchant receives the gross charge. The weekly bill accrues the
+// interface_fee rounded down to atomic units separately for each sale.
+function posSaleTerms(atomic) {
+  const gross = BigInt(atomic), fee = gross * 50n / 10000n;
+  return { fee: usdAtomicText(fee), net: usdAtomicText(gross - fee) };
+}
+function livePosCharge(c) {
+  return typeof c?.nonce === 'string' && /^[0-9a-f]{32}$/i.test(c.nonce) &&
+    c.charge_id === c.nonce && typeof c.address === 'string' && !!c.address.trim() &&
+    Number.isSafeInteger(c.amount_atomic) && c.amount_atomic > 0 &&
+    Number.isSafeInteger(c.expiry_ms) && c.expiry_ms > Date.now();
+}
 async function doRequest() {
-  const amount = parseFloat(document.getElementById('reqAmount').value);
+  const button = document.getElementById('btnRequest'), input = document.getElementById('reqAmount');
+  if (button.disabled || state.openingWallet) return;
+  const text = input.value, amount = paymentUnits(text);
+  const error = document.getElementById('posEntryError');
+  const invalid = message => { error.textContent = message; error.hidden = false; };
+  posReset();
+  if (!amount) return invalid('Enter a positive USDm amount with up to eight decimal places.');
   const entry = document.getElementById('posEntry');
   const term = document.getElementById('posTerminal');
   const status = document.getElementById('posStatus');
   const tap = document.getElementById('posTap');
   const expEl = document.getElementById('posExpiry');
-  const token = ++_posToken; // supersede any prior charge's monitor
-  if (!(amount > 0)) {
-    if (status) { term.style.display = ''; entry.style.display = 'none'; }
-    if (status) { status.className = 'pos-status err'; status.textContent = 'Enter a positive amount.'; }
-    return;
-  }
+  const token = _posToken;
   let charge;
+  button.disabled = true;
   try {
-    charge = await walletCore('wallet_pos_charge', { amount_usdm: amount });
+    charge = await walletCore('wallet_pos_charge', { amount_usdm: Number(text) });
+    if (token !== _posToken) return;
+    if (input.value !== text) return invalid('The amount changed. Review it before charging.');
+    if (!livePosCharge(charge) || charge.amount_atomic !== amount || charge.amount_usdm !== amount / 1e8) {
+      throw new Error('The signed charge has expired or does not match the requested amount.');
+    }
     // The live charge this terminal advertises — page state only (R7 F12: the headless flow reads it here; a buyer still
     // reaches it over the real BLE radio or not at all). Cleared when the terminal resets.
     state.posCharge = charge;
   } catch (e) {
-    term.style.display = ''; entry.style.display = 'none';
-    if (status) { status.className = 'pos-status err'; status.textContent = (e && e.notInApp)
-      ? 'Open the MoneroUSD app to run the POS.' : ('Unavailable: ' + (e && (e.message || e))); }
-    return;
-  }
+    if (token !== _posToken) return;
+    return invalid(e?.notInApp ? 'Open the MoneroUSD app to run the POS.' : 'Unavailable: ' + (e?.message || e));
+  } finally { button.disabled = false; }
   // Show the tap-to-pay terminal.
   entry.style.display = 'none';
   term.style.display = '';
   if (tap) { tap.classList.remove('paid'); tap.style.display = ''; }
   // DB-319: the terminal shows the amount its charge SIGNED (derived from the signed atomic amount), and watches for
   // exactly that — the payer's wallet pays that same signed amount, never a separately typed or rounded number.
-  const signedUsdm = Number(charge.amount_usdm) || amount;
-  document.getElementById('posAmount').textContent = signedUsdm.toLocaleString(undefined, { minimumFractionDigits: 2 });
+  const usd = posAmountText(charge.amount_atomic);
+  document.getElementById('posAmount').textContent = usd;
+  document.getElementById('posFeeAmount').textContent = 'Merchant fee ' + posSaleTerms(charge.amount_atomic).fee + ' · billed weekly';
   const mine = (state.myUsername ? ('@' + state.myUsername) : (charge.address ? (charge.address.slice(0, 10) + '…' + charge.address.slice(-6)) : '—'));
   document.getElementById('posMerchant').textContent = 'to ' + mine;
   if (status) { status.className = 'pos-status'; status.textContent = 'Waiting for tap…'; }
-  const since = Number(charge.since_height) || 0;
-  const expiry = Number(charge.expiry_ms) || (Date.now() + 120000);
+  const expiry = charge.expiry_ms;
   // MoneroPay: BROADCAST the charge over BLE so a nearby wallet can TAP to pay it — the merchant half of tap-to-pay,
   // engrained (pressing Charge advertises; zero setup). The charge is SEALED per-payer (ML-KEM session) before it
   // ever hits the air, so the radio only sees ciphertext. Stopped automatically when the charge clears/expires/pays.
@@ -1614,19 +3141,38 @@ async function doRequest() {
   tick();
   _posExpiryTimer = setInterval(tick, 1000);
   const t0 = Date.now();
+  // ⛔⛔ A-F284: a payment is complete only when FINAL. Once it is received or authorized the charge is consumed and the screen
+  // says it is settling; "✓ Paid" waits for final, as the core answers it for the note that paid THIS charge (A-F309: never a
+  // balance-wide figure — a note still confirming counts as neither spendable nor settling, so "nothing settling" read final)
+  let settling = null;
   const poll = async () => {
     if (token !== _posToken) return; // a newer charge / cancel superseded this monitor
     try {
-      const r = await walletCore('wallet_await_payment', { amount_usdm: signedUsdm, since_height: since });
+      // Only the wallet's watch for this signed reference can identify the payment.
+      // Two customers can owe the same price at the same height.
+      const r = await walletCore('wallet_await_charge', { nonce_hex: charge.nonce, amount_atomic: charge.amount_atomic });
       if (token !== _posToken) return;
-      if (r && r.paid) {
-        if (_posExpiryTimer) { clearInterval(_posExpiryTimer); _posExpiryTimer = null; }
-        clearActiveCharge(); // settled — the single-use charge is consumed
+      const exact = r?.paid === true && r.amount_atomic === charge.amount_atomic && r.received_atomic === charge.amount_atomic;
+      if (exact || settling) {
+        if (!settling) {
+          if (_posExpiryTimer) { clearInterval(_posExpiryTimer); _posExpiryTimer = null; }
+          clearActiveCharge(); // received — the single-use charge is consumed
+          settling = { height: r.height };
+          if (expEl) expEl.textContent = '';
+        }
+        if (r && r.height) settling.height = r.height;
+        const final = exact && r.final === true && r.authorized === false;
+        if (token !== _posToken) return;
+        if (!final) {
+          if (status) { status.className = 'pos-status'; status.textContent = 'Received · ' + usd + ' USDm · settling to final — hand over nothing yet'; }
+          setTimeout(poll, 1000);
+          return;
+        }
         const secs = ((Date.now() - t0) / 1000).toFixed(1);
         if (tap) tap.classList.add('paid');
         if (status) {
           status.className = 'pos-status ok';
-          status.textContent = '✓ Paid · ' + Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2 }) + ' USDm · ' + secs + 's · block ' + Number(r.height).toLocaleString();
+          status.textContent = '✓ Paid · ' + usd + ' USDm · final · ' + secs + 's' + (settling.height ? ' · block ' + Number(settling.height).toLocaleString() : '');
         }
         if (expEl) expEl.textContent = '';
         loadWallet(); // reflect the new balance the moment the charge settles
@@ -1688,49 +3234,226 @@ async function doClaimName() {
     st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app.' : (e && (e.message || e)));
   }
 }
-async function loadActivity() {
-  const list = document.getElementById('activityList');
-  if (!list.firstElementChild) list.innerHTML = '<div class="activity-empty">Scanning your notes…</div>'; // first visit only
-  const t0 = performance.now();
-  try {
-    const r = await walletCore('wallet_activity');
-    console.log('[activity] wallet_activity ' + Math.round(performance.now() - t0) + 'ms', r);
-    const items = (r && r.activity) || [];
-    setRowsOrEmpty(list, items.map(activityRowHtml), '<div class="activity-empty">No activity yet.</div>');
-  } catch (e) {
-    list.innerHTML = '<div class="activity-empty">' + ((e && e.notInApp)
-      ? 'Open the MoneroUSD app to see activity.' : ('Activity unavailable: ' + escapeHtml(e && (e.message || e)))) + '</div>';
-  }
+function loadActivity() {
+  return loadTimeline('activityList', 'activityRecovery', false);
 }
 // ⭐ §BR-3 17.5 layer 1 — THE REPAYMENT POT (shown only after a custody theft): buy the slashed SAT at the floor; the USDm paid is
 // retired. One confirmation naming the dollars paid, the SAT received and the network fee.
-state.pot = null;
+// Keep pending outputs in this wallet session only. A later quote, cancellation
+// or failed submission must never replace the receipt of an earlier purchase.
+function potSession() { return {orders:[], current:null, serial:0, read:0, offer:0, painted:0, market:null}; }
+let pot = potSession();
+function resetPotOrders() {
+  pot = potSession();
+  for (const id of ['potAvail','potStatus','potTerms','potOrders']) document.getElementById(id).replaceChildren();
+  document.getElementById('potStatus').className = 'send-status';
+  document.getElementById('potAmount').value = '';
+  document.getElementById('btnPotBuy').disabled = false;
+  document.getElementById('potCard').classList.add('hidden');
+  renderPotOrders();
+}
+function renderPotOrders() {
+  const previous = document.getElementById('potOrders'), current = document.getElementById('potTerms');
+  previous.replaceChildren();
+  current.textContent = '';
+  current.hidden = !pot.current;
+  for (const order of pot.orders) {
+    const text = !order.receipt ? 'Purchase status uncertain · ' + order.sat +
+      ' SAT requested. Do not repeat this purchase until you check your balances and Activity.'
+      : order.final ? 'Received ' + order.sat + ' SAT · payment and change verified · final.'
+      : 'Sent to custody · ' + order.sat + ' SAT · confirmation pending.';
+    if (order === pot.current) {
+      const status = document.getElementById('potStatus');
+      status.className = order.receipt ? 'send-status' : 'send-status err';
+      status.textContent = text;
+      current.textContent = order.terms;
+    } else {
+      const row = document.createElement('div'), terms = document.createElement('div');
+      if (!order.receipt) row.className = 'send-status err';
+      row.textContent = text;
+      terms.className = 'card-note';
+      terms.textContent = order.terms;
+      row.append(terms);
+      previous.append(row);
+    }
+  }
+  previous.hidden = !previous.childElementCount;
+  if (pot.orders.length) document.getElementById('potCard').classList.remove('hidden');
+}
+function potPurchaseReceipt(q, r) {
+  const note = s => typeof s === 'string' && /^(?!0{64}$)[a-f0-9]{64}$/.test(s);
+  if (!confirmedWalletRead(r) || r.relayed !== true ||
+      ['spend_atomic','sat_atomic','fee_atomic','floor','input_atomic','change_atomic'].some(k => r[k] !== q[k]) ||
+      !note(r.sat_cm) || (r.change_atomic === '0' ? r.change_cm !== null :
+        !note(r.change_cm) || r.change_cm === r.sat_cm)) return null;
+  const {sat_cm, sat_atomic, change_cm, change_atomic} = r;
+  // A single output cannot serve as the credit or change for two orders.
+  if (pot.orders.some(o => o.receipt && [o.receipt.sat_cm,o.receipt.change_cm].some(cm =>
+    cm && (cm === sat_cm || cm === change_cm)))) return null;
+  return {sat_cm,sat_atomic,change_cm,change_atomic};
+}
+function trackPotPurchase(q, reply) {
+  // Unknown submissions keep their reviewed terms only. They cannot supply
+  // outputs, consume receipt numbers, or be marked final by a balance read.
+  const receipt = potPurchaseReceipt(q, reply);
+  const terms = (receipt ? 'Purchase ' + (++pot.serial) + ' · ' : 'Reviewed ') +
+    potDecimal(q.spend_atomic) + ' USDm + ' + usdAtomicText(q.fee_atomic) + ' fee · ' +
+    (receipt ? 'Change ' : 'Expected change ') + potDecimal(q.change_atomic) + ' USDm' +
+    ' · Total $' + potDecimal(BigInt(q.spend_atomic) + BigInt(q.fee_atomic)) +
+    ' · Floor ' + usdAtomicText(BigInt(q.floor) * 100n) + ' per SAT';
+  pot.current = {receipt, terms, sat:potDecimal(q.sat_atomic), checked:++pot.read, final:false};
+  pot.orders.unshift(pot.current);
+  if (!receipt) {
+    let warnings = 0;
+    pot.orders = pot.orders.filter(o => o.receipt || ++warnings <= 8);
+  }
+  renderPotOrders();
+  return !!receipt;
+}
+// Reuse the balance requests already made by Home and Earn. Rotate unresolved
+// purchases so a delayed fill cannot prevent checking another one. The native
+// wallet verifies the exact pair of selectable final notes for this request.
+async function balanceWithPotReceipt() {
+  const session = pot;
+  const order = session.orders.reduce((oldest, item) =>
+    item.receipt && !item.final && (!oldest || item.checked < oldest.checked) ? item : oldest, null);
+  if (!order) return walletCore('wallet_balance');
+  const read = ++session.read;
+  order.checked = read;
+  const b = await walletCore('wallet_balance', {pot_receipt:order.receipt});
+  if (session !== pot || order.checked !== read || order.final || !verifiedHomeRead(b) ||
+      b.pot_outputs_final !== true || !bondUnits(b.spendable_sat_atomic) ||
+      BigInt(b.spendable_sat_atomic) < BigInt(order.receipt.sat_atomic) ||
+      BigInt(b.final_atomic) < BigInt(order.receipt.change_atomic)) return b;
+  order.final = true;
+  // Keep every open order and the eight most recently placed completed
+  // purchases for display. No receipt or identifier is stored on disk.
+  let completed = 0;
+  session.orders = session.orders.filter(o => !o.final || ++completed <= 8);
+  renderPotOrders();
+  if (state.view === 'earn') earnRecompute();
+  return b;
+}
+function walletReplyOk(p) {
+  return !!p && !Object.hasOwn(p,'error') && (!Object.hasOwn(p,'ok') || p.ok === true);
+}
+// These synchronous wallet replies do not have a queue or a pending
+// status. A successful read alone says nothing about payment finality.
+function confirmedWalletRead(p) {
+  return walletReplyOk(p) && !Object.hasOwn(p,'reason') &&
+    (!Object.hasOwn(p,'verdict_reason') || p.verdict_reason === '') &&
+    (!Object.hasOwn(p,'status') || p.status === 'OK') && (!Object.hasOwn(p,'queued') || p.queued === false);
+}
+function potOfferText(p) {
+  if (!confirmedWalletRead(p) || p.scale !== 1000000 || !validPaymentAmount(p.pot_sat_atomic) ||
+      p.fee_atomic !== String(paymentUnits(String(NETWORK_FEE_USD))) ||
+      typeof p.floor !== 'string' || !/^[1-9]\d{0,38}$/.test(p.floor) || BigInt(p.floor) >= (1n << 128n)) return '';
+  const [whole, fraction] = potDecimal(p.pot_sat_atomic).split('.');
+  const stock = BigInt(whole).toLocaleString('en-US') + (fraction ? '.' + fraction : '');
+  return 'Pot: ' + stock + ' SAT at ' + usdAtomicText(BigInt(p.floor) * 100n) + ' each · ' +
+    usdAtomicText(p.fee_atomic) + ' network fee';
+}
+function paintPotOffer(read, p, offer) {
+  if (read < pot.painted) return;
+  pot.painted = read;
+  pot.market = offer ? {floor:p.floor, fee:p.fee_atomic, available:BigInt(p.pot_sat_atomic)} : null;
+  document.getElementById('potAvail').textContent = offer || 'No verified repayment offer.';
+  document.getElementById('potCard').classList.toggle('hidden',
+    !offer && !pot.orders.length && !document.getElementById('potStatus').textContent);
+}
 async function refreshPot() {
   const card = document.getElementById('potCard');
-  try { state.pot = await walletCore('wallet_repayment_pot'); } catch (_) { state.pot = null; }
-  const p = state.pot;
-  if (!card) return;
-  if (!p || !(Number(p.pot_sat) > 0) || !p.floor_usdm_per_sat) { card.classList.add('hidden'); return; }
-  card.classList.remove('hidden');
-  const el = document.getElementById('potAvail');
-  if (el) el.textContent = 'Pot: ' + Number(p.pot_sat).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at ' + usdText(Number(p.floor_usdm_per_sat)) + ' each';
+  const session = pot, read = ++session.offer;
+  const p = await walletCore('wallet_repayment_pot').catch(() => null);
+  if (!card || session !== pot || read !== session.offer) return;
+  paintPotOffer(read, p, potOfferText(p));
+}
+function atomicDecimal(units, places) {
+  if (places === 0) return String(units);
+  const digits = String(units).padStart(places + 1, '0');
+  return (digits.slice(0, -places) + '.' + digits.slice(-places)).replace(/0+$/, '').replace(/\.$/, '');
+}
+function potDecimal(units) { return atomicDecimal(units, 8); }
+function usdAtomicText(units) {
+  const [whole, fraction = ''] = potDecimal(units).split('.');
+  return '$' + BigInt(whole).toLocaleString('en-US') + '.' + fraction.padEnd(2, '0');
 }
 async function doPotBuy() {
-  const st = document.getElementById('potStatus');
-  const usdm = parseFloat(document.getElementById('potAmount').value || '0');
-  const p = state.pot;
-  if (!(usdm > 0) || !p || !p.floor_usdm_per_sat) { if (st) st.textContent = 'Enter a positive USDm amount.'; return; }
-  const sat = Math.min(usdm / Number(p.floor_usdm_per_sat), Number(p.pot_sat));
-  if (!(await confirmCost({ title: 'Buy SAT from the repayment pot?', confirmLabel: 'Buy SAT',
-    lines: [{ label: 'You pay', usd: usdm, detail: usdm.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm, retired from the supply' },
-      { label: 'You receive', usd: usdm, detail: '≈ ' + sat.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT at the floor price' },
-      feeLine()],
-    warning: 'The USDm you pay is destroyed to restore the reserve; the SAT arrives once custody frames the purchase (a few blocks). If the floor moves first, nothing is spent and you can buy again.' }))) return;
+  const st = document.getElementById('potStatus'), btn = document.getElementById('btnPotBuy');
+  if (btn.disabled || state.openingWallet) return;
+  const tracker = pot;
+  tracker.current = null;
+  renderPotOrders();
+  const input = document.getElementById('potAmount'), text = input.value;
+  const revision = _paymentRevision, network = state.net, view = state.view;
+  const current = () => !state.openingWallet && input.isConnected && input.value === text && network === state.net &&
+    revision === _paymentRevision && view === state.view;
+  const error = message => {
+    if (tracker !== pot) return;
+    document.getElementById('potCard').classList.remove('hidden');
+    st.className = 'send-status err'; st.textContent = message;
+  };
+  const d = paymentDecimal(text), zeros = d && 8 + d.power;
+  if (!d || zeros < 0 || d.significant.length + zeros > 20) return error('Enter a positive USDm amount with up to eight decimal places.');
+  const spend = d.significant + '0'.repeat(zeros);
+  if (!validPaymentAmount(spend)) return error('The amount is out of range.');
+  const changed = 'The purchase changed. Review it again. Nothing was submitted.';
+  const session = state.holdings;
+  let submitted = false;
+  btn.disabled = true;
+  st.className = 'send-status';
+  st.textContent = 'Checking the repayment floor and network fee…';
   try {
-    const r = await walletCore('wallet_pot_buy', { usdm });
-    if (st) st.textContent = 'Sent to custody: ' + Number(r.sat).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT on its way.';
-  } catch (e) { if (st) st.textContent = 'Not bought: ' + (e && (e.message || e)); }
-  refreshPot();
+    const read = ++tracker.offer;
+    const q = await walletCore('wallet_repayment_pot', { spend_atomic: spend });
+    if (tracker !== pot || session !== state.holdings) return;
+    if (!current()) return error(changed);
+    // The floor is in millionths of a dollar per SAT. The fill rounds down
+    // to whole atomic units, so its value can differ from the amount retired.
+    const offer = potOfferText(q);
+    if (!offer || q.spend_atomic !== spend || !validPaymentAmount(q.sat_atomic) ||
+        BigInt(q.sat_atomic) > BigInt(q.pot_sat_atomic) ||
+        BigInt(q.sat_atomic) !== BigInt(spend) * 1000000n / BigInt(q.floor)) return error('Cannot verify the purchase terms. Nothing was submitted.');
+    const total = BigInt(spend) + BigInt(q.fee_atomic);
+    if (!validPaymentAmount(String(total))) return error('The purchase and fee exceed the amount range.');
+    if (!validPaymentAmount(q.input_atomic) || !bondUnits(q.change_atomic) ||
+        BigInt(q.input_atomic) !== total + BigInt(q.change_atomic))
+      return error('Cannot verify the payment and change. Nothing was submitted.');
+    // A newer offer can arrive while reading the quote or during review.
+    // Only a changed price, cost or unavailable fill invalidates consent.
+    paintPotOffer(read, q, offer);
+    const covered = () => tracker.market?.floor === q.floor && tracker.market.fee === q.fee_atomic &&
+      tracker.market.available >= BigInt(q.sat_atomic);
+    if (!covered()) return error(changed);
+    const sat = potDecimal(q.sat_atomic);
+    st.textContent = '';
+    const approved = await confirmCost({ title: 'Buy SAT from the repayment pot?', confirmLabel: 'Buy SAT', trade:true,
+      lines: [{ label: 'You pay', usdAtomic: spend, detail: potDecimal(spend) + ' USDm, retired from the supply' },
+        { label: 'Floor per SAT', usdAtomic: String(BigInt(q.floor) * 100n), exact: true,
+          detail: 'You receive ' + sat + ' SAT at the floor price, rounded down to whole atomic units' },
+        { label: 'Network fee', usdAtomic: q.fee_atomic },
+        { label: 'Total', usdAtomic: String(total),
+          detail: 'From a ' + potDecimal(q.input_atomic) + ' USDm note · ' + potDecimal(q.change_atomic) + ' USDm change' }],
+      warning: 'A confirmed purchase permanently retires the USDm you pay. A relay alone does not confirm your purchase.' });
+    if (!approved) return;
+    if (tracker !== pot || session !== state.holdings) return;
+    if (!current() || !covered()) return error(changed);
+    st.textContent = 'Submitting the purchase…';
+    // Retire exactly this draft before the command can lose its reply.
+    // Do not clear anything the buyer types while the wallet is working.
+    submitted = true;
+    input.value = '';
+    const r = await walletCore('wallet_pot_buy', { spend_atomic: spend, sat_atomic: q.sat_atomic,
+      fee_atomic: q.fee_atomic, floor: q.floor, input_atomic: q.input_atomic, change_atomic: q.change_atomic }).catch(() => null);
+    if (tracker !== pot || session !== state.holdings) return;
+    if (!trackPotPurchase(q, r)) return;
+    refreshPot();
+    renderBalanceLater();
+  } catch (e) {
+    if (tracker !== pot || session !== state.holdings) return;
+    if (submitted) error('Purchase status uncertain. Do not repeat this purchase until you check your balances and Activity.');
+    else error('Cannot quote this purchase. ' + String(e?.message || e));
+  } finally { if (tracker === pot) btn.disabled = false; }
 }
 (function wirePot() {
   const b = document.getElementById('btnPotBuy');
@@ -1771,40 +3494,122 @@ async function renderTokenPools() {
     return row;
   }));
 }
+// The list and the confirmation both use exact reserves. Round a half unit up,
+// once, without converting the typed USDm amount or the reserve ratio to floats.
+function lpAmounts(pool, text) {
+  const y = ledgerUnitsAt(text,8);
+  if (!y) throw Error('Enter a positive USDm amount with up to eight decimal places.');
+  if (!validPaymentAmount(pool.token_atomic) || !validPaymentAmount(pool.usdm_atomic))
+    throw Error('Cannot read the pool reserves. Refresh the pool before adding liquidity.');
+  const base = BigInt(pool.usdm_atomic);
+  const x = (y * BigInt(pool.token_atomic) + base / 2n) / base;
+  if (!validPaymentAmount(String(x))) throw Error('The token amount is outside the supported range.');
+  return {token:pool.token,tokenAtomic:String(x),usdmAtomic:String(y)};
+}
 function lpAddForm(row, p) {
   const old = row.querySelector('.lp-form'); if (old) { old.remove(); return; }
   const f = document.createElement('div'); f.className = 'lp-form';
-  f.innerHTML = '<input class="amt-input" type="number" min="0" step="0.01" placeholder="USDm to add">' +
-    '<div class="card-note" data-q>The token side is added at the pool\'s price.</div><button class="btn btn-primary full">Add liquidity</button><div class="send-status"></div>';
+  f.innerHTML = '<input class="amt-input" type="text" inputmode="decimal" placeholder="USDm to add">' +
+    '<div class="card-note" data-q></div><button class="btn btn-primary full">Add liquidity</button><div class="send-status"></div>';
   row.appendChild(f);
   const inp = f.querySelector('input'), q = f.querySelector('[data-q]');
-  const price = Number(p.price_e12 || 0) / 1e12; // USDm for one whole token
-  inp.addEventListener('input', () => {
-    const y = parseFloat(inp.value || '0');
-    q.textContent = y > 0 && price > 0 ? 'With ≈ ' + (y / price).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' ' + String(p.symbol || 'token') + ' at the pool\'s price' : 'The token side is added at the pool\'s price.';
-  });
+  function preview() {
+    if (!inp.value) { q.textContent = "The token side is added at the pool's price."; return; }
+    try {
+      const terms = lpAmounts(p,inp.value.trim());
+      q.textContent = 'With ' + potDecimal(terms.tokenAtomic) + ' ' + String(p.symbol || 'token') + " at the pool's price";
+    } catch (e) { q.textContent = e.message; }
+  }
+  preview();
+  inp.addEventListener('input',preview);
   f.querySelector('button').onclick = () => {
-    const y = parseFloat(inp.value || '0');
-    if (!(y > 0) || !(price > 0)) { f.querySelector('.send-status').textContent = 'Enter a USDm amount above 0.'; return; }
-    const usdmAtomic = BigInt(Math.round(y * 1e8)), tokenAtomic = BigInt(Math.round((y / price) * 1e8));
-    lpAct(row, 'ionAdd', { token: p.token, tokenAtomic: tokenAtomic.toString(), usdmAtomic: usdmAtomic.toString() });
+    let terms;
+    try { terms = lpAmounts(p,inp.value.trim()); }
+    catch (e) { f.querySelector('.send-status').textContent = e.message; return; }
+    lpAct(row,'ionAdd',terms);
   };
 }
+
+// The core can acknowledge one order, a group of additions, or some of a
+// removal. Acknowledgements cannot tell us if the assets or shares arrived.
+function lpPublication(method,p,r,parts,creatorUnit) {
+  const id = s => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s) && !/^0+$/.test(s);
+  const issued = o => confirmedWalletRead(o) && o.accepted === true && id(o.order_id) &&
+    !['orders','parts_sent','complete','left_token_atomic','left_usdm_atomic'].some(k=>Object.hasOwn(o,k));
+  let ids, partial = false;
+  if (method === 'ionRemove') {
+    if (!confirmedWalletRead(r) || r.accepted !== true || !Array.isArray(r.orders) ||
+        !bondUnits(r.left_shares) || BigInt(r.left_shares) >= BigInt(p.shares) ||
+        r.complete !== (r.left_shares === '0') || !Number.isSafeInteger(parts) ||
+        (r.complete ? r.orders.length !== parts : r.orders.length >= parts)) return null;
+    partial = !r.complete;
+    ids = r.orders;
+  } else if (issued(r)) {
+    if (parts !== 1) return null;
+    ids = [r.order_id];
+  } else {
+    const {status,...fields} = r || {};
+    if (!['OK','PARTIAL'].includes(status) || !confirmedWalletRead(fields) ||
+        ['accepted','complete','order_id'].some(k=>Object.hasOwn(r,k)) ||
+        !Array.isArray(r.orders) || r.parts_sent !== r.orders.length || !r.orders.every(issued)) return null;
+    partial = status === 'PARTIAL';
+    if (!Number.isSafeInteger(parts) || (partial ? r.orders.length >= parts : r.orders.length !== parts)) return null;
+    if (partial) {
+      if (!bondUnits(r.left_token_atomic) || !bondUnits(r.left_usdm_atomic) ||
+          BigInt(r.left_token_atomic) >= BigInt(p.tokenAtomic) || BigInt(r.left_usdm_atomic) >= BigInt(p.usdmAtomic) ||
+          (r.left_token_atomic === '0' && r.left_usdm_atomic === '0')) return null;
+    } else if (Object.hasOwn(r,'left_token_atomic') || Object.hasOwn(r,'left_usdm_atomic')) return null;
+    ids = r.orders.map(o=>o.order_id);
+  }
+  if (!ids.length || !ids.every(id) || new Set(ids).size !== ids.length) return null;
+  const fee = BigInt(ids.length) * BigInt(paymentUnits(String(NETWORK_FEE_USD)));
+  const detail = ids.length + (ids.length === 1 ? ' order' : ' orders') + ' submitted · network fee ' + usdAtomicText(fee) +
+    (method==='ionRemove' ? ' · creator payment '+usdAtomicText(BigInt(ids.length)*creatorUnit) : '');
+  return {partial,text:(partial ? 'Partial submission. ' : '') + detail + ' · confirmation pending. ' +
+    (partial ? 'Check Activity and balances before submitting any remainder.' : 'Check Activity for the outcome.')};
+}
 async function lpAct(row, method, params) {
-  let st = row.querySelector('.lp-form .send-status');
+  if (row.dataset.busy) return;
+  row.dataset.busy = 'true';
+  const controls = row.querySelectorAll('button,input');
+  controls.forEach(el=>el.disabled=true);
+  let st = row.querySelector('.lp-form .send-status') || row.querySelector('.send-status');
   if (!st) { st = document.createElement('div'); st.className = 'send-status'; row.appendChild(st); }
   st.className = 'send-status'; st.textContent = 'Opening the confirmation…';
+  const uncertain = () => {
+    st.className = 'send-status err';
+    st.textContent = 'Order status uncertain. Check Activity and balances before trying again.';
+  };
+  let submitted = false, parts, creatorUnit;
   try {
-    await _dappProviderCall(method, params, { own: true });
-    st.className = 'send-status ok'; st.textContent = method === 'ionAdd' ? '✓ Liquidity sent — your shares arrive with the next block' : '✓ Removal sent — both assets come back with the next block';
-    setTimeout(renderTokenPools, 4000);
+    const reply = await _dappProviderCall(method, params, {
+      own:true, submitting(count,unit) { submitted = true; parts = count; creatorUnit = unit; }
+    });
+    const result = lpPublication(method,params,reply,parts,creatorUnit);
+    if (!result) { uncertain(); return; }
+    st.className = result.partial ? 'send-status err' : 'send-status';
+    st.textContent = result.text;
+    if (method === 'ionAdd') {
+      const input = row.querySelector('.lp-form input');
+      if (input) { input.value = ''; input.dispatchEvent(new Event('input')); }
+    }
   } catch (e) {
-    const m = String((e && e.message) || e);
-    st.className = /USER_DECLINED/.test(m) ? 'send-status' : 'send-status err'; st.textContent = /USER_DECLINED/.test(m) ? '' : 'Not sent: ' + m;
+    const message = String(e?.message || e);
+    if (submitted) uncertain();
+    else if (message.startsWith('USER_DECLINED:')) st.textContent = '';
+    else { st.className = 'send-status err'; st.textContent = message; }
+  } finally {
+    controls.forEach(el=>el.disabled=false);
+    delete row.dataset.busy;
   }
 }
+let earnBalanceRead = 0;
 async function loadEarn(opts) {
-  try { wireEarnForm(); startEarnPoll(); renderTokenPools(); } catch (_) { /* the liquidity card's own reads say what failed */ }
+  const read = ++earnBalanceRead;
+  // One snapshot supplies the staking balance, SAT note choices and one
+  // pending purchase. Each subsequent user review still requests fresh data.
+  const balance = balanceWithPotReceipt();
+  try { wireEarnForm(balance); startEarnPoll(); renderTokenPools(); } catch (_) { /* the liquidity card's own reads say what failed */ }
   // A post-action refresh (right after a stake) passes {keepStatus:true} so the fresh green confirmation is NOT
   // wiped by this live-data refresh; a plain tab-entry (VIEW_LOADERS) passes nothing and clears any stale status.
   const st = document.getElementById('stakeStatus');
@@ -1813,7 +3618,7 @@ async function loadEarn(opts) {
   if (st && !(opts && opts.keepStatus)) {
     walletCore('wallet_actions').then((a) => {
       const cur = ((a && a.actions) || []).find((x) => x.kind === 'stake' && (x.outcome === 'in_flight' || x.outcome === 'published'));
-      if (cur && !st.textContent) st.textContent = 'Your stake of ' + Number(cur.usdm).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm: ' + cur.phase;
+      if (cur && read === earnBalanceRead && !st.textContent) st.textContent = 'Your stake of ' + Number(cur.usdm).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm: ' + cur.phase;
     }).catch(() => {});
   }
   refreshPot(); // §BR-3 17.5: the repayment pot card, only after a theft
@@ -1821,253 +3626,393 @@ async function loadEarn(opts) {
   // Spendable balance drives what you can stake (live mirror, read fresh each entry).
   const avail = document.getElementById('stakeAvail');
   try {
-    const b = await walletCore('wallet_balance');
-    if (avail) avail.textContent = 'Spendable: ' + Number((b && b.usdm) || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm';
+    const b = await balance;
+    if (read !== earnBalanceRead) return;
+    if (avail) avail.textContent = verifiedHomeRead(b) ? 'Spendable: ' + potDecimal(b.atomic) + ' USDm' : 'Spendable: —';
   } catch (e) {
+    if (read !== earnBalanceRead) return;
     if (avail) avail.textContent = (e && e.notInApp) ? 'Open the MoneroUSD app to stake.' : 'Spendable: —';
   }
   // Hero stats — YOUR stake (privacy-correct: only the wallet knows its stakes), the LIVE governance-set target APR
   // + stake lock (real consensus params mirrored from the node), and the network's staked-note count.
   try {
     const ms2 = await walletCore('wallet_my_stake');
-    const stUsdm = Number((ms2 && ms2.usdm) || 0);
-    setStat('earnStaked', (ms2 && ms2.is_staking)
-      ? (stUsdm.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm') : '0.00 USDm');
-    // HONEST + ADAPTIVE APR (user 2026-07-11): the governance `stake_reward_apr_bps` is a CEILING ("up to X%
-    // target"); the LIVE rate is only what the ACTUAL reserve-yield + fee-redistribution surplus currently backs.
-    // No fee volume → 0% live (accruing), NEVER a promised flat percent — it adapts to real economics.
-    const liveApr = Number((ms2 && ms2.apr_pct) || 0);
-    setStat('earnApr', liveApr > 0 ? liveApr.toFixed(2) + '%' : 'Paused');
-    // ADOPTABLE (R7 F9): the holder yield in DOLLARS a year on what is staked now — USDm is the dollar, so staked × live APR;
-    // an honest $0.00 while nothing is staked or the live rate is 0.
-    setStat('earnYieldUsd', usdText(stUsdm * liveApr / 100) + ' / year');
-    // §17.6: Stake/Claim follow the core's own state (a paused core says why, in its own words); Unstake and Claim need a
-    // stake to act on — never a button that fails after the user presses it.
-    const paused = !!(ms2 && ms2.stake_paused);
-    const staking = !!(ms2 && ms2.is_staking);
-    // §17.6 (lane funds-brb33): Unstake and Claim act only on a stake whose spend can be built NOW — the core's own dry run
-    // (`can_unstake`); a stake still confirming is shown as pending with its reason, never offered to a press that would fail.
-    const canAct = (ms2 && typeof ms2.can_unstake === 'boolean') ? ms2.can_unstake : staking;
-    const pendingStake = Number((ms2 && ms2.pending_usdm) || 0);
-    const setDis = (id, d) => { const b = document.getElementById(id); if (b) b.disabled = d; };
-    setDis('btnStake', paused);
-    setDis('btnClaimReward', paused || !canAct);
-    setDis('btnUnstake', paused || !canAct);
-    setStat('earnStakePending', pendingStake > 0
-      ? (pendingStake.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm confirming — ' + String((ms2 && ms2.pending_reason) || 'ready once the chain folds it'))
-      : '');
-    if (paused && !(opts && opts.keepStatus)) {
-      const st = document.getElementById('stakeStatus');
-      if (st) { st.className = 'send-status'; st.textContent = String(ms2.paused_reason || 'Staking is paused.'); }
-    }
-    // Claimable-reward CARD — the REAL node-derived accrued reward (weight·(index_now − index_at_stake)/scale over
-    // your own stakes; rises each reward epoch as the reserve-yield surplus distributes; realized as a confidential
-    // note on claim). Node-derived, never fabricated — 0.00 honestly when no surplus has flowed yet.
-    const accruedUsdm = Number((ms2 && ms2.accrued_usdm) || 0);
-    setStat('earnClaimable', accruedUsdm.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm');
-    const rr = document.getElementById('rewardRow');
-    if (rr) rr.classList.toggle('has-reward', accruedUsdm > 0);
-    if (ms2 && ms2.is_staking) setStat('earnStaked', stUsdm.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm' + (accruedUsdm > 0 ? '  ·  +' + accruedUsdm.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' earned' : ''));
-  } catch (_) { setStat('earnStaked', '—'); setStat('earnApr', '—'); setStat('earnLock', '🔒 Lock: —'); setStat('earnAprLine', 'Reward: —'); }
-  // The "Network staked" count LEFT 2026-10-04 with the node's stake frontier: a public staked-note COUNT is a volume
-  // gauge the digital-cash cardinal forbids, and the node no longer serves one (`/get_stake_tree` answers the staking
-  // POLICY parameters only). A staker's own position is `earnStaked`, read from its own wallet above.
+    if (read !== earnBalanceRead) return;
+    const {staked_atomic:total, pending_text:pending, ready_text:ready, accrued_text:earned, apr_bps:rate} = ms2 || {};
+    if (![total,pending,ready,earned].every(bondUnits) || BigInt(total) !== BigInt(pending) + BigInt(ready) ||
+        typeof ms2.stake_paused !== 'boolean' || ms2.can_unstake !== (ready !== '0') ||
+        ms2.is_staking !== (total !== '0') || !Number.isSafeInteger(rate) || rate < 0) throw Error('Inconsistent stake');
+    setStat('earnStaked', usdAtomicText(total).slice(1) + ' USDm' + (earned !== '0' ? '  ·  +' + potDecimal(earned) + ' earned' : ''));
+    setStat('earnApr', rate ? (rate / 100).toFixed(2) + '%' : 'Paused');
+    setStat('earnYieldUsd', usdAtomicText(BigInt(total) * BigInt(rate) / 10000n) + ' / year');
+    setStat('earnStakePending', pending === '0' ? '' : potDecimal(pending) + ' USDm confirming — ' +
+      String(ms2.pending_reason || 'ready once the chain folds it'));
+    setStat('earnClaimable', usdAtomicText(earned).slice(1) + ' USDm');
+    document.getElementById('rewardRow')?.classList.toggle('has-reward', earned !== '0');
+    const paused = ms2.stake_paused;
+    document.getElementById('btnStake').disabled = paused;
+    for (const id of ['btnUnstake','btnClaimReward']) document.getElementById(id).disabled = paused || !ms2.can_unstake;
+    if (paused && st && !opts?.keepStatus) { st.className = 'send-status'; st.textContent = String(ms2.paused_reason || 'Staking is paused.'); }
+  } catch (_) {
+    if (read !== earnBalanceRead) return;
+    for (const id of ['earnStaked','earnApr','earnClaimable','earnYieldUsd']) setStat(id, '—');
+    setStat('earnStakePending', 'Stake details unavailable.');
+    document.getElementById('rewardRow')?.classList.remove('has-reward');
+    for (const id of ['btnClaimReward','btnUnstake']) document.getElementById(id).disabled = true;
+  }
 }
 
-// Broadcast-on-press: lock USDm into the stake pool via the same 4-gate WHIR carrier as Send.
-async function doStake() {
-  const btn = document.getElementById('btnStake');
-  const st = document.getElementById('stakeStatus');
-  const amount = parseFloat(document.getElementById('stakeAmount').value);
-  if (!(amount > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a positive amount.'; return; }
-  const aprTxt = (document.getElementById('earnApr') || {}).textContent || '';
-  if (!(await confirmCost({ title: 'Stake ' + amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm', confirmLabel: 'Stake',
-    lines: [{ label: 'You stake', usd: amount, detail: amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm, private — nobody sees the amount' }, feeLine()],
-    warning: 'Staked USDm is not spendable until you unstake, which you can do any time. Rewards (' + aprTxt + ' a year) are paid from the network fees the stakers\' pool has collected; if the pool is short, a claim waits until it has collected enough.' }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Waiting for your approval…';
-  const t0 = performance.now();
-  // ⛔ IN-FLIGHT ACTIONS: the stake's phase (approval, proving, the note's proofs, sending) is read every second from the wallet's
-  // own action record while it runs, so the status line always names the wait; the same record keeps a pending row in Activity
-  // and the tray, across page switches and restarts.
-  const phasePoll = setInterval(async () => {
-    try {
-      const a = await walletCore('wallet_actions');
-      const cur = ((a && a.actions) || []).find((x) => x.kind === 'stake' && x.outcome === 'in_flight');
-      if (cur && st.isConnected) st.textContent = cur.phase.charAt(0).toUpperCase() + cur.phase.slice(1) + '…';
-    } catch (_) { /* the next tick reads again */ }
-  }, 1000);
-  try {
-    const _stBefore = await _stakeTotalNow();
-    const r = await walletCore('wallet_stake', { amount_usdm: amount, lock_tier: 0 });
-    clearInterval(phasePoll);
-    const ms = Math.round(performance.now() - t0);
-    console.log('[stake] wallet_stake ' + ms + 'ms', r);
-    st.className = 'send-status ok';
-    if (!(r && r.published)) throw new Error('the network did not take the stake yet (' + String((r && r.outcome) || 'unknown') + ') — nothing moved');
-    st.textContent = '✓ Staked (' + ms + 'ms) · it shows in Your stake once the next block applies it';
-    trackPending('Stake of ' + amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm', chainCheck.stakeAbove(_stBefore), 'in Your stake');
-    document.getElementById('stakeAmount').value = '';
-    // Refresh the live stake stats but KEEP the green confirmation (it persists until the next action / tab switch).
-    setTimeout(() => { renderBalance(); loadEarn({ keepStatus: true }); }, 400);
-  } catch (e) {
-    st.className = 'send-status err';
-    st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app to stake.' : (e && (e.message || e)));
-  } finally { clearInterval(phasePoll); btn.disabled = false; }
+// Stake, Harvest and Unstake all affect one position. Keep the review and
+// reply with its owner, even when a tab switch leaves an operation running.
+let stakeAction = null;
+function doStake() { return reviewStake('stake', 'btnStake'); }
+function doClaim() { return reviewStake('harvest', 'btnClaimReward'); }
+function doUnstake() { return reviewStake('unstake', 'btnUnstake'); }
+
+function stakeBatchText(r, exit) {
+  const n = exit ? r?.unstaked : r?.harvested;
+  if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(r?.requested) || n > r.requested ||
+      !bondUnits(r.reward_atomic) || r.fee_atomic !== '0') return null;
+  if (exit && (!n || !bondUnits(r.principal_atomic) || r.principal_atomic === '0' || !bondUnits(r.pending_atomic))) return null;
+  if (!exit && (n === 0) !== (r.reward_atomic === '0')) return null;
+  if (!n) return r.requested === 0 ? 'No reward accrued yet.' : null;
+  const action = exit ? 'Unstake' : 'Harvest';
+  const principal = exit ? potDecimal(r.principal_atomic) + ' USDm principal and ' : '';
+  const remaining = exit && r.pending_atomic !== '0' ? ' Another ' + potDecimal(r.pending_atomic) + ' USDm is still confirming.' : '';
+  return action + ' submitted for ' + n + ' of ' + r.requested + ' stakes · ' + principal +
+    potDecimal(r.reward_atomic) + ' USDm reward · confirmation pending.' + remaining;
 }
-// EARN — HARVEST the accrued stake-to-earn reward: proves ownership of each staked note + mints a confidential reward
-// note bound to exactly the accrued R (node re-verifies the mint weld) + broadcasts /claim_stake_reward. The reward
-// lands as a real note the next scan credits, so the balance rises live. Principal stays staked (harvest ≠ unstake).
-async function doClaim() {
-  const btn = document.getElementById('btnClaimReward');
-  const st = document.getElementById('claimStatus');
-  if (!(await confirmCost({ title: 'Harvest your stake reward', confirmLabel: 'Harvest', lines: [{ label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Each staked note re-stakes from today and pays its reward to your spendable balance, privately — no claim links to your stake.' }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Proving ownership + minting reward…';
-  const t0 = performance.now();
+
+async function reviewStake(kind, id) {
+  const btn = document.getElementById(id);
+  if (stakeAction || btn.disabled || state.openingWallet) return;
+  const session = _activitySession, network = state.net, view = state.view;
+  const current = () => session === _activitySession && network === state.net && !state.openingWallet;
+  const entry = kind === 'stake', exit = kind === 'unstake';
+  const st = document.getElementById(entry ? 'stakeStatus' : 'claimStatus');
+  const input = document.getElementById('stakeAmount'), text = input.value, units = entry && paymentUnits(text);
+  const problem = message => { st.className = 'send-status err'; st.textContent = message; };
+  if (entry && !units) return problem('Enter a positive amount with up to eight decimal places.');
+  const ticket = {};
+  stakeAction = ticket;
+  let phasePoll, submitted = false;
+  st.className = 'send-status';
+  st.textContent = '';
   try {
-    const r = await walletCore('wallet_claim_stake_reward');
-    const ms = Math.round(performance.now() - t0);
-    console.log('[claim] wallet_claim_stake_reward ' + ms + 'ms', r);
-    const usdm = Number((r && r.reward_usdm) || 0);
-    const n = Number((r && r.harvested) || 0);
-    if (n > 0 && usdm > 0) {
-      st.className = 'send-status ok';
-      st.textContent = '✓ Harvested ' + usdm.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm from ' + n + ' stake' + (n === 1 ? '' : 's') + ' (' + ms + 'ms)';
+    // Read before consent so the approved command can be submitted immediately.
+    const before = entry || exit ? await _stakeTotalNow() : null;
+    if (!current() || view !== state.view || btn.disabled || (entry && input.value !== text)) return;
+    const lines = [{ label: 'Network fee', usd: 0, detail: 'No additional USDm is spent.' }];
+    if (entry) lines.unshift({label:'You stake', usdAtomic:units, exact:true, detail:potDecimal(units)+' USDm'});
+    const title = entry ? 'Stake ' + potDecimal(units) + ' USDm' : exit ? 'Unstake your USDm' : 'Harvest your stake reward';
+    const warning = entry ? 'Staked USDm cannot be spent until you unstake. You can unstake at any time. Rewards come from network fees and depend on the available pool.' :
+      exit ? 'This submits every ready stake for return with its reward. Confirming stakes remain staked. Wait for spendable credit before using the returned funds.' :
+      'Each ready stake with a reward restarts today. Its reward is submitted to your wallet. Wait for confirmation before spending it.';
+    if (!await confirmCost({title, lines, warning, confirmLabel:entry ? 'Stake' : exit ? 'Unstake' : 'Harvest'})) return;
+    if (!current()) return;
+    if (view !== state.view || btn.disabled || (entry && input.value !== text)) return problem('The stake changed. Review it again.');
+    submitted = true;
+    st.textContent = 'Waiting for your approval…';
+    if (entry) {
+      phasePoll = setInterval(async () => {
+        try {
+          const actions = await walletCore('wallet_actions');
+          const phase = actions?.actions?.find(a => a.kind === 'stake' && a.outcome === 'in_flight')?.phase;
+          if (current() && stakeAction === ticket && phase) st.textContent = phase + '…';
+        } catch (_) { /* The next tick reads again. */ }
+      }, 1000);
+      const r = await walletCore('wallet_stake', { amount_usdm:Number(text), lock_tier:0 });
+      if (!current()) return;
+      if (r?.published !== true || r.principal_atomic !== String(units) || r.reward_atomic !== '0' || r.fee_atomic !== '0')
+        return problem('Stake publication uncertain. Check Activity before trying again.');
+      st.textContent = 'Stake sent — waiting for its block. ' + potDecimal(units) + ' USDm pending.';
+      trackPending(title, chainCheck.stakePosition(before + BigInt(units)), 'visible in Your stake · finality unverified');
+      if (input.value === text) input.value = '';
     } else {
-      st.className = 'send-status';
-      st.textContent = 'No reward accrued yet — check back after the next reward epoch.';
+      const r = await walletCore(exit ? 'wallet_unstake' : 'wallet_claim_stake_reward');
+      if (!current()) return;
+      const result = stakeBatchText(r, exit);
+      if (!result || (exit && BigInt(r.principal_atomic) > before)) return problem('Submission uncertain. Check your stake and balance before trying again.');
+      st.textContent = result;
+      if ((exit ? r.unstaked : r.harvested) !== r.requested) problem(result + ' Some requests were not confirmed. Check Activity before trying again.');
+      if (exit) trackPending(title, chainCheck.stakePosition(before - BigInt(r.principal_atomic)), 'stake reduced · spendable return unverified');
     }
-    setTimeout(() => { renderBalance(); loadEarn(); }, 400);
+    setTimeout(() => { if (current()) { renderBalance(); if (state.view === 'earn') loadEarn({ keepStatus:true }); } }, 400);
   } catch (e) {
-    st.className = 'send-status err';
-    st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app to claim.' : (e && (e.message || e)));
-  } finally { btn.disabled = false; }
-}
-// UNSTAKE — every staked note back to spendable USDm with its reward, one private transaction each.
-async function doUnstake() {
-  const btn = document.getElementById('btnUnstake');
-  const st = document.getElementById('claimStatus');
-  if (!(await confirmCost({ title: 'Unstake your USDm', confirmLabel: 'Unstake', lines: [{ label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Your staked USDm returns to your spendable balance with the reward it has earned. It stops earning until you stake again.' }))) return;
-  btn.disabled = true; st.className = 'send-status'; st.textContent = 'Proving + unstaking…';
-  try {
-    const _stBefore = await _stakeTotalNow();
-    const r = await walletCore('wallet_unstake');
-    trackPending('Unstake', chainCheck.stakeBelow(_stBefore), 'back in your balance');
-    st.className = 'send-status ok';
-    st.textContent = '✓ Unstaking ' + Number((r && r.principal_usdm) || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm + ' + Number((r && r.reward_usdm) || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' reward · it returns once the next block applies it';
-    setTimeout(() => { renderBalance(); loadEarn({ keepStatus: true }); }, 400);
-  } catch (e) {
-    st.className = 'send-status err';
-    st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app to unstake.' : (e && (e.message || e)));
-  } finally { btn.disabled = false; }
-}
-async function doBond() {
-  const st = document.getElementById('bondStatus');
-  const amount = parseFloat(document.getElementById('bondAmount').value);
-  if (!(amount > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a positive amount.'; return; }
-  if (!(await confirmCost({ title: 'Bond ' + amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT', confirmLabel: 'Bond',
-    lines: [{ label: 'You bond', usd: null, detail: amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT — the wallet has no live SAT dollar price' }, { label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Bonded SAT is locked until you unbond; unbonding takes 21 days (the governed window). A validator that breaks the protocol rules can lose part of its bond (slashing).' }))) return;
-  st.className = 'send-status'; st.textContent = 'Proving + bonding…';
-  const t0 = performance.now();
-  // Validator bonds are SAT-only (one bond asset, THORChain's shape — the node refuses a USDm bond). Bonding is the
-  // user's choice: holding SAT is the default and nothing here runs on its own.
-  try {
-    const r = await walletCore('wallet_bond_sat', { amount_sat: amount });
-    const ms = Math.round(performance.now() - t0);
-    console.log('[bond] wallet_bond_sat ' + ms + 'ms', r);
-    st.className = 'send-status ok';
-    const fmt = (x) => Number(x || 0).toLocaleString(undefined, { maximumFractionDigits: 8 });
-    // BOND-ACCUMULATE: a bond of many SAT notes goes in pieces; the wallet sends each next piece by itself once the last seats
-    st.textContent = (r && r.pieces_left)
-      ? ('✓ The first ' + fmt(r.sat) + ' SAT of your ' + fmt(r.target_sat) + ' SAT bond is published (' + ms + 'ms) · the wallet adds the rest piece by piece as each one seats, with nothing more to press')
-      : (r && r.rebond)
-        ? ('✓ SAT top-up published (' + ms + 'ms) · your validator weight becomes ' + fmt(r.sat) + ' SAT when the block folds on every node')
-        : ('✓ SAT bond published (' + ms + 'ms) · your validator weight seats when the block folds on every node');
-    document.getElementById('bondAmount').value = '';
-    // Refresh the live validator stats but KEEP the green confirmation (persists until the next action / tab switch).
-    setTimeout(() => { renderBalance(); loadGovernance({ keepStatus: true }); }, 400);
-  } catch (e) {
-    st.className = 'send-status err';
-    st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app to bond.' : (e && (e.message || e)));
+    if (current()) problem((submitted ? 'Submission unconfirmed. ' : 'Nothing submitted. ') + String(e?.message || e));
+  } finally {
+    clearInterval(phasePoll);
+    if (stakeAction === ticket) stakeAction = null;
   }
+}
+function bondUnits(s) {
+  return typeof s === 'string' && /^(0|[1-9]\d{0,19})$/.test(s) && BigInt(s) <= 0xffffffffffffffffn;
+}
+function bondAmount(n) { return atomicDecimal(n, 8) + ' SAT'; }
+
+// The approval and the core both receive the same plain decimal SAT amount.
+// Even adjacent amounts above Number.MAX_SAFE_INTEGER must stay distinct.
+function validatorSatUnits(text) {
+  return ledgerUnitsAt(text, 8);
+}
+function ledgerUnitsAt(text, places) {
+  if (!Number.isInteger(places) || places < 0 || places > 18) return null;
+  const d = paymentDecimal(text), zeros = d && places + d.power;
+  if (!d || zeros < 0 || d.significant.length + zeros > 20) return null;
+  const units = d.significant + '0'.repeat(zeros);
+  return bondUnits(units) ? BigInt(units) : null;
+}
+
+// Publication only. A seat is confirmed later by the chain.
+function bondPublicationText(r, requested) {
+  if (!confirmedWalletRead(r) || r.verdict !== 'PUBLISHED' || r.requested_atomic !== String(requested) || r.fee_atomic !== '0' ||
+      ![r.piece_atomic, r.weight_atomic, r.target_atomic].every(bondUnits)) return null;
+  const piece = BigInt(r.piece_atomic), weight = BigInt(r.weight_atomic), target = BigInt(r.target_atomic);
+  if (piece === 0n || piece > requested || weight < piece || target !== weight - piece + BigInt(requested) ||
+      r.pieces_left !== (target > weight) || r.rebond !== (weight > piece)) return null;
+  return 'Bond submitted for ' + bondAmount(piece) + ' of ' + bondAmount(requested) + ' · confirmation pending. Target weight ' + bondAmount(target) + '.' +
+    (r.pieces_left ? ' The wallet adds the rest as each piece seats.' : '');
+}
+
+// Controls for the same position share one review until its reply arrives.
+function beginValidatorReview(ids = ['btnBond','btnUnbond','btnBecomeValidator']) {
+  const buttons = ids.map(id => document.getElementById(id));
+  if (state.openingWallet || buttons.some(b => !b || b.disabled)) return null;
+  const revision = _paymentRevision, network = state.net, view = state.view;
+  for (const button of buttons) button.disabled = true;
+  return {
+    current: () => !state.openingWallet && revision === _paymentRevision && network === state.net &&
+      view === state.view && buttons.every(button => button.isConnected),
+    finish: () => { for (const button of buttons) button.disabled = false; }
+  };
+}
+
+async function doBond() {
+  const st = document.getElementById('bondStatus'), input = document.getElementById('bondAmount'), btn = document.getElementById('btnBond');
+  if (btn.disabled) return;
+  const text = input.value, units = validatorSatUnits(text);
+  const error = msg => { st.className = 'send-status err'; st.textContent = msg; };
+  if (!units) return error('Enter a positive SAT amount in whole base units.');
+  const shown = bondAmount(units);
+  const review = beginValidatorReview();
+  if (!review) return;
+  const session = state.holdings;
+  const current = () => review.current() && session === state.holdings;
+  let submittedRequest = false;
+  try {
+    st.className = 'send-status'; st.textContent = 'Checking spendable SAT…';
+    const funds = await refreshBondAvail();
+    if (!current()) return;
+    st.textContent = '';
+    if (!funds) return error('Cannot verify spendable SAT. Nothing was submitted.');
+    if (input.value !== text) return error('The bond changed. Review it again. Nothing was submitted.');
+    // The wallet seats a bond in pieces. The single-note delegation limit does not apply.
+    if (units > BigInt(funds.total)) return error('You can bond up to ' + bondAmount(funds.total) + '. Nothing was submitted.');
+    const remainder = bondAmount(BigInt(funds.total) - units);
+    if (!(await confirmCost({ title: 'Bond ' + shown, confirmLabel: 'Bond',
+      lines: [{ label: 'You bond', usd: null, detail: shown + ' — no live SAT dollar price' },
+        { label: 'Your SAT', usd: null, detail: 'Spendable now: ' + bondAmount(funds.total) + ' · After full bond: ' + remainder },
+        { label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
+      warning: 'Bonded SAT is locked until you unbond. The default unbonding window is 21 days. A validator can lose part of the bond through slashing.' }))) return;
+    if (!current()) return;
+    st.textContent = 'Checking spendable SAT…';
+    const confirmed = await refreshBondAvail();
+    if (!current()) return;
+    if (input.value !== text || funds.total !== confirmed?.total || funds.total !== governanceFunds?.total)
+      return error('The bond or available SAT changed. Review it again. Nothing was submitted.');
+    st.className = 'send-status'; st.textContent = 'Submitting the bond…';
+    submittedRequest = true;
+    const r = await walletCore('wallet_bond_sat', { amount_sat: atomicDecimal(units, 8) });
+    if (!current()) return;
+    if (r?.verdict === 'REJECTED') return error('The node rejected the bond.');
+    const submitted = bondPublicationText(r, units);
+    if (!submitted) return error('Bond status uncertain. Check your validator weight before trying again.');
+    st.className = 'send-status';
+    st.textContent = submitted;
+    if (input.value === text) input.value = '';
+    setTimeout(() => { if (current()) { renderBalance(); loadGovernance({ keepStatus: true }); } }, 400);
+  } catch (e) {
+    if (current()) error((submittedRequest ? 'Bond publication unconfirmed. ' : 'Nothing was submitted. ') + String(e?.message || e));
+  } finally { review.finish(); }
 }
 // ⭐ §22 4 — "BECOME A VALIDATOR" IN ONE TAP: one confirmation naming the bond, the $0.00 fee, what the computer must do, the
 // 21-day exit and what each slash costs; the core bonds all the SAT it can spend, piece by piece (refused on a phone, which is pointed to
 // delegation); then the keep-awake question, asked once.
 async function doBecomeValidator() {
-  const st = document.getElementById('bvStatus');
-  if (!(await confirmCost({ title: 'Become a validator', confirmLabel: 'Become a validator',
-    lines: [{ label: 'You bond', usd: null, detail: 'all the SAT you can spend now — SAT has no dollar price on the chain yet' }, { label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'This computer must stay on and online; it then validates by itself. Leaving takes 21 days, and seven days offline retires it with nothing burned. If it double-signs or deals a bad key its own bond is burned; if it helps steal from the reserve, its bond and the SAT delegated to it are burned.' }))) return;
-  st.className = 'send-status'; st.textContent = 'Proving + bonding…';
+  const st = document.getElementById('bvStatus'), review = beginValidatorReview();
+  if (!review) return;
+  const { current } = review;
+  const error = msg => { st.className = 'send-status err'; st.textContent = msg; };
+  st.className = 'send-status'; st.textContent = '';
   try {
-    await walletCore('wallet_become_validator');
-    st.className = 'send-status ok';
-    st.textContent = '✓ You are becoming a validator — your seat applies when the block folds on every node.';
-    const awake = await confirmCost({ title: 'Keep this computer awake while validating?', confirmLabel: 'Keep awake',
-      lines: [{ label: 'Cost', usd: 0, detail: 'it uses more power while plugged in' }],
-      warning: 'Without it the computer may sleep and its validator rests until it wakes (nothing is lost). A closed laptop lid still sleeps on battery. You can change this any time.' });
-    await walletCore('wallet_set_keep_awake', { on: !!awake });
-    setTimeout(() => { renderValidatorStatus(); loadGovernance({ keepStatus: true }); }, 400);
+    const funds = await refreshBondAvail();
+    if (!current()) return;
+    if (!funds) {
+      return error('Spendable SAT could not be verified. Nothing was submitted.');
+    }
+    const units = funds.total;
+    const empty = units === '0';
+    if (!(await confirmCost({ title: 'Become a validator', confirmLabel: empty ? 'Check eligibility' : 'Become a validator',
+      lines: [{ label: 'You bond', usd: null, detail: empty ? '0 SAT approved. No SAT will be bonded.' :
+        bondAmount(units) + ' — all your spendable SAT' }, { label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
+      warning: 'This computer must stay online. The default exit window is 21 days. Seven days offline retires it. Double-signing or a bad key burns its bond. Helping steal from the reserve burns the bond and delegated SAT.' }))) return;
+    if (!current()) return;
+    if (governanceFunds?.total !== units) return error('Available SAT changed. Review the bond again. Nothing was submitted.');
+    st.textContent = empty ? 'Checking eligibility…' : 'Submitting the bond…';
+    const r = await walletCore('wallet_become_validator', { reviewed_atomic: units });
+    if (!current()) return;
+    if (r?.verdict === 'REJECTED') return error('The node rejected the bond.');
+    const submitted = !empty && r?.became_validator === true && bondPublicationText(r, BigInt(units));
+    if (!submitted) return error('Bond status uncertain. Check your validator weight before trying again.');
+    st.textContent = submitted;
+    try {
+      const awake = await confirmCost({ title: 'Keep this computer awake while validating?', confirmLabel: 'Keep awake',
+        lines: [{ label: 'Cost', usd: 0, detail: 'it uses more power while plugged in' }],
+        warning: 'The computer may sleep and stop validating. A closed laptop lid still sleeps on battery. You can change this setting later.' });
+      if (current()) await walletCore('wallet_set_keep_awake', { on: !!awake });
+    } catch (_) {
+      if (current()) st.textContent = submitted + ' The keep-awake setting could not be saved.';
+    }
+    setTimeout(() => { if (current()) loadGovernance({ keepStatus: true }); }, 400);
   } catch (e) {
-    const msg = (e && (e.message || e)) + '';
-    st.className = 'send-status err';
-    st.textContent = msg.startsWith('Validators must stay online') ? msg + ' (Delegate SAT is below.)' : 'Failed: ' + msg;
-    if (msg.startsWith('Validators must stay online')) { const d = document.getElementById('delegateCard'); if (d) d.scrollIntoView({ behavior: 'smooth' }); }
-  }
+    if (!current()) return;
+    const msg = String(e?.message || e);
+    error(msg.startsWith('Validators must stay online') ? msg + ' (Delegate SAT is below.)' : 'Bond publication unconfirmed. ' + msg);
+    if (msg.startsWith('Validators must stay online')) document.getElementById('delegateCard')?.scrollIntoView({ behavior: 'smooth' });
+  } finally { review.finish(); }
 }
 // §22 4 — the validator's status card: uptime as the chain records it, whether it is drawn this hour, and what it has earned.
-async function renderValidatorStatus() {
-  const card = document.getElementById('validatorStatusCard');
-  if (!card) return;
-  let mb = null;
-  try { mb = await walletCore('wallet_my_bond'); } catch (_) { return; }
-  const seated = mb && (mb.custody_sat > 0 || mb.retired);
-  card.hidden = !seated;
-  if (!seated) return;
-  document.getElementById('vsUptime').textContent = mb.uptime_windows > 0
-    ? (mb.uptime_pct + '% · ' + mb.uptime_active + ' of ' + mb.uptime_windows + ' hours on duty') : 'starting — its first hour is counting';
-  document.getElementById('vsDrawn').textContent = mb.retired ? 'retired after seven days offline — unbond to take the SAT back, or bond again'
-    : (mb.drawn ? 'on duty' : 'resting — back on duty the hour after it next checks in');
-  document.getElementById('vsEarned').textContent = '$' + Number(mb.earned_usdm || 0).toFixed(2) + ' USDm'
-    + (typeof mb.rebond === 'string' && mb.rebond ? ' · ' + mb.rebond : '');
-  document.getElementById('keepAwakeState').textContent = mb.keep_awake ? 'on' : 'off';
-  document.getElementById('keepAwakeToggle').textContent = mb.keep_awake ? 'Turn off' : 'Turn on';
+// The SAT status already contains the attached node's bond. Display one
+// snapshot across the card, minimum, node weight and validator summary.
+function renderValidatorStatus(mb) {
+  const show = (id, text) => { document.getElementById(id).textContent = text; };
+  const { required, custody, finality, weight, earned } = mb?.exact || {};
+  const minimum = bondUnits(required) ? bondAmount(required) : '—';
+  show('govReqBondHero', minimum);
+  show('govReqBond', '🛡 Required bond: ' + minimum);
+  show('govMyWeight', bondUnits(weight) ? BigInt(weight).toLocaleString() : '—');
+  const seated = (bondUnits(custody) && custody !== '0') || mb?.retired === true;
+  document.getElementById('validatorStatusCard').hidden = !seated;
+  show('vsBondLock', seated && bondLockText(mb.lock) || '—');
+  show('vsUptime', seated && governanceUnits(mb.uptime_windows) && governanceUnits(mb.uptime_active) &&
+    mb.uptime_active <= mb.uptime_windows ? (mb.uptime_windows > 0
+      ? (mb.uptime_pct + '% · ' + mb.uptime_active + ' of ' + mb.uptime_windows + ' hours on duty')
+      : 'starting — its first hour is counting') : '—');
+  show('vsDrawn', !seated ? '—' : mb.retired ? 'retired after seven days offline — unbond to take the SAT back, or bond again'
+    : mb.drawn === true ? 'on duty' : mb.drawn === false ? 'resting — back on duty the hour after it next checks in' : '—');
+  show('vsEarned', (seated && bondUnits(earned) ? usdAtomicText(earned) + ' USDm' : '—') +
+    (seated && typeof mb.rebond === 'string' && mb.rebond ? ' · ' + mb.rebond : ''));
+  show('keepAwakeState', seated && mb.keep_awake ? 'on' : 'off');
+  show('keepAwakeToggle', seated && mb.keep_awake ? 'Turn off' : 'Turn on');
+  if (![weight,finality,custody].every(bondUnits)) return '—';
+  if (weight === '0' && finality === '0' && custody === '0') return 'not bonded';
+  return atomicDecimal(finality, 8) + ' USDm finality · ' + bondAmount(custody) + ' custody';
 }
 async function toggleKeepAwake() {
   const on = document.getElementById('keepAwakeState').textContent !== 'on';
   try { await walletCore('wallet_set_keep_awake', { on }); } catch (_) {}
-  renderValidatorStatus();
+  await loadGovernance({keepStatus:true});
 }
-// Broadcast-on-press: withdraw this wallet's validator bond weight (ML-DSA signed; only the key-holder can).
-async function doUnbond() {
-  const st = document.getElementById('bondStatus');
-  if (!(await confirmCost({ title: 'Unbond your validator weight', confirmLabel: 'Unbond', lines: [{ label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Your validator weight leaves and you stop earning validator fees. The bonded SAT returns once a block carries the unbond; an unbond before the bond matures is refused.' }))) return;
-  st.className = 'send-status'; st.textContent = 'Signing + unbonding…';
-  try {
-    const r = await walletCore('wallet_unbond');
-    // ⛔ The node answers `{"verdict":"PUBLISHED"}` (§AS: the unbond is a chain object and a step is not an arrival;
-    // the weight leaves and the bonded note returns when a block carries it, on every node). This read `r.unbonded`,
-    // a field the route never sends, so every successful unbond showed "Not a bonded validator". A refusal arrives as
-    // an error with the node's reason (the catch below).
-    if (r && r.verdict === 'PUBLISHED') {
-      st.className = 'send-status ok';
-      st.textContent = '✓ Unbond published — the weight leaves and your bonded note returns once a block carries it.';
-    } else {
-      st.className = 'send-status err';
-      st.textContent = 'Not a bonded validator (nothing to unbond).';
-    }
-    setTimeout(loadGovernance, 400);
-  } catch (e) {
-    st.className = 'send-status err';
-    st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app.' : (e && (e.message || e)));
+// The node reports two independent minimum waits after the exit takes
+// effect. Block counts cannot be converted to elapsed chain time.
+function unbondDelayText(reply) {
+  const blocks = reply?.collateral_returns_after_blocks;
+  const time = reply?.collateral_returns_after_chain_ms;
+  if (!confirmedWalletRead(reply) || reply.status !== 'OK' || reply.verdict !== 'PUBLISHED' ||
+      (Object.hasOwn(reply,'fee_atomic') && ![0,'0'].includes(reply.fee_atomic)) ||
+      ![blocks,time].every(n => Number.isSafeInteger(n) && n > 0)) return null;
+  return blocks + (blocks === 1 ? ' block' : ' blocks') + ' and ' + chainDurationText(time) + ' of chain time';
+}
+
+function chainDurationText(time) {
+  const parts = [];
+  for (const [scale,unit] of [[86400000,'day'],[3600000,'hour'],[60000,'minute'],[1000,'second'],[1,'ms']]) {
+    const n = Math.floor(time / scale);
+    if (n) parts.push(n + ' ' + unit + (n === 1 || unit === 'ms' ? '' : 's'));
+    time %= scale;
   }
+  return parts.join(' ');
+}
+
+function bondLockText(lock) {
+  const {tip, maturity} = lock || {};
+  if (!bondUnits(tip) || (maturity !== null && !bondUnits(maturity))) return null;
+  return 'Chain tick ' + tip + ' · ' + (maturity === null ? 'No bond lock reported' : 'Bond maturity at tick ' + maturity);
+}
+
+// The open wallet's validator weights are separate from the amount typed
+// for a new bond. Never quote them as a guaranteed return.
+async function readExitPosition() {
+  const row = await walletCore('wallet_my_bond', {reviewOnly:true}).catch(() => null);
+  if (!confirmedWalletRead(row)) return null;
+  const { custody, finality, weight } = row?.exact || {};
+  const clock = bondLockText(row?.lock);
+  const id = row?.validator_id;
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/i.test(id) || /^0+$/.test(id) ||
+      !clock || ![custody, finality, weight].every(bondUnits) || BigInt(custody) + BigInt(finality) !== BigInt(weight)) return null;
+  return {id, custody, finality, weight, tip:row.lock.tip, maturity:row.lock.maturity, clock};
+}
+
+async function doUnbond() {
+  const st = document.getElementById('bondStatus'), review = beginValidatorReview();
+  if (!review) return;
+  const uncertain = () => {
+    st.className = 'send-status err';
+    st.textContent = 'Unbond status uncertain. Check your validator position before trying again.';
+  };
+  try {
+    const stop = reason => {
+      st.className = 'send-status err';
+      st.textContent = reason + ' Nothing submitted.';
+    };
+    const position = await readExitPosition();
+    if (!review.current()) return;
+    if (!position) return stop('Could not verify the current validator position.');
+    const { custody, finality, tip, maturity, clock } = position;
+    if (maturity !== null && BigInt(tip) < BigInt(maturity)) {
+      return stop('Your bond is locked until chain tick ' + maturity + '. The current tick is ' + tip + '.');
+    }
+    const weights = bondAmount(custody) + ' custody · ' + atomicDecimal(finality, 8) + ' USDm finality';
+    const approved = await confirmCost({
+      trade: true, title: 'Unbond your full validator stake?', confirmLabel: 'Unbond',
+      lines: [
+        { label: 'Validator weights', detail: weights, validator: position.id },
+        { label: 'Network fee', usd: 0, detail: clock + '. This exits the entire position, regardless of the amount in the bond field.' }
+      ],
+      warning: 'When the exit takes effect, validator earnings stop. Your SAT stays locked and subject to slashing until both the required blocks and the chain time have passed.'
+    });
+    if (!approved || !review.current()) return;
+    st.className = 'send-status'; st.textContent = 'Checking the validator position…';
+    const current = await readExitPosition();
+    if (!review.current()) return;
+    if (!current || current.id !== position.id || current.custody !== custody || current.finality !== finality ||
+        current.maturity !== maturity || BigInt(current.tip) < BigInt(tip)) {
+      return stop('The validator position changed or could not be rechecked. Review it again.');
+    }
+    st.className = 'send-status'; st.textContent = 'Submitting unbond…';
+    const reply = await walletCore('wallet_unbond', {reviewed:{
+      validator_id:current.id, exact:{custody, finality, weight:current.weight},
+      lock:{tip:current.tip, maturity}
+    }});
+    if (!review.current()) return;
+    if (reply?.verdict === 'REJECTED' || reply?.error === 'UNBOND_REFUSED') {
+      st.className = 'send-status err';
+      st.textContent = 'The node refused the unbond. Check your validator position.';
+      return;
+    }
+    const delay = unbondDelayText(reply);
+    if (!delay) return uncertain();
+    st.textContent = 'Unbond submitted · confirmation pending. Validator ' + position.id +
+      '. Reviewed weights ' + weights + '. Network fee $0.00. Once the exit takes effect, SAT stays locked and subject to slashing for at least ' +
+      delay + '. Check your spendable balance for the return.';
+    void refreshBondAvail();
+  } catch (_) {
+    if (review.current()) uncertain();
+  } finally { review.finish(); }
 }
 function shortAddr(a) { a = a || ''; return a.length > 22 ? a.slice(0, 12) + '…' + a.slice(-8) : a; }
 async function loadSettings() {
+  renderWalletsList(); // MANY SEEDS: the wallets saved on this device, the open one marked
   const rows = document.getElementById('settingsRows');
   rows.innerHTML = '<div class="settings-empty">Loading…</div>';
   try {
@@ -2087,22 +4032,19 @@ async function loadSettings() {
   wireAutoOpsec();
   wireSupportFee();
 }
-// Support the team: an opt-in 0.10 % of each send, off by default, remembered by the core until the user changes it.
-async function refreshSupportFee() {
-  try { const r = await walletCore('wallet_support_fee'); state.supportFee = !!(r && r.on); } catch (_) { state.supportFee = false; }
-  const s = document.getElementById('settingsSupportState'); if (s) s.textContent = state.supportFee ? 'on — 0.10% of each send' : 'off';
-  const b = document.getElementById('settingsSupportToggle'); if (b) b.textContent = state.supportFee ? 'Turn off' : 'Turn on';
+// Settings and the payment review must agree on the opt-in and its rate.
+async function supportTerms() {
+  const r = await walletCore('wallet_support_fee').catch(() => null);
+  return walletReplyOk(r) && typeof r.on === 'boolean' && r.bps === 10 ? r : null;
 }
 function wireSupportFee() {
-  const b = document.getElementById('settingsSupportToggle');
-  if (b && !b._wired) {
-    b._wired = true;
-    b.addEventListener('click', async () => {
-      try { await walletCore('wallet_set_support_fee', { on: !state.supportFee }); } catch (_) {}
-      await refreshSupportFee();
-    });
-  }
-  refreshSupportFee();
+  wireWalletChoice('settingsSupport', supportTerms, on => walletCore('wallet_set_support_fee',{on}),
+    () => ({title:'Support the team with 0.10% of USDm payments?',confirmLabel:'Turn on',
+      lines:[{label:'Support on a $100 payment',usdAtomic:'10000000',exact:true,
+        detail:'Rounded down to whole USDm base units and collected weekly.'}],
+      warning:'Future payment reviews will include this optional cost. You can turn it off in Settings.'}),
+    r => r.on ? '0.10% of each accepted USDm payment goes toward development. Collected weekly.' :
+      'No support fee. Turning it on adds $0.10 per $100 in USDm payments, collected weekly.');
 }
 // ⭐ DB-329 step 3 — this seed's DEVICES. Each device writes its change under its own slot, so two devices on one seed
 // never give two payments the same tag. The first device (slot 0) adds: it pays a tiny self-note "marker" to the next
@@ -2157,6 +4099,7 @@ if (_btnAddDevice) _btnAddDevice.addEventListener('click', async () => {
 });
 // Show the Pay panel OR the Request(POS) checkout — the two are merged under the debit card.
 function setSendMode(mode) {
+  _paymentRevision++;
   for (const b of document.querySelectorAll('#segPay, #segRequest')) b.classList.toggle('active', b.dataset.mode === mode);
   const pay = document.getElementById('payPanel');
   const req = document.getElementById('requestPanel');
@@ -2172,41 +4115,11 @@ async function loadSend() {
   const st = document.getElementById('sendStatus');
   if (st) { st.textContent = ''; st.className = 'send-status'; }
   setSendMode('pay');
-  const bal = document.getElementById('dcBal');
-  const holder = document.getElementById('dcHolder');
-  try {
-    const b = await walletCore('wallet_balance');
-    if (bal) bal.textContent = Number((b && b.usdm) || 0)
-      .toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  } catch (e) {
-    if (bal) bal.textContent = '—';
-  }
-  // Card holder line = the wallet's live @username (its public handle) or a short PQ-address fingerprint.
-  if (holder) {
-    try {
-      const m = await walletCore('wallet_my_username');
-      if (m && m.name && m.owned) { holder.innerHTML = '<span class="muted">@</span>' + escapeHtml(m.name); }
-      else {
-        const a = await walletCore('wallet_address');
-        const ad = (a && a.address) || '';
-        holder.innerHTML = ad ? escapeHtml(ad.slice(0, 6) + '…' + ad.slice(-4)) : '<span class="muted">@</span>—';
-      }
-    } catch (_) { holder.innerHTML = '<span class="muted">@</span>—'; }
-  }
-  // Mirror the wallet's claimed @username in the Pay username panel (a tradeable chain asset). Live-verified it
-  // STILL resolves to this address — never a stale claim.
-  const un = document.getElementById('myUsernameBox');
-  if (un) {
-    try {
-      const m = await walletCore('wallet_my_username');
-      if (m && m.name && m.owned) { un.style.display = 'inline'; un.textContent = '✓ @' + m.name + ' · yours'; state.myUsername = m.name; }
-      else { un.style.display = 'none'; state.myUsername = null; }
-    } catch (_) { un.style.display = 'none'; }
-  }
+  await renderUsdBalance({ refreshOwner:true });
 }
 
-// Parse a `monerousd:<address>?amount=<usdm>` payment request (POS). Returns {address, amount} or null. The
-// address + amount are public request fields; the payment itself still rides the confidential WHIR Send carrier.
+// The core exports monerousd:<address>?amount=<usdm>. Distinguish a
+// malformed request from an ordinary recipient or a separate shop link.
 function parsePayUri(s) {
   s = (s || '').trim();
   if (s.indexOf('monerousd:') !== 0) return null;
@@ -2216,132 +4129,465 @@ function parsePayUri(s) {
   const rest = s.slice('monerousd:'.length);
   const q = rest.indexOf('?');
   const address = (q === -1 ? rest : rest.slice(0, q)).trim();
-  let amount = null;
-  if (q !== -1) {
-    const m = rest.slice(q + 1).match(/(?:^|&)amount=([^&]+)/);
-    if (m) { const a = parseFloat(decodeURIComponent(m[1])); if (a > 0) amount = a; }
+  if (!address || /\s|#/.test(address) || rest.includes('#')) return {invalid:true};
+  const params = new URLSearchParams(q === -1 ? '' : rest.slice(q + 1));
+  let amount = '';
+  for (const [name, value] of params) {
+    const key = name.toLowerCase();
+    if ((key === 'asset' || key === 'currency') && value.toUpperCase() !== 'USDM') return {invalid:true};
+    if (key !== 'amount') continue;
+    const units = paymentUnits(value);
+    if (amount || !units) return {invalid:true};
+    amount = atomicDecimal(units, 8);
+    if (paymentUnits(amount) !== units) return {invalid:true};
   }
-  return address ? { address, amount } : null;
+  return {address, amount};
+}
+
+// Pasting and pressing Send use the same rule. Replace the entire prior
+// draft, including Max and dollar mode. A bare address link has no amount.
+function applyPayUri(refresh = false) {
+  const dest = document.getElementById('sendTo');
+  const request = parsePayUri(dest.value);
+  if (!request) return true;
+  document.getElementById('sendAsset').value = 'USDM';
+  const field = setSendAsset();
+  paintSendAvailable(null);
+  const st = document.getElementById('sendStatus');
+  delete st.dataset.balanceHint;
+  if (request.invalid) {
+    st.className = 'send-status err';
+    st.textContent = 'Check the payment link. Use one exact USDm amount. Nothing was sent.';
+    return false;
+  }
+  dest.value = request.address;
+  field.querySelector('.amt-coin').value = request.amount;
+  amtAlt(field);
+  if (refresh) {
+    st.className = 'send-status';
+    st.textContent = '';
+    renderUsdBalance();
+  }
+  return true;
 }
 
 // Broadcast-on-press: prove the 4-gate WHIR spend carrier locally + submit it to the user's own node.
 // Reflects the node's REAL status — honest PENDING on accept, the node's own reason on reject.
+// Only an explicitly degraded read can recover here. Each attempt uses the same
+// ordered balance read as Home. The timer bounds review preparation, never a send.
+// Quote both costs once. The weekly support charge is separately optional
+// and the wallet may never add it after a zero-cost review.
+const paymentPrincipalFormat = new Intl.NumberFormat(undefined,{maximumFractionDigits:8});
+function paymentPrincipalText(units) {
+  return paymentPrincipalFormat.format(potDecimal(units));
+}
+async function cashReviewTerms(balance, units, amount, to) {
+  const quote = await quotedAssetFee(balance, 'USDM', units);
+  const opt = await supportTerms();
+  // Only the payment and network fee are taken from the funding notes.
+  // The combined cost can exceed the safe integer range even if the debit fits.
+  const debit = BigInt(units) + BigInt(quote.max_fee_atomic);
+  if (amount !== units / 1e8 || !Number.isSafeInteger(balance.atomic) || debit > BigInt(balance.atomic)) {
+    throw Error('The payment and network fee exceed the verified spendable amount. Nothing was sent.');
+  }
+  const support = opt?.on ? BigInt(units) * BigInt(opt.bps) / 10000n : 0n;
+  const principal = paymentPrincipalText(units);
+  const lines = [
+    {label:'You send', usdAtomic:units, exact:true, detail:principal + ' USDm', recipient:to},
+    {label:'Network fee', usdAtomic:quote.max_fee_atomic, cost:true,
+      detail:quote.pieces > 1 ? quote.pieces + ' notes at ' + usdExactText(NETWORK_FEE_USD) + ' each' : ''}
+  ];
+  if (opt?.on) {
+    lines.push({label:'Payment with network fee',usdAtomic:String(debit),exact:true},
+      {label:'Weekly support (0.10%)',usdAtomic:String(support),exact:true,
+        detail:'Collected separately. Turn off in Settings.'});
+  } else if (!opt) {
+    lines.push({label:'Support unavailable',usdAtomic:'0',exact:true,
+      detail:'The setting could not be verified. No support fee applies to this payment.'});
+  }
+  lines.push({label:opt?.on ? 'Total including support' : 'Total',usdAtomic:String(debit+support),exact:true});
+  return {...quote, support:Number(support), lines};
+}
+
+async function reviewAppPayment(p, site) {
+  const text = String(p.amount ?? p.amountUsdm), to = p.to, units = paymentUnits(text);
+  if (!units || typeof to !== 'string' || !to.trim()) throw Error('Enter a recipient and an exact USDm amount.');
+  const amount = Number(text), network = state.net, revision = _paymentRevision, session = _activitySession;
+  const sameWallet = () => network === state.net && session === _activitySession && !session.signal.aborted;
+  const current = () => sameWallet() && revision === _paymentRevision && !state.openingWallet;
+  const balance = await walletCore('wallet_balance');
+  if (!current() || usdSendHold(amount, balance)) throw Error('Check the current wallet balance before sending.');
+  const terms = await cashReviewTerms(balance, units, amount, to);
+  if (!current()) throw Error('The wallet changed. Review the payment again.');
+  const warning = site ? ' This request comes from ' + site + '. Only send if you meant to pay this site.'
+    : ' Only confirm if you started this payment in the app.';
+  if (!await confirmCost({title:(site || 'An app') + ' asks you to send ' + usdAtomicText(units),
+      confirmLabel:'Send', lines:terms.lines, warning:WARN_IRREVERSIBLE + warning})) {
+    throw Error('USER_DECLINED: the user cancelled in the wallet');
+  }
+  if (!current()) throw Error('The wallet changed. Review the payment again.');
+  const r = await _tauriInvoke('dapp_provider_transfer', {to, amountUsdm:amount, maxFeeAtomic:terms.max_fee_atomic, supportFeeAtomic:terms.support});
+  // Keep the selector in this wallet. An input spend is not proof of payee credit.
+  const queued = queuedCashSubmission(r), submitted = cashSubmission(r,units,terms);
+  if (sameWallet()) {
+    const label = 'Payment from an app';
+    if (submitted) trackPending(label,chainCheck.send(r.nullifier_hex,r.inputs,units),
+      r.inputs === 1 ? 'sender input spent' : r.inputs + ' sender inputs spent');
+    else trackPending(label,() => ({observed:queued ? 'Queued. Check Activity.' : 'Payment unverified. Check Activity.'}));
+  }
+  if (!site) return r;
+  if (queued || submitted) return {status:r.status};
+  throw Error('Payment status uncertain. Check the wallet before sending again.');
+}
+
+// A refresh can overtake either half of a review. Discard the whole
+// stale pair and request a new balance and quote within the same budget.
+// Only reads are retried. The dialog and submission are outside this loop.
+async function cashPaymentReview(current, units, amount, to) {
+  const deadline = performance.now() + 2000;
+  let timer;
+  const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); });
+  try {
+    let degraded = false;
+    for (const delay of [0, 150, 350, 650]) {
+      if (degraded) await Promise.race([new Promise(resolve => setTimeout(resolve, delay)), expired]);
+      if (!current() || performance.now() >= deadline) return null;
+      const pending = renderUsdBalance();
+      const requested = _balanceRead;
+      const result = await Promise.race([pending, expired]);
+      if (!current() || performance.now() >= deadline) return null;
+      if (_balancePaint > requested) continue;
+      if (!result || result.read !== requested || result.read !== _balancePaint) return null;
+      degraded = result.balance?.balance_verified === false && result.balance.verdict === 'degraded';
+      if (degraded) continue;
+      const hold = usdSendHold(amount, result.balance);
+      if (hold) return {hold};
+      const quote = await Promise.race([cashReviewTerms(result.balance, units, amount, to), expired]);
+      if (!quote || !current() || performance.now() >= deadline) return null;
+      if (result.read === _balancePaint) return {read:result.read, quote};
+    }
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The form, payment links and Max can use decimal or exponent notation. Check
+// the original digits before converting to the core's eight-place number type.
+function paymentDecimal(text) {
+  const match = /^(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) return null;
+  const fraction = match[2] || '';
+  const digits = (match[1] + fraction).replace(/^0+/, '');
+  const significant = digits.replace(/0+$/, '');
+  const power = Number(match[3] || 0) - fraction.length + digits.length - significant.length;
+  return significant && Number.isSafeInteger(power) ? { significant, power } : null;
+}
+
+// Divide the typed decimal and the price as integers. A floating quotient
+// just below an exact unit used to remove a satoshi at the floor.
+function dollarsToCoin(text, price, places) {
+  if (!(Number(text) > 0) || !Number.isFinite(Number(text)) || !(price > 0) || !Number.isFinite(price)) return '';
+  const usd = paymentDecimal(text), px = paymentDecimal(String(price));
+  if (!usd || !px) return '';
+  const scale = usd.power - px.power + places;
+  const units = BigInt(usd.significant) * 10n ** BigInt(Math.max(0, scale)) /
+    (BigInt(px.significant) * 10n ** BigInt(Math.max(0, -scale)));
+  return atomicDecimal(units, places);
+}
+
+function paymentUnits(text) {
+  const decimal = paymentDecimal(text);
+  if (!decimal) return null;
+  const { significant, power } = decimal;
+  const zeros = 8 + power;
+  if (zeros < 0 || significant.length + zeros > 16) return null;
+  const units = Number(significant + '0'.repeat(zeros));
+  return Number.isSafeInteger(units) && Math.round(Number(text) * 1e8) === units ? units : null;
+}
+
+function showAssetSubmission(st, result, expected, shown, reviewedPieces) {
+  if (result?.verdict === 'REJECTED') {
+    st.className = 'send-status err';
+    st.textContent = result.detail || 'The wallet rejected this transfer.';
+    return;
+  }
+  const pieces = result?.pieces === undefined ? 1 : result.pieces;
+  const receipts = pieces === 1 && result?.recipient_cms === undefined ? [result?.recipient_cm] : result?.recipient_cms;
+  if (result?.verdict !== 'PUBLISHED' || result.atomic !== expected || pieces !== reviewedPieces ||
+      !Number.isSafeInteger(pieces) || pieces < 1 || !Array.isArray(receipts) || receipts.length !== pieces ||
+      !receipts.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id) && !/^0+$/.test(id)) ||
+      new Set(receipts).size !== pieces || receipts[pieces - 1] !== result.recipient_cm) {
+    st.className = 'send-status err';
+    st.textContent = 'Transfer status uncertain. Do not resend. Check your history before making another payment.';
+    return;
+  }
+  st.className = 'send-status';
+  st.textContent = shown + ' submitted' + (pieces > 1 ? ' from ' + pieces + ' notes' : '') + ' · pending finality';
+}
+
+function queuedCashSubmission(r) {
+  return walletReplyOk(r) && r.ok === true && r.queued === true && r.status === 'settling' &&
+    typeof r.id === 'string' && /^[0-9a-f]{16}$/.test(r.id);
+}
+
+// The last spend selects the payment in the wallet's session log.
+// Its acknowledgement cannot establish receipt by the payee.
+function cashSubmission(r, units, quote) {
+  const id = x => typeof x === 'string' && /^[0-9a-f]{64}$/i.test(x) && !/^0+$/.test(x);
+  const fee = r?.inputs * Math.round(NETWORK_FEE_USD * 1e8);
+  return walletReplyOk(r) && r.status === 'pending' && (!Object.hasOwn(r,'queued') || r.queued === false) &&
+    id(r.tx_hash) && id(r.nullifier_hex) && id(r.recipient_cm) &&
+    r.inputs === quote.pieces && fee === quote.max_fee_atomic && r.fee_usdm === fee / 1e8 &&
+    r.sent_usdm === units / 1e8 && Number.isFinite(r.change_usdm) && r.change_usdm >= 0 &&
+    (r.change_usdm === 0 || paymentUnits(String(r.change_usdm)) !== null);
+}
+
 async function doSend() {
+  if (state.openingWallet) return;
+  const {signal} = _activitySession;
   const btn = document.getElementById('btnSend');
   const st = document.getElementById('sendStatus');
-  let to = (document.getElementById('sendTo').value || '').trim();
-  // A pasted POS request auto-fills the recipient + amount (the address + amount are public request fields).
-  const uri = parsePayUri(to);
-  if (uri) {
-    to = uri.address;
-    document.getElementById('sendTo').value = to;
-    if (uri.amount != null && !document.getElementById('sendAmount').value) document.getElementById('sendAmount').value = uri.amount;
-  }
-  const amount = parseFloat(document.getElementById('sendAmount').value);
+  if (!applyPayUri()) return;
+  const to = document.getElementById('sendTo').value.trim();
+  const amountInput = document.getElementById('sendAmount');
+  const amountText = amountInput.value;
+  const amount = Number(amountText);
   if (!to) { st.className = 'send-status err'; st.textContent = 'Enter a recipient address.'; return; }
   if (!(amount > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a positive amount.'; return; }
+  const units = paymentUnits(amountText);
+  if (units === null) {
+    st.className = 'send-status err';
+    st.textContent = 'Enter an exact amount with up to eight decimal places. Nothing was sent.';
+    return;
+  }
   // ⭐ SATOSHI: SAT rides the asset transfer door (`wallet_send_sat`); the core asks for approval naming the asset, amount and
   // recipient, picks one covering SAT note, and the recipient is credited when the block folds on every node.
   const sendAssetSel = document.getElementById('sendAsset');
+  const asset = sendAssetSel?.value;
+  const revision = _paymentRevision, network = state.net;
+  const sameWallet = () => !signal.aborted && network === state.net;
+  const current = () => sameWallet() && revision === _paymentRevision &&
+    state.view === 'send' && sendAssetSel?.value === asset &&
+    document.getElementById('sendTo').value.trim() === to && amountInput.value === amountText;
+  const stillReviewed = () => {
+    if (current()) return true;
+    if (!sameWallet()) return false;
+    st.className = 'send-status';
+    st.textContent = 'Payment details changed. Review them again. Nothing was sent.';
+    return false;
+  };
+  // ⭐ ASSET-FEE-SHOWN (lane o1, 2026-12-02): every payment pays its network fee in USDm, SAT, tokens and NFTs included (SAT-PRIV: the
+  // fee stamp, `asset_send_fee_usdm` from the core). READ: both confirmations below said "Network fee: no USDm is spent", and a wallet
+  // holding no USDm learned otherwise only after confirming. The fee is a line in dollars; with no USDm the send is refused here first.
+  const assetFee = async (tag, atomic) => {
+    try {
+      const read = await renderUsdBalance();
+      if (!stillReviewed()) return null;
+      const b = read?.balance;
+      const available = selectableAsset(b, tag === 'SAT' ? undefined : tag);
+      if (available == null || read.read !== _balancePaint || atomic > available) {
+        st.className = 'send-status err';
+        st.textContent = 'Cannot verify enough spendable funds for this asset. Nothing was sent.';
+        return null;
+      }
+      const unit = b?.asset_send_fee_usdm;
+      if (Number.isFinite(unit) && unit > 0 && b.usdm === 0) {
+        st.className = 'send-status err';
+        st.textContent = 'The network fee is up to ' + usdExactText(unit) + ' per note. This wallet holds no USDm. Receive a little USDm first. Nothing was sent.';
+        return null;
+      }
+      const q = await quotedAssetFee(b, tag, atomic);
+      if (!stillReviewed()) return null;
+      return q;
+    } catch (_) {
+      if (!stillReviewed()) return null;
+      st.className = 'send-status err';
+      st.textContent = 'Cannot verify the network fee. Check your spendable balance and try again. Nothing was sent.';
+      return null;
+    }
+  };
+  const feeLineOf = q => ({ label: 'Network fee (maximum)', usdAtomic: q.max_fee_atomic, exact: true,
+    detail: 'Up to ' + (q.max_fee_atomic / 1e8).toFixed(8) + ' paid in USDm for ' + q.pieces + (q.pieces === 1 ? ' note' : ' notes') });
+  // One submission can publish several notes. Loss of a reply does not
+  // establish that none moved. Never leave that draft ready to repeat.
+  const submitAsset = async (cmd, args, atomic, shown, quote) => {
+    btn.disabled = true;
+    st.className = 'send-status';
+    st.textContent = 'Preparing the asset transfer…';
+    try {
+      const r = await walletCore(cmd, {to, ...args, max_fee_atomic:quote.max_fee_atomic});
+      if (sameWallet()) showAssetSubmission(st, r, atomic, shown, quote.pieces);
+    } catch (e) {
+      if (!sameWallet()) return;
+      st.className = 'send-status err';
+      st.textContent = e?.notInApp ? 'Open the MoneroUSD app to send.' :
+        'Some or all of this transfer may have gone through. Do not resend. Check your history and the recipient’s balance.';
+    } finally {
+      if (sameWallet()) {
+        btn.disabled = false;
+        if (current()) {
+          document.getElementById('sendTo').value = '';
+          const field = amtFieldOf(amountInput);
+          amountInput.value = field.classList.contains('amt-nft') ? '1' : '';
+          field.querySelector('.amt-usd').value = '';
+          amtAlt(field);
+          paintSendAvailable(null);
+        }
+        renderUsdBalance();
+      }
+    }
+  };
+  // ⭐ ANY-AMOUNT (2026-12-02): a token or an NFT the wallet holds, sent from this same screen (`wallet_send_asset`): any amount up to all
+  // of it; the confirmation names the asset, the amount and the USDm fee; the core asks for approval naming them again
+  if (sendAssetSel && sendAssetSel.value.startsWith('tag:')) {
+    const opt = sendAssetSel.options[sendAssetSel.selectedIndex];
+    const tag = sendAssetSel.value.slice(4), sym = (opt && opt.dataset.symbol) || 'asset', nft = !!(opt && opt.dataset.nft);
+    if (nft && units !== 100000000) { st.className = 'send-status err'; st.textContent = 'Select one NFT.'; return; }
+    const atomic = nft ? 1 : units;
+    const shown = nft ? 'the ' + sym + ' NFT' : paymentPrincipalText(atomic) + ' ' + sym;
+    const f = await assetFee(tag, atomic);
+    if (!f || !stillReviewed()) return;
+    if (!(await confirmCost({ signal, title: 'Send ' + shown, confirmLabel: 'Send',
+      lines: [{ label: 'You send', usd: null, detail: shown + ' — ' + sym + ' has no dollar price on this chain', recipient:to }, feeLineOf(f)],
+      warning: WARN_IRREVERSIBLE }))) return;
+    if (!stillReviewed()) return;
+    return submitAsset('wallet_send_asset', {asset_tag_hex:tag, atomic}, atomic, shown, f);
+  }
   if (sendAssetSel && sendAssetSel.value === 'SAT') {
     // ⛔ EVERY COST IN DOLLARS (ADOPTABLE; WALLET-FEATURES-E2E 2026-11-28): the SAT sent is priced from the SAT market's last price
     // (the same quote the SAT page shows) and the coin's mark; with no market price yet the line says so in words, never blank
     let satUsd = null;
     try {
       const coin = satCoin();
-      const [b, cu] = await Promise.all([walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: amount }), satCoinUsd(coin)]);
+      const [b, cu] = await Promise.all([walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: potDecimal(units) }), satCoinUsd(coin)]);
       if (b && cu && Number(b.quote_coin) > 0) satUsd = Number(b.quote_coin) * cu;
     } catch (_) { satUsd = null; }
-    if (!(await confirmCost({ title: 'Send ' + amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT', confirmLabel: 'Send',
-      lines: [{ label: 'You send', usd: satUsd, detail: amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT to ' + to.slice(0, 18) + '…' + (satUsd == null ? ' — the SAT market has no price yet' : ' at the SAT market\'s last price') }, { label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
+    const f = await assetFee('SAT', units);
+    if (!f || !stillReviewed()) return;
+    const shown = paymentPrincipalText(units) + ' SAT';
+    if (!(await confirmCost({ signal, title: 'Send ' + shown, confirmLabel: 'Send',
+      lines: [{ label: 'You send', usd: satUsd, detail: shown + (satUsd == null ? ' — the SAT market has no price yet' : ' at the SAT market\'s last price'), recipient:to }, feeLineOf(f)],
       warning: WARN_IRREVERSIBLE }))) return;
-    btn.disabled = true;
-    st.className = 'send-status'; st.textContent = 'Proving SAT transfer…';
-    const t0 = performance.now();
-    try {
-      const r = await walletCore('wallet_send_sat', { to, amount_sat: amount });
-      const ms = Math.round(performance.now() - t0);
-      st.className = 'send-status ok';
-      st.textContent = (r && r.verdict === 'PUBLISHED')
-        ? ('✓ ' + amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT sent (' + ms + 'ms) · credited when the block folds on every node')
-        : ('Not published: ' + ((r && r.detail) || (r && r.verdict) || 'unknown'));
-      setTimeout(() => renderBalance(), 400);
-    } catch (e) {
-      st.className = 'send-status err';
-      st.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app to send.' : (e && (e.message || e)));
-    } finally { btn.disabled = false; }
+    if (!stillReviewed()) return;
+    return submitAsset('wallet_send_sat', {amount_sat:amount}, units, shown, f);
+  }
+  // A review belongs to one press on one form in one wallet. Never replay
+  // an approval or carry it across navigation, identity changes or edits.
+  if (asset !== 'USDM') { st.className = 'send-status err'; st.textContent = 'Select the asset to send.'; return; }
+  st.textContent = 'Checking spendable balance…';
+  let review;
+  try {
+    review = await cashPaymentReview(current, units, amount, to);
+  } catch (err) {
+    if (!current()) return;
+    st.className = 'send-status err';
+    st.textContent = 'Cannot verify the network fee. ' + String(err?.message || err || 'Check your spendable balance.');
     return;
   }
-  // Pre-flight balance check against the LIVE spendable balance: fail FAST + clearly rather than running the
-  // (slower) confidential prove only for it to fail on an uncovered note. A transient read never blocks a valid send.
-  try {
-    const b = await walletCore('wallet_balance');
-    const spend = Number((b && b.usdm) || 0);
-    if (amount > spend + 1e-9) {
-      st.className = 'send-status err';
-      st.textContent = 'Insufficient balance — you have ' + spend.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm.' + confirmingNote(b);
-      return;
-    }
-  } catch (e) {
-    if (e && e.notInApp) { st.className = 'send-status err'; st.textContent = 'Open the MoneroUSD app to send.'; return; }
+  if (!stillReviewed()) return;
+  if (review?.hold) {
+    st.className = 'send-status';
+    st.textContent = review.hold;
+    st.dataset.balanceHint = review.hold;
+    return;
   }
-  // ⛔⛔⛔ DB-373 — THE APPROVAL IS THE CORE'S. `wallet_send` itself asks for Touch ID / Face ID / the passcode, naming
-  // the recipient and the amount it is about to send, and a refusal comes back as the command's error (shown below).
-  // The prompt used to live HERE, which gated this honest page and nothing else: any script that reached `invoke`
-  // called `wallet_send` unprompted. The MONEROUSD_SEND_NO_BIOMETRIC bypass (user-authorized 2026-08-10 as temporary,
-  // "until cross-node sends are proven" — proven 2026-10-02) and the in-page confirm() fallback are gone with it; a test
-  // build compiles the prompt out with the wallet's `unattended-test` feature instead.
-  await refreshSupportFee();
-  const supportUsd = state.supportFee ? Math.floor(amount * 1e8 * 10 / 10000) / 1e8 : 0;
-  if (!(await confirmCost({ title: 'Send ' + usdText(amount), confirmLabel: 'Send',
-    lines: [{ label: 'You send', usd: amount, detail: amount.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm to ' + to.slice(0, 18) + '…' }, feeLine(),
-      ...(state.supportFee ? [{ label: 'Support the team (0.10%)', usd: supportUsd, cost: true, detail: 'optional — turn off in Settings' }] : []),
-      { label: 'Total', usd: amount + NETWORK_FEE_USD + supportUsd }],
-    warning: WARN_IRREVERSIBLE }))) return;
+  if (!review?.quote || review.read !== _balancePaint) {
+    st.className = 'send-status err';
+    st.textContent = 'The wallet could not verify a current balance and fee. Nothing was sent.';
+    return;
+  }
+  const {quote} = review;
+  // DB-373. The wallet core still requires its own approval for the
+  // recipient and amount. A dialog here never authorizes a core transfer.
+  st.textContent = '';
+  if (!(await confirmCost({signal, title:'Send ' + usdAtomicText(units), confirmLabel:'Send',
+    lines:quote.lines, warning:WARN_IRREVERSIBLE}))) return;
+  if (!current()) return;
   btn.disabled = true; st.className = 'send-status'; st.textContent = '◌ Approve the payment in the system prompt — then proving + broadcasting…';
   const t0 = performance.now();
+  const uncertain = reason => {
+    if (!current()) return;
+    st.className = 'send-status err';
+    st.textContent = reason + ' Some or all of the payment may have gone through. Do not resend until you check Activity and confirm with the recipient.';
+  };
   try {
-    const r = await walletCore('wallet_send', { to, amount_usdm: amount });
+    let r = await walletCore('wallet_send', { to, amount_usdm: amount, max_fee_atomic: quote.max_fee_atomic, support_fee_atomic: quote.support });
+    if (!current()) return;
+    // A crash can separate submission from saving the reply. A timeout or
+    // interruption cannot prove that no part of this payment left the wallet.
+    if (r?.queued) {
+      if (!queuedCashSubmission(r)) return uncertain('Invalid queue receipt.');
+      st.className = 'send-status';
+      const tq = performance.now();
+      while (performance.now() - tq < 15 * 60 * 1000) {
+        st.textContent = '◌ Sending — proving your payment (' + Math.round((performance.now() - tq) / 1000) + ' s). It goes out by itself; keep MoneroUSD open until it shows as sent.';
+        await new Promise((res) => setTimeout(res, 1000));
+        if (!current()) return;
+        let q = null;
+        try { q = await walletCore('wallet_queued_sends'); } catch (_) { q = null; }
+        if (!current()) return;
+        if (q === null) continue;
+        if (!walletReplyOk(q) || !Array.isArray(q.sends)) return uncertain('Cannot verify the payment queue.');
+        const matches = q.sends.filter(e => e?.id === r.id);
+        const e = matches[0];
+        if (matches.length !== 1 || !walletReplyOk(e) || e.to !== to || e.atomic !== units)
+          return uncertain('The queue does not match this payment.');
+        if (e.state === 'queued' || e.state === 'sending') continue;
+        if (e.state === 'interrupted') {
+          st.className = 'send-status err';
+          st.textContent = interruptedPaymentText(e.admitted ?? e.result?.admitted, String(units),
+            String(quote.max_fee_atomic)) + ' ' + checkRecipient;
+          return;
+        }
+        if (e.state !== 'sent') return uncertain('The wallet could not verify the payment.');
+        if (e.max_fee_atomic !== quote.max_fee_atomic || e.support_fee_atomic !== quote.support ||
+            !paymentAdmission(e.admitted, String(units), String(quote.max_fee_atomic))?.full)
+          return uncertain('The saved payment does not match the reviewed amount and fees.');
+        r = e.result;
+        break;
+      }
+      if (r?.queued) return uncertain('Still waiting after 15 minutes. The wallet may continue sending.');
+    }
+    if (!cashSubmission(r, units, quote)) return uncertain('The payment receipt is incomplete or inconsistent.');
     const ms = Math.round(performance.now() - t0);
-    console.log('[send] wallet_send ' + ms + 'ms', r);
-    const txh = String((r && r.tx_hash) || '').slice(0, 12);
+    const txh = r.tx_hash.slice(0, 12);
     st.className = 'send-status ok';
-    st.textContent = '✓ Broadcast (' + ms + 'ms) · pending · tx ' + txh + '… — confirming…';
+    const pending = r.inputs === 1 ? '✓ Broadcast (' + ms + 'ms) · pending · tx ' + txh + '… — confirming…' :
+      'Broadcast from ' + r.inputs + ' notes · network fee ' + usdExactText(r.fee_usdm) + ' · pending confirmation';
+    st.textContent = pending;
     document.getElementById('sendAmount').value = '';
     document.getElementById('sendTo').value = '';
     // Refresh the balance IN PLACE and re-render the DEBIT CARD balance (do NOT call loadSend — it re-renders +
     // wipes the status + resets to the Pay panel), so the card still LIVE-MIRRORS the new balance after paying.
-    const refreshAvail = async () => {
-      renderBalance();
-      try {
-        const b = await walletCore('wallet_balance');
-        const dc = document.getElementById('dcBal');
-        if (dc) dc.textContent = Number((b && b.usdm) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-      } catch (_) {}
-    };
-    setTimeout(refreshAvail, 800);
-    // LIVE CONFIRMATION MONITOR (front-end ↔ back-end live mirror): poll the wallet core's oracle-free
-    // send-status verdict until the spend's own named inputs are CERTIFIED-absent from the unspent tree
-    // (their deletions folded on-chain — the instant the tx is in a block, ~1s), then flip the status
-    // pending → CONFIRMED with the measured latency. Never a stuck-at-pending spinner: the UI tracks the
-    // real chain. DEAD-WIRING FIX 2026-09-06: this polled /check_nullifiers_spent, a which-nullifier
-    // spent ORACLE the node deliberately REMOVED on 2026-07-15 (DIGITAL-CASH) — the catch below swallowed
-    // every 404 and no send could ever flip to confirmed. wallet_send_status computes the same truth from
-    // this wallet's OWN input cms via unspent_presence_mask (certified absence, no oracle re-opened).
-    const nf = r && r.nullifier_hex;
-    trackPending('Send of ' + Number(amount).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm', chainCheck.send(nf), 'carried by the chain');
-    if (nf) {
+    paintSendAvailable(null);
+    const refreshAvail = renderUsdBalance;
+    refreshAvail();
+    // One receipt read drives Send and its tray item. A different final
+    // payment of the same input can rule this payment out. An incomplete
+    // receipt stays pending until the wallet has a conclusive observation.
+    const check = chainCheck.send(r.nullifier_hex, r.inputs, units);
+    {
+      const spentLabel = r.inputs === 1 ? 'sender input spent' : r.inputs + ' inputs spent';
+      trackPending('Send of ' + Number(amount).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm', check, spentLabel);
       const t1 = performance.now();
+      const watching = () => revision === _paymentRevision && network === state.net && state.view === 'send' && st.textContent === pending;
       const poll = async () => {
-        let spent = false;
-        try {
-          const s = await walletCore('wallet_send_status', { nullifier_hex: nf });
-          spent = !!(s && s.confirmed === true);
-        } catch (_) {}
-        if (spent) {
+        if (!watching()) return;
+        let verdict = null;
+        try { verdict = await check(); } catch (_) {}
+        if (!watching()) return;
+        if (verdict?.refused) {
+          st.className = 'send-status err';
+          st.textContent = verdict.refused;
+          refreshAvail();
+          return;
+        }
+        if (verdict === 'landed') {
           const secs = ((performance.now() - t1) / 1000).toFixed(1);
           st.className = 'send-status ok';
-          st.textContent = '✓ Confirmed in ' + secs + 's · on-chain · tx ' + txh + '…';
+          const detail = r.inputs === 1 ? 'tx ' + txh + '…' : 'network fee ' + usdExactText(r.fee_usdm);
+          st.textContent = 'Broadcast · ' + spentLabel + ' in ' + secs + 's · ' + detail + ' · recipient finality unverified';
           refreshAvail();
           return;
         }
@@ -2367,191 +4613,255 @@ async function doSend() {
       setTimeout(poll, 900);
     }
   } catch (e) {
+    if (!current()) return;
+    if (!e?.notInApp && !/USER_DECLINED/.test(String(e?.message || e))) return uncertain(String(e?.message || e || 'Payment status unavailable.'));
     st.className = 'send-status err';
     st.textContent = 'Failed: ' + ((e && e.notInApp)
       ? 'open the MoneroUSD app to send.' : (e && (e.message || e)));
-  } finally { btn.disabled = false; }
+  } finally { if (sameWallet()) btn.disabled = false; }
+}
+
+// The Governance view's "Spendable: N SAT" — what this wallet can bond. A LIVE MIRROR (lane o1, 2026-11-30): it was read once on
+// entering the view, so SAT that arrived while the person watched read 0 until they left the view and came back. MEASURED
+// (ui-live-send-sat, Solstice run solcash5 20:2x): the wallet core held the 2 SAT notes it was sent, and the page showed
+// "Spendable: 0 SAT" for the flow's whole 600 s wait. Read on entry and every 5 s while the view is on screen (beside the Wallet
+// and Earn mirrors below): one local wallet_balance read and the cached SAT status, nothing of the validator set or proposals.
+// One background read per card. An explicit read after submission must
+// supersede an older snapshot that may still be in flight.
+const governanceCards = new Map();
+async function readGovernanceCard(command, background, paint) {
+  const active = governanceCards.get(command);
+  const revision = _paymentRevision, network = state.net, session = state.holdings;
+  if (background && active?.revision === revision && active.session === session && active.network === network) return;
+  const read = {revision, network, session};
+  governanceCards.set(command, read);
+  const snapshot = await walletCore(command).catch(() => null);
+  if (governanceCards.get(command) !== read) return;
+  governanceCards.delete(command);
+  if (revision === _paymentRevision && network === state.net && session === state.holdings) return paint(snapshot);
+}
+function refreshBondAvail(background = false) {
+  return readGovernanceCard('wallet_balance', background, renderBondAvail);
+}
+let governanceFunds = null;
+function renderBondAvail(b) {
+  const bavail = document.getElementById('bondAvail');
+  if (!bavail) return;
+  const value = confirmedWalletRead(b) && b.balance_verified === true && b.verdict === 'verified' &&
+    bondUnits(b.spendable_sat_atomic) ? b.spendable_sat_atomic : '';
+  bavail.dataset.atomic = value;
+  bavail.textContent = 'Spendable: ' + (value ? bondAmount(value) : '—');
+  const largest = b?.max_delegate_sat_atomic;
+  governanceFunds = value ? { total:value,
+    largest: bondUnits(largest) && BigInt(largest) <= BigInt(value) && (largest === '0') === (value === '0') ? largest : null
+  } : null;
+  document.getElementById('delegateLimit').textContent = 'Largest note available to delegate: ' +
+    (governanceFunds?.largest ? bondAmount(largest) : '—');
+  return governanceFunds;
 }
 
 // GOVERNANCE — read the open bicameral proposals + tallies LIVE; propose + validator-chamber vote.
+let validatorPanelRead = 0;
 async function loadGovernance(opts) {
+  const revision = _paymentRevision;
   wireBondRewards(); wireRewardsBtc(); wireRemix(); // §BR-11: the "Bond my rewards" switch on the validator card
   wireDelegations(); // §BR-3 17.3: the Delegate SAT card
   // {keepStatus:true} from a post-bond refresh preserves the fresh bond confirmation; a tab-entry clears stale status.
+  const bv = document.getElementById('bvStatus');
+  if (bv && !opts?.keepStatus) { bv.textContent = ''; bv.className = 'send-status'; }
   const bst = document.getElementById('bondStatus');
   if (bst && !(opts && opts.keepStatus)) { bst.textContent = ''; bst.className = 'send-status'; }
   const ps = document.getElementById('propStatus');
-  if (ps) { ps.textContent = ''; ps.className = 'send-status'; }
+  if (ps && !opts?.keepStatus && !governanceBusy) { ps.textContent = ''; ps.className = 'send-status'; }
   const setStat = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-  // Spendable SAT drives what you can bond (live mirror, read fresh each entry) — validator bonds are SAT-only.
-  const bavail = document.getElementById('bondAvail');
-  try {
-    const [b, st] = await Promise.all([walletCore('wallet_balance'), loadSatStatus()]);
-    const sat = Number(((b && b.assets) || {})[(st && st.sat_tag_hex) || ''] || 0);
-    if (bavail) bavail.textContent = 'Spendable: ' + sat.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT';
-  } catch (e) {
-    if (bavail) bavail.textContent = (e && e.notInApp) ? 'Open the MoneroUSD app to bond.' : 'Spendable: —';
-  }
-  // Validator-set network view (moved here from Earn) + the bond/validator hero stats.
-  const rows = document.getElementById('earnRows');
-  if (rows) rows.innerHTML = '<div class="settings-empty">Reading the validator set…</div>';
-  try {
-    const v = await nodeRpc('/get_validator_bond_tree');
-    const bondUsdm = (Number(v && v.total_bond || 0) / 1e8).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const nValidators = Number(v && v.validators || 0);
-    setStat('govValidators', nValidators.toLocaleString());
-    let myBondLine = '';
-    try {
-      // The mirror truth, labeled as what it IS: `wallet_my_bond` reads THE ATTACHED NODE's validator
-      // bond (live-mirror design). Calling that "Your bond" told a fresh wallet the founding node's
-      // 100,000 self-bond was its own (user-reported 2026-08-25); the HERO stat is the live REQUIRED
-      // bond — the actual price to become a validator — filled below from /get_governance.
-      const mb = await walletCore('wallet_my_bond');
-      renderValidatorStatus(); // §22 4: the status card follows the same read
-      const myUsdm = Number((mb && mb.usdm) || 0);
-      const mySat = Number((mb && mb.sat) || 0);
-      const isVal = mb && mb.is_validator;
-      // SATOSHI: finality weight (USDm) and the reserve's CUSTODY weight (SAT) are two numbers, shown as two.
-      myBondLine = settingsLine("This node's bond", isVal
-        ? (myUsdm.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm finality · '
-          + mySat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 }) + ' SAT custody')
-        : 'not bonded');
-    } catch (_) { myBondLine = settingsLine("This node's bond", '—'); }
-    // SATOSHI §8: who this node's mining rewards go to, and this wallet's located rewards / custody weight.
-    try {
-      const ss = await loadSatStatus();
-      const rr = (ss && ss.reward_recipient) || {};
-      const mine = !!rr.mine;
-      setStat('satRewardLine', '⛏ Mining rewards → this wallet: ' + (mine ? ('yes · ' + Number(ss.rewards_located || 0) + ' reward(s) found') : ('no' + (rr.error ? ' · ' + String(rr.error).slice(0, 120) : ''))));
-      setStat('satCustodyLine', 'Custody weight: ' + Number(ss.sat || 0).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT'
-        + (ss.takeover_cost_sat != null ? (' · cost to buy 2/3 of custody: ' + Number(ss.takeover_cost_sat).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT') : ''));
-      // §BR-11: a figure the node did not serve is said to be unknown — never shown as "no payout"
-      setStat('minerPoolLine', '⛏ Miner pool: ' + (ss.miner_pool_per_block_usdm == null
-        ? 'unknown — the node has not answered yet'
-        : ss.miner_pool_per_block_usdm > 0
-          ? usdText(ss.miner_pool_per_block_usdm) + ' per block this week, paid to whoever mines it (on top of the SAT reward)'
-          : 'no payout this week yet (it fills from 10% of every network fee)'));
-      myBondLine += settingsLine('Mining rewards', mine ? 'sealed to this wallet (hold by default; bond is your choice)' : 'not this wallet');
-    } catch (_) { setStat('satRewardLine', '⛏ Mining rewards → this wallet: —'); }
-    if (rows) rows.innerHTML = sanitizeHtml(
-      myBondLine +
-      settingsLine('Bonded validators', nValidators.toLocaleString()) +
-      settingsLine('Total bonded', bondUsdm + ' USDm'));
-  } catch (e) {
-    if (rows) rows.innerHTML = '<div class="settings-empty">Network unavailable: ' + escapeHtml(e && (e.message || e)) + '</div>';
-    setStat('minerPoolLine', '⛏ Miner pool: unknown — the node has not answered yet');
-  }
-  // #92 ADAPTIVE validator bond — the LIVE required_bond_floor = max(BASE, bond_tvl_multiple × bridge_tvl), read
-  // straight from the node's consensus state. bridge_tvl = the TOTAL PROJECT TVL: the gross collateral bridged in
-  // through the wallet's Buy-USDm peg-in AND the Ion Swap bridge (both settle into one peg ledger), so the required
-  // bond scales with the WHOLE project's value at stake — anti-buyout / anti-drain across every bridge entry point.
-  try {
-    const gov = await nodeRpc('/get_governance');
-    const reqBond = Number((gov && gov.required_bond_floor) || 0);
-    const tvl = Number((gov && gov.bridge_tvl) || 0);
-    const mult = Number((gov && gov.bond_tvl_multiple) || 2);
-    // required_bond_floor = max(BASE, mult × TVL). The adaptive term is BINDING only once mult×TVL reaches the
-    // floor; below that the base floor holds. Show the honest live state (mirror), not a blanket "adaptive".
-    const adaptiveBinding = tvl > 0 && (mult * tvl) >= reqBond;
-    // THE HERO IS THE PRICE: the live adaptive requirement (max(base, multiple × total project TVL)),
-    // which at TVL 0 is honestly the base floor — never any node's own bond amount.
-    setStat('govReqBondHero', reqBond.toLocaleString() + ' USDm');
-    const heroLbl = document.getElementById('govReqBondLbl');
-    if (heroLbl) heroLbl.textContent = adaptiveBinding
-      ? ('Required bond · adaptive (' + mult + '× TVL)')
-      : 'Required bond · base floor (grows with TVL)';
-    setStat('govReqBond', '🛡 Required bond: ' + reqBond.toLocaleString() + ' USDm'
-      + (adaptiveBinding ? ' · adaptive (' + mult + '× total project TVL)' : ' · base floor (grows with TVL)'));
-    setStat('govBridgeTvl', 'Total project TVL: ' + tvl.toLocaleString() + ' USDm · wallet + Ion Swap bridges');
-  } catch (_) {
-    setStat('govReqBondHero', '—');
-    setStat('govReqBond', '🛡 Required bond: —');
-    setStat('govBridgeTvl', 'Total project TVL: —');
-  }
-  // Bicameral proposals + your chamber weight.
+  // Spendable SAT drives what you can bond — validator bonds are SAT-only. A live mirror (`refreshBondAvail`).
+  const version = ++validatorPanelRead, session = state.holdings, network = state.net;
+  const rows = document.getElementById('govNetRows');
+  rows.textContent = 'Reading the validator set…';
+  // The public governance response omits reserve totals and the minimum.
+  // The wallet gets the latter in atomic SAT on the validator's own row.
+  const [v, ss] = await Promise.all([nodeRpc('/get_validator_bond_tree').catch(() => null),
+    loadSatStatus().catch(() => null), refreshBondAvail()]);
+  if (version !== validatorPanelRead || revision !== _paymentRevision || session !== state.holdings || network !== state.net) return;
+  const count = governanceUnits(v?.validators) ? v.validators.toLocaleString() : '—';
+  setStat('govValidators', count);
+  const own = renderValidatorStatus(ss?.validator);
+  const mine = ss?.reward_recipient?.mine;
+  const known = typeof mine === 'boolean' && !ss.reward_recipient.error;
+  setStat('satRewardLine', '⛏ Mining rewards → this wallet: ' + (!known ? '—' :
+    mine ? 'yes · ' + ss.rewards_located + ' reward(s) found' : 'no'));
+  const custody = ss?.validator?.exact?.custody;
+  setStat('satCustodyLine', 'Custody weight: ' + (bondUnits(custody) ? bondAmount(custody) : '—') +
+    (ss?.takeover_cost_sat != null ? ' · cost to buy 2/3 of custody: ' +
+      Number(ss.takeover_cost_sat).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' SAT' : ''));
+  const pool = ss?.miner_pool_per_block_usdm;
+  setStat('minerPoolLine', '⛏ Miner pool: ' + (pool == null ? 'unknown — the node has not answered yet' :
+    pool > 0 ? usdText(pool) + ' per block this week, paid to whoever mines it (on top of the SAT reward)' :
+    'no payout this week yet (it fills from 10% of every network fee)'));
+  rows.innerHTML = sanitizeHtml(settingsLine("This node's bond", own) +
+    settingsLine('Mining rewards', !known ? '—' : mine ? 'sealed to this wallet (hold by default; bond is your choice)' : 'not this wallet') +
+    settingsLine('Bonded validators', count));
+  const read = ++governanceRead;
+  const current = () => revision === _paymentRevision && read === governanceRead;
   const grows = document.getElementById('govRows');
-  if (grows) grows.innerHTML = '<div class="settings-empty">Reading proposals…</div>';
+  grows.textContent = 'Reading proposals…';
   try {
-    const g = await walletCore('wallet_governance');
-    const props = (g && g.proposals) || [];
-    const vt = Number((g && g.validator_total) || 0);
-    // YOUR governance power first: the validator-chamber weight IS this wallet's bonded stake, read live.
-    let myWeightHtml = '';
-    try {
-      const mb = await walletCore('wallet_my_bond');
-      const myW = Number((mb && mb.bond) || 0);
-      const myPct = vt > 0 ? Math.round(myW * 100 / vt) : 0;
-      setStat('govMyWeight', myW > 0 ? (myPct + '%') : '0%');
-      // this wallet's own vote, first: what it weighs in the validators' chamber
-      myWeightHtml = '<div class="gp gp-me"><div class="gp-top"><b class="gp-name">Your vote</b>' +
-        '<span class="gp-chip' + (myW > 0 ? ' on' : '') + '">' + (myW > 0 ? (myPct + '% of the validators') : 'not bonded') + '</span></div>' +
-        '<div class="gp-sub">' + (myW > 0
-          ? (Number(mb.usdm).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm bonded. Your vote counts for that much.')
-          : 'Bond as a validator to vote in the validators\' chamber.') + '</div></div>';
-    } catch (_) { setStat('govMyWeight', '—'); }
-    if (!props.length) {
-      if (grows) grows.innerHTML = sanitizeHtml(myWeightHtml + '<div class="gp-empty"><b>No open proposals</b><span>The network runs at DAG width ' +
-        Number((g && g.dag_width) || 0) + '. Anyone can propose a change below.</span></div>');
-      return;
-    }
-    // one chamber's progress toward the two thirds a change needs; the mark on the track is that line
-    const chamber = function (name, share, text, passed) {
-      return '<div class="gp-bar"><span class="gp-k">' + name + '</span><span class="gp-track"><i class="gp-fill' + (passed ? ' pass' : '') +
-        '" style="width:' + Math.max(0, Math.min(100, Number(share) || 0)) + '%"></i><em class="gp-mark"></em></span><span class="gp-v">' + escapeHtml(text) + '</span></div>';
-    };
-    const kindName = function (kind) {
-      const named = Array.from(document.querySelectorAll('#propKind option')).find(function (o) { return o.value === kind; });
-      return named ? named.textContent : String(kind);
-    };
-    const minerTotal = Number((g && g.miner_total) || 0);
-    if (grows) grows.innerHTML = sanitizeHtml(myWeightHtml + props.map(function (p) {
-      const tally = Number(p.validator_tally || 0);
-      const pct = vt > 0 ? Math.round(tally * 100 / vt) : 0;
-      const miners = Number(p.miner_tally || 0);
-      // the miners' chamber is drawn as a share only when the node says what the whole is; else as the count it is
-      const minersRow = minerTotal > 0
-        ? chamber('Miners', Math.round(miners * 100 / minerTotal), Math.round(miners * 100 / minerTotal) + '% · ' + miners + ' of ' + minerTotal, miners * 3 >= minerTotal * 2)
-        : '<div class="gp-bar"><span class="gp-k">Miners</span><span class="gp-v gp-v-wide">' + miners + (miners === 1 ? ' vote' : ' votes') + '</span></div>';
-      return '<div class="gp"><div class="gp-top"><b class="gp-name">' + escapeHtml(kindName(p.kind)) + '</b><span class="gp-to">→ ' + escapeHtml(p.value) + '</span>' +
-        '<button class="btn btn-primary gov-vote" data-pid="' + escapeHtml(p.id) + '">Vote</button></div>' +
-        chamber('Validators', pct, pct + '% · ' + tally.toLocaleString() + ' of ' + vt.toLocaleString(), vt > 0 && tally * 3 >= vt * 2) + minersRow + '</div>';
-    }).join(''));
-    if (grows) grows.querySelectorAll('.gov-vote').forEach(function (b) { b.addEventListener('click', function () { doVote(b.dataset.pid); }); });
-  } catch (e) {
-    if (grows) grows.innerHTML = '<div class="settings-empty">' + ((e && e.notInApp)
-      ? 'Open the MoneroUSD app to see governance.' : ('Unavailable: ' + escapeHtml(e && (e.message || e)))) + '</div>';
+    const g = await governanceSnapshot();
+    if (current()) renderProposals(g);
+  } catch (_) {
+    if (current()) grows.textContent = 'Open proposals unavailable.';
   }
 }
-// Broadcast-on-press: open a permissionless parameter proposal (the anti-capture threshold is at enact).
-async function doPropose() {
-  const ps = document.getElementById('propStatus');
+
+let governanceBusy = null, governanceRead = 0;
+const governanceUnits = n => Number.isSafeInteger(n) && n >= 0;
+function proposalText({kind, value}) {
+  const option = Array.from(document.getElementById('propKind').options).find(o => o.value === kind);
+  const label = option?.textContent || kind;
+  // ParamChange::kind_value packs the two u32 bounds into a single value.
+  const display = kind === 'withdraw_fee_band'
+    ? Math.floor(value / 2**32) + '–' + (value % 2**32) + ' bps' : String(value);
+  return { label, display };
+}
+function proposalInput() {
   const kind = document.getElementById('propKind').value;
-  const value = document.getElementById('propValue').value;
-  if (!(parseInt(value, 10) > 0)) { ps.className = 'send-status err'; ps.textContent = 'Enter a positive value.'; return; }
-  ps.className = 'send-status'; ps.textContent = 'Creating proposal…';
-  try {
-    const r = await walletCore('wallet_propose', { kind: kind, value: String(value) });
-    ps.className = 'send-status ok';
-    ps.textContent = '✓ Proposal ' + String((r && r.proposal_id) || '').slice(0, 12) + '…';
-    document.getElementById('propValue').value = '';
-    setTimeout(loadGovernance, 300);
-  } catch (e) {
-    ps.className = 'send-status err';
-    ps.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app.' : (e && (e.message || e)));
-  }
+  const whole = id => {
+    const text = document.getElementById(id).value;
+    return /^(0|[1-9]\d*)$/.test(text) && governanceUnits(Number(text)) ? Number(text) : NaN;
+  };
+  let value = whole('propValue');
+  if (!kind || !governanceUnits(value)) return null;
+  if (kind === 'withdraw_fee_band') {
+    const max = whole('propCeiling');
+    if (!governanceUnits(max) || max < value || max > 0xffffffff) return null;
+    value = value * 2**32 + max;
+    if (!governanceUnits(value)) return null;
+  } else if ((!value && kind !== 'stake_reward_apr_bps') ||
+             (['mint_ratio_bps','stake_reward_apr_bps'].includes(kind) && value > 0xffffffff)) return null;
+  return {kind, value};
 }
-// Broadcast-on-press: ML-DSA-sign a validator-chamber vote (weight = your bonded stake, credited by the node).
-async function doVote(pid) {
-  const ps = document.getElementById('propStatus');
-  ps.className = 'send-status'; ps.textContent = 'Signing + submitting vote…';
+// Rows normally omit status. Any explicit refusal or queued operation
+// makes the result unusable, including between review and the vote.
+function governanceReply(p, row = false) {
+  return walletReplyOk(p) && (p.status === 'OK' || (row && !Object.hasOwn(p,'status'))) &&
+    (!Object.hasOwn(p,'queued') || p.queued === false);
+}
+async function governanceSnapshot() {
+  const g = await walletCore('wallet_governance');
+  if (!governanceReply(g) || !Array.isArray(g.proposals)) throw Error('Unavailable proposals');
+  const unique = new Map();
+  for (const p of g.proposals) {
+    if (typeof p?.id !== 'string' || !/^[0-9a-f]{64}$/.test(p.id)) continue;
+    unique.set(p.id, unique.has(p.id) ? null : p);
+  }
+  return {...g, unique};
+}
+function matchingProposal(g, id, change) {
+  const p = g.unique.get(id);
+  return governanceReply(p,true) && governanceUnits(p.miner_tally) && p.kind === change.kind && p.value === change.value &&
+    typeof p.kind === 'string' && !!p.kind && governanceUnits(p.value) && governanceUnits(p.validator_tally) ? p : null;
+}
+function renderProposals(g) {
+  const grows = document.getElementById('govRows');
+  if (!g.proposals.length) {
+    grows.textContent = 'No open proposals. Anyone can propose a change below.';
+    return;
+  }
+  // one chamber's progress toward the two thirds a change needs; the mark on the track is that line
+  const chamber = function (name, share, text, passed) {
+    return '<div class="gp-bar"><span class="gp-k">' + name + '</span><span class="gp-track"><i class="gp-fill' + (passed ? ' pass' : '') +
+      '" style="width:' + Math.max(0, Math.min(100, Number(share) || 0)) + '%"></i><em class="gp-mark"></em></span><span class="gp-v">' + escapeHtml(text) + '</span></div>';
+  };
+  function tallyRow(name, tally, total) {
+    if (!governanceUnits(total) || !total) {
+      return '<div class="gp-bar"><span class="gp-k">' + name + '</span><span class="gp-v gp-v-wide">' +
+        (governanceUnits(tally) ? tally.toLocaleString() : 'Unavailable') + '</span></div>';
+    }
+    if (!governanceUnits(tally)) return chamber(name, 0, 'Unavailable', false);
+    const pct = Math.round(tally * 100 / total);
+    return chamber(name, pct, pct + '% · ' + tally.toLocaleString() + ' of ' + total.toLocaleString(),
+      BigInt(tally) * 3n >= BigInt(total) * 2n);
+  }
+  grows.innerHTML = sanitizeHtml(g.proposals.map(p => {
+    if (!matchingProposal(g, p?.id, p)) return '<div class="gp">Proposal details unavailable.</div>';
+    const {label, display} = proposalText(p);
+    return '<div class="gp"><div class="gp-top"><b class="gp-name">' + escapeHtml(label) +
+      '</b><span class="gp-to">→ ' + escapeHtml(display) + '</span>' +
+      '<button class="btn btn-primary gov-vote" data-pid="' + p.id + '">Vote</button></div>' +
+      tallyRow('Validators', p.validator_tally, g.validator_total) + tallyRow('Miners', p.miner_tally, g.miner_total) + '</div>';
+  }).join(''));
+  grows.querySelectorAll('.gov-vote').forEach(button => {
+    const p = g.unique.get(button.dataset.pid);
+    button.addEventListener('click', () => reviewGovernance(p));
+  });
+}
+
+// A response is only the attached node's report. Read the same change back
+// before showing it as listed or reporting an observed change in the tally.
+async function reviewGovernance(proposal) {
+  if (governanceBusy || state.view !== 'governance' || state.openingWallet) return;
+  const status = document.getElementById('propStatus'), revision = _paymentRevision, network = state.net;
+  let ticket = null;
+  const session = state.holdings;
+  const current = () => revision === _paymentRevision && network === state.net && session === state.holdings &&
+    state.view === 'governance' && !state.openingWallet && governanceBusy === ticket;
+  const tell = (text, style = '') => {
+    if (!current()) return;
+    status.textContent = text;
+    status.className = 'send-status' + (style ? ' ' + style : '');
+  };
+  const change = proposal || proposalInput();
+  if (!change) return tell('Enter a whole number in range. The fee floor cannot exceed the ceiling.', 'err');
+  const {kind, value} = change, {label, display} = proposalText(change);
+  const unchanged = () => { const input = proposalInput(); return input?.kind === kind && input.value === value; };
+  governanceBusy = ticket = {};
+  tell('');
   try {
-    const r = await walletCore('wallet_gov_vote', { proposal_id: pid });
-    ps.className = 'send-status ok';
-    ps.textContent = '✓ Voted · weight ' + Number((r && r.weight) || 0).toLocaleString();
-    setTimeout(loadGovernance, 300);
-  } catch (e) {
-    ps.className = 'send-status err';
-    ps.textContent = 'Failed: ' + ((e && e.notInApp) ? 'open the MoneroUSD app.' : (e && (e.message || e)));
+    const approved = await confirmCost({
+      title: proposal ? 'Sign validator vote' : 'Create proposal',
+      lines: [{label:'Network fee', usd:0, detail:label + ' → ' + display + (proposal ? ' · Proposal ' + proposal.id : '')}],
+      warning: proposal ? 'You will sign a public vote for this change. Check the proposal ID before signing.'
+        : 'This publishes a proposal. Both chambers must approve it before it can take effect.',
+      confirmLabel: proposal ? 'Sign vote' : 'Create proposal'
+    });
+    if (!approved || !current()) return;
+    let before;
+    if (proposal) {
+      before = matchingProposal(await governanceSnapshot(), proposal.id, change);
+      if (!current()) return;
+      if (!before) return tell('Proposal changed or unavailable. Vote not sent.', 'err');
+    } else if (!unchanged()) return tell('Details changed. Review the new value.', 'err');
+    tell(proposal ? 'Submitting vote…' : 'Submitting proposal…');
+    const reply = proposal ? await walletCore('wallet_gov_vote', {proposal_id:proposal.id, kind, value:String(value)})
+      : await walletCore('wallet_propose', {kind, value:String(value)});
+    if (!current()) return;
+    if (!governanceReply(reply) ||
+        (Object.hasOwn(reply,'fee_atomic') && ![0,'0'].includes(reply.fee_atomic)) ||
+        (proposal && Object.hasOwn(reply,'proposal_id') && reply.proposal_id !== proposal.id)) {
+      return tell('Could not verify the request and zero fee. Check governance before retrying.', 'err');
+    }
+    if (proposal && (reply.recorded !== true || !governanceUnits(reply.weight) || !reply.weight)) {
+      return tell(reply.recorded === false ? 'The node did not record a new vote.' : 'Vote weight unverified.', 'err');
+    }
+    const g = await governanceSnapshot();
+    if (!current()) return;
+    governanceRead++;
+    renderProposals(g);
+    const id = proposal ? proposal.id : reply.proposal_id;
+    const after = matchingProposal(g, id, change);
+    if (!after || (proposal && after.validator_tally - before.validator_tally !== reply.weight)) {
+      return tell('The node replied, but the change could not be verified. Check governance before retrying.', 'err');
+    }
+    if (proposal) return tell('Vote recorded by this node · weight ' + reply.weight.toLocaleString() + ' · ' + id, 'ok');
+    if (unchanged()) {
+      document.getElementById('propValue').value = '';
+      document.getElementById('propCeiling').value = '';
+    }
+    tell('Proposal listed by this node · ' + id, 'ok');
+  } catch (_) {
+    tell('Could not verify the request. Check governance before retrying.', 'err');
+  } finally {
+    if (governanceBusy === ticket) governanceBusy = null;
   }
 }
 // BUY — a SIMPLE atomic swap with a PERSISTENT, live-tracked record: the swap gets a locateable swap_id + a
@@ -2607,42 +4917,82 @@ function advanceSwapTracker(active, status) {
 
 // Render the tracked-swap card: swap_id (copyable), the live stage tracker, then the deposit address (once a
 // reserve quorum exists) or an honest "reserve forming" note — but ALWAYS with the saved swap_id so it's locateable.
+// Buy and SAT display the saved quote, including the sweep fee. The numeric
+// field is retained for older callers and must agree at its own precision.
+function exactDeposit(q, coin) {
+  const d = q.deposit_quote;
+  if (!d || typeof coin !== 'string' || !coin || q.asset !== coin || d.asset !== coin ||
+      !validPaymentAmount(d.atomic) || Number(d.atomic) !== q.deposit_atomic ||
+      !Number.isInteger(d.decimals) || d.decimals < 0 || d.decimals > 19) return null;
+  const row = satCoinRow(coin);
+  if (row && row.decimals !== d.decimals) return null;
+  return atomicDecimal(d.atomic, d.decimals) + ' ' + coin;
+}
+function needsExternalDeposit(q) {
+  const seen = _liveSwapId === q.swap_id && _liveSwapStage >= 3;
+  return q.status === 'awaiting_deposit' && q.reserve_ready !== false && !seen &&
+    !q.funded_txid && q.xmr_way_back?.reclaim_atomic == null &&
+    typeof q.deposit_address === 'string' && q.deposit_address.trim().length > 0;
+}
 let _lastSwapSig = null;
+function verifiedSwapCredit(q) {
+  const {status,...details} = q;
+  return status === 'minted' && confirmedWalletRead(details) && q.reclaim == null && q.coin_atomic == null && q.credit_final === true &&
+    Number.isSafeInteger(q.mint_height) && q.mint_height > 0 && validPaymentAmount(q.credit_atomic) &&
+    Number(potDecimal(q.credit_atomic)) === q.usdm_out;
+}
+function trackerStatus(q) {
+  return q.status === 'minted' && !verifiedSwapCredit(q) ? 'published' : q.status;
+}
 function renderSwapCard(q) {
   const rows = document.getElementById('buyRows');
   if (!rows) return;
   // Anti-flicker: the 3s live poll re-calls this every tick. Only rebuild (and re-fetch the QR) when the
   // RENDERED state actually changed — otherwise the innerHTML rebuild + async QR re-inject flash the card.
-  const sig = (q.swap_id || '') + '|' + (q.status || '') + '|' + (q.deposit_address || '') + '|' + (q.threshold || '') + '|' + (q.validators || '') + '|' + (q.then_pay ? q.then_pay.status : '');
+  const st = q.status || 'awaiting_reserve';
+  const deposit = exactDeposit(q, q.asset);
+  const payable = deposit && needsExternalDeposit(q);
+  const credit = verifiedSwapCredit(q);
+  const sig = JSON.stringify([deposit, !!payable, q.asset, q.usdm_out, q.pay_usd, q.coin_atomic, credit, q.mint_height, q.credit_atomic]) + '|' +
+    (q.swap_id || '') + '|' + (q.status || '') + '|' + (q.deposit_address || '') + '|' + (q.threshold || '') + '|' + (q.validators || '') + '|' + (q.then_pay ? q.then_pay.status : '') +
+    // ⭐ A-F246: a redeem under way re-renders as each of its parts moves
+    '|' + (q.redeem ? (q.redeem.pieces || []).map((c) => c.status).join(',') : '');
   if (sig === _lastSwapSig && rows.querySelector('.swap-idbar')) return;
   _lastSwapSig = sig;
-  const st = q.status || 'awaiting_reserve';
-  // The purchase-amount / deposit / quorum summary rows render UNDER the QR + address (user layout), so the
-  // scannable deposit QR is the first thing you see once the reserve is ready.
+  const backing = q.backing_pct ?? (Number(q.pay_usd) / Number(q.usdm_out) * 100);
+  const reserve = !q.coin_atomic && Number.isFinite(backing) ? ' · ' + Number(backing.toFixed(2)) + '% reserve' : '';
   const summary =
-    settingsLine('Purchase amount', q.coin_atomic ? 'SAT, once your deposit mints' : Number(q.usdm_out).toLocaleString() + ' USDm') +
-    // Reserve % = the LIVE governance backing the badge shows (q.backing_pct). Fall back to pay_usd/usdm_out with a
-    // TINY epsilon guard — the old Math.max(1, usdm_out) clamped the denominator to 1, so any sub-1-USDm swap (e.g.
-    // 0.667 USDm) mis-displayed 100% instead of the real 150%.
-    settingsLine('You deposit · ' + (q.backing_pct != null
-            ? Math.round(Number(q.backing_pct))
-            : Math.round((Number(q.pay_usd) / Math.max(1e-8, Number(q.usdm_out))) * 100)) + '% reserve',
-         // DB-124: the node's peg ledger counts one atomic unit of the asset (a sat, a piconero) as one USDm cent, so the
-         // amount the custodians confirm is pay_usd × 1e8 atomic — stated here in the asset's own units, exactly, never
-         // as a dollar figure the node does not use (a buyer who sent "$30 worth" would strand the coin).
-         (q.deposit_amount != null
-            ? Number(q.deposit_amount)
-            : (q.asset === 'XMR' ? Number(q.pay_usd) * 1e8 / 1e12 : Number(q.pay_usd))) + ' ' + escapeHtml(q.asset) + ' — send exactly this amount');
+    settingsLine('Purchase amount', q.coin_atomic != null ? 'Coin deposit for your order' : Number(q.usdm_out).toLocaleString(undefined, {maximumFractionDigits:8}) + ' USDm') +
+    settingsLine((payable ? 'You deposit' : 'Quoted deposit') + reserve,
+      deposit ? escapeHtml(deposit) + (payable ? ' — send exactly this amount' : '') : 'Exact amount unavailable. Do not send funds.');
   let html =
     `<div class="swap-idbar"><span>Swap <b>${escapeHtml(q.swap_id)}</b></span><button class="swap-copy" id="btnCopySwapId">Copy ID</button>` +
     ((st !== 'minted' && st !== 'redeemed') ? `<button class="swap-cancel" id="btnCancelSwap" title="Delete this open swap">Cancel</button>` : '') +
     `</div>` +
-    swapTrackerHtml(st);
+    swapTrackerHtml(trackerStatus(q));
   if (st === 'redeemed') {
-    html += summary + '<div class="card-note swap-ok">✓ Redeemed — ' + Number(q.usdm_out).toLocaleString() + ' USDm burned and your ' + escapeHtml(q.asset) + ' deposit released. This swap is closed.</div>';
-  } else if (st === 'minted') {
-    html += summary + '<div class="card-note swap-ok">✓ Minted — ' + Number(q.usdm_out).toLocaleString() + ' USDm landed in your wallet' + (q.mint_height ? ' at block ' + Number(q.mint_height).toLocaleString() : '') + '. To sell USDm back to ' + escapeHtml(q.asset) + ', switch to the <b>Sell</b> tab.</div>';
-  } else if (q.deposit_address && q.deposit_address.length) {
+    // ⭐ A-F246: the wallet reads `redeemed` only once the chain burned every part of the redeem (wallet_swap_status)
+    html += summary + '<div class="card-note">✓ Redeemed — USDm burned on the chain. ' + escapeHtml(q.asset) + ' payout unverified.</div>' +
+      (q.redeem ? cashOutPlanHtml(q.redeem, { onCard: true }) : '');
+  } else if (st === 'minted' && q.redeem) {
+    // ⭐ A-F246 (lane eco, 2026-12-07): a redeem under way, told as it stands — each part set aside, its private claim sent, then
+    // burned at its batch. The steps run on the wallet's own runner whatever screen is open; nothing here waits on this page.
+    html += summary + '<div class="card-note">Redeeming — ' + Number(q.usdm_out).toLocaleString() + ' USDm is set aside part by part; each part burns at its batch and the custody set pays your ' + escapeHtml(q.asset) + '. You can leave this screen; keep the app open until every part shows its private claim sent.</div>' +
+      cashOutPlanHtml(q.redeem, { onCard: true }) + '<div id="redeemMsg"></div>';
+  } else if (st === 'minted' && !credit) {
+    html += summary + '<div id="buyCreditStatus" role="status" class="card-note">' + (q.coin_atomic != null ? 'Mint recorded. Check the linked order for delivery.' :
+      'USDm credit unverified. Checking the final receipt for this swap. Do not deposit again.') + '</div>';
+  } else if (credit && q.then_pay) {
+    html += summary + '<div id="buyCreditStatus" role="status" class="card-note">USDm credit final. The onward payout is tracked separately.</div>';
+  } else if (credit) {
+    html += summary + '<div id="buyCreditStatus" role="status" class="card-note swap-ok">✓ Minted — ' + potDecimal(q.credit_atomic) + ' USDm final in your wallet. To sell USDm back to ' + escapeHtml(q.asset) + ', switch to the <b>Sell</b> tab.</div>' +
+      // ⭐ REDEEM (wallet_redeem_swap, user 2026-11-29 "the real ecosystem testnet gate that doesnt miss any wallet features"): this
+      // swap's USDm burned and its deposit paid back to an address of the person's own, from the card that minted it — the same
+      // burn-verified peg-out a Sell runs, named for this swap. The address is typed here; the confirmation prices it in dollars.
+      '<div class="field-label" style="margin-top:12px">Redeem this swap by burning ' + potDecimal(q.credit_atomic) + ' USDm for ' + escapeHtml(q.asset) + '</div>' +
+      '<textarea class="addr-input" id="redeemTo" rows="2" spellcheck="false" placeholder="Your ' + escapeHtml(q.asset === 'XMR' ? 'Monero' : 'Bitcoin') + ' address to receive the coin"></textarea>' +
+      '<button class="btn btn-ghost full" id="btnRedeemSwap">Redeem to ' + escapeHtml(q.asset) + '</button><div id="redeemMsg"></div>';
+  } else if (payable) {
     html +=
       '<div class="field-label" style="margin-top:12px">Send your ' + escapeHtml(q.asset) + ' to this reserve address</div>' +
       '<div class="dep-qr" id="buyDepQr" title="Scan to pay from your ' + escapeHtml(q.asset) + ' wallet"></div>' +
@@ -2653,29 +5003,46 @@ function renderSwapCard(q) {
       settingsLine('Reserve quorum', Number(q.threshold) + '-of-' + Number(q.validators) + ' bonded validators') +
       '<div class="card-note">Send your ' + q.asset + ' to the reserve address above. Each bonded validator independently watches the ' + escapeHtml(q.asset) + ' chain; the moment your deposit confirms on-chain, the ≥2/3 threshold authorizes the mint and USDm lands in your wallet — no single party controls it, and nothing mints before your deposit is confirmed.</div>';
   } else {
-    html += summary + '<div class="card-note">The PQ-FROST reserve quorum is still forming — this swap (<b>' + q.swap_id + '</b>) is saved and moves to “awaiting deposit” automatically the moment validators bond the reserve. Nothing is lost; watch it live above or in Swap history.</div>';
+    html += summary;
+    if (st === 'awaiting_reserve') html += '<div class="card-note">The PQ-FROST reserve quorum is still forming — this swap (<b>' + q.swap_id + '</b>) is saved and moves to “awaiting deposit” automatically the moment validators bond the reserve. Nothing is lost; watch it live above or in Swap history.</div>';
   }
   // §BR-2: a co-signed Bitcoin deposit is the user's own until it mints — the refund leaf opens to their key alone after
   // one week (1,008 Bitcoin blocks), whatever the custody quorum does.
-  if (q.asset === 'BTC' && q.depositor_index != null && !['minted', 'redeemed', 'reclaimed'].includes(st)) {
-    html += '<div class="card-note">' + (st === 'cancelled' ? 'This swap is cancelled and will not mint. ' : '') +
-      'If your deposit does not mint, you can take your Bitcoin back yourself one week after it confirms (1,008 Bitcoin blocks) — nobody can stop you.</div>' +
-      '<button class="btn btn-ghost full" id="btnReclaimDeposit">Reclaim my Bitcoin</button><div id="reclaimMsg"></div>';
+  // ⭐ A-F244: a Monero deposit carries its way back from the moment its address is made (`xmr_way_back`: the address commits to
+  // the person's own subaddress), so it can be taken back at any time before it mints. The way back is read from the swap row,
+  // never a ticker: a row with a depositor key has the Bitcoin refund leaf, a row with a Monero way back has the reclaim.
+  const wayBackXmr = q.xmr_way_back || null;
+  const reclaimAsked = !!(wayBackXmr && wayBackXmr.reclaim_atomic != null);
+  const coinWord = AMT_NAMES[q.asset] || escapeHtml(String(q.asset));
+  if ((q.depositor_index != null || wayBackXmr) && !['minted', 'redeemed', 'reclaimed'].includes(st)) {
+    if (reclaimAsked) {
+      html += '<div class="card-note">Reclaim requested. Refund unverified. Check your ' + coinWord + ' holding for the return.</div>';
+    } else {
+      const when = wayBackXmr
+        ? 'you can take your ' + coinWord + ' back to your own wallet at any time — the deposit address itself commits to where it goes back, so nobody can send it anywhere else.'
+        : 'you can take your ' + coinWord + ' back yourself one week after it confirms (1,008 Bitcoin blocks) — nobody can stop you.';
+      html += '<div class="card-note">' + (st === 'cancelled' ? 'This swap is cancelled and will not mint. ' : '') + 'If your deposit does not mint, ' + when + '</div>' +
+        '<button class="btn btn-ghost full" id="btnReclaimDeposit">Reclaim my ' + coinWord + '</button><div id="reclaimMsg"></div>';
+    }
   }
   // ⭐ a coin swap's second leg: where the minted USDm goes, and how far it has got
   if (q.then_pay) {
     const tp = q.then_pay, coin = tp.asset === 'XMR' ? 'Monero' : 'Bitcoin', ts = String(tp.status || 'pending');
     const to = tp.payout_to ? escapeHtml(String(tp.payout_to).slice(0, 14)) + '…' : 'your vault';
-    html += '<div class="card-note' + (ts === 'sent' ? ' swap-ok' : '') + '">' + (ts === 'sent' ? '✓ Swapped — your USDm is cashing out to ' + coin + ' at ' + to + ' (follow it under Sell)'
+    html += '<div class="card-note">' + (ts === 'recorded' ? 'Cash-out plan recorded for ' + coin + ' at ' + to + '. Payout unverified. Follow it under Sell.'
+      : ts === 'sent' ? 'Payout unverified — your USDm is cashing out to ' + coin + ' at ' + to + ' (follow it under Sell)'
       : ts.startsWith('failed') ? '⚠ ' + escapeHtml(ts.slice(8)) : ts === 'sending' ? 'Starting the ' + coin + ' cash-out…'
-      : 'Then: the minted USDm cashes out to ' + coin + ' at ' + to + ' on its own') + '</div>';
+      : 'Waiting for this swap’s final USDm credit and cash-out plan for ' + coin + ' at ' + to + '.') + '</div>';
   }
   if (st === 'reclaimed') {
-    html += '<div class="card-note swap-ok">✓ Reclaimed — your Bitcoin went back to your vault' + (q.reclaim && q.reclaim[1] ? ' (transaction ' + escapeHtml(String(q.reclaim[1]).slice(0, 16)) + '…)' : '') + '. This swap is closed.</div>';
+    html += '<div class="card-note">Reclaim recorded · refund unverified. Check your ' + coinWord +
+      ' balance before treating this deposit as returned.</div>';
   }
   rows.innerHTML = sanitizeHtml(html);
   const rcl = document.getElementById('btnReclaimDeposit');
-  if (rcl) rcl.onclick = () => doReclaimDeposit(q.swap_id);
+  if (rcl) rcl.onclick = () => doReclaimDeposit(q);
+  const rdm = document.getElementById('btnRedeemSwap');
+  if (rdm) rdm.onclick = () => doRedeemSwap(q);
   // Robust copy — works on the FIRST click even if the async clipboard API is unavailable in the webview
   // (falls back to a hidden-textarea execCommand copy), so "copy didn't work first click" can't happen.
   const copyText = (text) => {
@@ -2724,12 +5091,13 @@ function renderSwapCard(q) {
   // deposit on the external chain (wallet_swap_status polls the node, which watches the BTC/XMR chain). The
   // deposit-watch line above reflects that live pending state until the on-chain confirmation fires the mint.
   // Real, phone-scannable deposit QR (BIP21 `bitcoin:` / `monero:` URI) + a block-explorer link for the address.
-  if (q.deposit_address && q.deposit_address.length && st !== 'minted') {
+  if (payable) {
     const addr = q.deposit_address;
     const isBtc = String(q.asset || '').toUpperCase() === 'BTC';
     const uri = (isBtc ? 'bitcoin:' : 'monero:') + addr; // scannable to pay from a BTC/XMR wallet
+    const qrBox = document.getElementById('buyDepQr');
     walletCore('wallet_qr_svg', { data: uri })
-      .then((svg) => { const box = document.getElementById('buyDepQr'); if (box) box.innerHTML = sanitizeHtml(svg); })
+      .then((svg) => { if (qrBox?.isConnected) qrBox.innerHTML = sanitizeHtml(svg); })
       .catch(() => {});
     const ex = document.getElementById('buyDepExplorer');
     if (ex) {
@@ -2748,29 +5116,116 @@ function renderSwapCard(q) {
 
 // LIVE bidirectional tracking: poll wallet_swap_status so the stage MOVES on screen as the backend advances it.
 let _swapPoll = null;
+let _swapRead = 0, _historyRead = 0;
 let _lastPolledStatus = null; // last swap status the poll rendered — gates the heavy balance/history re-render
-function stopSwapPoll() { if (_swapPoll) { clearTimeout(_swapPoll); _swapPoll = null; } }
+function stopSwapPoll() {
+  _swapRead++;
+  if (_swapPoll != null) clearTimeout(_swapPoll);
+  _swapPoll = null;
+}
+// A cancelled timer can already be waiting for a reply. Keep control of the
+// card with its current selection, even when the same order is reopened.
+function swapSelection(id) {
+  const read = _swapRead, session = _activitySession, net = state.net;
+  return () => read === _swapRead && session === _activitySession && net === state.net &&
+    state.view === 'buy' && state.activeSwap === id;
+}
+async function selectedSwap(id) {
+  const rec = await walletCore('wallet_swap_status', { swap_id: id });
+  if (!id || rec?.swap_id !== id) throw new Error('Waiting for this swap’s receipt.');
+  return rec;
+}
 // CHAIN-AWARE seed switch: restoring a seed or creating a wallet = a brand-new identity (and possibly a different
 // chain). DROP every in-memory swap-tracker so no prior wallet's live poll or rendered stage can carry into the new
 // wallet's view. Balance / activity / history are re-read fresh from the now per-(seed,chain)-scoped backend on
 // openHome(), so a switch is a clean slate on BOTH ends — never a cross-seed / cross-chain flash.
+// Reject outstanding balance replies before showing a new wallet on this device.
+function resetBalanceView() {
+  _activitySession.abort();
+  _activitySession = new AbortController();
+  if (typeof resetGoodsSession === 'function') resetGoodsSession();
+  state.openingWallet = false;
+  for (const item of _tray.splice(0)) item.el?.remove();
+  validatorPanelRead++;
+  renderValidatorStatus(null);
+  window.renderValidatorWeights?.(null);
+  for (const id of ['govNetRows','govValidators','satRewardLine','satCustodyLine','minerPoolLine']) {
+    const line = document.getElementById(id);
+    if (line) line.textContent = '—';
+  }
+  for (const id of ['bondStatus','bvStatus']) {
+    const status = document.getElementById(id);
+    if (status) { status.textContent = ''; status.className = 'send-status'; }
+  }
+  const bond = document.getElementById('bondAmount');
+  if (bond) bond.value = '';
+  renderBondAvail(null);
+  for (const id of ['walletActivityPeek', 'activityList', 'walletRecovery', 'activityRecovery']) {
+    const box = document.getElementById(id);
+    if (box) { box.replaceChildren(); delete box.dataset.emptyHtml; }
+  }
+  state.satRewards = { total: 0, shown: 0, at: 0, busy: false };
+  tickSatRewards();
+  document.getElementById('homeBalance').textContent = '—';
+  document.getElementById('dcBal').textContent = '—';
+  _balancePaint = ++_balanceRead;
+  renderHeldAssets(null);
+  document.getElementById('sendAsset').value = 'USDM';
+  syncSendAssets(null);
+  setSendAsset();
+  paintSendAvailable(null);
+  document.getElementById('homeBalanceSub').textContent = 'Checking balance…';
+  document.getElementById('homeTotalNote').textContent = '';
+  _totalParts.clear(); { const t = document.getElementById('homeTotal'); if (t) t.textContent = '$—'; }
+  document.getElementById('sendTo').value = '';
+  const st = document.getElementById('sendStatus');
+  st.textContent = '';
+  st.className = 'send-status';
+  delete st.dataset.balanceHint;
+  const btn = document.getElementById('btnSend');
+  delete btn.dataset.busy;
+  btn.disabled = false;
+  const max = document.querySelector('#sendAmountField .amt-max');
+  max.disabled = false;
+  max.classList.remove('busy');
+}
 function resetWalletSessionState() {
+  const support = document.getElementById('settingsSupportToggle');
+  support.onclick = null;
+  support.disabled = true;
+  support.choiceSession = undefined;
+  support.textContent = 'Checking…';
+  document.getElementById('settingsSupportState').textContent = 'Checking…';
+  document.getElementById('settingsSupportHint').textContent = '';
+  governanceRead++;
+  governanceBusy = null;
+  document.getElementById('govRows').replaceChildren();
+  for (const id of ['propValue','propCeiling']) document.getElementById(id).value = '';
+  const status = document.getElementById('propStatus');
+  if (status) { status.textContent = ''; status.className = 'send-status'; }
+  resetNativeHoldings();
+  resetBalanceView();
   stopSwapPoll();
+  _historyRead++;
+  _lastSwapSig = null;
+  for (const id of ['buyRows', 'swapHistory']) document.getElementById(id)?.replaceChildren();
   _liveSwapId = null; _liveSwapStage = 0; _lastPolledStatus = null; state.activeSwap = null;
   const list = document.getElementById('activityList');
   if (list) list.innerHTML = '<div class="activity-empty">Scanning your notes…</div>';
 }
 function startSwapPoll(swapId) {
   stopSwapPoll();
+  const current = swapSelection(swapId);
   // Reset the monotonic live-stage only when switching to a DIFFERENT swap (so re-entering the same swap keeps
   // its already-observed "deposit seen" progress instead of briefly rewinding the timeline).
   if (swapId !== _liveSwapId) { _liveSwapId = swapId; _liveSwapStage = 0; _lastPolledStatus = null; }
   const tick = async () => {
-    if (state.view !== 'buy' || state.activeSwap !== swapId) { stopSwapPoll(); return; }
+    if (!current()) return;
     try {
       // Honest auto-mint: ask the node whether the REAL deposit confirmed on-chain; it mints ONLY when it has.
       // The deposit-status read is O(1) instant (node-side self-maintaining cache), so this no longer stalls.
       const m = await walletCore('wallet_try_mint', { swap_id: swapId }).catch(() => null);
+      if (!current()) return;
       // LIVE front↔back mirror of the on-chain deposit — drive the TIMELINE (turn the steps green), never a text
       // banner. The moment the deposit is SEEN in the mempool (pending) OR confirmed, advance to stage 3 so the
       // "You deposit" step goes green ✓ and "USDm minted" lights up. Monotonic (Math.max) so a transient failed
@@ -2779,83 +5234,300 @@ function startSwapPoll(swapId) {
         const conf = Number(m.confirmed_sats || 0), pend = Number(m.pending_sats || 0), min = Number(m.min_sats || 0);
         if (pend > 0 || (min > 0 && conf >= min)) _liveSwapStage = Math.max(_liveSwapStage, 3);
       }
-      const rec = await walletCore('wallet_swap_status', { swap_id: swapId });
+      const rec = await selectedSwap(swapId);
+      if (!current()) return;
       renderSwapCard(rec); // guarded — only rebuilds innerHTML when the rendered state actually changed
       // Surgically advance the timeline (updates step classes in place → NEVER rebuilds the card, so scroll is
       // preserved). Base stage = the persisted status; the live mempool observation can push it one step further.
-      advanceSwapTracker(Math.max(swapStage(rec.status), _liveSwapStage), rec.status);
+      const stage = trackerStatus(rec);
+      advanceSwapTracker(Math.max(swapStage(stage), _liveSwapStage), stage);
       // PERF: only re-render the HEAVY lists (balance + swap history rebuild their innerHTML) when the swap STATUS
       // actually changed — not on every idle tick. Rebuilding them every ~1.2s was a re-render storm that thrashed
       // layout and made the page scroll janky mid-Buy. The status only changes on real progress (deposit seen /
       // minted), which is exactly when the headline total + history need a refresh.
-      if (rec.status !== _lastPolledStatus) {
-        _lastPolledStatus = rec.status;
+      if (stage !== _lastPolledStatus) {
+        _lastPolledStatus = stage;
         renderBalance();
         renderSwapHistory();
       }
-      if (rec.status === 'minted') { renderBalance(); stopSwapPoll(); return; }
+      // ⭐ A-F246: a minted swap with a redeem under way stays followed until the chain burned every part
+      // A recorded reclaim ends the order poll. The coin's return is a separate observation.
+      if ((rec.status === 'minted' && (verifiedSwapCredit(rec) || rec.coin_atomic != null) && !rec.redeem &&
+            rec.then_pay?.status !== 'pending') ||
+          rec.status === 'redeemed' || rec.status === 'reclaimed') { renderBalance(); stopSwapPoll(); return; }
     } catch (_) {}
     // Idle cadence: the deposit-status is instant-cached node-side, so there is no need to hammer — a calmer
     // 2.5s poll keeps the mirror live while leaving the main thread free for smooth scrolling.
-    _swapPoll = setTimeout(tick, 2500);
+    if (current()) _swapPoll = setTimeout(tick, 2500);
   };
   _swapPoll = setTimeout(tick, 2500);
 }
 
 // §BR-2 RECLAIM — the dollars-first quote, then the depositor's own refund signature over the week-old coin. Honest when the
 // refund is not open yet (the blocks left, in days), and never a press that can lose funds without the warning first.
-async function doReclaimDeposit(swapId) {
-  const msg = document.getElementById('reclaimMsg');
-  const say = (h) => { if (msg) msg.innerHTML = sanitizeHtml(h); };
-  const err = (e) => say('<div class="settings-empty" style="color:var(--red,#e2686b)">' + escapeHtml(String(e && (e.message || e)).replace(/^Error:\s*/, '')) + '</div>');
-  let q = null;
-  try { q = await walletCore('wallet_reclaim_deposit_quote', { swap_id: swapId }); } catch (e) { err(e); return; }
-  const left = Number(q.opens_in_blocks);
-  if (left > 0) { say('<div class="card-note">The refund opens in ' + left.toLocaleString() + ' more Bitcoin blocks (about ' + (left / 144).toFixed(1) + ' days). Your deposit is safe at its address until then.</div>'); return; }
-  if (q.dust) { err('This deposit is smaller than the Bitcoin fee to move it.'); return; }
-  const px = await assetUsdPrice('BTC').catch(() => null);
-  const keep = Number(q.keep_sats) / 1e8, fee = Number(q.fee_sats) / 1e8;
-  if (!(await confirmCost({ title: 'Reclaim your Bitcoin deposit', confirmLabel: 'Reclaim',
-    lines: [{ label: 'You get back', usd: px ? keep * px : null, detail: keep.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC to a fresh vault address' },
-      { label: 'Bitcoin network fee', usd: px ? fee * px : null, detail: fee.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC' }],
-    warning: WARN_IRREVERSIBLE + ' Reclaiming takes the deposit back: this swap will never mint USDm.' }))) return;
-  const btn = document.getElementById('btnReclaimDeposit');
-  if (btn) { btn.disabled = true; btn.textContent = 'Signing your refund…'; }
+function reclaimReview(order, q, price) {
+  const asset = order.asset, name = AMT_NAMES[asset] || asset;
+  const invalid = new Error('Cannot verify this refund quote. Nothing was submitted.');
+  if (!q || q.swap_id !== order.swap_id || q.asset !== asset || !Number.isSafeInteger(q.opens_in_blocks) ||
+      q.opens_in_blocks < 0 || !asset) throw invalid;
+  const title = 'Reclaim your ' + name + ' deposit';
+  const swap = 'Swap ' + order.swap_id + '. ';
+  const same = r => r?.swap_id === order.swap_id && r.asset === asset;
+  if (order.xmr_way_back) {
+    const amount = q.amount_atomic, fee = q.fee_piconero;
+    if (q.asked !== false || q.opens_in_blocks !== 0 || q.fee_from_amount !== true ||
+        !exactDeposit(order, asset) || order.deposit_quote.decimals !== 12 || amount !== order.deposit_quote.atomic ||
+        q.piconero !== Number(amount) || !receiptId(q.to) || q.to !== order.xmr_way_back.refund_to ||
+        order.xmr_way_back.reclaim_atomic != null) throw invalid;
+    if (!Number.isSafeInteger(fee) || fee <= 0 || BigInt(fee) >= BigInt(amount)) {
+      throw new Error('A positive return after both network fees could not be estimated. Nothing was submitted.');
+    }
+    const net = BigInt(amount) - BigInt(fee);
+    const coin = n => atomicDecimal(n,12) + ' ' + asset;
+    const usd = n => price ? Number(n) / 1e12 * price : null;
+    return {
+      title,
+      lines: [
+        {label:'Quoted deposit', usd:usd(amount), estimate:true, detail:coin(amount) + ' before fees'},
+        {label:name + ' network fees', usd:usd(fee), cost:true,
+          detail:'Estimated ' + coin(fee) + ' for the payout and transfer to your holding.'},
+        {label:'You get back', usd:usd(net), estimate:true,
+          detail:'About ' + coin(net) + ' to ' + q.to + ' if you sent the quoted amount. The refund uses everything that reached the deposit address, less actual fees.'}
+      ],
+      warning:WARN_IRREVERSIBLE + ' ' + swap + 'If the mint lands first, you receive USDm instead.',
+      matches:r => same(r) && r.reclaiming === true && r.amount_atomic === amount && r.piconero === q.piconero && r.to === q.to,
+      pending:'Reclaim requested for ' + coin(amount) + ' before fees. Refund unverified.'
+    };
+  }
+  const {sats, keep_sats:keep, fee_sats:fee, confirmations, refund_blocks:week, opens_in_blocks:left} = q;
+  if (order.depositor_index == null || ![sats,keep,fee,confirmations,week].every(Number.isSafeInteger) ||
+      sats <= 0 || fee <= 0 || keep < 0 || keep !== Math.max(0, sats - fee) || confirmations < 0 ||
+      week <= 0 || left !== Math.max(0, week - confirmations) || typeof q.dust !== 'boolean') throw invalid;
+  if (left) throw new Error('The refund opens in ' + left.toLocaleString() + ' more Bitcoin blocks (about ' + (left / 144).toFixed(1) + ' days).');
+  if (q.dust || !keep) throw new Error('This deposit is too small to cover the refund fee and minimum output.');
+  const coin = n => atomicDecimal(n,8) + ' ' + asset;
+  const usd = n => price ? n / 1e8 * price : null;
+  return {
+    title,
+    lines:[
+      {label:'You get back', usd:usd(keep), estimate:true, detail:coin(keep) + ' to a fresh vault address'},
+      {label:name + ' network fee', usd:usd(fee), cost:true, detail:coin(fee)}
+    ],
+    warning:WARN_IRREVERSIBLE + ' ' + swap + 'A successful refund closes this deposit without minting USDm.',
+    matches:r => same(r) && r.reclaimed === true && r.sats === keep && r.fee_sats === fee && receiptId(r.to) &&
+      typeof r.txid === 'string' && /^(?!0{64}$)[a-f0-9]{64}$/i.test(r.txid),
+    pending:'Refund submitted for ' + coin(keep) + ' to your vault. Refund unverified.'
+  };
+}
+
+async function doReclaimDeposit(order) {
+  const swapId = order.swap_id;
+  const selected = swapSelection(swapId);
+  const button = document.getElementById('btnReclaimDeposit'), msg = document.getElementById('reclaimMsg');
+  const current = () => selected() && button?.isConnected && msg?.isConnected;
+  if (!current() || button.disabled || !receiptId(swapId)) return;
+  button.disabled = true;
+  msg.textContent = 'Checking refund terms…';
+  let submitted = false;
+  const uncertain = 'Refund status uncertain. Check this order in History before trying again.';
   try {
-    const r = await walletCore('wallet_reclaim_deposit', { swap_id: swapId });
-    say('<div class="card-note swap-ok">✓ ' + (Number(r.sats) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC is on its way back to your vault.</div>');
+    const q = await walletCore('wallet_reclaim_deposit_quote', {swap_id:swapId});
+    if (!current()) return;
+    const price = await assetUsdPrice(order.asset);
+    if (!current()) return;
+    const review = reclaimReview(order, q, price);
+    msg.textContent = '';
+    const {title, lines, warning} = review;
+    if (!(await confirmCost({title, lines, warning, confirmLabel:'Reclaim'})) || !current()) return;
+    submitted = true;
+    msg.textContent = 'Submitting the reclaim…';
+    const result = await walletCore('wallet_reclaim_deposit', {swap_id:swapId});
+    if (!current()) return;
+    msg.textContent = review.matches(result) ? review.pending : uncertain;
     renderSwapHistory();
-  } catch (e) { err(e); if (btn) { btn.disabled = false; btn.textContent = 'Reclaim my Bitcoin'; } }
+  } catch (e) {
+    if (current()) msg.textContent = submitted ? uncertain : String(e?.message || e);
+  } finally {
+    if (!submitted && button.isConnected) button.disabled = false;
+  }
 }
 
 // SWAP HISTORY — every swap this wallet made, newest first, locateable by swap_id; click one to re-track it live.
+// ⭐ REDEEM — burn this minted deposit's USDm and pay its coin back to the address typed on the card (`wallet_redeem_swap`: the
+// burn-verified peg-out a Sell runs, for exactly the USDm this deposit minted). Dollars first: the USDm burned at $1, the coin returned
+// at the chain's mark where it has one; the address is named in the confirmation, since a payment to a wrong address is final.
+async function doRedeemSwap(q) {
+  const msg = document.getElementById('redeemMsg');
+  const say = (h) => { if (msg) msg.innerHTML = sanitizeHtml(h); };
+  const err = (e) => say('<div class="settings-empty" style="color:var(--red,#e2686b)">' + escapeHtml(String(e && (e.message || e)).replace(/^Error:\s*/, '')) + '</div>');
+  const field = document.getElementById('redeemTo'), btn = document.getElementById('btnRedeemSwap');
+  const to = field?.value.trim();
+  if (!btn || btn.disabled || !verifiedSwapCredit(q) || q.redeem || q.then_pay) return;
+  if (!to) { err('Enter the address that receives your coin.'); return; }
+  const fast = !state.autoOpsec;
+  const selected = swapSelection(q.swap_id);
+  const current = () => selected() && btn.isConnected && field.isConnected &&
+    field.value.trim() === to && fast === !state.autoOpsec;
+  if (!current()) return;
+  btn.disabled = true;
+  let submitted = false;
+  try {
+    const asset = q.asset;
+    const { q: plan, px, total, per } = await cashOutQuote({ amount:q.usdm_out, asset, payout:to,
+      fast, outside:true, swapId:q.swap_id, session:_activitySession });
+    if (!current()) return;
+    const burn = plan.pieces.reduce((n, p) => n + p.burn_atomic, 0);
+    const fee = Math.round(plan.network_fee_usdm * 1e8);
+    const left = Math.round(plan.remainder_usdm * 1e8);
+    if (String(burn + fee + left) !== q.credit_atomic) throw new Error('The quote no longer matches the verified credit.');
+    const coin = atomicDecimal(total, String(per).length - 1);
+    const feeKnown = asset === 'BTC' && plan.bitcoin_fee_known === true;
+    const miner = feeKnown ? 'Up to ' + plan.bitcoin_fee_sats + ' sats at the current rate, deducted from the payout.'
+      : 'Deducted from the payout. The final network fee is unknown.';
+    if (!(await confirmCost({ title: 'Redeem to ' + asset + '?', confirmLabel: 'Redeem',
+      lines: [
+        { label:'Swap credit', usdAtomic:q.credit_atomic, exact:true, detail:potDecimal(q.credit_atomic) + ' USDm' },
+        { label:'You burn', usdAtomic:burn, exact:true, detail:potDecimal(burn) + ' USDm' },
+        { label:'Network fee', usdAtomic:fee, exact:true },
+        { label:'Stays USDm', usdAtomic:left, exact:true, detail:potDecimal(left) + ' USDm' },
+        { label:'Wallet fee (0.10%)', usdAtomic:plan.app_fee_atomic, exact:true },
+        { label:'Estimated payout', usd:total / per * px, detail:coin + ' ' + asset + (feeKnown ? '' : ' before the network fee') + ' to ' + to },
+        { label:asset + ' network fee', usd:feeKnown ? plan.bitcoin_fee_sats / per * px : null, cost:true, detail:miner }
+      ], warning: WARN_IRREVERSIBLE + ' Check the full destination. The payout estimate can change.' }))) return;
+    if (!current()) return;
+    btn.textContent = 'Recording your redeem…';
+    // ⭐ A-F246 (lane eco, 2026-12-07): the command records the redeem and answers at once; the card then follows its parts live
+    // (wallet_swap_status carries the plan) and reads "✓ Redeemed" only once the chain burned every part. It said "USDm burned;
+    // your BTC is on its way" when the command returned, while the USDm was at most set aside (MEASURED lap12_e, 242 s, no
+    // progress shown in the meantime).
+    const reply = await walletCore('wallet_redeem_swap', {
+      swap_id: q.swap_id, redeem_to: to, review_id: plan.review_id
+    });
+    if (!current()) return;
+    submitted = true;
+    const recorded = reply?.ok === true && reply.redeeming === true && reply.redeem_to === to &&
+      reply.review_id === plan.review_id && reply.redeem_swap_id === q.swap_id &&
+      reply.usdm_set_aside === q.usdm_out && reply.plan?.asset === asset && reply.plan.usdm_requested === q.usdm_out;
+    say(recorded ? '<div class="card-note">Redeeming — follow the parts below as the chain records them.</div>' :
+      '<div class="card-note">Redemption unverified. Checking the order. Do not submit again.</div>');
+    _lastSwapSig = '';
+    startSwapPoll(q.swap_id);
+    renderSwapHistory();
+  } catch (e) {
+    if (current()) err(e);
+  } finally {
+    if (!submitted && btn.isConnected) { btn.disabled = false; btn.textContent = 'Redeem to ' + q.asset; }
+  }
+}
+
 async function renderSwapHistory() {
   const el = document.getElementById('swapHistory');
   if (!el) return;
+  const session = _activitySession, read = ++_historyRead, net = state.net;
+  const sameWallet = () => session === _activitySession && net === state.net;
   try {
     const r = await walletCore('wallet_swap_history');
+    if (!sameWallet() || read !== _historyRead) return;
     const swaps = (r && r.swaps) || [];
     if (!swaps.length) { el.innerHTML = ''; return; }
-    const label = { awaiting_reserve: 'reserve forming', awaiting_deposit: 'awaiting deposit', deposit_detected: 'deposit seen', minting: 'minting', gathering_quorum: 'quorum signing', published: 'in the next block', minted: 'minted' };
+    // History is a saved order list. Opening an order requests its current receipt.
+    const label = { awaiting_reserve: 'reserve forming', awaiting_deposit: 'awaiting deposit',
+      deposit_detected: 'deposit seen', minting: 'minting', gathering_quorum: 'quorum signing',
+      published: 'published', minted: 'mint recorded · open to verify', redeemed: 'burn recorded · payout unverified',
+      reclaimed: 'reclaim recorded · refund unverified' };
     el.innerHTML = '<div class="panel-head"><span>Swap history</span></div>' +
       swaps.map((s) => {
-        const done = s.status === 'minted';
+        const units = paymentUnits(String(s.usdm_out));
+        const amount = s.coin_atomic != null ? 'coin deposit' : units ? potDecimal(units) + ' USDm' : 'amount unavailable';
         return `<div class="swap-hist-row" data-swap="${escapeHtml(s.swap_id)}"><div class="swap-hist-left">` +
           `<span class="swap-hist-id">${escapeHtml(s.swap_id)}</span>` +
-          `<span class="swap-hist-meta">${escapeHtml(s.asset)} → ${Number(s.usdm_out).toLocaleString()} USDm</span></div>` +
-          `<span class="swap-hist-status ${done ? 'ok' : 'pending'}">${escapeHtml(label[s.status] || s.status)}</span></div>`;
+          `<span class="swap-hist-meta">${escapeHtml(s.asset)} → ${amount}</span></div>` +
+          `<span class="swap-hist-status pending">${escapeHtml(label[s.status] || s.status)}</span></div>`;
       }).join('');
     el.querySelectorAll('.swap-hist-row').forEach((row) => {
       row.onclick = async () => {
-        const id = row.dataset.swap; state.activeSwap = id;
-        try { const rec = await walletCore('wallet_swap_status', { swap_id: id }); renderSwapCard(rec); startSwapPoll(id); } catch (_) {}
+        const id = row.dataset.swap;
+        if (!id || !sameWallet() || !row.isConnected || state.view !== 'buy') return;
+        stopSwapPoll();
+        state.activeSwap = id;
+        const current = swapSelection(id);
+        const rows = document.getElementById('buyRows');
+        rows.textContent = 'Checking the selected swap…';
+        try {
+          const rec = await selectedSwap(id);
+          if (current()) renderSwapCard(rec);
+        } catch (_) {
+          if (current()) rows.textContent = 'Waiting for this swap’s receipt. Do not deposit again.';
+        }
+        if (current()) startSwapPoll(id);
       };
     });
   } catch (_) {}
 }
 
+function reserveCoin(sym) {
+  const row = satCoinRow(sym);
+  return row?.usdm === true && Number.isInteger(row.decimals) && row.decimals >= 0 &&
+    row.decimals <= 19 && ['vault','subaddress','external'].includes(row.usdm_destination) &&
+    ['entry_mix','own_chain_shielded','public_one_time'].includes(row.deposit_opsec) ? row : null;
+}
+function reserveButtons() {
+  const eligible = BRIDGE_COINS.filter(c => reserveCoin(c.sym) === c);
+  for (const side of ['buy','sell']) {
+    const seg = document.getElementById(side+'AssetSeg');
+    seg.replaceChildren();
+    for (const row of eligible) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.asset = row.sym;
+      btn.className = 'seg-btn';
+      btn.title = row.name || row.sym;
+      const logo = COIN_LOGO[row.sym];
+      if (typeof logo === 'string') {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.className = 'seg-coin';
+        img.src = logo;
+        btn.append(img);
+      }
+      btn.append(row.sym);
+      seg.append(btn);
+    }
+    if (!eligible.length) seg.textContent = 'USDm reserves unavailable';
+    const key = side+'Asset';
+    if (!reserveCoin(state[key])) state[key] = eligible[0]?.sym || '';
+  }
+  document.getElementById('btnBuyQuote').disabled = !eligible.length;
+}
+
+function depositPieces() {
+  const box = document.getElementById('depositPieces');
+  const row = reserveCoin(state.buyAsset);
+  const visible = row?.deposit_opsec === 'public_one_time' && state.autoOpsec;
+  box.classList.toggle('hidden', !visible);
+  box.replaceChildren();
+  if (!visible) return;
+  box.append('Choose a standard ' + row.sym + ' amount for a one-time deposit address. The transfer is public on its own network.');
+  for (const units of row.deposit_pieces || []) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.type = 'button';
+    b.textContent = atomicDecimal(units,row.decimals);
+    b.onclick = () => {
+      state.buyInputMode = 'ASSET';
+      document.getElementById('buyAmount').value = b.textContent;
+      applyBuyInputMode();
+      buyRecompute();
+    };
+    box.append(' ',b);
+  }
+}
+
 async function loadBuy() {
-  state.buyAsset = state.buyAsset || 'BTC';
+  const revision = _paymentRevision;
+  if (!BRIDGE_COINS.length) await loadBridgeCoins().catch(() => {});
+  if (revision !== _paymentRevision || state.view !== 'buy') return;
+  reserveButtons();
   state.buyInputMode = state.buyInputMode || 'USD'; // 'USD' = enter dollars (default, live-converted), 'ASSET' = enter BTC/XMR
   stopSwapPoll();
   const rows = document.getElementById('buyRows');
@@ -2865,16 +5537,20 @@ async function loadBuy() {
   // the wallet then cashes out to the other coin on its own). The coin button always names the coin you are not paying with.
   state.buyGet = state.buyGet || 'USDM';
   const syncBuyGet = () => {
-    const other = (state.buyAsset || 'BTC') === 'BTC' ? 'Monero' : 'Bitcoin';
-    const coinBtn = document.getElementById('buyGetCoin'); if (coinBtn) coinBtn.textContent = other;
+    const other = coinSwapTarget(state.buyAsset);
+    if (!other) state.buyGet = 'USDM';
+    const coinBtn = document.getElementById('buyGetCoin');
+    coinBtn.classList.toggle('hidden', !other);
+    coinBtn.textContent = other?.name || other?.sym || '';
+    depositPieces();
     document.querySelectorAll('#buyGetSeg .seg-btn').forEach((x) => x.classList.toggle('active', x.dataset.get === state.buyGet));
     const addr = document.getElementById('buyPayoutAddr');
     if (addr) {
       addr.classList.toggle('hidden', state.buyGet !== 'COIN');
-      addr.placeholder = other === 'Monero' ? 'Your Monero address to receive the swap' : 'A Bitcoin address to receive the swap — leave empty to receive in this wallet\'s own vault';
+      addr.placeholder = other?.usdm_destination === 'subaddress' ? 'Your Monero address to receive the swap' : 'A Bitcoin address to receive the swap — leave empty to receive in this wallet\'s own vault';
     }
     const go = document.getElementById('btnBuyQuote');
-    if (go) go.textContent = state.buyGet === 'COIN' ? 'Swap to ' + other : 'Generate swap address';
+    if (go) go.textContent = state.buyGet === 'COIN' ? 'Swap to ' + coinBtn.textContent : 'Generate swap address';
   };
   document.querySelectorAll('#buyGetSeg .seg-btn').forEach((b) => { b.onclick = () => { state.buyGet = b.dataset.get; syncBuyGet(); }; });
   state.syncBuyGet = syncBuyGet;
@@ -2882,9 +5558,17 @@ async function loadBuy() {
   document.querySelectorAll('#buyAssetSeg .seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.asset === state.buyAsset);
     b.onclick = () => {
+      if (state.buyAsset !== b.dataset.asset) {
+        stopSwapPoll();
+        state.activeSwap = null;
+        _lastSwapSig = null;
+        rows.replaceChildren();
+        document.getElementById('buyPayoutAddr').value = '';
+        document.getElementById('addMoneyCosts').replaceChildren();
+        document.getElementById('buyBackingBadge').textContent = 'set by governance';
+      }
       state.buyAsset = b.dataset.asset;
       document.querySelectorAll('#buyAssetSeg .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
-      state.buyPrice = null; // force a refetch of the live price for the newly-selected asset
       applyBuyInputMode();
       buyRecompute();
       if (state.syncBuyGet) state.syncBuyGet(); // the swap's "You get" coin is always the one you are not paying with
@@ -2898,7 +5582,6 @@ async function loadBuy() {
   };
   const inp = document.getElementById('buyAmount');
   if (inp && !inp._buyWired) { inp._buyWired = true; inp.addEventListener('input', buyRecompute); }
-  state.buyPrice = null;
   buyRecompute();
   // Buy/Sell mode toggle: Buy = mint (deposit → USDm), Sell = burn (USDm → deposit released). Same card, both ways.
   state.buyMode = state.buyMode || 'buy';
@@ -2923,23 +5606,58 @@ function applyBuyMode(mode) {
   const ef = document.getElementById('earnForm'); if (ef) ef.classList.toggle('hidden', !earn);
   document.querySelectorAll('#buyModeSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.buyMode));
   const t = document.getElementById('buySellTitle'); if (t) t.textContent = earn ? 'Earn' : sat ? 'Trade SAT' : sell ? 'Cash out' : 'Buy USDm';
-  const s = document.getElementById('buySellSub'); if (s) s.textContent = earn ? 'Deposit SAT into a pool · earn every trade\'s fee · withdraw any time' : sat ? 'Buy with Bitcoin or Monero · sell for either, any time' : sell ? 'Standard pieces · fresh addresses · a private delay (§BR-1)' : 'Atomic swap · send BTC or XMR, get USDm';
+  const s = document.getElementById('buySellSub'); if (s) s.textContent = earn ? 'Deposit SAT into a pool · earn every trade\'s fee · withdraw any time' : sat ? 'Trade SAT with supported coins' : sell ? 'Choose a coin and review where each piece will go' : 'Deposit a supported coin to receive USDm';
   if (sell) { stopSwapPoll(); sellRecompute(); renderCashOutPlans(); startCashOutPoll(); } else { stopCashOutPoll(); }
   if (sat) { wireSatForm(); startSatPoll(); startSatChart(); } else { stopSatPoll(); stopSatChart(); }
   if (earn) { wireEarnForm(); startEarnPoll(); } else { stopEarnPoll(); }
 }
 
+// ⭐ XMR-CASH-OUT: the default destination is this wallet's OWN coin, a fresh address a piece — the Bitcoin vault's for Bitcoin, a
+// fresh subaddress of the person's own Monero wallet for Monero (the core opens one a piece when the cash-out is recorded).
+function sellOwnWords(asset) {
+  const destination = reserveCoin(asset)?.usdm_destination;
+  if (destination !== 'vault' && destination !== 'subaddress') return {addr:'Enter a receiving address on the ' + asset + ' network'};
+  return destination === 'subaddress'
+    ? { button: 'My Monero wallet (fresh addresses)', title: 'A fresh subaddress of this wallet\'s own Monero for every piece — never reused', to: 'fresh addresses of your own Monero wallet', addr: 'Your Monero address to receive the payout (reusing an address links your pieces)' }
+    : { button: 'My vault (fresh addresses)', title: 'A fresh address of this wallet\'s own Bitcoin vault for every piece — never reused', to: 'fresh vault addresses', addr: 'Your BTC address to receive the payout (reusing an address links your pieces)' };
+}
+function sellDestWords() {
+  const w = sellOwnWords(state.sellAsset);
+  const row = reserveCoin(state.sellAsset);
+  const ready = row?.usdm_cashout === true;
+  if (!w.button) state.sellDest = 'outside';
+  else state.sellDest ||= 'vault';
+  const own = document.querySelector('#sellDestSeg [data-dest="vault"]');
+  own.classList.toggle('hidden', !w.button);
+  own.disabled = !w.button;
+  own.textContent = w.button || '';
+  own.title = w.title || '';
+  document.querySelectorAll('#sellDestSeg .seg-btn').forEach(b=>b.classList.toggle('active',b.dataset.dest===state.sellDest));
+  const ta = document.getElementById('sellPayoutAddr');
+  ta.placeholder = w.addr;
+  ta.classList.toggle('hidden',state.sellDest !== 'outside');
+  ta.disabled = !ready;
+  ta.oninput = sellRecompute;
+  document.getElementById('btnSellUsdm').disabled = !ready;
+}
+
 // Wire the Sell form: asset toggle, live receive-calc, and the Sell button → wallet_sell_usdm (confidential burn + peg-out).
 function wireSellForm() {
-  state.sellAsset = state.sellAsset || 'BTC';
   document.querySelectorAll('#sellAssetSeg .seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.asset === state.sellAsset);
     b.onclick = () => {
+      if (state.sellAsset !== b.dataset.asset) {
+        document.getElementById('sellPayoutAddr').value = '';
+        document.getElementById('sellRows').replaceChildren();
+        state.sellDest = 'vault';
+      }
       state.sellAsset = b.dataset.asset;
       document.querySelectorAll('#sellAssetSeg .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+      sellDestWords();
       state.sellPrice = null; sellRecompute();
     };
   });
+  sellDestWords();
   const inp = document.getElementById('sellAmount');
   if (inp && !inp._sellWired) { inp._sellWired = true; inp.addEventListener('input', sellRecompute); }
   const btn = document.getElementById('btnSellUsdm');
@@ -2950,8 +5668,7 @@ function wireSellForm() {
     b.classList.toggle('active', b.dataset.dest === state.sellDest);
     b.onclick = () => {
       state.sellDest = b.dataset.dest;
-      document.querySelectorAll('#sellDestSeg .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
-      const ta = document.getElementById('sellPayoutAddr'); if (ta) ta.classList.toggle('hidden', state.sellDest !== 'outside');
+      sellDestWords();
       sellRecompute();
     };
   });
@@ -2960,137 +5677,265 @@ function wireSellForm() {
 
 // ⭐ §BR-11 "BOND MY REWARDS" — OFF by default (bonding is the holder's choice). Turning it ON passes one confirmation that
 // names the cost ($0.00) and the 21-day unbonding; every later mining reward then goes straight into the custody bond.
-state.bondRewards = false;
-async function refreshBondRewards() {
-  try { const r = await walletCore('wallet_bond_rewards'); state.bondRewards = !!(r && r.on); } catch (_) { state.bondRewards = false; }
-  const on = state.bondRewards;
-  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-  set('bondRewardsState', on ? 'on' : 'off');
-  set('bondRewardsToggle', on ? 'Turn off' : 'Turn on');
-  set('bondRewardsHint', on
-    ? 'On: each SAT reward your node mines goes straight into your custody bond and earns the bonders\' fee share. Unbond any time — unbonding takes 21 days.'
-    : 'Off: the SAT your node mines lands in your spendable balance. On: each reward goes straight into your custody bond (unbonding takes 21 days).');
-}
-async function toggleBondRewards() {
-  const turnOn = !state.bondRewards;
-  if (turnOn && !(await confirmCost({ title: 'Bond my rewards?', confirmLabel: 'Bond my rewards',
-    lines: [{ label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Each SAT your node mines goes straight into your validator custody bond instead of your spendable balance, and earns the bonders\' share (25%) of every network fee, paid weekly. Your rewards stay yours: unbond any time — unbonding takes 21 days.' }))) return;
-  try { await walletCore('wallet_set_bond_rewards', { on: turnOn }); } catch (_) {}
-  await refreshBondRewards();
-}
-function wireBondRewards() {
-  const b = document.getElementById('bondRewardsToggle');
-  if (b && !b._wired) { b._wired = true; b.addEventListener('click', toggleBondRewards); }
-  refreshBondRewards();
+// Re-read a setting after saving. A rejected or malformed read is
+// unknown. An old dialog cannot apply to another wallet session.
+function wireWalletChoice(id, read, save, review, hint) {
+  const button = document.getElementById(id + 'Toggle');
+  if (!button) return;
+  const session = state.holdings;
+  const status = document.getElementById(id + 'State');
+  const detail = document.getElementById(id + 'Hint');
+  if (button.choiceSession === session && button.disabled) return;
+  button.choiceSession = session;
+  const current = () => holdingCurrent(session) && button.choiceSession === session;
+  const checked = async () => {
+    const value = await read().catch(() => null);
+    return walletReplyOk(value) && typeof value.on === 'boolean' ? value : null;
+  };
+  const paint = (r, warning) => {
+    if (!current()) return;
+    status.textContent = r ? (r.on ? 'on' : 'off') : 'Unavailable';
+    button.textContent = r ? (r.on ? 'Turn off' : 'Turn on') : 'Retry';
+    detail.textContent = warning || (r ? hint(r) : 'Cannot read this wallet’s setting. Retry to check it.');
+    button.disabled = false;
+    button.onclick = async () => {
+      if (!current() || button.disabled) return;
+      button.disabled = true;
+      const prior = await checked();
+      if (!current()) return;
+      if (!r || !prior || prior.on !== r.on) return paint(prior);
+      const on = !prior.on;
+      if (on) {
+        const terms = review(prior);
+        if (!terms) return paint(prior, 'Cannot verify the fee. The setting is unchanged.');
+        if (!await confirmCost(terms)) return paint(prior);
+      } else {
+        const name = button.closest('.settings-row')?.querySelector('.settings-k')?.textContent || 'this setting';
+        if (!await confirmCost({title:'Turn off ' + name + '?', confirmLabel:'Turn off',
+          lines:[{label:'Fee to turn off', usd:0}],
+          warning:'This changes future choices. Existing transactions are unaffected.'})) return paint(prior);
+      }
+      if (!current()) return;
+      const answer = await save(on).catch(() => null);
+      if (!current()) return;
+      const stored = await checked();
+      const warning = !stored ? 'Cannot verify this change. Retry to read the current setting.' :
+        stored.on !== on ? 'The change was not saved. The current setting is shown.' :
+        !walletReplyOk(answer) || answer.on !== on ? 'The save response was unclear. The current setting was read back.' : '';
+      paint(stored, warning);
+    };
+  };
+  button.disabled = true;
+  status.textContent = 'Checking…';
+  button.textContent = 'Checking…';
+  detail.textContent = '';
+  checked().then(r => paint(r));
 }
 
-// ⭐ §BR-8 "TAKE MY REWARDS IN BITCOIN" — OFF by default. Turning it ON passes one confirmation naming what each cash-out
-// costs; every claimed reward is then tallied and cashed out privately (standard pieces, the privacy delay) to the vault.
-state.rewardsBtc = false;
-async function refreshRewardsBtc() {
-  let tally = 0;
-  try { const r = await walletCore('wallet_rewards_in_btc'); state.rewardsBtc = !!(r && r.on); tally = Number((r && r.tally_usdm) || 0); } catch (_) { state.rewardsBtc = false; }
-  const on = state.rewardsBtc;
-  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-  set('rewardsBtcState', on ? 'on' : 'off');
-  set('rewardsBtcToggle', on ? 'Turn off' : 'Turn on');
-  set('rewardsBtcHint', on
-    ? 'On: rewards are cashed out privately to your Bitcoin vault once they reach one payout piece (' + usdText(tally) + ' waiting).'
-    : 'Off: rewards stay USDm. On: once your rewards reach one payout piece, they are cashed out privately to your Bitcoin vault.');
+function wireBondRewards() {
+  wireWalletChoice('bondRewards', () => walletCore('wallet_bond_rewards'),
+    on => walletCore('wallet_set_bond_rewards', {on}),
+    () => ({ title: 'Bond my rewards?', confirmLabel: 'Bond my rewards',
+      lines: [{label:'Network fee', usd:0, detail:'no USDm is spent'}],
+      warning: 'Each SAT your node mines goes straight into your validator custody bond and earns the bonders’ share (25%) of every network fee, paid weekly. The default unbonding window is 21 days.' }),
+    r => r.on ? 'Mining rewards go to your custody bond. The default unbonding window is 21 days.' :
+      'Mining rewards go to your spendable balance. If bonded, the default unbonding window is 21 days.');
 }
-async function toggleRewardsBtc() {
-  const turnOn = !state.rewardsBtc;
-  if (turnOn && !(await confirmCost({ title: 'Take my rewards in Bitcoin?', confirmLabel: 'Take rewards in Bitcoin',
-    lines: [{ label: 'Network fee per payout piece', usd: 0.001, detail: 'the flat network fee on each piece burned' },
-      appFeeLine('Wallet fee (0.10% of each cash-out)', 0)],
-    warning: 'Each reward you claim is cashed out to a fresh address in your Bitcoin vault once it reaches one payout piece (0.0001 BTC). The privacy delay applies: pieces arrive within about 1–24 hours. Under one piece stays as USDm until more rewards arrive.' }))) return;
-  try { await walletCore('wallet_set_rewards_in_btc', { on: turnOn }); } catch (_) {}
-  await refreshRewardsBtc();
-}
-// ⭐ §BR-8 B8-b THE REMIXER — OFF by default; one confirmation naming the per-round Bitcoin fee in dollars.
-state.remix = false;
-async function refreshRemix() {
-  try { const r = await walletCore('wallet_remix'); state.remix = !!(r && r.on); } catch (_) { state.remix = false; }
-  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-  set('remixState', state.remix ? 'on' : 'off');
-  set('remixToggle', state.remix ? 'Turn off' : 'Turn on');
-}
-async function toggleRemix() {
-  const turnOn = !state.remix;
-  if (turnOn && !(await confirmCost({ title: 'Remix to widen private rounds?', confirmLabel: 'Start remixing',
-    lines: [{ label: 'Bitcoin network fee per round', usd: 0.3, detail: 'paid to Bitcoin miners from your vault coin' }],
-    warning: 'Bitcoin in your vault keeps joining private deposit rounds, becomes USDm, then cashes back out to your vault after the privacy delay. Your coins stay yours at every step; each round costs a Bitcoin network fee. Remixing is paid through the bonders\' share of network fees.' }))) return;
-  try { await walletCore('wallet_set_remix', { on: turnOn }); } catch (_) {}
-  await refreshRemix();
-}
-function wireRemix() {
-  const b = document.getElementById('remixToggle');
-  if (b && !b._wired) { b._wired = true; b.addEventListener('click', toggleRemix); }
-  refreshRemix();
-}
+
 function wireRewardsBtc() {
-  const b = document.getElementById('rewardsBtcToggle');
-  if (b && !b._wired) { b._wired = true; b.addEventListener('click', toggleRewardsBtc); }
-  refreshRewardsBtc();
+  wireWalletChoice('rewardsBtc', () => walletCore('wallet_rewards_in_btc'),
+    on => walletCore('wallet_set_rewards_in_btc', {on}),
+    r => validPaymentAmount(r.fee_atomic) ? {
+      title:'Take my rewards in Bitcoin?', confirmLabel:'Take rewards in Bitcoin',
+      lines:[{label:'Network fees per payout piece', usdAtomic:r.fee_atomic,
+        detail:'Includes staging and claiming. Bitcoin miner fees also apply.'}],
+      warning:'Final, spendable rewards can be converted to Bitcoin once they cover a payout piece and both fees. Smaller amounts stay in USDm. Payouts to your vault include a privacy delay.'
+    } : null,
+    r => {
+      const tally = r.tally_atomic === '0' || validPaymentAmount(r.tally_atomic)
+        ? potDecimal(r.tally_atomic) + ' USDm in final, spendable rewards available for conversion.' : 'Checking reward finality…';
+      const prior = validPaymentAmount(r.legacy_unverified_atomic)
+        ? ' The older tally of ' + potDecimal(r.legacy_unverified_atomic) + ' USDm lacks individual receipts and is excluded from automatic payouts.' : '';
+      return (r.on ? tally : 'Rewards stay in USDm while this setting is off.') + prior;
+    });
+}
+
+function wireRemix() {
+  wireWalletChoice('remix', () => walletCore('wallet_remix'),
+    on => walletCore('wallet_set_remix', {on}),
+    () => ({ title:'Remix to widen private rounds?', confirmLabel:'Start remixing',
+      lines:[{label:'Example Bitcoin network fee per round', usd:0.3,
+        detail:'Illustration only. Actual miner fees vary and can be higher. Each round draws from your vault.'}],
+      warning:'Bitcoin in your vault keeps joining private deposit rounds, becomes USDm, then cashes back out to your vault after the privacy delay. Every round costs a Bitcoin network fee.' }),
+    r => r.on ? 'Remixing is on. Bitcoin miner fees apply to each round.' : 'Automatic remixing is off.');
 }
 
 // ⭐ §BR-3 17.3 — DELEGATE SAT: one tap delegates to a validator (any seated one by default), one tap undelegates all; a
 // matured undelegation returns to the balance by itself. Every value-moving tap passes one confirmation naming the cost
 // ($0.00), the 21-day unbonding and the slashing risk.
-async function refreshDelegations() {
+function refreshDelegations(background = false) {
+  return readGovernanceCard('wallet_delegations', background, renderDelegations);
+}
+// A stored position has its own maturity. Only the tip and tick length
+// come from the current snapshot. A zero delay still requires release.
+function delegationWaitMs(schedule, maturity) {
+  const {tip_tick:tip, tick_ms:ms} = schedule || {};
+  if (!Number.isSafeInteger(tip) || tip < 0 || !Number.isSafeInteger(ms) || ms <= 0 ||
+      !Number.isSafeInteger(maturity) || maturity <= 0) return null;
+  const wait = Math.max(0, maturity - tip) * ms;
+  return Number.isSafeInteger(wait) ? wait : null;
+}
+function renderDelegations(r) {
+  if (!confirmedWalletRead(r)) r = null;
   const list = document.getElementById('delegateList');
   const avail = document.getElementById('delegateAvail');
-  let r = null;
-  try { r = await walletCore('wallet_delegations'); } catch (_) { r = null; }
   if (avail) avail.textContent = 'Validators: ' + (r && r.validators_to_delegate_to != null ? r.validators_to_delegate_to : '—');
   const vl = document.getElementById('delegateValidators');
   if (vl) {
-    const vs = (r && r.validators) || [];
+    const vs = Array.isArray(r?.validators) ? r.validators.filter(v =>
+      /^[0-9a-f]{64}$/i.test(v?.validator) && bondUnits(v.sat_atomic) && v.sat_atomic !== '0') : [];
+    window.renderValidatorWeights?.(vs.length === r?.validators_to_delegate_to && vs.length === r?.validators?.length ? vs : null);
     vl.innerHTML = vs.length ? vs.map((v) => '<div class="validator-row" data-vid="' + escapeHtml(v.validator) + '">' + escapeHtml(String(v.validator).slice(0, 12)) + '… · ' +
-      escapeHtml(Number(v.sat).toLocaleString(undefined, { maximumFractionDigits: 8 })) + ' SAT bonded · tap to choose</div>').join('') : '';
+      escapeHtml(bondAmount(v.sat_atomic)) + ' bonded · tap to choose</div>').join('') : '';
     vl.querySelectorAll('.validator-row').forEach((el) => el.addEventListener('click', () => {
       const f = document.getElementById('delegateValidator'); if (f) f.value = el.getAttribute('data-vid');
     }));
   }
   if (!list) return;
-  const rows = (r && r.delegations) || [];
+  const rows = r?.delegations;
+  const waits = Array.isArray(rows) && rows.map(d => delegationWaitMs(r.schedule,d?.matures_at_tick));
+  if (!waits || rows.some((d,i) => !bondUnits(d?.sat_atomic) || d.sat_atomic === '0' ||
+      !['delegated','unbonding','releasing'].includes(d.state) ||
+      (d.state === 'delegated' ? !/^[0-9a-f]{64}$/i.test(d.validator) :
+        waits[i] === null || (d.state === 'releasing') !== (waits[i] === 0)))) {
+    list.textContent = 'Delegation status unavailable.';
+    return;
+  }
   if (!rows.length) { list.textContent = 'You have no delegated SAT.'; return; }
-  list.innerHTML = rows.map((d) => {
-    if (d.state === 'delegated') return '<div>' + escapeHtml(String(d.sat)) + ' SAT delegated to ' + escapeHtml(String(d.validator).slice(0, 12)) + '…' +
-      (d.earned_usdm > 0 ? ' · earned ' + escapeHtml(usdText(d.earned_usdm)) + ' (paid to your balance automatically)' : '') + '</div>';
-    if (d.state === 'releasing') return '<div>' + escapeHtml(String(d.sat)) + ' SAT unbonded — returning to your balance now</div>';
-    return '<div>' + escapeHtml(String(d.sat)) + ' SAT unbonding — back in about ' + escapeHtml(String(Math.max(0, Math.ceil(d.days_left || 0)))) + ' days</div>';
+  list.innerHTML = rows.map((d,i) => {
+    const sat = potDecimal(d.sat_atomic);
+    const row = '<div data-state="' + d.state + '" data-atomic="' + d.sat_atomic + '"';
+    if (d.state === 'delegated') return row + ' data-validator="' + escapeHtml(d.validator) + '">' +
+      escapeHtml(sat) + ' SAT delegated to ' + escapeHtml(d.validator.slice(0, 12)) + '…' +
+      (bondUnits(d.earned_atomic) ? ' · earned ' + usdAtomicText(d.earned_atomic) + ' USDm' : ' · earnings unavailable') + '</div>';
+    const pending = row + ' data-maturity="' + d.matures_at_tick + '">' + escapeHtml(sat) + ' SAT';
+    if (d.state === 'releasing') return pending + ' · release pending since chain tick ' + d.matures_at_tick +
+      '. Check your spendable balance for the return.</div>';
+    return pending + ' unbonding · ' + chainDurationText(waits[i]) +
+      ' of chain time remaining · matures at chain tick ' + d.matures_at_tick + '</div>';
   }).join('');
 }
+function delegationReceipt(row) {
+  return confirmedWalletRead(row) && row.verdict === 'PUBLISHED' && row.fee_atomic === '0' &&
+    typeof row.validator === 'string' && /^[0-9a-f]{64}$/i.test(row.validator) &&
+    typeof row.sat_atomic === 'string' && /^[1-9]\d{0,19}$/.test(row.sat_atomic) && BigInt(row.sat_atomic) <= 0xffffffffffffffffn;
+}
 async function doDelegate() {
-  const st = document.getElementById('delegateStatus');
-  const amt = parseFloat((document.getElementById('delegateAmount') || {}).value || '0');
-  const vid = ((document.getElementById('delegateValidator') || {}).value || '').trim();
-  if (!(amt > 0)) { st.className = 'send-status err'; st.textContent = 'Enter a SAT amount to delegate.'; return; }
-  if (!(await confirmCost({ title: 'Delegate ' + amt + ' SAT?', confirmLabel: 'Delegate',
-    lines: [{ label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Your SAT joins ' + (vid ? 'this validator\'s' : 'a validator\'s') + ' custody weight and earns the bonders\' share of every network fee. Undelegating takes 21 days. It earns at that validator\'s uptime. If the validator is slashed for double-signing or a bad key, only its own bond is burned and your SAT comes back; if it is slashed for helping steal from the reserve, the SAT delegated to it is lost with it.' }))) return;
-  st.className = 'send-status'; st.textContent = 'Delegating…';
+  const st = document.getElementById('delegateStatus'), btn = document.getElementById('btnDelegate');
+  const input = document.getElementById('delegateAmount'), field = document.getElementById('delegateValidator');
+  if (btn.disabled) return;
+  const text = input.value, units = validatorSatUnits(text), vid = field.value.trim().toLowerCase();
+  const session = state.holdings;
+  const error = msg => { st.className = 'send-status err'; st.textContent = msg; };
+  if (!units) return error('Enter a SAT amount in whole base units.');
+  if (vid && !/^[0-9a-f]{64}$/.test(vid)) return error('Enter a complete validator ID or leave it empty for any seated validator.');
+  const shown = bondAmount(units);
+  const review = beginValidatorReview(['btnDelegate','btnUndelegate']);
+  if (!review) return;
+  const current = () => review.current() && session === state.holdings;
+  const changed = () => input.value !== text || field.value.trim().toLowerCase() !== vid;
   try {
-    const r = await walletCore('wallet_delegate_sat', { amountSat: amt, vidHex: vid });
-    st.className = 'send-status ok';
-    st.textContent = (r && r.verdict === 'PUBLISHED') ? ('Delegated ' + amt + ' SAT — it counts once the block carrying it settles.') : ('Not delegated: ' + ((r && r.detail) || 'the node did not accept it'));
-  } catch (e) { st.className = 'send-status err'; st.textContent = 'Not delegated: ' + (e && (e.message || e)); }
-  refreshDelegations();
+    st.className = 'send-status'; st.textContent = 'Checking spendable SAT…';
+    const funds = await refreshBondAvail();
+    if (!current()) return;
+    st.textContent = '';
+    if (!funds?.largest) return error('Cannot verify the SAT available for delegation. Nothing was submitted.');
+    if (changed()) return error('The delegation changed. Review it again.');
+    if (units > BigInt(funds.largest)) return error('One note must cover the delegation. You can delegate up to ' + bondAmount(funds.largest) + '.');
+    const remaining = bondAmount(BigInt(funds.total) - units);
+    if (!(await confirmCost({ title: 'Delegate ' + shown + '?', confirmLabel: 'Delegate',
+      lines: [{ label:'Your SAT', usd:null, detail:'Spendable now: ' + bondAmount(funds.total) +
+        ' · Largest note: ' + bondAmount(funds.largest) + ' · After settlement: ' + remaining },
+        { label: 'Validator', usd: null, detail: vid || 'Any seated validator, selected by the wallet' },
+        { label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
+      warning: 'Your SAT joins the validator’s custody weight. Rewards depend on its uptime. The default unbonding window is 21 days. Epoch rounding and release add time. If the validator is slashed for double-signing or a bad key, only its own bond is burned and your SAT comes back. If it helps steal from the reserve, you lose the SAT delegated to it.' }))) return;
+    if (!current()) return;
+    if (changed() || funds.total !== governanceFunds?.total || funds.largest !== governanceFunds?.largest)
+      return error('The delegation or spendable SAT changed. Review it again.');
+    st.className = 'send-status'; st.textContent = 'Submitting delegation…';
+    const r = await walletCore('wallet_delegate_sat', { amountSat: atomicDecimal(units, 8), vidHex: vid });
+    if (!current()) return;
+    if (!delegationReceipt(r) || r.sat_atomic !== String(units) || (vid && vid !== r.validator.toLowerCase())) {
+      return error('Delegation unconfirmed. Check the delegation list before trying again.');
+    }
+    st.textContent = 'Delegation submitted for ' + shown + ' to ' + r.validator + ' · confirmation pending.';
+    refreshDelegations();
+  } catch (e) {
+    if (current())
+      error('Delegation unconfirmed. ' + String(e?.message || e));
+  }
+  finally { review.finish(); }
 }
 async function doUndelegate() {
   const st = document.getElementById('delegateStatus');
-  if (!(await confirmCost({ title: 'Undelegate all your SAT?', confirmLabel: 'Undelegate',
-    lines: [{ label: 'Network fee', usd: 0, detail: 'no USDm is spent' }],
-    warning: 'Your delegated SAT stops earning now and returns to your spendable balance by itself after the 21-day unbonding period.' }))) return;
-  st.className = 'send-status'; st.textContent = 'Undelegating…';
+  const review = beginValidatorReview(['btnDelegate','btnUndelegate']);
+  if (!review) return;
+  const {current} = review;
+  const pair = row => {
+    if (typeof row?.validator !== 'string' || !/^[0-9a-f]{64}$/.test(row.validator) ||
+        !bondUnits(row.sat_atomic) || row.sat_atomic === '0') throw Error('Cannot verify a delegated amount.');
+    return [row.validator, row.sat_atomic];
+  };
+  st.className = 'send-status';
+  st.textContent = 'Checking your delegations…';
   try {
-    const r = await walletCore('wallet_undelegate_sat');
-    const n = (r && r.undelegated) ? r.undelegated.length : 0;
-    st.className = 'send-status ok'; st.textContent = 'Undelegated ' + n + ' delegation' + (n === 1 ? '' : 's') + ' — back in your balance in 21 days.';
-  } catch (e) { st.className = 'send-status err'; st.textContent = 'Not undelegated: ' + (e && (e.message || e)); }
-  refreshDelegations();
+    const preview = await walletCore('wallet_delegations');
+    const list = preview?.delegations, schedule = preview?.schedule;
+    if (!current()) return;
+    if (!confirmedWalletRead(preview) || !Array.isArray(list) || list.some(row => !['delegated','unbonding','releasing'].includes(row?.state))) {
+      throw Error('Cannot verify your delegation list.');
+    }
+    const reviewed = list.filter(row => row.state === 'delegated').map(pair).sort();
+    if (!reviewed.length) throw Error('No active delegations to return.');
+    const {tip_tick:tip, window_ticks:windowTicks, matures_at_tick:maturity} = schedule || {};
+    const wait = delegationWaitMs(schedule, maturity);
+    if (wait === null || !Number.isSafeInteger(windowTicks) || windowTicks <= 0 || maturity - tip < windowTicks) {
+      throw Error('Cannot verify the undelegation schedule.');
+    }
+    const delay = chainDurationText(wait);
+    const total = reviewed.reduce((sum, [,units]) => sum + BigInt(units), 0n);
+    if (!bondUnits(String(total))) throw Error('The delegated SAT total is out of range.');
+    const lines = reviewed.map(([validator,units]) => ({label:bondAmount(units),usd:null,detail:validator}));
+    lines.push({label:'Network fee',usd:0,detail:'no USDm is spent'});
+    st.textContent = '';
+    if (!(await confirmCost({ title: 'Undelegate ' + bondAmount(total) + '?', confirmLabel: 'Undelegate', lines,
+      warning: 'Current chain tick ' + tip + '. Scheduled maturity at tick ' + maturity + ' in ' + delay +
+        ' of chain time. The window can differ from the 21-day default. Earnings stop at settlement. You can spend the SAT only after release.' }))) return;
+    if (!current()) return;
+    st.className = 'send-status'; st.textContent = 'Submitting undelegations…';
+    const r = await walletCore('wallet_undelegate_sat', {reviewed,schedule}), rows = r?.undelegated;
+    if (!current()) return;
+    if (!confirmedWalletRead(r) || !Array.isArray(rows) || rows.length !== reviewed.length || rows.length !== r.requested ||
+        !rows.every(row => delegationReceipt(row) && bondUnits(row.yield_atomic)) ||
+        rows.map(pair).sort().some(([id,n], i) => id !== reviewed[i][0] || n !== reviewed[i][1]) ||
+        !Number.isSafeInteger(r.tip_tick) || r.tip_tick < tip || r.matures_at_tick !== maturity || maturity - r.tip_tick < windowTicks) {
+      throw new Error('Check your delegation list before trying again.');
+    }
+    // The submitted yield can differ from a preview taken at an earlier
+    // tick. It is separate from the SAT principal, and still pending.
+    const submitted = rows.reduce((sum,row) => sum + BigInt(row.yield_atomic), 0n);
+    const totals = {verdict:'PUBLISHED',fee_atomic:'0',sat_atomic:String(total),yield_atomic:String(submitted)};
+    if (!bondUnits(totals.yield_atomic) ||
+        Object.entries(totals).some(([key,value]) => Object.hasOwn(r,key) && r[key] !== value)) {
+      throw new Error('The receipt totals do not match. Check your delegation list before trying again.');
+    }
+    st.textContent = 'Undelegation submitted for ' + potDecimal(total) + ' SAT · confirmation pending. Submitted yield ' +
+      potDecimal(submitted) + ' USDm · network fee $0.00. Scheduled maturity at chain tick ' + maturity +
+      '. Check your spendable balance for the return.';
+  } catch (e) {
+    if (!current()) return;
+    st.className = 'send-status err'; st.textContent = 'Undelegation unconfirmed. ' + String(e?.message || e);
+  } finally { review.finish(); if (current()) refreshDelegations(); }
 }
 function wireDelegations() {
   const d = document.getElementById('btnDelegate');
@@ -3305,8 +6150,8 @@ async function refreshAutoOpsec() {
   set('sellOpsecToggle', on ? 'Turn off' : 'Turn on');
   set('settingsOpsecToggle', on ? 'Turn off' : 'Turn on');
   set('sellOpsecHint', on
-    ? 'Each piece pays in a random batch within 24 hours, among many same-size payouts, to a fresh address — automatically.'
-    : 'Pieces pay in the next batch. Not private: they can be matched to your deposits.');
+    ? 'Each piece targets a random batch within 24 hours. Payout may take longer.'
+    : 'Pieces target the next batch. Their timing can be matched to your deposits.');
   const row = document.getElementById('sellOpsecRow'); if (row) row.classList.toggle('opsec-off', !on);
 }
 async function toggleAutoOpsec() {
@@ -3421,35 +6266,103 @@ function wireNetworkChoice() {
 }
 
 function cashOutInputs() {
-  const amount = parseFloat((document.getElementById('sellAmount') || {}).value || '0');
-  const asset = state.sellAsset || 'BTC';
+  const text = (document.getElementById('sellAmount') || {}).value || '';
+  const amount = paymentUnits(text) ? Number(text) : 0;
+  const asset = state.sellAsset;
   const outside = state.sellDest === 'outside';
   const payout = outside ? ((document.getElementById('sellPayoutAddr') || {}).value || '').trim() : '';
   const fast = !state.autoOpsec; // Auto-OPSEC off = pay now (next batch); on = the random batch, always
-  return { amount, asset, outside, payout, fast };
+  return { amount, asset, outside, payout, fast, net: state.net, view: state.view, mode: state.buyMode, revision:_paymentRevision };
+}
+
+// A preview and a concurrent request for confirmation may share one read. A later press
+// always prices a new plan. Its price and scale already describe USDm atoms per payout atom.
+let pendingCashQuote;
+function cashOutQuote(form) {
+  const requested = paymentUnits(String(form.amount));
+  if (!requested) return Promise.reject(Error('Enter a positive amount with up to eight decimal places.'));
+  const key = JSON.stringify(form);
+  if (pendingCashQuote?.key === key) return pendingCashQuote.read;
+  const { amount, asset, payout, fast, outside } = form;
+  const row = reserveCoin(asset);
+  if (!row?.usdm_cashout) return Promise.reject(Error('No verified payout route for this coin.'));
+  if ((outside && !payout) || (row.usdm_destination === 'external' && (!outside || !payout))) {
+    return Promise.reject(Error('Enter a receiving address on the ' + asset + ' network.'));
+  }
+  const read = walletCore('wallet_cash_out_quote', { usdm_amount: amount, asset, payout_to: payout, fast,
+    ...(form.swapId != null ? { redeem_swap_id: form.swapId } : {}) })
+    .then(q => {
+      if (q?.redeem_swap_id !== form.swapId || typeof q?.review_id !== 'string' ||
+          !/^(?!0{64}$)[a-f0-9]{64}$/.test(q.review_id)) {
+        throw new Error('The quote does not identify this cash-out. Review it again.');
+      }
+      const pieceOk = p => Number.isSafeInteger(p?.burn_atomic) && p.burn_atomic > 0 &&
+        Number.isSafeInteger(p.piece_atomic) && p.piece_atomic > 0 && (!outside || p.payout_to === payout);
+      if (q?.asset !== asset || q.fast !== fast || q.usdm_requested !== amount ||
+          !Array.isArray(q.pieces) || !q.pieces.length || q.parts_total !== q.pieces.length || !q.pieces.every(pieceOk)) {
+        throw new Error('The plan does not match this cash-out.');
+      }
+      const burned = q.pieces.reduce((n, p) => n + p.burn_atomic, 0);
+      const gross = q.pieces.reduce((n, p) => n + p.piece_atomic, 0);
+      const fee = q.bitcoin_fee_sats;
+      const per = 10 ** row.decimals;
+      const px = Number(q.price) / q.scale * per / 1e8;
+      const network = paymentUnits(String(q.network_fee_usdm));
+      const remainder = q.remainder_usdm === 0 ? 0 : paymentUnits(String(q.remainder_usdm));
+      if (!Number.isFinite(px) || px <= 0 || !(Number(q.price) > 0) || !(q.scale > 0) ||
+          ![burned, gross, fee, network, remainder].every(Number.isSafeInteger) || fee < 0 || fee >= gross ||
+          !Number.isFinite(q.network_fee_usdm) || q.network_fee_usdm <= 0 ||
+          !Number.isFinite(q.remainder_usdm) || q.remainder_usdm < 0 ||
+          q.app_fee_atomic !== String(BigInt(requested)/1000n) ||
+          network !== 2 * q.pieces.length * paymentUnits(String(NETWORK_FEE_USD)) ||
+          burned + network + remainder !== requested) {
+        throw new Error('The cash-out price, amounts or fees are unavailable or inconsistent.');
+      }
+      return { q, per, px, decimals:row.decimals, total: gross - fee, burned: burned / 1e8, requested, network, remainder, burnAtomic:burned };
+    }).finally(() => { if (pendingCashQuote?.read === read) pendingCashQuote = undefined; });
+  pendingCashQuote = { key, read };
+  return read;
+}
+
+function cashOutCurrent(form) {
+  return JSON.stringify(form) === JSON.stringify(cashOutInputs());
 }
 
 // The plan, rendered in dollars: pieces, the delay window, what stays USDm. One line per piece.
-function cashOutPlanHtml(q, px) {
+// ⭐ A-F246: `opts.onCard` — the plan shown on a redeeming swap's card (no "Send the rest now" there: that chip is wired by the
+// Sell tab's list). Each part carries its state as `data-st`, the plan's own word for it, so a reader never parses the label.
+function cashOutStaged(c) {
+  return ['staged', 'claimed', 'redeemed'].includes(c?.status);
+}
+
+function cashOutPlanHtml(q, opts) {
+  const onCard = !!(opts && opts.onCard);
   const pieces = (q.pieces || []);
-  const per = q.asset === 'XMR' ? 1e12 : 1e8; // a piece is piconero on Monero's ledger, satoshis on Bitcoin's
-  const coins = (n) => (Number(n) / per).toLocaleString(undefined, { maximumFractionDigits: q.asset === 'XMR' ? 12 : 8 });
-  const usdOf = (units) => (px ? ' (' + usdText(Number(units) / per * px) + ')' : '');
+  const digits = satCoinRow(q.asset)?.decimals;
+  const per = 10 ** digits;
+  const coins = n => Number.isInteger(digits) && Number.isSafeInteger(n) ? atomicDecimal(n,digits) : 'Amount unavailable';
+  const px = Number(q.price) / q.scale * per / 1e8;
+  const usdOf = units => Number.isFinite(px) && px > 0 ? ' (' + usdText(Number(units) / per * px) + ' at quote, before fees)' : '';
   const list = pieces.map((c, i) => {
     const st = c.status || 'pending';
-    const label = st === 'redeemed' ? '✓ burned at its batch, in the payout queue' : st === 'claimed' ? '✓ private claim sent — burned and paid at its batch (your device can be off)' : st === 'staged' ? '… set aside; keep the app open about 10 minutes to send its private claim' : st.startsWith('failed') ? '⚠ ' + escapeHtml(st.slice(7)) : 'waiting for funds to settle';
-    const when = Number(c.pay_after) > 0 && Number(q.tip) > 0 ? ' · pays after block ' + Number(c.pay_after).toLocaleString() + ' (≈ ' + Math.max(0, (Number(c.pay_after) - Number(q.tip)) * 0.5 / 3600).toFixed(1) + ' h)' : (Number(c.pay_after) === 0 ? ' · next batch' : '');
-    return '<div class="cashout-piece"><span>Part ' + (i + 1) + ': <b>' + coins(c.piece_atomic) + ' ' + escapeHtml(q.asset) + '</b>' + usdOf(c.piece_atomic) + ' → <code>' + escapeHtml(String(c.payout_to).slice(0, 14)) + '…</code></span><span class="cashout-piece-st">' + label + when + '</span></div>';
+    // CLAIM-NEVER-STRANDS: a staged piece whose claim a node refused is still yours and is tried again by itself; say so plainly
+    const refused = st === 'staged' && c.claim_refused ? '⚠ set aside and still yours; the network refused its claim (' + escapeHtml(String(c.claim_refused)) + ') — this wallet tries again by itself' : '';
+    const label = st === 'redeemed' ? 'Burn recorded' : st === 'claimed' ? 'Claim submitted. Burn unverified' : refused ? refused : st === 'staged' ? 'Set aside. Keep the app open to send its private claim' : st.startsWith('failed') ? '⚠ ' + escapeHtml(st.slice(7)) : 'waiting for funds to settle';
+    // pay_after is a chain time in ms (never a block height): the hours left are read from the chain's own clock, at no assumed pace
+    const msLeft = Number(c.pay_after) - Number(q.chain_now_ms || 0);
+    const when = Number(c.pay_after) > 0 && Number(q.chain_now_ms) > 0 ? (msLeft > 0 ? ' · eligible in about ' + (msLeft / 3600000).toFixed(1) + ' h' : ' · batch window open') : (Number(c.pay_after) === 0 ? ' · next batch' : '');
+    const dest = c.payout_to ? '<code>' + escapeHtml(String(c.payout_to).slice(0, 14)) + '…</code>' : escapeHtml(sellOwnWords(q.asset).to || 'destination unavailable');
+    return '<div class="cashout-piece" data-st="' + escapeHtml(st) + '"><span>Part ' + (i + 1) + ': <b>' + coins(c.piece_atomic) + ' ' + escapeHtml(q.asset) + '</b>' + usdOf(c.piece_atomic) + ' → ' + dest + '</span><span class="cashout-piece-st">' + label + when + '</span></div>';
   }).join('');
   const rem = Number(q.remainder_usdm || 0);
   return '<div class="cashout-plan" data-plan="' + escapeHtml(q.plan_id || '') + '">' +
-    '<div class="cashout-head"><b>' + Number(q.parts_sent || 0) + ' of ' + Number(q.parts_total || 0) + ' parts sent</b>' +
+    '<div class="cashout-head"><b>' + pieces.filter(cashOutStaged).length + ' of ' + pieces.length + ' parts set aside</b> · Payout unverified' +
     (q.fast ? ' · fast' : ' · about ' + Number(q.about_hours_left || 0).toFixed(1) + ' h left') +
-((q.parts_pending || 0) > 0 && !q.fast && !state.autoOpsec ? ' <button class="chip" data-fast-now="' + escapeHtml(q.plan_id || '') + '">Send the rest now</button>' : '') + '</div>' +
+(!onCard && (q.parts_pending || 0) > 0 && !q.fast && !state.autoOpsec ? ' <button class="chip" data-fast-now="' + escapeHtml(q.plan_id || '') + '">Send the rest now</button>' : '') + '</div>' +
     list + (rem > 0 ? '<div class="cashout-rem">' + rem.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm stays USDm (below the smallest piece)</div>' : '') + '</div>';
 }
 
-let _cashOutPoll = null;
+let _cashOutPoll = null, _cashOutRead = 0;
 function stopCashOutPoll() { if (_cashOutPoll) { clearTimeout(_cashOutPoll); _cashOutPoll = null; } }
 function startCashOutPoll() {
   stopCashOutPoll();
@@ -3463,45 +6376,55 @@ function startCashOutPoll() {
 async function renderCashOutPlans(fastNow) {
   const el = document.getElementById('cashOutPlans');
   if (!el) return;
+  const read = ++_cashOutRead, net = state.net, revision = _paymentRevision;
+  const current = () => el.isConnected && net === state.net && revision === _paymentRevision &&
+    state.view === 'buy' && state.buyMode === 'sell';
   try {
-    const px = await assetUsdPrice(state.sellAsset || 'BTC').catch(() => null);
     const r = await walletCore('wallet_cash_out_progress', { fast_now: fastNow || null });
+    if (!current() || read !== _cashOutRead) return;
     const plans = (r && r.plans) || [];
     if (!plans.length) { el.innerHTML = ''; return; }
-    el.innerHTML = '<div class="panel-head"><span>Cash-outs</span></div>' + plans.map((q) => cashOutPlanHtml(q, px)).join('');
+    el.innerHTML = '<div class="panel-head"><span>Cash-outs</span></div>' + plans.map((q) => cashOutPlanHtml(q)).join('');
     el.querySelectorAll('[data-fast-now]').forEach((b) => { b.onclick = async () => {
       if (!(await confirmCost({ title: 'Send the rest now', confirmLabel: 'Send now', lines: [feeLine()],
-        warning: 'The remaining parts pay in the next batch instead of a random one. Less private: their timing can be matched to this cash-out.' }))) return;
-      renderCashOutPlans(b.dataset.fastNow);
+        warning: 'The remaining parts target the next batch. Their timing can be matched to this cash-out.' }))) return;
+      if (current() && !state.autoOpsec) renderCashOutPlans(b.dataset.fastNow);
     }; });
-  } catch (e) { el.innerHTML = '<div class="settings-empty">' + escapeHtml(String(e && (e.message || e))) + '</div>'; }
+  } catch (e) {
+    if (current() && read === _cashOutRead) el.textContent = String(e?.message || e);
+  }
 }
 
 // LIVE sell receive-calc: burning N USDm releases ≈ $N of reserve value → that USD ÷ the live asset price in BTC/XMR.
 async function sellRecompute() {
   const el = document.getElementById('sellReceiveCalc');
   if (!el) return;
-  const { amount, asset, outside, payout, fast } = cashOutInputs();
+  const form = cashOutInputs();
+  const { amount, asset, outside, payout, fast } = form;
+  if (!reserveCoin(asset)?.usdm_cashout) {
+    el.textContent = asset ? asset + ' cash-out is unavailable. No verified payout route.' : 'No USDm reserves available.';
+    return;
+  }
   if (!(amount > 0)) { el.textContent = 'Enter a USDm amount to see your pieces and how much ' + asset + ' you\'ll receive.'; return; }
-  if (asset !== 'BTC') { el.textContent = 'Monero cash-outs pay through the Monero lane: enter a Monero address.'; return; }
+  // XMR-CASH-OUT: an empty outside Monero address is never priced as the own wallet's plan (it was not priced at all: "Monero
+  // cash-outs pay through the Monero lane")
+  if (outside && !payout) { el.textContent = 'Enter a receiving address on the ' + asset + ' network.'; return; }
   el.textContent = 'Pricing your cash-out at the chain\'s certified mark…';
   try {
-    const q = await walletCore('wallet_cash_out_quote', { usdm_amount: amount, asset, payout_to: payout, fast });
-    if (parseFloat((document.getElementById('sellAmount') || {}).value || '0') !== amount) return;
-    const px = await assetUsdPrice(asset).catch(() => null);
-    const per = asset === 'XMR' ? 1e12 : 1e8; // piconero on Monero's ledger, satoshis on Bitcoin's
+    const { q, px, per, total, decimals } = await cashOutQuote(form);
+    if (!cashOutCurrent(form)) return;
     // A-F21 / A-F35: each Bitcoin piece arrives less its equal share of the miner fee of the payout that pays it (the reserve
     // never pays a fee). The figure is the most a piece pays at the node's current reading (alone in its payout).
-    const total = (q.pieces || []).reduce((a, c) => a + Number(c.piece_atomic), 0) - Number(q.bitcoin_fee_sats || 0);
     const btcFeeUnknown = asset === 'BTC' && q.bitcoin_fee_known === false;
-    el.innerHTML = 'You\'ll receive ' + (Number(q.bitcoin_fee_sats) > 0 ? 'at least ' : '') + '<b>' + (total / per).toLocaleString(undefined, { maximumFractionDigits: asset === 'XMR' ? 12 : 8 }) + ' ' + escapeHtml(asset) + '</b> in <b>' + Number(q.parts_total) + ' piece' + (Number(q.parts_total) === 1 ? '' : 's') + '</b>' +
+    el.innerHTML = 'Estimated payout <b>' + atomicDecimal(total, decimals) + ' ' + escapeHtml(asset) + '</b> in <b>' + Number(q.parts_total) + ' piece' + (Number(q.parts_total) === 1 ? '' : 's') + '</b>' +
       (px ? ' <span style="opacity:.7">(' + usdText(total / per * px) + ' at the chain\'s mark)</span>' : '') +
       (Number(q.remainder_usdm) > 0 ? ' · <span style="opacity:.75">' + Number(q.remainder_usdm).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm stays USDm</span>' : '') +
       (Number(q.bitcoin_fee_sats) > 0 ? ' · <span style="opacity:.75">after the Bitcoin network fee: up to ' + Number(q.bitcoin_fee_sats_per_piece).toLocaleString() + ' sats a piece' + (px ? ' (' + usdText(Number(q.bitcoin_fee_sats) / 1e8 * px) + ' in all)' : '') + ', less when pieces share a Bitcoin transaction</span>' : '') +
       (btcFeeUnknown ? ' · <span style="color:var(--warn,#e5a54b)">the Bitcoin network fee comes out of each piece; this node has no reading of that fee right now</span>' : '') +
-      (fast ? ' · <span style="color:var(--warn,#e5a54b)">next batch (less private)</span>' : ' · <span style="opacity:.75">paid within 24 h in random batches</span>') +
+      (asset === 'XMR' ? ' · <span style="opacity:.75">each piece arrives less its share of the Monero network fee of the payout that pays it' + (outside ? '' : ', at its own fresh address of your Monero wallet') + '</span>' : '') +
+      (fast ? ' · <span style="color:var(--warn,#e5a54b)">next batch (less private)</span>' : ' · <span style="opacity:.75">scheduled for random batches within 24 h</span>') +
       (outside && !payout ? ' · <span style="color:var(--warn,#e5a54b)">enter the outside address</span>' : '');
-  } catch (e) { el.innerHTML = '<span style="color:var(--warn,#e5a54b)">' + escapeHtml(String(e && (e.message || e)).replace(/^Error:\s*/, '')) + '</span>'; }
+  } catch (e) { if (cashOutCurrent(form)) el.innerHTML = '<span style="color:var(--warn,#e5a54b)">' + escapeHtml(String(e && (e.message || e)).replace(/^Error:\s*/, '')) + '</span>'; }
 }
 
 // Sell = BURN USDm → release BTC/XMR (the reverse of Buy). Spends the USDm confidentially (a real PQ nullifier spend +
@@ -3511,125 +6434,270 @@ async function sellRecompute() {
 // change back to self) and the bonded reserve quorum pays each piece to its own fresh address in its drawn batch.
 function burnedOf(q) { return (q.pieces || []).reduce((a, c) => a + Number(c.burn_atomic), 0) / 1e8; }
 async function doCashOut() {
-  const rows = document.getElementById('sellRows');
-  const { amount, asset, outside, payout, fast } = cashOutInputs();
-  if (!(amount > 0)) { if (rows) rows.innerHTML = '<div class="settings-empty">Enter a USDm amount above 0.</div>'; return; }
-  if (outside && !payout) { if (rows) rows.innerHTML = '<div class="settings-empty">Enter the ' + escapeHtml(asset) + ' address, or pay to your vault.</div>'; return; }
   const btn = document.getElementById('btnSellUsdm');
-  let q = null;
-  try { q = await walletCore('wallet_cash_out_quote', { usdm_amount: amount, asset, payout_to: payout, fast }); }
-  catch (e) { if (rows) rows.innerHTML = '<div class="settings-empty" style="color:var(--red,#e2686b)">' + escapeHtml(String(e && (e.message || e)).replace(/^Error:\s*/, '')) + '</div>'; return; }
-  const px = await assetUsdPrice(asset).catch(() => null);
+  if (!btn || btn.disabled || btn.dataset.busy) return;
+  btn.dataset.busy = '1';
+  try { await confirmCashOut(); }
+  finally { delete btn.dataset.busy; }
+}
+function reviewCashOut(form, quote) {
+  const { amount, asset, outside, payout, fast } = form;
+  const { q, px, total, per, burned } = quote;
   const btcFeeSats = Number(q.bitcoin_fee_sats || 0); // A-F21 / A-F35: the most the pieces pay in Bitcoin miner fee at the node's current reading
   const btcFeeUnknown = asset === 'BTC' && q.bitcoin_fee_known === false;
-  const total = (q.pieces || []).reduce((a, c) => a + Number(c.piece_atomic), 0) - btcFeeSats;
-  // Monero releases the burn's dollars 1:1 (one whole-USDm burn); Bitcoin pieces are sats
-  const recvUnits = asset === 'XMR' ? total / 1e12 : total / 1e8; // the chain's priced release, in the coin's own units
-  const burned = (q.pieces || []).reduce((a, c) => a + Number(c.burn_atomic), 0) / 1e8;
-  if (!(await confirmCost({ title: 'Cash out ' + usdText(amount) + ' of USDm to ' + asset, confirmLabel: 'Cash out',
-    lines: [{ label: 'You burn', usd: burned, detail: burned.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm in ' + Number(q.parts_total) + ' piece' + (Number(q.parts_total) === 1 ? '' : 's') },
-      { label: 'You receive', usd: recvUnits != null && px ? recvUnits * px : null, detail: (recvUnits == null ? '?' : recvUnits.toLocaleString(undefined, { maximumFractionDigits: 8 })) + ' ' + asset + (outside ? ' to ' + payout.slice(0, 12) + '…' : ' to fresh vault addresses') },
-      { label: 'Stays USDm', usd: Number(q.remainder_usdm || 0), detail: 'below the smallest piece — nothing is lost' },
-      appFeeLine('Wallet fee (0.10%)', amount * 0.001),
+  const recvUnits = total / per;
+  return confirmCost({ title: 'Cash out ' + usdAtomicText(quote.requested) + ' of USDm to ' + asset, confirmLabel: 'Cash out',
+    lines: [{ label: 'You burn', usdAtomic: quote.burnAtomic, exact: true, detail: burned.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm in ' + Number(q.parts_total) + ' piece' + (Number(q.parts_total) === 1 ? '' : 's') },
+      { label: 'Estimated payout', usd: recvUnits != null && px ? recvUnits * px : null, detail: (recvUnits == null ? '?' : atomicDecimal(total, quote.decimals)) + ' ' + asset + (outside ? ' to ' + shortAddr(payout) : ' to ' + sellOwnWords(asset).to) },
+      { label: 'Stays USDm', usdAtomic: quote.remainder, exact: true, detail: 'below the smallest piece — nothing is lost' },
+      { label: 'Wallet fee (0.10%)', usdAtomic: q.app_fee_atomic, exact: true, detail: APP_FEE_DETAIL },
       ...(btcFeeSats > 0 ? [{ label: 'Bitcoin network fee (at most)', usd: px ? btcFeeSats / 1e8 * px : null, detail: 'up to ' + Number(q.bitcoin_fee_sats_per_piece).toLocaleString() + ' sats a piece, paid to Bitcoin miners from your pieces: each piece pays its share of the Bitcoin transaction that pays it, less when pieces share one. The fee follows Bitcoin\'s fee market until the payout is sent; a piece that would lose more than half to it waits for a lower fee.', cost: true }] : []),
       ...(btcFeeUnknown ? [{ label: 'Bitcoin network fee', usd: null, detail: 'comes out of each piece (its share of the Bitcoin transaction that pays it). This node has no reading of Bitcoin\'s fee right now, so no figure can be shown; a piece that would lose more than half to it waits for a lower fee.', cost: true }] : []),
-      feeLine(Number(q.parts_total) || 1)],
-    warning: WARN_IRREVERSIBLE + (fast ? ' Fast is on: the pieces pay in the next batch, so their timing can be matched to this cash-out.' : ' Each piece pays in a random batch within 24 hours; your wallet need not stay open.') + (outside ? ' Check the ' + asset + ' address: a payout to a wrong address is lost, and reusing an address links your pieces.' : '') }))) return;
-  if (btn) { btn.disabled = true; btn.textContent = 'Burning the pieces via the reserve quorum…'; }
-  if (rows) rows.innerHTML = '<div class="settings-empty">Proving each piece\'s confidential burn + gathering the bonded threshold…</div>';
+      ...(reserveCoin(asset)?.usdm_destination === 'external' ? [{label:asset+' network fee',usd:null,detail:'The estimate is before any native network fee. Final delivery may be lower.',cost:true}] : []),
+      ...(asset === 'XMR' ? [{ label: 'Monero network fee', usd: null, detail: 'comes out of each piece: its share of the fee of the Monero transaction that pays it, paid to Monero\'s miners. Each custodian refuses to sign a payout whose fee passes four times its own Monero node\'s estimate.', cost: true }] : []),
+      { label: 'Network fee', usdAtomic: quote.network, exact: true, detail: 'Staging and claiming each piece', cost: true }],
+    warning: WARN_IRREVERSIBLE + (fast ? ' Fast is on. The next batch is requested, so timing can be matched to this cash-out.' : ' Each piece targets a random batch within 24 hours.') + ' Keep the app open until all claims are submitted. Payout may take longer.' + (outside ? ' Check the ' + asset + ' address: a payout to a wrong address is lost, and reusing an address links your pieces.' : '') });
+}
+
+async function submitCashOut(form, quote) {
+  const {amount, asset, payout, fast} = form;
+  const r = await walletCore('wallet_cash_out', {usdm_amount:amount, asset, payout_to:payout,
+    fast, review_id:quote.q.review_id});
+  if (r?.review_id !== quote.q.review_id || r.asset !== asset || r.usdm_requested !== amount ||
+      r.fast !== fast || !r.plan_id || r.parts_total !== quote.q.parts_total ||
+      r.app_fee_usdm !== Number(quote.q.app_fee_atomic)/1e8 ||
+      ['price','scale','network_fee_usdm','remainder_usdm','bitcoin_fee_known','bitcoin_fee_sats','bitcoin_fee_sats_per_piece']
+        .some(key => r[key] !== quote.q[key]) ||
+      !Array.isArray(r.pieces) || r.pieces.length !== r.parts_total ||
+      r.parts_sent !== r.pieces.filter(cashOutStaged).length ||
+      r.parts_pending !== r.pieces.filter(c => c?.status === 'pending').length ||
+      r.pieces.some((piece, i) => {
+        const p = quote.q.pieces[i];
+        // Own Monero subaddresses are assigned only when the plan is recorded.
+        return !piece || piece.burn_atomic !== p.burn_atomic || piece.piece_atomic !== p.piece_atomic ||
+          typeof piece.payout_to !== 'string' || !piece.payout_to.trim() ||
+          (piece.payout_to !== p.payout_to && !(asset === 'XMR' && !payout && p.payout_to === '')) ||
+          !(cashOutStaged(piece) || piece.status === 'pending' || /^failed:/.test(piece.status));
+      }) || (!payout && new Set(r.pieces.map(c => c.payout_to)).size !== r.pieces.length))
+    throw Error('Cash-out status uncertain. Check your plans before trying again.');
+  return r;
+}
+
+async function confirmCashOut() {
+  const rows = document.getElementById('sellRows');
+  const form = cashOutInputs();
+  const { amount, asset, outside, payout, fast } = form;
+  if (!(amount > 0)) { if (rows) rows.innerHTML = '<div class="settings-empty">Enter a USDm amount above 0.</div>'; return; }
+  if (outside && !payout) { if (rows) rows.textContent = 'Enter a receiving address on the ' + asset + ' network.'; return; }
+  const btn = document.getElementById('btnSellUsdm');
+  let quote;
+  try { quote = await cashOutQuote(form); }
+  catch (e) { if (rows && cashOutCurrent(form)) rows.textContent = String(e?.message || e); return; }
+  if (!cashOutCurrent(form)) return;
+  if (!(await reviewCashOut(form, quote))) return;
+  if (!cashOutCurrent(form)) { if (rows) rows.textContent = 'The cash-out changed. Review it again.'; return; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Setting aside the pieces…'; }
+  if (rows) rows.innerHTML = '<div class="settings-empty">Preparing the private claims…</div>';
   const t0 = performance.now();
   try {
-    const r = await walletCore('wallet_cash_out', { usdm_amount: amount, asset, payout_to: payout, fast });
+    const r = await submitCashOut(form, quote);
+    if (!cashOutCurrent(form)) return;
     const ms = Math.round(performance.now() - t0);
-    if (rows) rows.innerHTML = '<div class="card-note swap-ok">✓ ' + Number(r.parts_sent) + ' of ' + Number(r.parts_total) + ' pieces set aside in ' + ms + 'ms' + (Number(r.parts_pending) > 0 ? ' — the rest follow as your change settles (this screen keeps going)' : '') + '. Each is paid privately at its batch.</div>';
+    // ⭐ CASHOUT-REACH (lane eco, 2026-12-07): a piece whose staging payment failed is said in words, and a cash-out that set NOTHING
+    // aside is never a ✓ (MEASURED, run 3817a2f7a0e0: "✓ 0 of 1 pieces set aside" over a staging payment refused as insufficient)
+    const failed = (r.pieces || []).map((c) => String(c.status || '')).filter((s) => s.startsWith('failed')).map((s) => s.replace(/^failed:?\s*/, ''));
+    const why = failed.find(Boolean) || 'its staging payment did not go through';
+    if (rows && Number(r.parts_sent) === 0 && Number(r.parts_pending) === 0) {
+      rows.innerHTML = '<div class="settings-empty" style="color:var(--red,#e2686b)">No piece was set aside: ' + escapeHtml(why) + '.</div>';
+    } else if (rows) {
+      rows.innerHTML = '<div class="card-note">' + Number(r.parts_sent) + ' of ' + Number(r.parts_total) + ' pieces set aside in ' + ms + 'ms' + (Number(r.parts_pending) > 0 ? ' — the rest follow as your change settles (this screen keeps going)' : '') + '. Payout unverified. Keep the app open until all claims are submitted.' +
+        (failed.length ? ' <span style="color:var(--red,#e2686b)">' + failed.length + ' piece' + (failed.length === 1 ? '' : 's') + ' could not be set aside: ' + escapeHtml(why) + '.</span>' : '') + '</div>';
+    }
     renderBalance();
     renderSwapHistory();
     renderCashOutPlans();
   } catch (e) {
     if (rows) rows.innerHTML = '<div class="settings-empty" style="color:var(--red,#e2686b)">' + escapeHtml(String(e).replace(/^Error:\s*/, '')) + '</div>';
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Cash out'; }
+    if (btn) { btn.disabled = !reserveCoin(state.sellAsset)?.usdm_cashout; btn.textContent = 'Cash out'; }
   }
 }
 
 // Reflect the current input mode on the field: the unit label + input granularity. USD mode enters dollars (default),
 // ASSET mode enters the raw BTC/XMR amount. The small toggle icon flips between them for ease of use.
 function applyBuyInputMode() {
-  const asset = state.buyAsset || 'BTC';
+  const asset = state.buyAsset;
   const usd = (state.buyInputMode || 'USD') === 'USD';
   const u = document.getElementById('buyAmountUnit'); if (u) u.textContent = usd ? 'USD' : asset;
-  const inp = document.getElementById('buyAmount'); if (inp) inp.step = usd ? '0.01' : '0.00000001';
+  const inp = document.getElementById('buyAmount'); if (inp) inp.step = usd ? '0.01' : '1e-' + (reserveCoin(asset)?.decimals ?? 0);
   const tog = document.getElementById('buyUnitToggle');
   if (tog) tog.title = usd ? ('Entering a USD amount — click to enter ' + asset + ' instead')
                             : ('Entering a ' + asset + ' amount — click to enter USD instead');
 }
 
-// The 150% over-collateralization: USDm received = deposit_value_usd / 1.5 (governance-set backing).
-const BUY_RATIO = 1.5;
+// Input events and a concurrent press of Buy can share these reads. Never
+// use a remembered holding price or a hard-coded reserve ratio for a quote.
+const buyReads = new Map();
+function buyTerms(asset) {
+  const key = state.net + '/' + asset;
+  if (!buyReads.has(key)) {
+    const pending = Promise.all([walletCore('wallet_asset_price', { asset }), walletCore('wallet_governance')])
+      .then(([mark, governance]) => {
+        const price = mark?.usd;
+        const bps = governance?.mint_ratio_bps;
+        if (!confirmedWalletRead(mark) || !confirmedWalletRead(governance) ||
+            mark.asset !== asset || !Number.isFinite(price) || price <= 0 || !Number.isSafeInteger(bps) || bps <= 0) {
+          throw new Error('The current price or reserve requirement is unavailable.');
+        }
+        return { price, bps };
+      }).finally(() => buyReads.delete(key));
+    buyReads.set(key, pending);
+  }
+  return buyReads.get(key);
+}
+
+function buySelection() {
+  const raw = document.getElementById('buyAmount').value;
+  return {
+    asset: state.buyAsset, usdMode: (state.buyInputMode || 'USD') === 'USD',
+    typed: Number(raw), raw, revision:_paymentRevision, receive: state.buyGet,
+    payout: document.getElementById('buyPayoutAddr')?.value.trim() || '',
+    privateDeposit: state.autoOpsec, net: state.net, view: state.view, mode: state.buyMode
+  };
+}
+
+async function buyAmounts(selection) {
+  const { asset, typed, usdMode } = selection;
+  if (!reserveCoin(asset)) throw Error('This coin has no USDm reserve.');
+  const { price, bps } = await buyTerms(asset);
+  const usdValue = usdMode ? typed : typed * price;
+  const cryptoAmt = usdMode ? typed / price : typed;
+  const usdm = usdValue / (bps / 10000);
+  if (![usdValue, cryptoAmt, usdm].every(v => Number.isFinite(v) && v > 0)) {
+    throw new Error('Enter a valid amount.');
+  }
+  return { price, usdValue, cryptoAmt, usdm, bps, reserve: (bps / 100) + '%' };
+}
 
 // LIVE receive-calc. In USD mode the typed number is dollars (auto-converted to the crypto to send at the live price);
 // in ASSET mode it is the crypto amount. Either way, show — small orange — the USDm received AND the crypto to send.
 async function buyRecompute() {
   const el = document.getElementById('buyReceiveCalc');
   if (!el) return;
-  const asset = state.buyAsset || 'BTC';
-  const usdMode = (state.buyInputMode || 'USD') === 'USD';
-  const typed = parseFloat((document.getElementById('buyAmount') || {}).value || '0');
-  if (!(typed > 0)) { el.textContent = 'Enter a ' + (usdMode ? 'USD' : asset) + ' amount to see how much USDm you\'ll receive.'; return; }
-  if (!state.buyPrice || state.buyPrice.asset !== asset) {
-    el.textContent = 'Fetching live ' + asset + ' price…';
-    try { const p = await walletCore('wallet_asset_price', { asset }); state.buyPrice = { asset, usd: Number(p.usd), source: p.source }; }
-    catch (_) { el.textContent = 'Live price unavailable — try again.'; return; }
+  const selection = buySelection();
+  const { asset, usdMode, typed } = selection;
+  if (!(typed > 0) || !Number.isFinite(typed)) { el.textContent = 'Enter a ' + (usdMode ? 'USD' : asset) + ' amount to see how much USDm you\'ll receive.'; return; }
+  el.textContent = 'Fetching live ' + asset + ' price…';
+  const result = await buyAmounts(selection).catch(() => null);
+  const now = buySelection();
+  if (now.net !== selection.net || now.asset !== asset || now.usdMode !== usdMode ||
+      now.raw !== selection.raw || now.revision !== selection.revision) return;
+  if (!result) { el.textContent = 'Live quote unavailable. Try again.'; return; }
+  const { price, usdValue, cryptoAmt, usdm, reserve } = result;
+  const cryptoStr = cryptoAmt.toLocaleString(undefined, { maximumFractionDigits: reserveCoin(asset).decimals });
+  el.innerHTML = 'Estimated mint <b>≈ ' + usdm.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm</b> ' +
+    '<span style="opacity:.7">· before fees ≈ <b style="opacity:1">' + cryptoStr + ' ' + escapeHtml(asset) + '</b> ($' +
+    usdValue.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' @ $' + price.toLocaleString() + ' · ' + reserve + ' reserve)</span>';
+}
+
+// Round to the nearest USDm atom once, before crossing the numeric IPC
+// boundary. The amount actually payable comes from the native quote.
+function depositMintUnits({asset,raw,usdMode}, {price,bps}) {
+  const row = reserveCoin(asset);
+  if (!row) return null;
+  const places = usdMode ? 8 : row.decimals;
+  const amount = ledgerUnitsAt(raw, places), mark = paymentDecimal(String(usdMode ? 1 : price));
+  if (!amount || !mark || !Number.isSafeInteger(bps) || bps < 1) return null;
+  const shift = 8 + mark.power - places;
+  const numerator = amount * BigInt(mark.significant) * 10000n * 10n ** BigInt(Math.max(0,shift));
+  const denominator = BigInt(bps) * 10n ** BigInt(Math.max(0,-shift));
+  const mint = (numerator + denominator / 2n) / denominator;
+  return mint > 0n && paymentUnits(potDecimal(mint)) === Number(mint) ? String(mint) : null;
+}
+
+async function reviewedCashDeposit(selection, quote, rows, requireCurrent) {
+  const {asset} = selection, {price,bps,reserve} = quote;
+  const mint = depositMintUnits(selection,quote);
+  if (!mint) throw Error('Enter a positive amount in whole units of the selected currency.');
+  const args = {asset,usdm_amount:Number(potDecimal(mint))};
+  const preview = await walletCore('wallet_asset_price',{asset,mint_usdm:args.usdm_amount});
+  requireCurrent();
+  const deposit = confirmedWalletRead(preview) && exactDeposit(preview,asset);
+  const row = reserveCoin(asset);
+  if (!row || !deposit || preview.deposit_quote.decimals !== row.decimals || preview.backing_bps !== bps ||
+      preview.mint_atomic !== mint || !Number.isSafeInteger(preview.cash_bps) || preview.cash_bps < 0 || preview.cash_bps > 10000 ||
+      preview.fee_atomic !== String(BigInt(mint) * BigInt(preview.cash_bps) / 10000n) ||
+      !bondUnits(preview.sweep_atomic) || BigInt(preview.sweep_atomic) >= BigInt(preview.deposit_quote.atomic) ||
+      typeof preview.review_id !== 'string' || !/^(?!0{64}$)[0-9a-f]{64}$/.test(preview.review_id)) {
+    throw Error('The deposit amount or fee could not be verified. Request a new quote.');
   }
-  // Re-read after the async fetch (the input, asset, or mode may have changed).
-  const t2 = parseFloat((document.getElementById('buyAmount') || {}).value || '0');
-  if (!(t2 > 0) || (state.buyAsset || 'BTC') !== asset) return;
-  const price = state.buyPrice.usd;
-  const nowUsd = (state.buyInputMode || 'USD') === 'USD';
-  const usdValue = nowUsd ? t2 : t2 * price;   // dollar value of the deposit
-  const cryptoAmt = nowUsd ? t2 / price : t2;  // crypto amount the user actually sends to the reserve
-  const usdm = usdValue / BUY_RATIO;
-  const cryptoStr = cryptoAmt.toLocaleString(undefined, { maximumFractionDigits: 8 });
-  el.innerHTML = 'You\'ll receive <b>≈ ' + usdm.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm</b> ' +
-    '<span style="opacity:.7">· send ≈ <b style="opacity:1">' + cryptoStr + ' ' + escapeHtml(asset) + '</b> ($' +
-    usdValue.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' @ $' + price.toLocaleString() + ' · 150% reserve)</span>';
+  const sweep = atomicDecimal(preview.sweep_atomic,preview.deposit_quote.decimals);
+  if (row.deposit_opsec === 'public_one_time' && selection.privateDeposit &&
+      !row.deposit_pieces?.includes(preview.deposit_quote.atomic)) {
+    throw Error('Choose a standard deposit amount for a one-time address.');
+  }
+  const lines = [{label:'You deposit',usd:Number(deposit.split(' ')[0]) * price,
+    detail:deposit + ' at about ' + usdText(price) + ' per ' + asset}];
+  if (preview.sweep_atomic !== '0') lines.push({label:'Sweep fee included in deposit',usd:Number(sweep)*price,
+    cost:true,detail:sweep + ' ' + asset});
+  lines.push({label:'You receive',usdAtomic:mint,exact:true,detail:potDecimal(mint)+' USDm ('+reserve+' reserve backing)'},
+    {label:'Wallet fee ('+(preview.cash_bps/100).toFixed(2)+'%, once the deposit mints)',usdAtomic:preview.fee_atomic,
+      exact:true,detail:APP_FEE_DETAIL},feeLine());
+  if (!(await confirmCost({title:'Buy USDm with '+asset,confirmLabel:'Get deposit address',lines,
+    warning:(row.deposit_opsec==='entry_mix' ? 'Auto-OPSEC is off. This deposit is public. Turn Auto-OPSEC on to deposit privately. ' : '') +
+      (row.deposit_opsec==='public_one_time' ? 'Use this address only once. The transfer is visible on its own chain. ' : '') +
+      (asset==='XMR' ? 'If a Monero deposit never mints, you can take it back to your own Monero from Swap history at any time. ' : '') +
+      'Send exactly the reviewed amount on the '+asset+' network. Your sending wallet may charge a separate network fee. A wrong address or network can permanently lose your funds.'}))) {
+    if (rows) rows.replaceChildren();
+    return {kind:'declined'};
+  }
+  requireCurrent();
+  const q = await walletCore('wallet_buy_swap',{...args,review_id:preview.review_id});
+  requireCurrent();
+  const {status,...details} = q || {};
+  if (!['awaiting_deposit','awaiting_reserve'].includes(status) || !confirmedWalletRead(details) ||
+      q.review_id !== preview.review_id || typeof q.swap_id !== 'string' || !q.swap_id.trim() ||
+      q.reserve_ready !== (status==='awaiting_deposit') || q.then_pay != null || q.coin_atomic != null ||
+      (q.reserve_ready && (typeof q.deposit_address !== 'string' || !q.deposit_address.trim())) ||
+      q.backing_pct !== bps/100 || q.usdm_out !== args.usdm_amount || exactDeposit(q,asset) !== deposit) {
+    throw Error('The order does not match your review. Check Swap history before sending.');
+  }
+  state.activeSwap = q.swap_id;
+  if (rows) {
+    const badge = document.getElementById('buyBackingBadge'); if (badge) badge.textContent = reserve;
+    renderSwapCard(q);
+    renderSwapHistory();
+  }
+  startSwapPoll(q.swap_id);
+  return {kind:'deposit',swap:q};
 }
 
 // Generate + persist a tracked swap. Convert the typed amount (USD or crypto) → the USDm the user receives.
 async function doBuyQuote() {
   const rows = document.getElementById('buyRows');
-  const typed = parseFloat(document.getElementById('buyAmount').value || '0');
-  const asset = state.buyAsset || 'BTC';
-  const usdMode = (state.buyInputMode || 'USD') === 'USD';
-  if (!(typed > 0)) { rows.innerHTML = '<div class="settings-empty">Enter a ' + (usdMode ? 'USD' : escapeHtml(asset)) + ' amount above 0.</div>'; return; }
+  const button = document.getElementById('btnBuyQuote');
+  if (button.disabled) return;
+  const selection = buySelection();
+  const { typed, asset, usdMode } = selection;
+  if (!(typed > 0) || !Number.isFinite(typed)) { rows.innerHTML = '<div class="settings-empty">Enter a ' + (usdMode ? 'USD' : escapeHtml(asset)) + ' amount above 0.</div>'; return; }
+  const requireCurrent = () => {
+    const now = buySelection();
+    if (state.openingWallet || Object.keys(selection).some(k => selection[k] !== now[k])) throw new Error('The details changed. Review the new quote before continuing.');
+  };
+  button.disabled = true;
   rows.innerHTML = '<div class="settings-empty">Preparing your swap…</div>';
   try {
-    if (!state.buyPrice || state.buyPrice.asset !== asset) {
-      const p = await walletCore('wallet_asset_price', { asset }); state.buyPrice = { asset, usd: Number(p.usd), source: p.source };
-    }
-    const usdValue = usdMode ? typed : typed * state.buyPrice.usd;
-    const usdm = usdValue / BUY_RATIO; // deposit_value / 150% over-collateral
-    const cryptoAmt = usdMode ? typed / state.buyPrice.usd : typed;
-    if (state.buyGet === 'COIN') { await doCoinSwap(asset, usdValue, usdm, cryptoAmt, rows); return; }
+    const quote = await buyAmounts(selection);
+    requireCurrent();
+    const { price, cryptoAmt } = quote;
+    if (selection.receive === 'COIN') { await doCoinSwap(selection, quote, rows, requireCurrent); return; }
     // §BR-6: with Auto-OPSEC on (the default) a Bitcoin deposit is made private on its own — the entry mix
-    if (asset === 'BTC' && state.autoOpsec) { await doPrivateBtcDeposit(cryptoAmt, rows); return; }
-    if (!(await confirmCost({ title: 'Buy USDm with ' + asset, confirmLabel: 'Get deposit address',
-      lines: [{ label: 'You deposit', usd: usdValue, detail: '≈ ' + cryptoAmt.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' ' + asset + ' at ' + usdText(state.buyPrice.usd) },
-        { label: 'You receive', usd: usdm, detail: usdm.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm (the deposit over the 150% reserve backing)' },
-        appFeeLine('Wallet fee (0.10%, once the deposit mints)', usdm * 0.001), feeLine()],
-      warning: (asset === 'BTC' ? 'Auto-OPSEC is off: this deposit is NOT private — anyone can link your Bitcoin to it. Turn Auto-OPSEC on to deposit privately. ' : '') +
-        (asset === 'XMR' ? 'Monero has no self-refund: if a Monero deposit never mints, you cannot take it back yourself (a Bitcoin deposit can be reclaimed after one week). ' : '') +
-        'Send exactly the amount shown on the next screen, on the ' + asset + ' network, to that deposit address only. Crypto sent to a wrong address or network cannot be recovered.' }))) {
-      rows.innerHTML = ''; return;
-    }
-    const q = await walletCore('wallet_buy_swap', { asset, usdm_amount: usdm });
-    const badge = document.getElementById('buyBackingBadge'); if (badge) badge.textContent = Number(q.backing_pct).toFixed(0) + '%';
-    state.activeSwap = q.swap_id;
-    renderSwapCard(q);
-    startSwapPoll(q.swap_id);
-    renderSwapHistory();
+    if (reserveCoin(asset)?.deposit_opsec === 'entry_mix' && selection.privateDeposit) { await doPrivateBtcDeposit(cryptoAmt, price, rows, requireCurrent); return; }
+    await reviewedCashDeposit(selection,quote,rows,requireCurrent);
   } catch (e) {
     rows.innerHTML = '<div class="settings-empty">Swap unavailable: ' + escapeHtml(e && (e.message || e)) + '</div>';
+  } finally {
+    button.disabled = false;
   }
 }
 // ⭐ §BR-15 + §18.14 TRADE SAT: buy with Bitcoin or Monero, sell for either, any time, every cost in dollars first.
@@ -3663,12 +6731,30 @@ function wireSatForm() {
   state.satCoin = state.satCoin || 'BTC';
   state.satSide = state.satSide || 'buy';
   state.satInput = state.satInput || 'USD';
-  document.querySelectorAll('#satCoinSeg .seg-btn').forEach((b) => { b.onclick = () => { state.satCoin = b.dataset.coin; syncSatForm(); startSatChart(); }; });
+  satPoolButtons();
   document.querySelectorAll('#satSideSeg .seg-btn').forEach((b) => { b.onclick = () => { state.satSide = b.dataset.side; syncSatForm(); }; });
   document.getElementById('satUnitToggle').onclick = () => { state.satInput = state.satInput === 'USD' ? 'COIN' : 'USD'; syncSatForm(); };
   document.getElementById('satAmount').addEventListener('input', satRecompute);
   document.getElementById('buySatMax').addEventListener('change', satRecompute);
-  document.getElementById('btnSatGo').onclick = doSatGo;
+  bindSwapAction('btnSatGo', doSatGo);
+  syncSatForm();
+}
+// ⭐ ONE ROW — THE TRADE SAT TAB'S POOLS (lane eco, 2026-12-07; user that day: "the milestones MUST include all of our supported assets
+// and swaps … dont cut corners by just including btc and xmr"). MEASURED before: index.html drew two buttons, SAT / Bitcoin and SAT /
+// Monero, while the chain keeps a SAT pool for every coin of its table (`bridge_assets::COINS` pairs 0-4) and the core's sell and buy
+// take any of them (`defi_buy::pair_of`). Now the buttons are the core's coin table (`wallet_bridge_coins`, `pool` = the row has a SAT
+// pool): a coin the bridge gains is a pool on this tab the day its row is, and nothing here names a coin.
+function satCoinRow(sym) { return BRIDGE_COINS.find((c) => c.sym === sym) || null; }
+function hasSatPool(row) { return row?.pool === true; }
+function satCoinName(sym) { const r = satCoinRow(sym); return (r && r.name) || sym; }
+async function satPoolButtons() {
+  const seg = document.getElementById('satCoinSeg'); if (!seg) return;
+  try { await loadBridgeCoins(); } catch (e) { seg.innerHTML = '<div class="settings-empty">' + escapeHtml(String((e && e.message) || e)) + '</div>'; return; }
+  const pools = BRIDGE_COINS.filter(hasSatPool);
+  if (!pools.some((c) => c.sym === state.satCoin)) state.satCoin = pools.length ? pools[0].sym : state.satCoin;
+  seg.innerHTML = pools.map((c) => '<button class="seg-btn' + (c.sym === state.satCoin ? ' active' : '') + '" data-coin="' + escapeHtml(c.sym) + '">' +
+    '<img class="seg-coin" src="' + escapeHtml(COIN_LOGO[c.sym] || 'assets/coins/' + c.sym + '.svg') + '" alt="" width="16" height="16"> SAT / ' + escapeHtml(c.name) + '</button>').join('');
+  seg.querySelectorAll('.seg-btn').forEach((b) => { b.onclick = () => { state.satCoin = b.dataset.coin; syncSatForm(); startSatChart(); }; });
   syncSatForm();
 }
 function syncSatForm() {
@@ -3684,69 +6770,216 @@ function syncSatForm() {
   document.getElementById('buySatMaxRow').classList.toggle('hidden', sell);
   const pay = document.getElementById('satPayout');
   pay.classList.toggle('hidden', !sell);
-  pay.placeholder = 'Your ' + (coin === 'XMR' ? 'Monero' : 'Bitcoin') + ' address to receive the coin';
+  // ⭐ SAT-SELL-OWN-VAULT (lane o1, 2026-12-02): an empty Bitcoin address is this wallet's own vault, a fresh address for every piece —
+  // the private default the wallet core takes (`defi_buy.rs coin_payout_to`), and the only Bitcoin payout Auto-OPSEC (on by default)
+  // allows: it refuses every piece to ONE outside address (`defi_buy::payout_rule`). Before, this page refused an empty
+  // address, so with the defaults a Bitcoin sell could never go out.
+  // ⭐ ONE ROW (lane eco, 2026-12-07): an empty address is the person's OWN holding of every coin, the payout a swap's second leg already
+  // takes (`holdings::own_home_address`; `defi_buy::coin_payout_to`): Bitcoin a fresh address of the own vault a piece, every other coin
+  // the holding's own address under the person's own key. MEASURED before: a Monero sell refused an empty address, and an Ether or SOL
+  // sell refused every address with Auto-OPSEC on (its default), so with the defaults SAT could not be sold for either.
+  pay.placeholder = 'Leave empty to receive in this wallet, under your own ' + satCoinName(coin) + ' key, or enter a ' + satCoinName(coin) + ' address';
   document.getElementById('btnSatGo').textContent = sell ? 'Sell SAT for ' + coin : 'Buy SAT with ' + coin;
   document.getElementById('satUnitCoin').textContent = coin;
+  satWholeNotes();
   satRecompute();
 }
-// The coin amount the form states, from dollars or the coin; `null` when it asks for dollars and the chain holds no mark.
-async function satTypedCoin(typed) {
-  if (state.satInput !== 'USD') return typed;
-  const usd = await satCoinUsd(satCoin());
-  return usd ? typed / usd : null;
+// ⭐ SAT-ONLY-HOLDER (lane o1, 2026-12-02; docs/SAT-PRIV-ONE-PAYMENT-SHAPE-DEEP-AUDIT-20261202.md): a sell spends ONE note of exactly
+// its amount (`defi_buy.rs place_order_kind`, §18.12), with no USDm fee; any other amount first makes that note by one private payment
+// to this wallet, which pays its network fee in USDm (SAT-PRIV: every payment pays it in USDm). So a wallet holding mined SAT and no
+// USDm can sell a WHOLE note: the form offers each spendable note (largest first, at most 8: the balance's `whole_notes_atomic`) as a
+// one-tap amount, and says plainly, before anything is spent, when a typed amount would need USDm this wallet does not hold.
+// ⭐ A-F306 (lane speed5-tests, 2026-12-10): ONE whole-note rule for every form that spends SAT through an order — the Trade SAT tab's
+// sell and the Earn page's SAT deposit (`earn_deposit_blocking` places ONE order of exactly the typed amount, `place_or_prepare_kind`,
+// so a partial amount first makes its exact note by a payment that pays USDm). MEASURED why: netsim ui-live-coin-swaps d50110b67 —
+// a wallet that swapped held BTC to SAT (298.4469 SAT, its one note) and deposited half on the Earn page was told "this wallet holds
+// no USDm that can pay it" after the confirmation, with no way offered on that page: the Earn form had no whole-note amounts.
+let _satWhole = { notes: [], usdm: 0 };
+const WHOLE_FORMS = {
+  sat: { box: 'satWholeNotes', input: 'satAmount', verb: 'sell', shown: () => state.satSide === 'sell', after: () => satRecompute() },
+  earn: { box: 'earnWholeNotes', input: 'earnAmount', verb: 'deposit', shown: () => earnSide() !== 'coin', after: () => earnRecompute() },
+};
+function satAtomicValue(a) { return potDecimal(a); }
+// ⭐ A-F306 SAT-SPLIT (lane speed5-tests, 2026-12-10): the core spends the smallest note that covers an order and lays the rest back
+// as change (`defi_buy.rs plain_order_input`, the order proof's change), so ANY amount up to one note needs no USDm; only an amount
+// above every note first joins notes by a payment, which pays USDm. `whole_notes_atomic` lists the largest notes, so its first is
+// the most one order can spend. ONE rule, the core's: a note at least the amount.
+function satOneNote(typed) {
+  const units = validatorSatUnits(String(typed));
+  return !!units && _satWhole.notes.some(n=>BigInt(n)>=units);
 }
+let wholeNoteRead = 0;
+async function wholeNotes(form, snapshot) {
+  const f = WHOLE_FORMS[form];
+  const request = ++wholeNoteRead, session = state.holdings;
+  const box = document.getElementById(f.box); if (!box) return;
+  if (!f.shown()) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+  const b = await (snapshot || walletCore('wallet_balance')).catch(() => null);
+  if (session !== state.holdings || request !== wholeNoteRead) return;
+  if (!walletReplyOk(b) || b.balance_verified === false || b.verdict === 'degraded' || (snapshot && !verifiedHomeRead(b)) ||
+      (form==='sat' && (b.balance_verified!==true || b.verdict!=='verified'))) {
+    _satWhole = {notes:[], usdm:0};
+    box.classList.add('hidden'); box.replaceChildren(); return;
+  }
+  const k = satTagHex();
+  const values = k && b.whole_notes_atomic?.[k];
+  const notes = Array.isArray(values) ? values.map(n=>Number.isSafeInteger(n) ? String(n) : n) : [];
+  if (notes.some((n,i)=>!bondUnits(n) || n==='0' || (i>0 && BigInt(n)>BigInt(notes[i-1])))) {
+    _satWhole = {notes:[], usdm:0};
+    box.classList.add('hidden'); box.replaceChildren(); return;
+  }
+  _satWhole = { notes, usdm: Number(b.usdm || 0) };
+  if (!notes.length || !f.shown()) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+  // a chip names its note to the last digit (satText rounds to 4): the amount it sets is exactly the note's
+  box.innerHTML = '<div class="sat-notes-head">Your SAT notes — ' + (f.verb === 'sell' ? 'selling' : 'depositing') + ' any amount up to one note needs no USDm fee</div>' +
+    notes.map((a) => '<button type="button" class="chip" data-sat-atomic="' + a + '">' + escapeHtml(satAtomicValue(a)) + ' SAT</button>').join('');
+  box.classList.remove('hidden');
+  box.querySelectorAll('[data-sat-atomic]').forEach((c) => {
+    c.onclick = () => { document.getElementById(f.input).value = satAtomicValue(c.dataset.satAtomic); f.after(); };
+  });
+  markWhole(form);
+  return _satWhole;
+}
+function markWhole(form) {
+  const f = WHOLE_FORMS[form];
+  const a = validatorSatUnits(document.getElementById(f.input)?.value || '')?.toString();
+  document.querySelectorAll('#' + f.box + ' [data-sat-atomic]').forEach((c) => c.classList.toggle('chip-primary', c.dataset.satAtomic === a));
+}
+function satWholeNotes() { return wholeNotes('sat'); }
+function satMarkWhole() { markWhole('sat'); }
+// ⭐ SAT-WAIT-WORDS (lane o1, 2026-12-02): what the core did with an order, in its own words. `place_or_prepare_kind` (defi_buy.rs)
+// answers `placed` (sent), `preparing` with no `waiting` (an exact note is being made by a payment to oneself) or `preparing` WITH
+// `waiting` (nothing made, nothing spent: the order waits for the pool — its key still forming on a young chain, a handover, the
+// deposit batch — and goes out on its own). READ: this page said "Making a note of exactly this amount" for all three non-sent cases,
+// which is false for a whole note waiting on the pool's key (`seal_epoch` null on a fresh rig, run 37).
+function satPlacedWords(r, what, sent) {
+  if (r && r.waiting === 'deposit_batch') return 'Your ' + what + ' waits for the pool\'s next deposit batch, then goes out on its own. Nothing is spent until then.';
+  if (r && r.waiting) return 'Your ' + what + ' waits a moment for the pool to take orders, then goes out on its own. Nothing is spent until then.';
+  if (r && r.preparing) return 'Making a note of exactly this amount (one private payment to yourself), then the ' + what + ' goes out on its own.';
+  return sent;
+}
+// What a sell of `sat` that no one note covers costs first, in words; '' when one note covers it.
+function satPartWords(sat, verb = 'sell') {
+  if (satOneNote(sat)) return '';
+  return _satWhole.usdm > 0
+    ? 'This amount is more than any one of your notes: it first joins your notes by one private payment to yourself, which pays a small network fee in USDm.'
+    : 'This amount is more than any one of your notes, and joining them pays a network fee in USDm, which this wallet does not hold. ' + verb.charAt(0).toUpperCase() + verb.slice(1) + ' at most ' + satAtomicValue(_satWhole.notes[0] || '0') + ' SAT (your largest note) with no USDm fee.';
+}
+// The coin amount the form states, from dollars or the coin; `null` when it asks for dollars and the chain holds no mark.
+async function satTypedCoin(typed, coin) {
+  const places = satCoinRow(coin)?.decimals;
+  if (!Number.isInteger(places) || places < 0 || places > 18) throw new Error('Coin precision unavailable.');
+  let text = String(typed).trim();
+  if (state.satInput === 'USD') {
+    const usd = await satCoinUsd(coin);
+    if (!usd) return null;
+    text = dollarsToCoin(text, usd, places);
+  }
+  const units = ledgerUnitsAt(text, places);
+  if (!units || units > BigInt(Number.MAX_SAFE_INTEGER) || ledgerUnitsAt(String(Number(text)), places) !== units)
+    throw new Error('Enter a positive amount in whole ' + coin + ' base units.');
+  return Number(text);
+}
+function quotedPoolInput(book, coin, amount) {
+  const places = satCoinRow(coin)?.decimals;
+  const units = ledgerUnitsAt(String(amount), places);
+  if (!units || book?.coin !== coin || book.coin_decimals !== places || book.quote_input_atomic !== String(units))
+    throw new Error('The pool quote changed. Review the amount again.');
+  return atomicDecimal(units, places) + ' ' + coin;
+}
+// A sell estimate uses the native claim's rounded fee and payout. Only USD approximations use Number.
+function satEstimate(book, coin, amount, usd) {
+  const q=book?.sell, places=book?.coin_decimals, known=satCoinRow(coin)?.decimals;
+  const priceWord=v=>typeof v==='string' && /^[1-9]\d{0,38}$/.test(v) && BigInt(v)<(1n<<128n);
+  if (!walletReplyOk(book) || book.coin!==coin || !Number.isInteger(places) || places<0 || places>18 ||
+      (known!=null && known!==places) || !amount || q?.sat_atomic!==String(amount) ||
+      ![q.fee_atomic,q.net_atomic,q.coin_atomic].every(v=>bondUnits(v) && v!=='0') ||
+      !priceWord(q.price_num) || !priceWord(q.price_den) ||
+      BigInt(q.net_atomic)+BigInt(q.fee_atomic)!==amount ||
+      BigInt(q.net_atomic)*BigInt(q.price_num)/BigInt(q.price_den)!==BigInt(q.coin_atomic)) return null;
+  const mark=Number.isFinite(usd) && usd>0 ? usd/10**places : null;
+  const rate=Number(q.price_num)/Number(q.price_den);
+  return {payout:atomicDecimal(q.coin_atomic,places)+' '+coin, fee:q.fee_atomic,
+    grossUsd:mark && Number(amount)*rate*mark, feeUsd:mark && Number(q.fee_atomic)*rate*mark,
+    paidUsd:mark && Number(q.coin_atomic)*mark};
+}
+let satPreviewRead=0;
 async function satRecompute() {
   const el = document.getElementById('satReceive'); if (!el) return;
-  const typed = parseFloat(document.getElementById('satAmount').value || '0');
-  const coin = satCoin();
+  const field=document.getElementById('satAmount'), text=field.value, side=state.satSide, coin=satCoin();
+  const read=++satPreviewRead, session=state.holdings, net=state.net, input=state.satInput;
+  const current=()=>read===satPreviewRead && text===field.value && coin===satCoin() && side===state.satSide &&
+    input===state.satInput && net===state.net && session===state.holdings && el.isConnected;
+  const typed=side==='sell' ? validatorSatUnits(text) : text;
+  if (side === 'sell') satMarkWhole();
   if (!(typed > 0)) { el.textContent = 'Enter an amount to see what you\'ll receive.'; return; }
+  el.textContent='Checking the pool quote…';
   try {
-    const usd = await satCoinUsd(coin);
-    if (state.satSide === 'sell') {
-      const b = await walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: typed });
-      el.innerHTML = 'You\'ll receive <b>≈ ' + escapeHtml(coinText(b.quote_coin, coin)) + '</b>' + (usd ? ' <span style="opacity:.7">(' + usdText(b.quote_coin * usd) + ') at the last price</span>' : ' <span style="opacity:.7">at the last price</span>');
+    if (side === 'sell') {
+      const [usd,b]=await Promise.all([satCoinUsd(coin),walletCore('wallet_defi_book',{coin,quote_coin:0,quote_sat:potDecimal(typed)})]);
+      if (!current()) return;
+      const q=satEstimate(b,coin,typed,usd);
+      if (!q) { el.textContent='No positive payout could be verified at the last price.'; return; }
+      const part = _satWhole.notes.length ? satPartWords(text) : '';
+      el.innerHTML = 'Estimated payout <b>≈ '+escapeHtml(q.payout)+'</b>'+escapeHtml(earnDollars(q.paidUsd))+
+        ' at the last price. Included pool fee if filled is '+escapeHtml(bondAmount(q.fee)+earnDollars(q.feeUsd))+'.'+
+        (part ? '<div class="card-note' + (_satWhole.usdm > 0 ? '' : ' warn') + '">' + escapeHtml(part) + '</div>' : '');
     } else {
-      const c = await satTypedCoin(typed);
+      const c = await satTypedCoin(typed, coin);
+      if (!current()) return;
       if (c == null) { el.textContent = 'The chain has no dollar price for ' + coin + ' right now: enter the amount in ' + coin + ' instead (⇅).'; return; }
       const b = await walletCore('wallet_defi_book', { coin, quote_coin: c, quote_sat: 0 });
-      el.innerHTML = 'You\'ll receive <b>≈ ' + escapeHtml(satText(b.quote_sat)) + '</b> <span style="opacity:.7">· pay ' + escapeHtml(coinText(c, coin)) + ' at the last price</span>';
+      if (!current()) return;
+      el.innerHTML = 'You\'ll receive <b>≈ ' + escapeHtml(satText(b.quote_sat)) + '</b> <span style="opacity:.7">· pay ' + escapeHtml(quotedPoolInput(b, coin, c)) + ' at the last price</span>';
     }
-  } catch (_) { el.textContent = 'The SAT market could not be read — try again.'; }
+  } catch (_) { if (current()) el.textContent = 'The SAT market could not be read — try again.'; }
 }
 async function doSatGo() {
   const rows = document.getElementById('satRows');
-  const typed = parseFloat(document.getElementById('satAmount').value || '0');
+  if (satSale || state.openingWallet) return;
+  if (state.satSide === 'sell') {
+    await doSellSat(document.getElementById('satAmount').value, rows);
+    return;
+  }
+  const typed = document.getElementById('satAmount').value.trim();
   if (!(typed > 0)) { rows.innerHTML = '<div class="settings-empty">Enter an amount above 0.</div>'; return; }
   try {
-    if (state.satSide === 'sell') await doSellSat(typed, rows); else await doBuySat(typed, rows);
+    await doBuySat(typed, rows);
   } catch (e) { rows.innerHTML = '<div class="settings-empty">' + escapeHtml(String(e && e.message || e)) + '</div>'; }
   startSatPoll();
 }
 // Buy: coin this wallet already holds goes straight in; otherwise a deposit (private first with Auto-OPSEC on) mints it, with no backing ratio and no price read.
 async function doBuySat(typed, rows) {
   const coin = satCoin();
-  const c = await satTypedCoin(typed);
+  const c = await satTypedCoin(typed, coin);
   if (c == null) { rows.innerHTML = '<div class="settings-empty">The chain has no dollar price for ' + coin + ' right now: enter the amount in ' + coin + ' instead (⇅).</div>'; return; }
   const usd = await satCoinUsd(coin);
   const b = await walletCore('wallet_defi_book', { coin, quote_coin: c, quote_sat: 0 });
   if (!b.open) { rows.innerHTML = '<div class="settings-empty">The SAT market is not open on this chain yet.</div>'; return; }
-  const held = Number(b.coin_held || 0) >= c;
+  const reviewed = quotedPoolInput(b, coin, c);
+  if (!bondUnits(b.coin_held_atomic)) throw new Error('The pool balance is unavailable.');
+  const held = BigInt(b.coin_held_atomic) >= BigInt(b.quote_input_atomic);
   if (!held && coin === 'BTC' && state.autoOpsec) { await doBuySatPrivate(c, usd, rows); return; }
+  // ONE ROW: an ACCOUNT chain's deposit defence (its row's `deposit_opsec` = public_one_time, `bridge_assets::DepositOpsec`) is the
+  // held coin's own swap in the coin's standard pieces, each from the person's own key to its own one-time address — never one deposit
+  // of the typed amount from outside, which names the sender and the amount on a public chain
+  const row = satCoinRow(coin);
+  if (!held && row && row.deposit_opsec === 'public_one_time' && state.autoOpsec) { await doBuySatFromHolding(coin, c, rows); return; }
   const dollars = usd ? c * usd : 0;
   const px = Number(b.price_coin_per_sat || 0);
   if (!(await confirmCost({ title: 'Buy SAT with ' + coin, confirmLabel: held ? 'Buy SAT' : 'Get deposit address',
-    lines: [{ label: held ? 'You pay' : 'You deposit', usd: dollars, detail: coinText(c, coin) + (held ? ' from this wallet' : '') },
+    lines: [{ label: held ? 'You pay' : 'You deposit', usd: dollars, detail: reviewed + (held ? ' from this wallet' : '') },
       { label: 'You receive', usd: dollars, detail: '≈ ' + satText(b.quote_sat) + ' at the last price, ' + (usd ? usdText(px * usd) : coinText(px, coin)) + ' per SAT' },
       { label: 'Maximum price', usd: 0, detail: satMaxWords(b, usd) + ' — above it the order does not fill and your ' + coin + ' comes back' }],
     warning: (!held && coin === 'BTC' ? 'Auto-OPSEC is off: this deposit is NOT private — anyone can see your Bitcoin reached the reserve (your SAT order itself stays private). Turn Auto-OPSEC on to deposit privately. ' : '') +
-      (!held && coin === 'XMR' ? 'Monero has no self-refund: if a Monero deposit never mints, you cannot take it back yourself. ' : '') +
+      (!held && coin === 'XMR' ? 'If a Monero deposit never mints, you can take it back to your own Monero from Swap history at any time. ' : '') +
       'Your order fills at the next batch\'s clearing price, one price for every order in it, so a large batch can move it from the last one shown. If the batch does not settle, your ' + coin + ' comes back on its own. ' + launchPoolWords(b) +
       (held ? '' : 'Send exactly the amount shown, on the ' + coin + ' network, to that address only.') }))) {
     rows.innerHTML = ''; return;
   }
   if (held) {
     const r = await walletCore('wallet_buy_sat', { coin, amount: c, max_bucket: satMaxBucket() });
-    rows.innerHTML = '<div class="settings-empty">' + (r.preparing ? 'Making a note of exactly this amount (one private payment to yourself), then the order goes out on its own.' : 'Order sent. It fills in the next batch, and your SAT arrives here.') + '</div>';
+    rows.innerHTML = '<div class="settings-empty">' + satPlacedWords(r, 'order', 'Order sent. It fills in the next batch, and your SAT arrives here.') + '</div>';
     return;
   }
   const q = await walletCore('wallet_buy_sat_deposit', { coin, amount: c, max_bucket: satMaxBucket() });
@@ -3768,8 +7001,9 @@ function depositBlockHtml(sendLine, address, note) {
 function fillDepositBlock(box, coin, address) {
   if (!box || !address) return;
   const uri = ({ XMR: 'monero:', ETH: 'ethereum:', SOL: 'solana:', ZEC: 'zcash:' }[String(coin || '').toUpperCase()] || 'bitcoin:') + address;
+  const qrBox = box.querySelector('[data-dep-qr]');
   walletCore('wallet_qr_svg', { data: uri })
-    .then((svg) => { const q = box.querySelector('[data-dep-qr]'); if (q) q.innerHTML = sanitizeHtml(svg); })
+    .then((svg) => { if (qrBox?.isConnected) qrBox.innerHTML = sanitizeHtml(svg); })
     .catch(() => {});
   const c = box.querySelector('[data-dep-copy]');
   if (c) c.onclick = () => { depCopy(c.dataset.depCopy); c.textContent = 'Copied ✓'; };
@@ -3783,8 +7017,12 @@ function depCopy(text) {
   } catch (_) {}
 }
 function renderSatDeposit(q, coin, rows) {
-  const amount = Number(q.deposit_atomic) / (coin === 'XMR' ? 1e12 : 1e8);
-  rows.innerHTML = depositBlockHtml('Send exactly ' + coinText(amount, coin) + ' to', q.deposit_address,
+  const deposit = exactDeposit(q, coin);
+  if (!deposit || !needsExternalDeposit(q)) {
+    rows.textContent = 'Exact deposit instructions unavailable. Do not send funds.';
+    return;
+  }
+  rows.innerHTML = depositBlockHtml('Send exactly ' + deposit + ' to', q.deposit_address,
     'Your order goes out on its own once the deposit confirms and mints, and your SAT arrives here.');
   fillDepositBlock(rows, coin, q.deposit_address);
 }
@@ -3792,7 +7030,7 @@ function renderSatDeposit(q, coin, rows) {
 async function doBuySatPrivate(btc, usd, rows) {
   const q = await walletCore('wallet_mix_quote', { btc });
   const fees = Number(q.bitcoin_fees_btc), vault = Number(q.left_in_vault_btc);
-  const netBtc = Math.max(0, btc - fees - vault);
+  const netBtc = Math.max(0, Math.round(btc * 1e8) - Math.round(fees * 1e8) - Math.round(vault * 1e8)) / 1e8;
   const b = await walletCore('wallet_defi_book', { coin: 'BTC', quote_coin: netBtc, quote_sat: 0 });
   const px = usd || 0;
   if (!(await confirmCost({ title: 'Buy SAT with Bitcoin, privately', confirmLabel: 'Get my private deposit address',
@@ -3809,26 +7047,103 @@ async function doBuySatPrivate(btc, usd, rows) {
   renderMixPlans([r.plan]);
   startMixPoll();
 }
-// Sell: the same sealed order spending SAT; once it clears the wallet burns the coin and custody pays the address. A pool with no coin to pay returns the SAT.
-async function doSellSat(sat, rows) {
-  const coin = satCoin();
-  const to = (document.getElementById('satPayout').value || '').trim();
-  const name = coin === 'XMR' ? 'Monero' : 'Bitcoin';
-  if (!to) { rows.innerHTML = '<div class="settings-empty">Enter the ' + name + ' address that receives your coin.</div>'; return; }
-  const usd = await satCoinUsd(coin);
-  const b = await walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: sat });
-  if (!b.open) { rows.innerHTML = '<div class="settings-empty">The SAT market is not open on this chain yet.</div>'; return; }
-  const dollars = usd ? b.quote_coin * usd : 0;
-  if (!(await confirmCost({ title: 'Sell SAT for ' + coin, confirmLabel: 'Sell SAT',
-    lines: [{ label: 'You sell', usd: dollars, detail: satText(sat) },
-      { label: 'You receive', usd: dollars, detail: '≈ ' + coinText(b.quote_coin, coin) + ' at the last price, to ' + to.slice(0, 12) + '…' }],
-    warning: 'Your sell fills at the next batch\'s clearing price, and a sell has no minimum price: a large batch can pay less than the last price shown. ' +
-      'If the pool does not hold enough ' + name + ' to pay that batch\'s sells, your SAT comes back in full and you can sell again. ' +
-      'The custody set sees this address when it pays. Whatever is below the smallest payout piece stays in this wallet as ' + name + '. A payment to the wrong address cannot be taken back: check it.' }))) {
+// ⭐ ONE ROW — BUY SAT FROM THE PERSON'S OWN HOLDING of an account-chain coin (lane eco, 2026-12-07): the same command the coin's own
+// Swap panel calls (`wallet_<coin>_swap_quote` / `wallet_<coin>_swap` with `to` SAT, holdings.rs), named from the row's ticker, so the
+// Trade tab and the Assets row are ONE path. Every cost in dollars first where the coin has a dollar figure; what stays held is named.
+async function doBuySatFromHolding(coin, amount, rows) {
+  const k = coin.toLowerCase();
+  const name = satCoinName(coin);
+  const n = (v) => Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: 9 });
+  let q;
+  try { q = checkedSwapQuote(await walletCore('wallet_' + k + '_swap_quote', { to: 'SAT', [k]: amount }),
+    'SAT', k, amount, satCoinRow(coin)?.decimals ?? 9); }
+  catch (e) {
+    rows.innerHTML = '<div class="settings-empty">' + escapeHtml(String((e && e.message) || e) + ' — with Auto-OPSEC on, ' + name + ' buys SAT from your own ' + name +
+      ' in this wallet (Assets → ' + name + ' → Receive first). Nothing was spent.') + '</div>';
+    return;
+  }
+  const lines = [
+    { label: 'You pay', usd: q.swap_usd, detail: n(q['swap_' + k]) + ' ' + coin + ' from your own key, in ' + q.pieces_n + ' standard piece' + (q.pieces_n === 1 ? '' : 's') + ', each to its own one-time address' },
+    { label: 'You receive', usd: q.swap_usd, detail: 'SAT at the batch clearing price' },
+    pieceFeeLine(q, coin, k, name, n),
+  ];
+  pushAppFee(lines, q);
+  if (Number(q['kept_' + k]) > 0) lines.push({ label: 'Stays in your ' + name, usd: null, detail: n(q['kept_' + k]) + ' ' + coin + ' under the smallest piece; it stays yours' });
+  if (!(await confirmCost({ title: 'Buy SAT with ' + coin, confirmLabel: 'Buy SAT', lines,
+    warning: (q.swap_usd != null ? '' : 'No dollar price available for ' + coin + ' on this chain yet: the amounts above are in ' + coin + '. ') +
+      'The ' + name + ' leaves your key for the bridge\'s vault and cannot be called back. Each piece settles in its batch at the clearing price; a batch that does not fill gives back what went in.' }))) {
     rows.innerHTML = ''; return;
   }
-  const r = await walletCore('wallet_sell_sat', { coin, sat, payout_to: to });
-  rows.innerHTML = '<div class="settings-empty">' + (r.preparing ? 'Making a note of exactly this amount (one private payment to yourself), then the sell goes out on its own.' : 'Sell sent. It fills in the next batch, then your ' + name + ' is paid to your address.') + '</div>';
+  rows.innerHTML = '<div class="settings-empty">Sending each piece from your own ' + escapeHtml(name) + ' key to the bridge…</div>';
+  const r = await submitHoldingSwap('wallet_' + k + '_swap', k, amount, q);
+  const p = (r.pieces || []).length;
+  rows.innerHTML = '<div class="settings-empty">✓ ' + p + ' piece' + (p === 1 ? '' : 's') + ' sent from your own ' + escapeHtml(name) + ' key · SAT settlement pending.</div>';
+}
+// Sell: the same sealed order spending SAT; once it clears the wallet burns the coin and custody pays the address. A pool with no coin to pay returns the SAT.
+let satSale = null;
+function satSaleStatus(r,coin,amount,to,oneNote,fee) {
+  if (!walletReplyOk(r) || r.coin!==coin || r.amount_atomic!==String(amount) || r.payout_to!==to ||
+      r.fee_if_filled_atomic!==fee) return null;
+  if (r.placed===true && (r.preparing===undefined || r.preparing===false) && r.waiting==null)
+    return 'Sell sent. ' + bondAmount(amount) + ' for ' + coin + ' · settlement pending.';
+  if (r.placed!==false || r.preparing!==true) return null;
+  if (r.waiting==='moment' || r.waiting==='deposit_batch' || (!oneNote && r.waiting==null))
+    return satPlacedWords(r,'sell','');
+  return null;
+}
+async function doSellSat(text, rows) {
+  const coin=satCoin(), name=satCoinName(coin), amount=validatorSatUnits(text);
+  const field=document.getElementById('satPayout'), to=field.value.trim(), btn=document.getElementById('btnSatGo');
+  const say=msg=>{ rows.innerHTML='<div class="settings-empty">'+escapeHtml(msg)+'</div>'; };
+  if (satSale || btn.disabled || state.openingWallet) return;
+  if (!amount) return say('Enter a positive SAT amount in whole base units.');
+  const sat=potDecimal(amount), session=state.holdings, network=state.net, revision=_paymentRevision;
+  const ticket=satSale={}, opsec=state.autoOpsec;
+  const current=()=>satSale===ticket && !state.openingWallet && network===state.net &&
+    session===state.holdings && revision===_paymentRevision && rows.isConnected;
+  const changed=()=>state.satSide!=='sell' || satCoin()!==coin || field.value.trim()!==to ||
+    text!==document.getElementById('satAmount').value || opsec!==state.autoOpsec;
+  btn.disabled=true;
+  let invoked=false;
+  try {
+    say('Checking SAT and the pool quote…');
+    const notes=await satWholeNotes();
+    if (!current()) return;
+    if (!notes || changed()) return say('Cannot verify the selected SAT notes. Nothing was submitted.');
+    const whole=satOneNote(sat), exact=notes.notes.includes(String(amount));
+    if (!whole && !(notes.usdm>0)) return say(satPartWords(sat)+' Nothing was spent.');
+    const [usd,b]=await Promise.all([satCoinUsd(coin),walletCore('wallet_defi_book',{coin,quote_coin:0,quote_sat:sat})]);
+    if (!current()) return;
+    const q=satEstimate(b,coin,amount,usd);
+    if (changed() || !q || b.open!==true || !bondUnits(b.sat_held_atomic) || amount>BigInt(b.sat_held_atomic))
+      return say('Cannot verify the sale amount or pool quote. Nothing was submitted.');
+    const approved=await confirmCost({title:'Sell SAT for '+coin, confirmLabel:'Sell SAT',
+      lines:[{label:'You sell',usd:q.grossUsd,estimate:true,detail:bondAmount(amount)+(whole ? (exact ? ' — one whole note, no USDm fee' :
+        ' — from one note, the rest comes back to you, no USDm fee') : '')},
+        {label:'Included pool fee',usd:q.feeUsd,estimate:true,detail:bondAmount(q.fee)+' if filled'},
+        {label:'Estimated payout',usd:q.paidUsd,estimate:true,detail:'≈ '+q.payout+' at the last price, '+
+          (to ? 'to '+to : 'in this wallet, under your own '+name+' key')}],
+      warning:(whole ? '' : satPartWords(sat)+' ')+
+        'Your sell fills at the next batch’s clearing price with no minimum. You may receive less than the estimate. '+
+        'If the pool cannot pay the batch, your SAT is returned. Amounts below the smallest payout piece stay in your wallet as '+name+'.'+
+        (to ? ' The custody set sees this address. Check the full address. A wrong payment cannot be taken back.' : '')});
+    if (!current()) return;
+    if (!approved) { rows.replaceChildren(); return; }
+    if (changed() || whole!==satOneNote(sat) || exact!==_satWhole.notes.includes(String(amount)))
+      return say('Sale terms changed. Review the order again. Nothing was submitted.');
+    invoked=true;
+    say('Submitting your sale…');
+    const r=await walletCore('wallet_sell_sat',{coin,sat,payout_to:to,one_note:whole,pool_fee_atomic:q.fee});
+    if (!current()) return;
+    say(satSaleStatus(r,coin,amount,to,whole,q.fee) || 'Sale unconfirmed. Check your orders before trying again.');
+    startSatPoll();
+    satWholeNotes();
+  } catch (e) {
+    if (current()) say(invoked ? 'Sale unconfirmed. Check your orders before trying again. '+String(e?.message || e) :
+      'Nothing was submitted. '+String(e?.message || e));
+  } finally {
+    if (satSale===ticket) { satSale=null; btn.disabled=false; }
+  }
 }
 let _satPoll = null;
 function stopSatPoll() { if (_satPoll) { clearTimeout(_satPoll); _satPoll = null; } }
@@ -3863,8 +7178,9 @@ function renderSatOrders(p) {
       : 'Received ' + num(c.got_coin) + ' SAT'))
     .concat((p.orders || []).map((o) => row(orderWords(o))))
     .concat((p.payouts || []).map((x) => row('Paying ' + num(x.left) + ' ' + x.coin + ' to ' + String(x.to).slice(0, 12) + '… · ' + num(x.sent) + ' ' + x.coin + ' handed to custody')))
-    .concat((p.intents || []).map((i) => row('A deposit of ' + num(Number(i.amount) / (i.pair === 1 ? 1e12 : 1e8)) + (i.pair === 1 ? ' XMR' : ' BTC') + ' · the order goes out once it mints')))
-    .concat(p.preparing ? [row(p.preparing + ' order(s) waiting for their note, then sent')] : []);
+    .concat((p.intents || []).map((i) => row('A deposit of ' + num(i.amount_coin) + ' ' + i.coin + ' · ' + (i.earn ? 'it joins the ' + i.coin + ' pool once it mints' : 'the order goes out once it mints'))))
+    // SAT-WAIT-WORDS: `preparing` counts every queued order — one whose exact note is being made AND one waiting for the pool to take orders
+    .concat(p.preparing ? [row(p.preparing + ' order(s) waiting to go out (a note being made, or the pool not yet taking orders), then sent on their own')] : []);
   el.classList.toggle('hidden', nodes.length === 0);
   el.replaceChildren(...nodes);
   if ((p.claimed || []).length) renderBalance();
@@ -3878,138 +7194,504 @@ async function earnSatUsd(coin, coinPerSat) {
   return usd && coinPerSat > 0 ? { sat: coinPerSat * usd, coin: usd } : null;
 }
 function earnUsdWords(v, px) { return px ? ' <span style="opacity:.7">(' + usdText(v) + ')</span>' : ''; }
-function wireEarnForm() {
+const EARN_COIN_NAME = { BTC: 'Bitcoin', XMR: 'Monero', ETH: 'Ether', SOL: 'SOL', ZEC: 'Zcash' };
+// ⭐ E1c: which side the deposit brings — SAT, the pool's coin, or both at once (how a new pool gets its first price)
+function earnSide() { return state.earnSide || 'sat'; }
+// Ether and SOL are held on their own chains (the person's own key): a deposit of them goes in through the bridge in standard pieces
+function earnFromHeld(coin) { return coin === 'ETH' || coin === 'SOL' || coin === 'ZEC'; }
+// A-F320. A deposit uses one source. Re-read it before confirmation, then submit exactly that choice.
+function earnInput(text, places) {
+  const units = ledgerUnitsAt(text, places);
+  if (units === null || units < 2n) throw new Error('Enter at least two whole base units, with no fractional base units.');
+  return atomicDecimal(units, places);
+}
+async function earnFunding(coin, book, text) {
+  const places = book.coin_decimals;
+  if (book.coin !== coin || !bondUnits(book.coin_held_atomic) || !Number.isInteger(places) || places < 0 || places > 18)
+    throw new Error('The pool balance is unavailable.');
+  const notes = BigInt(book.coin_held_atomic);
+  const decimal = Number(text) > 0 ? earnInput(text, places) : '0';
+  const amount = Number(decimal);
+  if (!earnFromHeld(coin) || (notes > 0n && notes >= (ledgerUnitsAt(decimal, places) || 0n))) {
+    return { have:atomicDecimal(notes, places), fromHeld:false, native:null, amount:decimal, places };
+  }
+  const key = coin.toLowerCase();
+  const holding = await walletCore('wallet_' + key + '_holding');
+  const have = Number(holding['spendable_' + key]);
+  if (!Number.isFinite(have)) throw new Error('The spendable ' + coin + ' balance is unavailable.');
+  if (!(amount > 0)) return { have, fromHeld: true, native: null, amount };
+  if (earnInput(String(amount), places) !== decimal) throw new Error('Cannot quote this amount exactly on the native chain.');
+  const native = await walletCore('wallet_coin_earn_quote', { coin, amount });
+  if (!native || native.coin !== coin
+    || !matchesPieceQuote(native, amount, native.deposit, native.kept, native.fee, places) || !approvedPieceFee(native)) {
+    throw new Error('The deposit quote does not match the requested amount. Nothing was submitted.');
+  }
+  return { have, fromHeld:true, native, amount:earnInput(String(native.deposit), places), places };
+}
+// SAT's dollar price from the market (the Bitcoin pool's last price times Bitcoin's dollar mark), so a NEW pool's two sides can be
+// matched to dollar prices before it has a price of its own; null without a mark
+async function earnSatUsdMarket() {
+  try {
+    const b = await walletCore('wallet_defi_book', { coin: 'BTC', quote_coin: 0, quote_sat: 0 });
+    const usd = await satCoinUsd('BTC');
+    const p = Number(b.price_coin_per_sat);
+    return usd && p > 0 ? p * usd : null;
+  } catch (_) { return null; }
+}
+function wireEarnForm(balance) {
   const f = document.getElementById('earnForm');
-  if (!f || f._wired) { syncEarnForm(); return; }
+  if (!f || f._wired) { syncEarnForm(balance); return; }
   f._wired = true;
   document.querySelectorAll('#earnCoinSeg .seg-btn').forEach((b) => { b.onclick = () => { state.earnCoin = b.dataset.coin; syncEarnForm(); refreshEarn(); }; });
+  document.querySelectorAll('#earnSideSeg .seg-btn').forEach((b) => { b.onclick = () => { state.earnSide = b.dataset.side; syncEarnForm(); }; });
   document.getElementById('earnAmount').addEventListener('input', earnRecompute);
+  document.getElementById('earnCoinAmount').addEventListener('input', earnRecompute);
   document.getElementById('btnEarnGo').onclick = doEarnGo;
-  syncEarnForm();
+  syncEarnForm(balance);
 }
-function syncEarnForm() {
+function syncEarnForm(balance) {
   const coin = earnCoin();
+  const side = earnSide();
   document.querySelectorAll('#earnCoinSeg .seg-btn').forEach((x) => x.classList.toggle('active', x.dataset.coin === coin));
-  document.getElementById('btnEarnGo').textContent = 'Deposit SAT into the ' + coin + ' pool';
+  document.querySelectorAll('#earnSideSeg .seg-btn').forEach((x) => x.classList.toggle('active', x.dataset.side === side));
+  document.getElementById('earnSideCoinLogo').src = 'assets/coins/' + coin + '.svg';
+  document.getElementById('earnSideCoinName').textContent = EARN_COIN_NAME[coin] || coin;
+  document.getElementById('earnCoinUnit').textContent = coin;
+  document.getElementById('earnCoinLabel').textContent = side === 'both' ? 'And' : 'You deposit';
+  document.getElementById('earnSatField').classList.toggle('hidden', side === 'coin');
+  document.getElementById('earnCoinField').classList.toggle('hidden', side === 'sat');
+  document.getElementById('btnEarnGo').textContent = side === 'sat' ? 'Deposit SAT into the ' + coin + ' pool'
+    : side === 'coin' ? 'Deposit ' + (EARN_COIN_NAME[coin] || coin) + ' into the pool' : 'Deposit both sides';
+  wholeNotes('earn', balance);
   earnRecompute();
+  renderLpHero();
 }
-async function earnRecompute() {
-  const el = document.getElementById('earnReceive'); if (!el) return;
-  const sat = parseFloat(document.getElementById('earnAmount').value || '0');
+// ⭐ EARN HERO (user 2026-12-10: "Users should be able to deposit liquidity straight from the earn page in the wallet ... the adding
+// liquidity front end should look high quality like the rest of the wallet with moving designs"): the chosen pool's emblem, its last
+// clearing price (public chain state, the separation clause's one price per batch) and THIS wallet's own share and fees in it, from its
+// own positions. Never a pool's depth, volume or anyone else's position: the chain does not publish them.
+let _lpHeroSeq = 0;
+const _lpBook = {}; // coin -> [read at ms, book]: one book read a pool every 10 s, however often the page redraws
+async function lpBookOf(coin) {
+  const had = _lpBook[coin];
+  if (had && Date.now() - had[0] < 10000) return had[1];
+  const b = await walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: 0 });
+  _lpBook[coin] = [Date.now(), b];
+  return b;
+}
+async function renderLpHero(positions) {
   const coin = earnCoin();
-  if (!(sat > 0)) { el.textContent = 'Enter how much SAT to deposit to see what it earns.'; return; }
+  const seq = ++_lpHeroSeq;
+  if (positions) state.earnPositions = positions;
+  const hero = document.getElementById('lpHero');
+  const logo = document.getElementById('lpHeroCoin');
+  if (logo && logo.getAttribute('src') !== 'assets/coins/' + coin + '.svg') {
+    logo.setAttribute('src', 'assets/coins/' + coin + '.svg');
+    if (hero) { hero.classList.remove('lp-swap'); void hero.offsetWidth; hero.classList.add('lp-swap'); } // the new pool's coin arrives
+  }
+  const set = (id, t) => { const el = document.getElementById(id); if (el && el.textContent !== t) el.textContent = t; };
+  set('lpHeroPair', 'SAT / ' + (EARN_COIN_NAME[coin] || coin) + ' pool');
+  let b = null, px = null;
+  try { b = await lpBookOf(coin); px = await earnSatUsd(coin, Number(b.price_coin_per_sat)); } catch (_) {}
+  if (seq !== _lpHeroSeq) return; // a newer pool was chosen while this one was read
+  const p = b ? Number(b.price_coin_per_sat) : 0;
+  set('lpHeroPrice', p > 0 ? (px ? usdText(px.sat) + ' a SAT' : coinText(p, coin) + ' a SAT') : (b ? 'No trades yet' : '—'));
+  const mine = (state.earnPositions || []).filter((q) => q.coin === coin && (q.status === 'open' || q.status === 'withdrawing'));
+  if (!mine.length) { set('lpHeroMine', 'None yet'); set('lpHeroFees', '—'); return; }
+  const a = earnAmounts(mine, px);
+  set('lpHeroMine', a.share + earnDollars(a.shareUsd));
+  set('lpHeroFees', a.fees + earnDollars(a.feeUsd));
+}
+
+// The card, pool total and withdrawal approval use the same atomic amounts.
+// Only dollar estimates pass through floating point. An unavailable reading
+// on one position makes that total unknown, never a smaller confirmed sum.
+function earnAmounts(ps, px) {
+  const {coin, coin_decimals: places} = ps[0];
+  const sum = key => ps.every(p => bondUnits(p[key])) ? ps.reduce((n,p) => n + BigInt(p[key]), 0n) : null;
+  const sat = sum('withdraw_sat_atomic'), native = sum('withdraw_coin_atomic'), income = sum('income_sat_atomic');
+  const shareKnown = sat !== null && native !== null && Number.isInteger(places) && places >= 0 && places <= 18 &&
+    ps.every(p => p.coin === coin && p.coin_decimals === places);
+  return {
+    share: shareKnown ? bondAmount(sat) + ' + ' + atomicDecimal(native, places) + ' ' + coin : 'Unavailable',
+    fees: income === null ? 'Unavailable' : bondAmount(income),
+    shareUsd: px && shareKnown ? Number(sat) / 1e8 * px.sat + Number(native) / 10 ** places * px.coin : null,
+    feeUsd: px && income !== null ? Number(income) / 1e8 * px.sat : null,
+    available: shareKnown && income !== null
+  };
+}
+function usdEstimateText(amount) {
+  return amount > 0 && amount < 0.001 ? '<$0.001' : usdText(amount);
+}
+function earnDollars(amount) {
+  return Number.isFinite(amount) ? ' (' + usdEstimateText(amount) + ')' : '';
+}
+function earnPositionWords(q, coin, px, side, amount, places) {
+  const sat = side === 'sat';
+  const value = ledgerUnitsAt(amount, sat ? 8 : places);
+  if (q?.coin !== coin || q.side !== side || q.coin_decimals !== places ||
+      !Number.isInteger(places) || places < 0 || places > 18 || !value ||
+      ![q.deposit_atomic,q.sold_atomic,q.acquired_atomic,q.withdraw_sat_atomic,q.withdraw_coin_atomic,q.refund_sat_atomic].every(bondUnits) ||
+      BigInt(q.deposit_atomic) !== value || BigInt(q.sold_atomic) !== value / 2n ||
+      BigInt(q.refund_sat_atomic) > (sat ? value - value / 2n : 0n)) {
+    throw new Error('The pool quote does not match the deposit. Nothing was submitted.');
+  }
+  const label = units => atomicDecimal(units, places) + ' ' + coin;
+  const sold = sat ? bondAmount(q.sold_atomic) : label(q.sold_atomic);
+  const acquired = sat ? label(q.acquired_atomic) : bondAmount(q.acquired_atomic);
+  const refund = q.refund_sat_atomic === '0' ? '' : ' · ' + bondAmount(q.refund_sat_atomic) + ' returned at deposit settlement (estimate)';
+  const share = earnAmounts([q], px);
+  const cost = px ? Math.max(0, sat
+    ? Number(value - BigInt(q.refund_sat_atomic) - BigInt(q.withdraw_sat_atomic)) / 1e8 * px.sat - Number(q.withdraw_coin_atomic) / 10 ** places * px.coin
+    : Number(value - BigInt(q.withdraw_coin_atomic)) / 10 ** places * px.coin - Number(q.withdraw_sat_atomic) / 1e8 * px.sat) : null;
+  return { worth:share.shareUsd, share:share.share, sold, acquired, refund, cost,
+    html:'<b>' + escapeHtml(share.share) + '</b>' + earnUsdWords(share.shareUsd, px) };
+}
+let earnPreview = 0;
+async function earnRecompute() {
+  const request = ++earnPreview;
+  const el = document.getElementById('earnReceive'); if (!el) return;
+  const held = document.getElementById('earnHeld');
+  const coin = earnCoin();
+  const side = earnSide();
+  // A previous pool's amount cannot stand in for a fresh balance read.
+  held.textContent = '';
+  const satTextInput = document.getElementById('earnAmount').value;
+  const amt = document.getElementById('earnCoinAmount').value;
+  if (side !== 'coin') markWhole('earn');
   try {
-    const q = await walletCore('wallet_earn_quote', { coin, sat });
-    const px = await earnSatUsd(coin, Number(q.price_coin_per_sat));
-    const worth = px ? q.withdraw_sat * px.sat + q.withdraw_coin * px.coin : 0;
-    const cost = px ? Math.max(0, sat * px.sat - worth) : 0;
-    el.innerHTML = 'Your position would be worth <b>' + escapeHtml(satText(q.withdraw_sat)) + ' + ' + escapeHtml(coinText(q.withdraw_coin, coin)) + '</b>' + earnUsdWords(worth, px) +
-      ' at the last price' + (px ? ', after a one-time cost of ' + escapeHtml(usdText(cost)) + ' (the fee on the half that is sold)' : '') + '. It then earns its share of every trade\'s fee.';
-  } catch (e) { el.textContent = String(e && e.message || e); }
+    const sat = side !== 'coin' && Number(satTextInput) > 0 ? earnInput(satTextInput, 8) : '0';
+    const b = await walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: 0 });
+    const funding = side === 'sat' ? null : await earnFunding(coin, b, amt);
+    if (request !== earnPreview) return;
+    const have = funding && funding.have;
+    held.classList.toggle('hidden', have == null);
+    if (have != null) {
+      const satHeld = b.sat_held_atomic === '0' || validPaymentAmount(b.sat_held_atomic)
+        ? ' and ' + potDecimal(b.sat_held_atomic) + ' SAT' : '. SAT balance unavailable';
+      held.textContent = 'You hold ' + (funding.fromHeld ? coinText(have, coin) : have + ' ' + coin) +
+        (funding.fromHeld ? ' on ' + (EARN_COIN_NAME[coin] || coin) + '\'s own chain' : ' on this chain') +
+        (side === 'both' ? satHeld : '') + '.';
+    }
+    if (side === 'sat') {
+      if (!(sat > 0)) { el.textContent = 'Enter how much SAT to deposit to see what it earns.'; return; }
+      const q = await walletCore('wallet_earn_quote', { coin, sat });
+      const px = await earnSatUsd(coin, Number(q.price_coin_per_sat));
+      if (request !== earnPreview) return;
+      const w = earnPositionWords(q, coin, px, 'sat', sat, b.coin_decimals);
+      const cost = w.cost;
+      const part = _satWhole.notes.length ? satPartWords(sat, 'deposit') : '';
+      el.innerHTML = 'Your position would be worth ' + w.html + ' at the last price' + escapeHtml(w.refund) + (px ? ', after a one-time cost of ' + escapeHtml(usdCostText(cost)) + ' (the fee on the half that is sold)' : '') + '. It then earns its share of every trade\'s fee.' +
+        (part ? '<div class="card-note' + (_satWhole.usdm > 0 ? '' : ' warn') + '">' + escapeHtml(part) + '</div>' : '');
+      return;
+    }
+    if (side === 'coin') {
+      if (!(amt > 0)) { el.textContent = 'Enter how much ' + coin + ' to deposit to see what it earns.'; return; }
+      const q = await walletCore('wallet_earn_quote_coin', { coin, amount: funding.amount });
+      const px = await earnSatUsd(coin, Number(q.price_coin_per_sat));
+      if (request !== earnPreview) return;
+      const w = earnPositionWords(q, coin, px, 'coin', funding.amount, b.coin_decimals);
+      const cost = w.cost;
+      let fees = '';
+      if (funding.native) {
+        const n = funding.native;
+        fees = ' It goes in as ' + n.pieces_n + ' standard piece' + (n.pieces_n === 1 ? '' : 's') + ' (' + escapeHtml((String(n.kept) + ' ' + coin)) + ' stays held), ' + escapeHtml(coin) + ' network fees ' + (n.fee_usd != null ? escapeHtml(usdCostText(n.fee_usd)) : escapeHtml((String(n.fee) + ' ' + coin))) + '.';
+      }
+      el.innerHTML = 'Your position would be worth ' + w.html + ' at the last price' + escapeHtml(w.refund) + (px ? ', after a one-time cost of ' + escapeHtml(usdCostText(cost)) + ' (the fee on the half that buys SAT)' : '') + '.' + fees;
+      return;
+    }
+    // both sides: each deposit's own position, and the ratio checked against dollar prices
+    if (!(sat > 0) || !(amt > 0)) { el.textContent = 'Enter both amounts. In a new pool their ratio is its first price, so match them to dollar prices.'; return; }
+    const satUsd = await earnSatUsdMarket();
+    const coinUsd = await satCoinUsd(coin);
+    if (request !== earnPreview) return;
+    let ratio = '';
+    if (satUsd && coinUsd) {
+      const match = sat * satUsd / coinUsd;
+      const off = Math.abs(funding.amount - match) / match;
+      ratio = ' At dollar prices, ' + escapeHtml(sat + ' SAT') + ' matches ' + escapeHtml(coinText(match, coin)) + (off > 0.02
+        ? ' — <b>your amounts are ' + Math.round(off * 100) + '% apart from that</b>, so in a new pool they would set an off-market price that traders correct at the providers\' cost.'
+        : ', and your amounts match it.');
+    }
+    el.innerHTML = 'You deposit ' + escapeHtml(sat + ' SAT') + earnUsdWords(sat * satUsd, satUsd) + ' and ' + escapeHtml(funding.amount + ' ' + coin) + earnUsdWords(funding.amount * coinUsd, coinUsd) + ' in two separate orders. Each side can settle independently.' + ratio;
+  } catch (e) { if (request === earnPreview) { held.textContent = ''; el.textContent = String(e && e.message || e); } }
+}
+// One confirmation for one side's deposit; returns true when the user approved it
+async function earnConfirmSat(coin, sat, b, both) {
+  const q = await walletCore('wallet_earn_quote', { coin, sat });
+  const px = await earnSatUsd(coin, Number(q.price_coin_per_sat));
+  const w = earnPositionWords(q, coin, px, 'sat', sat, b.coin_decimals);
+  return confirmCost({ title: (both ? 'First, deposit SAT into the ' : 'Deposit SAT into the ') + coin + ' pool', confirmLabel: 'Deposit SAT',
+    lines: [{ label: 'You deposit', estimate:true, usd: px ? sat * px.sat : null, detail: sat + ' SAT from this wallet' },
+      { label: 'Half is sold', usd: px ? Number(q.sold_atomic) / 1e8 * px.sat : null, detail: w.sold + ' for ≈ ' + w.acquired + ' in the pool\'s next deposit batch (one each hour), at its one price' },
+      { label: 'Your position', estimate:true, usd: w.worth, detail: '≈ ' + w.share + ' if withdrawn at the last price' + w.refund },
+      { label: 'One-time cost', cost: true, usd: w.cost, detail: 'the fee on the sold half, and rounding that stays in the pool' }],
+    warning: 'Your position holds SAT and ' + coin + ' in the pool\'s ratio, so what it is worth moves with the SAT price (like any pool, a large price move can leave it worth less than holding SAT alone). ' +
+      'It joins the pool at the hour\'s deposit batch and earns from the next hour on. If that batch\'s sells do not settle, your SAT comes back whole. Withdraw any time: it pays at the pool\'s next Earn batch (one in every ' + (b.earn_every || 8) + '), your share plus the fees it earned. ' +
+      'Nothing on the chain names you, your deposit or its size.' });
+}
+async function earnConfirmCoin(coin, funding, b, both) {
+  const { amount: amt, native: n } = funding;
+  const q = await walletCore('wallet_earn_quote_coin', { coin, amount: amt });
+  const px = await earnSatUsd(coin, Number(q.price_coin_per_sat));
+  const usdc = px ? px.coin : await satCoinUsd(coin);
+  const w = earnPositionWords(q, coin, px, 'coin', amt, b.coin_decimals);
+  const lines = [{ label: 'You deposit', estimate:true, usd: n?.deposit_usd ?? (usdc ? amt * usdc : null), detail: amt + ' ' + coin + (n ? ' from your own ' + (EARN_COIN_NAME[coin] || coin) : ' from this wallet') },
+    { label: 'Half buys SAT', usd: usdc ? Number(q.sold_atomic) / 10 ** b.coin_decimals * usdc : null, detail: w.sold + ' for ≈ ' + w.acquired + ' in the pool\'s next deposit batch, at its one price' },
+    { label: 'Your position', estimate:true, usd: w.worth, detail: '≈ ' + w.share + ' if withdrawn at the last price' + w.refund },
+    { label: 'One-time cost', cost: true, usd: w.cost, detail: 'the fee on the half that buys SAT, and rounding that stays in the pool' }];
+  if (n) {
+    lines.push({ label: coin + ' network fees', cost: true, usd: n.fee_usd ?? (usdc ? n.fee * usdc : null), detail: (n.piece_fee_is_max ? 'at most ' : '') + (String(n.fee) + ' ' + coin) + ' for ' + n.pieces_n + ' transfer' + (n.pieces_n === 1 ? '' : 's') + ' from your own key. ' + (String(n.kept) + ' ' + coin) + ' below the smallest piece stays held.' });
+  }
+  return confirmCost({ title: (both ? 'Then, deposit ' : 'Deposit ') + (EARN_COIN_NAME[coin] || coin) + ' into the ' + coin + ' pool', confirmLabel: 'Deposit ' + coin, lines,
+    warning: 'Your position holds SAT and ' + coin + ' in the pool\'s ratio, so what it is worth moves with their prices (like any pool, a large price move can leave it worth less than holding ' + coin + ' alone). ' +
+      'It joins the pool at the hour\'s deposit batch. If that batch does not settle, or a new pool gets no SAT in the same hour, your ' + coin + ' comes back whole to this wallet. ' +
+      (n ? 'Each piece goes from your own key to a separate deposit address. ' : '') +
+      'Withdraw any time, at the pool\'s next Earn batch (one in every ' + (b.earn_every || 8) + '). Nothing on the chain names you, your deposit or its size.' });
+}
+// Distinguish a saved request from a custody acknowledgement. Neither
+// establishes that a pool batch has opened the position.
+function earnDepositReceipt(r, coin, side, amount, places, seen) {
+  const uncertain = () => { throw new Error('Deposit status uncertain.'); };
+  const id = r?.earn_id;
+  const expected = ledgerUnitsAt(amount, places);
+  if (typeof id !== 'string' || !/^earn-[a-f0-9]{32}$/.test(id) || seen.has(id) || !expected ||
+      r.coin !== coin || r.side !== side || r.amount_atomic !== String(expected) ||
+      Object.hasOwn(r,'error') || (Object.hasOwn(r,'ok') && r.ok !== true)) return uncertain();
+  seen.add(id);
+  const asset = side === 'sat' ? 'SAT' : coin;
+  const total = amount + ' ' + asset;
+  if (r.placed === true && !Object.hasOwn(r,'waiting') && !Object.hasOwn(r,'preparing'))
+    return asset + ' deposit sent for this hour’s deposit batch. ' + total + ' · confirmation pending.';
+  if (r.placed !== false || r.preparing !== true) return uncertain();
+  if (!Object.hasOwn(r,'waiting')) return 'Making a note of exactly this much ' + asset + ' (' + total + '). The deposit follows automatically.';
+  if (r.waiting === 'deposit_batch') return asset + ' deposit queued for the pool’s next deposit batch. ' + total + ' awaiting submission.';
+  if (r.waiting === 'moment') return asset + ' deposit waits a moment for the pool to take orders. ' + total + ' awaiting submission.'; // SAT-WAIT-WORDS
+  return uncertain();
 }
 async function doEarnGo() {
   const rows = document.getElementById('earnRows');
-  const sat = parseFloat(document.getElementById('earnAmount').value || '0');
+  const submit = document.getElementById('btnEarnGo');
+  if (submit.disabled) return;
   const coin = earnCoin();
-  if (!(sat > 0)) { rows.innerHTML = '<div class="settings-empty">Enter an amount of SAT above 0.</div>'; return; }
+  const side = earnSide();
+  const satInput = document.getElementById('earnAmount').value;
+  const amt = document.getElementById('earnCoinAmount').value;
+  const revision = _paymentRevision, network = state.net;
+  const here = () => revision === _paymentRevision && network === state.net && state.view === 'earn';
+  const current = () => here() &&
+    side === earnSide() && coin === earnCoin() && satInput === document.getElementById('earnAmount').value &&
+    amt === document.getElementById('earnCoinAmount').value;
+  const say = (m) => { if (here()) rows.innerHTML = '<div class="settings-empty">' + m + '</div>'; };
+  if (side !== 'coin' && !(Number(satInput) > 0)) { say('Enter an amount of SAT above 0.'); return; }
+  if (side !== 'sat' && !(Number(amt) > 0)) { say('Enter an amount of ' + escapeHtml(coin) + ' above 0.'); return; }
+  const msgs = [];
+  submit.disabled = true;
+  let submitting = false;
   try {
+    const sat = side === 'coin' ? '0' : earnInput(satInput, 8);
     const b = await walletCore('wallet_defi_book', { coin, quote_coin: 0, quote_sat: 0 });
-    if (!b.open) { rows.innerHTML = '<div class="settings-empty">The ' + coin + ' pool is not open on this chain yet.</div>'; return; }
-    if (Number(b.sat_held || 0) < sat) { rows.innerHTML = '<div class="settings-empty">This wallet holds ' + escapeHtml(satText(b.sat_held || 0)) + '. Buy SAT first (Trade SAT), then deposit it here.</div>'; return; }
-    const q = await walletCore('wallet_earn_quote', { coin, sat });
-    const px = await earnSatUsd(coin, Number(q.price_coin_per_sat));
-    const worth = px ? q.withdraw_sat * px.sat + q.withdraw_coin * px.coin : 0;
-    if (!(await confirmCost({ title: 'Deposit SAT into the ' + coin + ' pool', confirmLabel: 'Deposit SAT',
-      lines: [{ label: 'You deposit', usd: px ? sat * px.sat : 0, detail: satText(sat) + ' from this wallet' },
-        { label: 'Half is sold', usd: px ? q.sold_sat * px.sat : 0, detail: satText(q.sold_sat) + ' for ≈ ' + coinText(q.sold_for_coin, coin) + ' in the pool\'s next deposit batch (one each hour), at its one price' },
-        { label: 'Your position', usd: worth, detail: '≈ ' + satText(q.withdraw_sat) + ' + ' + coinText(q.withdraw_coin, coin) + ' if withdrawn at the last price' },
-        { label: 'One-time cost', usd: px ? Math.max(0, sat * px.sat - worth) : 0, detail: 'the fee on the sold half, and rounding that stays in the pool' }],
-      warning: 'Your position holds SAT and ' + coin + ' in the pool\'s ratio, so what it is worth moves with the SAT price (like any pool, a large price move can leave it worth less than holding SAT alone). ' +
-        'It joins the pool at the hour\'s deposit batch and earns from the next hour on. If that batch\'s sells do not settle, your SAT comes back whole. Withdraw any time: it pays at the pool\'s next Earn batch (one in every ' + (b.earn_every || 8) + '), your share plus the fees it earned. ' +
-        'Nothing on the chain names you, your deposit or its size.' }))) {
-      rows.innerHTML = ''; return;
+    if (!current()) return;
+    if (!b.open) { say('The ' + escapeHtml(coin) + ' pool is not open on this chain yet.'); return; }
+    if (side !== 'coin' && !bondUnits(b.sat_held_atomic)) throw new Error('The SAT balance is unavailable.');
+    if (side !== 'coin' && BigInt(b.sat_held_atomic) < validatorSatUnits(sat)) { say('This wallet holds ' + bondAmount(b.sat_held_atomic) + '. Buy SAT first (Trade SAT), then deposit it here.'); return; }
+    // SAT-ONLY-HOLDER (A-F306): a partial amount with no USDm to make its exact note is refused here, in words, before anything is spent
+    if (side !== 'coin') {
+      await wholeNotes('earn');
+      if (!satOneNote(sat) && !(_satWhole.usdm > 0)) { say(escapeHtml(satPartWords(sat, 'deposit') + ' Nothing was spent.')); return; }
     }
-    const r = await walletCore('wallet_earn_deposit', { coin, sat });
-    const msg = r.waiting === 'deposit_batch'
-      ? 'Deposit queued. Deposits join the pool once an hour, in its deposit batch (right after the hour\'s income is paid out). It goes out on its own then; nothing is spent until it does.'
-      : r.preparing ? 'Making a note of exactly this amount (one private payment to yourself), then the deposit goes out on its own.'
-      : 'Deposit sent for this hour\'s deposit batch. It joins the pool when that batch clears, and your position appears below.';
-    rows.innerHTML = '<div class="settings-empty">' + msg + '</div>';
-  } catch (e) { rows.innerHTML = '<div class="settings-empty">' + escapeHtml(String(e && e.message || e)) + '</div>'; }
+    let funding;
+    if (side !== 'sat') {
+      funding = await earnFunding(coin, b, amt);
+      const needed = Number(funding.amount) + (funding.native?.fee ?? 0);
+      const enough = funding.fromHeld ? funding.have >= needed : BigInt(b.coin_held_atomic) >= ledgerUnitsAt(funding.amount, funding.places);
+      if (!enough) { say('This wallet holds ' + escapeHtml(funding.have + ' ' + coin) + (funding.fromHeld ? '. The deposit and network fees require ' + escapeHtml(coinText(needed, coin)) + '.' : ' on this chain.')); return; }
+    }
+    if (side !== 'coin') {
+      if (!current() || !(await earnConfirmSat(coin, sat, b, side === 'both'))) return;
+    }
+    if (side !== 'sat') {
+      if (!current() || !(await earnConfirmCoin(coin, funding, b, side === 'both'))) return;
+    }
+    if (!current()) return;
+    submitting = true;
+    const receipts = new Set();
+    pendingEarnExit = null;
+    say('Submitting deposit…');
+    if (side !== 'coin') {
+      const r = await walletCore('wallet_earn_deposit', { coin, sat });
+      msgs.push(escapeHtml(earnDepositReceipt(r, coin, 'sat', sat, 8, receipts)));
+    }
+    if (side !== 'sat') {
+      if (!current()) {
+        if (msgs.length) say(msgs.join(' ') + ' The coin deposit was not submitted because the form changed.');
+        return;
+      }
+      if (funding.fromHeld) {
+        if (msgs.length) say(msgs.join(' ') + ' Sending ' + escapeHtml(coin) + ' separately…');
+        const quote = funding.native;
+        const r = await walletCore('wallet_coin_earn', { coin, amount: Number(amt), piece_fee_atomic: quote.piece_fee_atomic });
+        if (!publishedPieces(r, quote) || r.coin !== coin || r.kept !== quote.kept) {
+          throw new Error('The wallet could not confirm every transfer receipt. Some transfers may already have been submitted.');
+        }
+        msgs.push(escapeHtml(coin) + ' submitted from your own key in ' + r.pieces.length + ' standard piece' + (r.pieces.length === 1 ? '' : 's') + '. Awaiting network confirmation and the pool deposit batch.');
+      } else {
+        const r = await walletCore('wallet_earn_deposit_coin', { coin, amount: funding.amount });
+        msgs.push(escapeHtml(earnDepositReceipt(r, coin, 'coin', funding.amount, funding.places, receipts)));
+      }
+    }
+    say(msgs.join(' ') + ' A position appears below if the pool accepts the deposit.');
+  } catch (e) {
+    const why = escapeHtml(String(e && e.message || e));
+    say(msgs.join(' ') + (submitting ? ' Check your recent activity before trying again. Do not repeat a submitted deposit. ' : '') + why);
+  } finally { submit.disabled = false; }
   startEarnPoll();
 }
+let earnExitReview = null, pendingEarnExit = null;
+function identifiedPosition(p) {
+  return typeof p?.position_ref === 'string' && /^[a-f0-9]{64}$/.test(p.position_ref) &&
+    !/^0+$/.test(p.position_ref) && bondUnits(p.units_atomic) && p.units_atomic !== '0';
+}
+function earnExitText(p, balance) {
+  const r = balance?.final_earn_exit;
+  if (!identifiedPosition(p) || balance?.balance_verified !== true || balance.verdict !== 'verified' ||
+      r?.position_ref !== p.position_ref || r.units_atomic !== p.units_atomic || r.coin !== p.coin ||
+      r.coin_decimals !== p.coin_decimals || !Number.isInteger(r.coin_decimals) || r.coin_decimals < 0 || r.coin_decimals > 18 ||
+      ![r.share_sat_atomic,r.income_sat_atomic,r.coin_atomic,balance.spendable_sat_atomic].every(bondUnits)) return null;
+  const total = BigInt(r.share_sat_atomic) + BigInt(r.income_sat_atomic);
+  if (!total || r.coin_atomic === '0' || BigInt(balance.spendable_sat_atomic) < total) return null;
+  return 'Withdrawal final · ' + bondAmount(total) + ' including ' + bondAmount(r.income_sat_atomic) +
+    ' in earnings, plus ' + atomicDecimal(r.coin_atomic,r.coin_decimals) + ' ' + r.coin + ' in this wallet.';
+}
 async function doEarnWithdraw(p) {
+  if (earnExitReview || !identifiedPosition(p)) return;
+  const review = earnExitReview = {};
   const rows = document.getElementById('earnRows');
+  const revision = _paymentRevision, network = state.net;
+  const current = () => review === earnExitReview && revision === _paymentRevision && network === state.net && state.view === 'earn';
   try {
     const b = await walletCore('wallet_defi_book', { coin: p.coin, quote_coin: 0, quote_sat: 0 });
     const px = await earnSatUsd(p.coin, Number(b.price_coin_per_sat));
-    const share = px ? p.withdraw_sat * px.sat + p.withdraw_coin * px.coin : 0;
-    const income = px ? p.income_sat * px.sat : 0;
+    const a = earnAmounts([p], px);
+    if (!current() || !a.available) return;
     if (!(await confirmCost({ title: 'Withdraw this position', confirmLabel: 'Withdraw',
-      lines: [{ label: 'Your share', usd: share, detail: '≈ ' + satText(p.withdraw_sat) + ' + ' + coinText(p.withdraw_coin, p.coin) + ' at the last price' },
-        { label: 'Fees it earned', usd: income, detail: satText(p.income_sat) + ', paid with the SAT' },
+      lines: [{ label: 'Your share', usd: a.shareUsd, estimate:true, detail: '≈ ' + a.share + ' at the last price' },
+        { label: 'Fees it earned', usd: a.feeUsd, estimate:true, detail: a.fees + ', paid with the SAT' },
         { label: 'Withdrawal fee', usd: 0, detail: 'none' }],
       warning: 'It pays at the pool\'s next Earn batch (one in every ' + (b.earn_every || 8) + ' batches), at that batch\'s price. If that batch cannot pay every withdrawal, your position stays whole and is withdrawn at the next one, on its own.' }))) return;
-    const r = await walletCore('wallet_earn_withdraw', { index: p.index });
-    const wmsg = r.placed ? 'Withdrawal sent for this Earn batch: your SAT and ' + escapeHtml(p.coin) + ' arrive here when it clears.'
+    if (!current()) return;
+    pendingEarnExit = null;
+    rows.textContent = 'Requesting withdrawal…';
+    const r = await walletCore('wallet_earn_withdraw', { index: p.index, positionRef:p.position_ref });
+    if (!current()) return;
+    if (r?.position_ref !== p.position_ref || r.coin !== p.coin || r.units_atomic !== p.units_atomic ||
+        Object.hasOwn(r,'error') || (Object.hasOwn(r,'ok') && r.ok !== true) ||
+        !((r.placed === true && r.waiting == null) || (r.placed === false && typeof r.waiting === 'string' && r.waiting.trim()))) {
+      throw new Error('Withdrawal status uncertain. Check the position before trying again.');
+    }
+    pendingEarnExit = p;
+    const wmsg = r.placed ? 'Withdrawal sent · confirmation pending for SAT and ' + escapeHtml(p.coin) + '.'
       : String(r.waiting || '').includes('income posts') ? 'Withdrawal queued: this hour\'s income is being paid out first, so your withdrawal includes it. It goes out on its own at the next Earn batch.'
       : 'Withdrawal queued: it goes out on its own when the pool\'s next Earn batch opens.';
     rows.innerHTML = '<div class="settings-empty">' + wmsg + '</div>';
-  } catch (e) { rows.innerHTML = '<div class="settings-empty">' + escapeHtml(String(e && e.message || e)) + '</div>'; }
+  } catch (e) {
+    if (!current()) return;
+    rows.innerHTML = '<div class="settings-empty">' + escapeHtml(String(e && e.message || e)) + '</div>';
+  } finally {
+    if (earnExitReview === review) earnExitReview = null;
+  }
   refreshEarn();
 }
-let _earnPoll = null;
-function stopEarnPoll() { if (_earnPoll) { clearTimeout(_earnPoll); _earnPoll = null; } }
+let _earnPoll = null, _earnRead = 0, _earnLoop = 0;
+function stopEarnPoll() {
+  _earnLoop++;
+  if (_earnPoll) { clearTimeout(_earnPoll); _earnPoll = null; }
+}
 // The progress poll moves deposits and withdrawals on (placing a waiting withdrawal when its Earn batch opens, collecting the claims), then lists the positions.
 async function refreshEarn() {
+  const read = ++_earnRead;
   let inFlight = false;
-  try { const pr = await walletCore('wallet_defi_progress'); inFlight = (pr.orders || []).some((o) => o.kind === 'deposit' || o.kind === 'withdraw'); renderEarnFlight(pr); } catch (_) {}
-  try { renderEarnPositions(await walletCore('wallet_earn_positions')); } catch (_) {}
+  try {
+    const pr = await walletCore('wallet_defi_progress');
+    if (read !== _earnRead) return false;
+    inFlight = (pr.orders || []).some((o) => o.kind === 'deposit' || o.kind === 'withdraw');
+    renderEarnFlight(pr);
+  } catch (_) {}
+  if (read !== _earnRead) return false;
+  try {
+    const positions = await walletCore('wallet_earn_positions');
+    if (read === _earnRead) await renderEarnPositions(positions);
+  } catch (_) {
+    if (read === _earnRead) {
+      _lpHeroSeq++;
+      state.earnPositions = [];
+      for (const id of ['lpHeroMine','lpHeroFees','earnPositionRows']) document.getElementById(id).textContent = 'Unavailable';
+    }
+  }
+  const exit = pendingEarnExit;
+  // Other deposits can stay open for an entire batch. Only this exit's
+  // own two credits can decide its displayed result.
+  if (exit && read === _earnRead) {
+    const balance = await walletCore('wallet_balance',{earnExitRef:exit.position_ref}).catch(()=>null);
+    const message = earnExitText(exit,balance);
+    if (message && exit === pendingEarnExit && read === _earnRead) {
+      document.getElementById('earnRows').textContent = message;
+      pendingEarnExit = null;
+    }
+  }
   return inFlight;
 }
 function startEarnPoll() {
   stopEarnPoll();
+  const loop = _earnLoop;
   const tick = async () => {
     if (state.view !== 'earn') { stopEarnPoll(); return; } // E1: the pools' liquidity lives on the Earn page
     const inFlight = await refreshEarn();
-    _earnPoll = setTimeout(tick, inFlight ? 1000 : 3000);
+    if (loop === _earnLoop) _earnPoll = setTimeout(tick, inFlight ? 1000 : 3000);
   };
   tick();
 }
 function renderEarnFlight(pr) {
-  const el = document.getElementById('earnRows'); if (!el) return;
+  const el = document.getElementById('earnFlight'); if (!el) return;
   const lines = (pr.orders || []).filter((o) => o.kind === 'deposit' || o.kind === 'withdraw').map((o) => {
     const d = document.createElement('div'); d.className = 'settings-row';
     d.textContent = o.kind === 'deposit'
-      ? 'Depositing ' + satText(o.paid) + ' into the ' + o.coin + ' pool · ' + (o.status === 'open' ? 'waiting for its batch' : o.status === 'returned' ? 'the batch\'s sells did not settle, your SAT is coming back' : o.status)
+      ? 'Depositing ' + (o.sell ? satText(o.paid) : coinText(o.paid, o.coin)) + ' into the ' + o.coin + ' pool · ' + (o.status === 'open' ? 'waiting for its batch' : o.status === 'returned' ? 'the batch did not take deposits, your ' + (o.sell ? 'SAT' : o.coin) + ' is coming back' : o.status)
       : 'Withdrawing a position from the ' + o.coin + ' pool · ' + (o.status === 'open' ? 'waiting for its Earn batch' : o.status === 'withdrawn' ? 'paid, collecting your SAT and ' + o.coin : o.status);
     return d;
   });
-  if (lines.length) el.replaceChildren(...lines);
+  el.replaceChildren(...lines);
 }
 async function renderEarnPositions(r) {
   const el = document.getElementById('earnPositionRows'); if (!el) return;
-  const ps = r.positions || [];
+  if (!Array.isArray(r?.positions)) throw new Error('Positions unavailable');
+  const ps = r.positions, read = _earnRead;
+  renderLpHero(ps);
   if (!ps.length) { el.innerHTML = '<div class="settings-empty">No positions yet. A deposit becomes one once its batch clears.</div>'; return; }
   const prices = {};
   for (const c of [...new Set(ps.map((p) => p.coin))]) {
     try { const b = await walletCore('wallet_defi_book', { coin: c, quote_coin: 0, quote_sat: 0 }); prices[c] = await earnSatUsd(c, Number(b.price_coin_per_sat)); } catch (_) { prices[c] = null; }
+    if (read !== _earnRead) return;
   }
   el.replaceChildren(...ps.map((p) => {
-    const px = prices[p.coin];
-    const share = px ? p.withdraw_sat * px.sat + p.withdraw_coin * px.coin : 0;
+    const a = earnAmounts([p], prices[p.coin]);
     const d = document.createElement('div'); d.className = 'settings-row';
     const words = document.createElement('div');
-    words.innerHTML = '<b>' + escapeHtml(p.coin) + ' pool</b> · ' + escapeHtml(satText(p.withdraw_sat)) + ' + ' + escapeHtml(coinText(p.withdraw_coin, p.coin)) + earnUsdWords(share, px) +
-      '<div class="muted">Fees earned: ' + escapeHtml(satText(p.income_sat)) + earnUsdWords(px ? p.income_sat * px.sat : 0, px) +
-      (p.deposited_sat != null ? ' · deposited ' + escapeHtml(satText(p.deposited_sat)) : '') + '</div>';
+    const deposit = bondUnits(p.deposited_sat_atomic) ? bondAmount(p.deposited_sat_atomic)
+      : a.available && bondUnits(p.deposited_coin_atomic) ? atomicDecimal(p.deposited_coin_atomic, p.coin_decimals) + ' ' + p.coin : '';
+    if (p.status === 'open' && typeof p.earn_id === 'string' && /^earn-[a-f0-9]{32}$/.test(p.earn_id))
+      d.dataset.earnId = p.earn_id;
+    words.innerHTML = '<b>' + escapeHtml(p.coin) + ' pool</b> · ' + escapeHtml(a.share + earnDollars(a.shareUsd)) +
+      '<div class="muted">Fees earned: ' + escapeHtml(a.fees + earnDollars(a.feeUsd)) +
+      (deposit ? ' · deposited ' + escapeHtml(deposit) : '') + '</div>';
     d.appendChild(words);
-    if (p.status === 'open') {
+    if (p.status === 'open' && a.available && identifiedPosition(p) && Number.isSafeInteger(p.index) && p.index >= 0) {
       const btn = document.createElement('button'); btn.className = 'chip'; btn.textContent = 'Withdraw';
       btn.onclick = () => doEarnWithdraw(p);
       d.appendChild(btn);
     } else {
-      const s = document.createElement('div'); s.className = 'muted'; s.textContent = p.status === 'withdrawing' ? 'Withdrawing at the next Earn batch' : p.status;
+      const s = document.createElement('div'); s.className = 'muted';
+      s.textContent = p.status === 'open' ? 'Refreshing withdrawal details…' : p.status === 'withdrawing' ? 'Withdrawing at the next Earn batch' : p.status;
       d.appendChild(s);
     }
     return d;
@@ -4110,37 +7792,86 @@ async function drawSatChart() {
 // ⭐ COIN SWAP — Bitcoin ↔ Monero in one action, every cost in dollars before anything is sent: the deposit mints USDm on its
 // own coin's ledger, and the wallet cashes that USDm out to the other coin on its own (a private Bitcoin deposit first when
 // Auto-OPSEC is on). What does not fit a payout piece stays USDm in this wallet.
-async function doCoinSwap(asset, usdValue, usdm, cryptoAmt, rows) {
-  const to = asset === 'BTC' ? 'XMR' : 'BTC';
-  const toName = to === 'XMR' ? 'Monero' : 'Bitcoin';
-  const payout = ((document.getElementById('buyPayoutAddr') || {}).value || '').trim();
-  if (to === 'XMR' && !payout) { rows.innerHTML = '<div class="settings-empty">Enter the Monero address that receives your XMR.</div>'; return; }
-  let toUsd = 0;
-  try { toUsd = Number((await walletCore('wallet_asset_price', { asset: to })).usd) || 0; } catch (_) {}
-  const fees = usdm * 0.002; // cash in 0.10 % + cash out 0.10 %
-  const outUsd = Math.max(0, (to === 'XMR' ? Math.floor(usdm - fees) : usdm - fees));
-  if (!(await confirmCost({ title: 'Swap ' + asset + ' to ' + to, confirmLabel: 'Get deposit address',
-    lines: [{ label: 'You deposit', usd: usdValue, detail: '≈ ' + cryptoAmt.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' ' + asset + ' at ' + usdText(state.buyPrice.usd) },
-      { label: 'You receive', usd: outUsd, detail: toUsd > 0 ? '≈ ' + (outUsd / toUsd).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' ' + to + ' to ' + (payout ? payout.slice(0, 14) + '…' : 'your vault') : 'at the chain\'s ' + to + ' price' },
-      { label: 'Stays in your wallet', usd: Math.max(0, usdm - fees - outUsd), detail: 'USDm that does not fit a payout piece — never lost' },
-      appFeeLine('Wallet fees (0.10% in + 0.10% out)', fees), feeLine()],
-    warning: 'Send exactly the amount shown on the next screen, on the ' + asset + ' network, to that deposit address only. ' +
-      (asset === 'XMR' ? 'Monero has no self-refund: a deposit that never mints cannot be reclaimed by you. ' : '') +
-      'The ' + toName + ' leg starts on its own once your USDm mints — keep the wallet open until it says sent.' }))) {
-    rows.innerHTML = ''; return;
+async function doCoinSwap({ asset, payout, privateDeposit }, { price, usdValue, usdm, cryptoAmt, bps }, rows, requireCurrent) {
+  const to = coinSwapTarget(asset)?.sym;
+  if (!to) throw Error('This direct coin pair is unavailable.');
+  if (to === 'XMR' && !payout) throw Error('Enter the Monero address that receives your XMR.');
+  const { bps: currentBps } = await buyTerms(to);
+  requireCurrent();
+  if (currentBps !== bps) throw Error('The reserve requirement changed. Request a new quote.');
+  const mix = asset === 'BTC' && privateDeposit ? await walletCore('wallet_mix_quote', {btc:cryptoAmt}) : null;
+  requireCurrent();
+  if (asset === 'BTC' && privateDeposit) {
+    if (!validMixQuote(mix)) throw Error('A complete private deposit quote is unavailable.');
+    usdm = mix.usdm;
   }
-  const q = await walletCore('wallet_coin_swap', { from: asset, to, usdm_amount: usdm, payout_to: payout });
-  if (q.private) { state.mixPlanId = q.plan && q.plan.plan_id; renderMixPlans([q.plan]); startMixPoll(); return; }
+  const args = {from:asset, to, usdm_amount:usdm, payout_to:payout};
+  const estimate = await walletCore('wallet_coin_swap', {...args, review_id:null});
+  requireCurrent();
+  const m = estimate;
+  const names = ['mint_atomic','incoming_atomic','outgoing_atomic','network_atomic','burn_atomic','gross_atomic'];
+  if (!m || m.asset !== asset || m.to !== to || m.payout_to !== payout || m.private !== !!mix ||
+      m.backing_bps !== bps || m.decimals !== AMT_DIGITS[to] || !Number.isSafeInteger(m.pieces) || m.pieces < 1 ||
+      !names.every(k => validPaymentAmount(m[k])) || (m.retained_atomic !== '0' && !validPaymentAmount(m.retained_atomic)) ||
+      !/^(?!0{64}$)[0-9a-f]{64}$/.test(m.review_id || '') || BigInt(m.mint_atomic) !== BigInt(Math.round(usdm * 1e8))) {
+    throw Error('The swap estimate does not match this order.');
+  }
+  const fees = BigInt(m.incoming_atomic) + BigInt(m.outgoing_atomic);
+  if (BigInt(m.burn_atomic) + BigInt(m.retained_atomic) + fees + BigInt(m.network_atomic) !== BigInt(m.mint_atomic)) {
+    throw Error('The payout, fees and remaining USDm do not balance.');
+  }
+  const deposit = mix ? cryptoAmt.toFixed(8) + ' BTC' : exactDeposit(m, asset);
+  if (!deposit) throw Error('The deposit amount is unavailable.');
+  const pay = atomicDecimal(m.gross_atomic,m.decimals) + ' ' + to;
+  const lines = [
+    {label:'You deposit', usd:Number(deposit.split(' ')[0]) * price, detail:deposit + ' at ' + usdText(price) + ' per ' + asset},
+    {label:'Estimated mint', usdAtomic:m.mint_atomic,exact:true,detail:(bps / 100) + '% reserve requirement'},
+    {label:'Estimated payout before external fees', usdAtomic:m.burn_atomic,exact:true,
+      detail:'≈ ' + pay + ' to ' + (payout || 'your vault') + ' in ' + m.pieces + (m.pieces===1?' piece':' pieces')},
+    {label:'Remaining USDm after fees', usdAtomic:m.retained_atomic,exact:true},
+    {label:'Wallet fees', usdAtomic:fees,exact:true, detail:'Deposit ' + potDecimal(m.incoming_atomic) + ' USDm · cash-out ' + potDecimal(m.outgoing_atomic) + ' USDm'},
+    {label:'Staging and claim fees', usdAtomic:m.network_atomic,exact:true}
+  ];
+  if (mix) lines.push({label:'Estimated Bitcoin fees',usd:mix.bitcoin_fees_btc*price,cost:true},
+    {label:'Stays in your Bitcoin vault',usd:mix.left_in_vault_btc*price});
+  const warning = 'The batch price and external network fees can change what you receive. Check the deposit address and amount before sending. ' +
+    (asset === 'XMR' ? 'If the deposit never mints, you can reclaim it from Swap history. ' : '') +
+    (privateDeposit ? 'Auto-OPSEC is on.' : 'Auto-OPSEC is off. Others may link your deposits and payouts.');
+  if (!await confirmCost({title:'Swap ' + asset + ' to ' + to,confirmLabel:'Get deposit address',lines,warning})) {
+    if (rows) rows.replaceChildren();
+    return {kind:'declined'};
+  }
+  requireCurrent();
+  const q = await walletCore('wallet_coin_swap', {...args, review_id:m.review_id});
+  requireCurrent();
+  if (mix) {
+    if (q?.private !== true || !q.plan?.plan_id) throw Error('Check your private deposit plans before trying again.');
+    state.mixPlanId = q.plan.plan_id; renderMixPlans([q.plan]); startMixPoll();
+    return {kind:'private_deposit',plan:q.plan};
+  }
+  if (!q?.swap_id || q.asset !== asset || q.then_pay?.asset !== to || q.then_pay.payout_to !== (payout || 'your vault') ||
+      exactDeposit(q, asset) !== deposit || q.usdm_out !== usdm) throw Error('Check your order in Swap history before sending.');
   state.activeSwap = q.swap_id;
-  renderSwapCard(q);
+  if (rows) renderSwapCard(q);
   startSwapPoll(q.swap_id);
-  renderSwapHistory();
+  if (rows) renderSwapHistory();
+  return {kind:'deposit',swap:q};
+}
+function validMixQuote(q) {
+  return Number.isSafeInteger(q?.deposits) && q.deposits > 0 &&
+    [q.usdm, q.minutes, q.bitcoin_fees_btc].every(v => Number.isFinite(v) && v > 0) &&
+    Number.isFinite(q.left_in_vault_btc) && q.left_in_vault_btc >= 0;
 }
 // ── §BR-6 — ADD MONEY WITH BITCOIN, PRIVATELY. Every cost in dollars before the user sends anything; then one address to
 // send to, and the wallet does the rest (mixing rounds with other people, each private deposit minting on its own).
-async function doPrivateBtcDeposit(btc, rows) {
+async function doPrivateBtcDeposit(btc, px, rows, requireCurrent) {
   const q = await walletCore('wallet_mix_quote', { btc });
-  const px = (state.buyPrice && state.buyPrice.usd) || 0;
+  requireCurrent();
+  // The SAT preview can legitimately have no USDm mark. A USDm deposit
+  // requires a priced payout and the complete fee estimate.
+  if (!validMixQuote(q)) {
+    throw new Error('A complete private deposit quote is unavailable. Check the amount and try again.');
+  }
   if (!(await confirmCost({ title: 'Add money with Bitcoin, privately', confirmLabel: 'Get my private deposit address',
     lines: [{ label: 'You send', usd: btc * px, detail: '≈ ' + btc.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' BTC from any wallet or exchange' },
       { label: 'You receive', usd: Number(q.usdm), detail: Number(q.usdm).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' USDm in ' + q.deposits + ' private deposit(s)' },
@@ -4148,12 +7879,17 @@ async function doPrivateBtcDeposit(btc, rows) {
       { label: 'Stays in your Bitcoin vault', usd: Number(q.left_in_vault_btc) * px, detail: 'under 0.0001 BTC is not deposited' },
       appFeeLine('Wallet fee (0.10%, once each deposit mints)', Number(q.usdm) * 0.001)],
     warning: 'Making your deposit private takes about ' + Math.ceil(Number(q.minutes)) + ' min with this wallet open. Send Bitcoin only, to the address on the next screen.' }))) {
-    rows.innerHTML = ''; return;
+    if (rows) rows.replaceChildren();
+    return {kind:'declined'};
   }
+  requireCurrent();
   const r = await walletCore('wallet_mix_start');
-  state.mixPlanId = r.plan && r.plan.plan_id;
+  requireCurrent();
+  if (!walletReplyOk(r) || !r.plan?.plan_id) throw Error('Check your private deposit plans before trying again.');
+  state.mixPlanId = r.plan.plan_id;
   renderMixPlans([r.plan]);
   startMixPoll();
+  return {kind:'private_deposit',plan:r.plan,quote:q};
 }
 function renderMixPlans(plans) {
   const rows = document.getElementById('buyRows'); if (!rows) return;
@@ -4365,12 +8101,7 @@ async function _veilSiteCall(name, method, p) {
       _veilGrants.set(name, true);
     }
     if (method === 'transfer' || method === 'signAndBroadcast') {
-      const amt = Number(p.amount != null ? p.amount : p.amountUsdm);
-      if (!(amt > 0) || !p.to) throw new Error('BAD_REQUEST: a payment names an amount and an address');
-      if (!(await confirmCost({ title: site + ' asks you to send ' + usdText(amt), confirmLabel: 'Send',
-        lines: [{ label: 'You send', usd: amt, detail: String(amt) + ' USDm to ' + String(p.to).slice(0, 18) + '…' }, feeLine()],
-        warning: WARN_IRREVERSIBLE + ' This request comes from ' + site + ', a site on the Veil. Only send if you meant to pay this site.' }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-      return _tauriInvoke('dapp_provider_transfer', { to: p.to, amountUsdm: amt });
+      return reviewAppPayment(p, site);
     }
     return _dappProviderCallTracked(method, p);
   }
@@ -4412,17 +8143,226 @@ async function sovApi(path, body) {
 // clears the wallet auth gate inside dapp_provider_transfer.
 // Every app request that moves value gets its line in the chain-decided tray (wallet audit D8): sent, then carried (or
 // refused) as the chain says. Read requests and quotes add nothing.
-const _APP_MOVES = { transfer: 'Payment from an app', signAndBroadcast: 'Payment from an app', sendAsset: 'Sending a token',
+const _APP_MOVES = { sendAsset: 'Sending a token',
   nativeSwap: 'Swap', swapExecute: 'Swap', ionSwap: 'Swap', ionBuy: 'Buy', ionSell: 'Sell', ionAdd: 'Adding to a pool',
   ionRemove: 'Taking out of a pool', ionRemoveLocked: 'Taking out of a pool', ionLock: 'Locking pool liquidity',
   ionUnlock: 'Unlocking pool liquidity', ionLaunch: 'Launching a pool', ionClaim: 'Claiming pool earnings',
   orderPost: 'Order', ladderPost: 'Orders', createCollection: 'Creating a collection', dirRegister: 'Registering a name',
   profileSet: 'Saving your profile', claimStakeReward: 'Claiming your stake reward' };
+// Only the direct USDm deposit has a single wallet credit as its destination.
+// A cash-out plan or the intermediate mint of a two-leg swap cannot prove delivery.
+function trackNativeOrder(label, out, from, to) {
+  if (out?.kind === 'wallet_page' || out?.kind === 'declined') return;
+  const q = out?.swap, id = q?.swap_id, units = paymentUnits(String(q?.usdm_out));
+  if (out?.kind !== 'deposit' || to !== 'USDm' || !from || q?.asset !== from || q.then_pay != null ||
+      q.coin_atomic != null || typeof id !== 'string' || !id.trim() || !units) {
+    trackPending(label,() => ({observed:'Delivery unverified. Check your swap or plan.'}));
+    return;
+  }
+  const deadline = Date.now() + 180000, {signal} = _activitySession;
+  const unknown = {observed:'Credit unverified. Check Swap history.'};
+  trackPending(label,async () => {
+    const left = deadline - Date.now();
+    if (left <= 0) return unknown;
+    const r = await pendingWalletRead(() => selectedSwap(id),signal,left).catch(() => null);
+    if (Date.now() >= deadline) return unknown;
+    if (!r || r.asset !== from || r.then_pay != null || r.redeem != null ||
+        !verifiedSwapCredit(r) || r.credit_atomic !== String(units)) return null;
+    return 'landed';
+  },'USDm credit final');
+}
 async function _dappProviderCallTracked(method, params, ctx) {
+  const session = _activitySession, net = state.net;
+  const from = params?.from, to = params?.to;
   const out = await _dappProviderCall(method, params, ctx);
-  if (_APP_MOVES[method]) trackPending(_APP_MOVES[method], chainCheck.changeBack(), 'carried by the chain');
+  if (session !== _activitySession || net !== state.net || !Object.hasOwn(_APP_MOVES,method)) return out;
+  const label = _APP_MOVES[method];
+  if (method.startsWith('ion')) trackPending(label, ionDeliveryCheck(out), 'final payout received');
+  else if (method === 'nativeSwap') trackNativeOrder(label, out, from, to);
+  else trackPending(label,() => ({observed:'Result unverified. Check Activity.'}));
   return out;
 }
+// The Activity site and the tray can request the same full balance scan.
+// Share only a read still running in this wallet and network. No completed
+// answer survives a poll, wallet switch, restart or network change.
+let ionOrderRead = null;
+async function readIonOrders() {
+  const session = _activitySession, net = state.net;
+  const current = () => session === _activitySession && !session.signal.aborted &&
+    net === state.net && !state.openingWallet;
+  if (!current()) throw Error('Wait for the wallet to finish opening.');
+  let slot = ionOrderRead;
+  if (!slot || slot.session !== session || slot.net !== net) {
+    let timer, cancel;
+    const interrupted = new Promise((_, reject) => {
+      cancel = () => reject(Error('Wallet changed during the order read.'));
+      session.signal.addEventListener('abort',cancel,{once:true});
+      timer = setTimeout(()=>reject(Error('Order read timed out.')),25000);
+    });
+    slot = {session,net};
+    ionOrderRead = slot;
+    slot.read = Promise.race([walletCore('dapp_provider_ion_orders'),interrupted]).finally(()=>{
+      clearTimeout(timer);
+      session.signal.removeEventListener('abort',cancel);
+      if (ionOrderRead === slot) ionOrderRead = null;
+    });
+  }
+  const reply = await slot.read;
+  if (!current()) throw Error('Wallet changed during the order read.');
+  return structuredClone(reply);
+}
+
+// Order acknowledgements and change are separate from the actual payout.
+// Never carry one wallet's receipts across a session or infer success after eviction.
+function ionDeliveryCheck(out) {
+  const deadline = Date.now() + 180000;
+  const ids = Array.isArray(out?.orders) ? out.orders.map(o=>typeof o==='string'?o:o?.order_id) : [out?.order_id];
+  const unknown = {observed:'Payout unverified. Check Activity and balances.'};
+  const group = out?.complete === true && out.left_shares === '0' && out.accepted === true;
+  const deposit = out?.status === 'OK' && out.parts_sent === ids.length && out.orders?.every?.(o=>o?.accepted === true);
+  const valid = confirmedWalletRead(out) && (Array.isArray(out.orders) ? group || deposit : out.accepted === true) &&
+    ids.length && ids.every(s=>typeof s==='string' && /^[0-9a-f]{64}$/.test(s) && !/^0+$/.test(s)) &&
+    new Set(ids).size === ids.length;
+  return async () => {
+    if (!valid || Date.now() >= deadline) return unknown;
+    const reply = await readIonOrders();
+    if (!confirmedWalletRead(reply) || !Array.isArray(reply.orders)) return null;
+    for (const id of ids) {
+      const rows = reply.orders.filter(o=>o.order_id === id);
+      if (rows.length !== 1 || rows[0].final !== true) return null;
+      const o = rows[0];
+      if (o.outcome === 'refunded' || o.outcome === 'fallback') return {observed:'Refund or alternate payout. Check Activity.'};
+      if (o.settled !== true || o.outcome !== 'delivered' || !o.paid?.length) return null;
+    }
+    return 'landed';
+  };
+}
+function ionUnits(value) {
+  const text = typeof value === 'string' ? value.trim() : Number.isSafeInteger(value) ? String(value) : '';
+  if (!bondUnits(text)) throw Error('Cannot read the exact amount. Nothing was sent.');
+  return BigInt(text);
+}
+
+function bookRequest(p) {
+  const assetAHex = String(p.assetA || '').toLowerCase(), assetBHex = String(p.assetB || '').toLowerCase();
+  const fromLevel = p.fromLevel ?? 0, span = p.span ?? 16, budget = String(ionUnits(p.budget));
+  if (![assetAHex,assetBHex].every(t => /^[0-9a-f]{48}$/.test(t)) || assetAHex === assetBHex ||
+      budget === '0' || (p.oneOrder !== undefined && typeof p.oneOrder !== 'boolean') ||
+      !Number.isSafeInteger(fromLevel) || !Number.isSafeInteger(span) ||
+      fromLevel < 0 || span < 1 || fromLevel + span > 64) throw Error('Invalid swap request. Nothing was sent.');
+  return {assetAHex,assetBHex,budget,fromLevel,span,...(p.oneOrder ? {oneOrder:true} : {})};
+}
+
+// The protocol charges a fee on each order, already included in what the
+// taker pays. The wallet separately charges on the USDm side of accepted fills.
+function bookReview(args,minOut,q) {
+  const r = q?.review, bad = () => { throw Error('Cannot verify this swap quote. Nothing was sent.'); };
+  if (!confirmedWalletRead(q) || q.liquidity !== true || !confirmedWalletRead(r) ||
+      r.assetA !== args.assetAHex || r.assetB !== args.assetBHex || r.budget !== args.budget ||
+      r.span !== args.span || r.fromLevel !== args.fromLevel ||
+      (r.oneOrder ?? false) !== (args.oneOrder ?? false) || (args.oneOrder && q.rungs !== 1) ||
+      ![r.paid,r.received,r.trading,r.wallet].every(bondUnits) ||
+      !Array.isArray(r.fills) || !r.fills.length || r.fills.length !== q.rungs) bad();
+  let paid = 0n, trading = 0n, received = 0n;
+  for (const fill of r.fills) {
+    if (!Array.isArray(fill) || fill.length !== 3 || !fill.every(bondUnits) || fill[0] === '0' || fill[2] === '0') bad();
+    if (BigInt(fill[2]) < BigInt(minOut))
+      throw Error('An order could deliver less than your minimum. Nothing was submitted.');
+    paid += BigInt(fill[0]) + BigInt(fill[1]);
+    trading += BigInt(fill[1]);
+    received += BigInt(fill[2]);
+  }
+  const payCash = r.assetB === USDM_ASSET_TAG_HEX, getCash = r.assetA === USDM_ASSET_TAG_HEX;
+  const cash = payCash ? paid : getCash ? received : 0n;
+  if (String(paid) !== r.paid || String(received) !== r.received || String(trading) !== r.trading ||
+      paid > BigInt(args.budget) || received < BigInt(minOut) || String(cash * 25n / 10000n) !== r.wallet) bad();
+  const lines = [bookLeg('You pay including trading fees',r.assetB,r.paid),
+    bookLeg('You receive before wallet fees',r.assetA,r.received),
+    bookLeg('Trading fee included above',r.assetB,r.trading),
+    {label:'Wallet fee (0.25% of USDm)',usdAtomic:r.wallet,exact:true,detail:APP_FEE_DETAIL}];
+  if (payCash || getCash) {
+    const net = payCash ? paid + BigInt(r.wallet) : received - BigInt(r.wallet);
+    if (!bondUnits(String(net))) bad();
+    lines.push(bookLeg(payCash ? 'Total USDm cost' : 'Net USDm proceeds',USDM_ASSET_TAG_HEX,String(net)));
+  }
+  if (q.rungs > 1) {
+    lines.push(bookLeg('Minimum per order before wallet fees',r.assetA,minOut));
+    const label = tag => tag === USDM_ASSET_TAG_HEX ? 'USDm' : tag;
+    for (const [price,fee,lot] of r.fills) {
+      const cost = String(BigInt(price) + BigInt(fee));
+      lines.push({label:'Separate order',exact:true,usdAtomic:payCash ? cost : getCash ? lot : null,
+        detail:potDecimal(cost)+' '+label(r.assetB)+' → '+potDecimal(lot)+' '+label(r.assetA)});
+    }
+  }
+  return lines;
+}
+
+function bookLeg(label,tag,n) {
+  return {label, usdAtomic:tag===USDM_ASSET_TAG_HEX ? n : null, exact:true,
+    detail:potDecimal(n)+' · '+(tag===USDM_ASSET_TAG_HEX ? 'USDm' : tag)};
+}
+
+function ionOrderFee(quote) {
+  const parts = quote?.parts, fee = ionUnits(quote?.fee_atomic);
+  if (!Number.isSafeInteger(parts) || parts < 1 || parts > 4294967295 ||
+      fee !== BigInt(parts) * BigInt(paymentUnits(String(NETWORK_FEE_USD)))) {
+    throw Error('Cannot verify the total network fee. Nothing was sent.');
+  }
+  return {label:'Maximum network fee',usdAtomic:fee,exact:true,
+    detail:parts+(parts === 1 ? ' order' : ' orders')+' at '+usdExactText(NETWORK_FEE_USD)+' each'};
+}
+
+// Each order without USDm principal carries an extra unit for the
+// creator, independent of the pool's percentage fee and the network fee.
+function ionCreatorLine(snapshot,parts=1) {
+  const cost = snapshot?.order_cost;
+  const unit = ionUnits(cost?.creator_atomic), network = ionUnits(cost?.network_atomic);
+  if (!confirmedWalletRead(cost) || !unit || network !== BigInt(paymentUnits(String(NETWORK_FEE_USD))) ||
+      !Number.isSafeInteger(parts) || parts<1 || !bondUnits(String((network+unit)*BigInt(parts))))
+    throw Error('Cannot verify the USDm cost of the order. Nothing was sent.');
+  return {label:'Creator payment',usdAtomic:unit*BigInt(parts),exact:true,unit,
+    detail:'Maximum USDm debit '+usdAtomicText((network+unit)*BigInt(parts))};
+}
+
+function ionReviewedPool(snapshot,token) {
+  const pool = snapshot?.pool;
+  if (!confirmedWalletRead(snapshot) || snapshot.status !== 'OK' || snapshot.ready !== true || snapshot.found !== true ||
+      !/^[0-9a-f]{64}$/.test(token) || pool?.token !== token || !['pool','curve'].includes(pool.kind)) {
+    throw Error('Cannot verify this pool. Nothing was sent.');
+  }
+  return pool;
+}
+
+// Read each rate from this wallet's pool snapshot. The parts must
+// reconcile with both the reported total and that pool's schedule.
+function ionTradeRate(snapshot,token) {
+  const pool = ionReviewedPool(snapshot,token), fee = pool.fee, schedule = snapshot.fees?.[pool.kind];
+  const parts = ['pool_bps','creator_bps','protocol_bps','publisher_bps'];
+  if (![...parts,'total_bps'].every(k => Number.isSafeInteger(fee?.[k]) && fee[k] >= 0 && fee[k] < 10000 &&
+        fee[k] === schedule?.[k]) || parts.reduce((n,k)=>n+fee[k],0) !== fee.total_bps) {
+    throw Error('Cannot verify this pool and its fees. Nothing was sent.');
+  }
+  return fee.total_bps;
+}
+
+// The token quantity is binding. The dollar value uses the last pool
+// price. Keep that estimate unavailable if its integer lost precision.
+function ionTokenLine(label,amount,pool,symbol,cost=false) {
+  const price = pool.price_e12;
+  const value = Number.isSafeInteger(price) && price > 0
+    ? (amount * BigInt(price) + (cost ? 999999999999n : 0n)) / 1000000000000n : null;
+  return {label,usdAtomic:value,exact:true,detail:potDecimal(amount)+' '+symbol};
+}
+
+// ion_pool::fee_of rounds up once on the input of each filled leg.
+function ionTradeFee(label,bps,input,pool,symbol) {
+  const fee = (input * BigInt(bps) + 9999n) / 10000n;
+  const rate = Math.floor(bps / 100) + '.' + String(bps % 100).padStart(2,'0') + '%';
+  const title = label + ' (' + rate + ')';
+  if (pool) return ionTokenLine(title,fee,pool,symbol,true);
+  return {label:title,usdAtomic:fee,exact:true,detail:potDecimal(fee)+' USDm'};
+}
+
 async function _dappProviderCall(method, params, ctx) {
   const p = params || {};
   const site = ctx && ctx.site ? ctx.site : ''; // set only for a request a WEBSITE made through the connect door
@@ -4481,11 +8421,7 @@ async function _dappProviderCall(method, params, ctx) {
     }
     case 'transfer':
     case 'signAndBroadcast': {
-      const amt = Number(p.amount != null ? p.amount : p.amountUsdm);
-      if (!(await confirmCost({ title: 'An app asks you to send ' + (amt > 0 ? usdText(amt) : 'USDm'), confirmLabel: 'Send',
-        lines: [{ label: 'You send', usd: amt > 0 ? amt : null, detail: String(amt) + ' USDm to ' + String(p.to || '').slice(0, 18) + '…' }, feeLine()],
-        warning: WARN_IRREVERSIBLE + ' Only confirm if you started this payment in the app.' }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-      return _tauriInvoke('dapp_provider_transfer', { to: p.to, amountUsdm: p.amount != null ? p.amount : p.amountUsdm });
+      return reviewAppPayment(p, site);
     }
     // ── LETTER — self-custodial private messaging. Seal/open run in THIS wallet (never the framed page); the
     // node only relays the opaque sealed blob mesh-wide. One identity for money AND messages (the wallet addr).
@@ -4558,7 +8494,7 @@ async function _dappProviderCall(method, params, ctx) {
           name: core ? (core === 'USDm' ? 'MoneroUSD' : core) : ((c && c.name) || null),
           kind: core ? 'coin' : ((c && c.kind) || 'unknown'), card: (c && c.card) || null,
           id: (c && c.id) || (onChain[t] && onChain[t].id) || null, collection: (c && c.collection) || (onChain[t] && onChain[t].collection) || '', pool: (c && c.pool) || (onChain[t] && onChain[t].pool) || '',
-          lock_week: (c && c.lock_week) || 0, unlock_secs: (c && c.unlock_secs) || 0 };
+          lock_unit: (c && c.lock_unit) || 0, unlock_secs: (c && c.unlock_secs) || 0 };
       }) };
     }
     case 'assetCard':     return rememberAssetCard(p.card);
@@ -4644,7 +8580,7 @@ async function _dappProviderCall(method, params, ctx) {
       const to = toSelf ? String(((await walletCore('wallet_address')) || {}).address || '') : String(p.to).trim();
       if (!to) throw new Error('This wallet could not read its own address. Nothing was sent.');
       if (!(await confirmCost({ title: toSelf ? 'An app asks to set aside ' + assetAmountText(tag, atomic) + ' in this wallet' : 'An app asks you to send ' + assetAmountText(tag, atomic), confirmLabel: toSelf ? 'Set aside' : 'Send',
-        lines: [{ label: toSelf ? 'You keep' : 'You send', usd: null, detail: assetAmountText(tag, atomic) + (toSelf ? ', as one note in this wallet' : ' to ' + to.slice(0, 18) + '…') }, feeLine()],
+        lines: [{ label: toSelf ? 'You keep' : 'You send', usd: null, detail: assetAmountText(tag, atomic) + (toSelf ? ', as one note in this wallet' : ''), recipient:toSelf ? null : to }, feeLine()],
         warning: (toSelf ? 'Nothing leaves this wallet: the amount becomes one note of its own, ready to be listed.' : WARN_IRREVERSIBLE) + ' Only confirm if you started this in the app.' }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
       return _tauriInvoke('dapp_provider_send_asset', { to, assetTagHex: tag, atomic });
     }
@@ -4666,11 +8602,21 @@ async function _dappProviderCall(method, params, ctx) {
     // ── IONSWAP — the DEX surface. A framed page NEVER holds a key or builds a proof: it asks for a
     //    quote or a fill, and every proof is built in THIS wallet from notes this wallet owns.
     //    `swapQuote` is read-only (nothing is built or spent) so a page may poll it as the user types.
-    case 'swapQuote':     return _tauriInvoke('dapp_provider_swap_quote', {
-                            assetAHex: p.assetA, assetBHex: p.assetB,
-                            budget: Math.max(0, Math.round(Number(p.budget) || 0)),
-                            fromLevel: p.fromLevel != null ? Number(p.fromLevel) : null,
-                            span: p.span != null ? Number(p.span) : null });
+    case 'swapQuote': {
+      const args = bookRequest(p);
+      const q = await _tauriInvoke('dapp_provider_swap_quote',args);
+      if (!confirmedWalletRead(q) || typeof q.liquidity !== 'boolean') throw Error('The book could not be read.');
+      const {review, ...summary} = q;
+      if (q.liquidity) {
+        bookReview(args,'1',q);
+        // Preserve the original numeric interface for safe integers only.
+        const exact = n => Number.isSafeInteger(Number(n)) ? Number(n) : n;
+        summary.total_in = exact(review.paid);
+        summary.total_out = exact(review.received);
+        summary.shortfall = exact(String(BigInt(args.budget)-BigInt(review.paid)));
+      }
+      return summary;
+    }
     // ⛔ minOut IS THE USER'S FLOOR and the wallet re-checks it against a FRESHLY read book before
     //    building anything — a quote the page is showing may be seconds stale, and a plan that no longer
     //    clears the floor is REFUSED rather than filled at whatever the book now offers.
@@ -4690,24 +8636,16 @@ async function _dappProviderCall(method, params, ctx) {
       return _tauriInvoke('dapp_provider_dsol_call', { call });
     }
     case 'swapExecute': {
-      // USDm is the one asset the wallet prices exactly ($1 floor, 1e8 atomic); any other leg says plainly it has no price.
-      const legUsd = (hex, atomic) => (String(hex || '').toLowerCase() === USDM_ASSET_TAG_HEX ? Number(atomic) / 1e8 : null);
-      // ⛔ THE SIDES are the core's (`quote_buy`): asset A is what the user RECEIVES, asset B is what the budget PAYS.
-      //    FOUND 2026-11-10: this sheet named them the other way round, so a user buying a token with 2 USDm was shown
-      //    "You pay 2 <token>, no dollar price" and "You receive 0.00000001 USDm". Every cost here is now the paid side's.
-      if (!(await confirmCost({ title: 'An app asks to buy ' + assetLabel(p.assetA) + ' with ' + assetLabel(p.assetB), confirmLabel: 'Swap',
-        lines: [{ label: 'You pay (at most)', usd: legUsd(p.assetB, p.budget), detail: assetAmountText(p.assetB, p.budget) },
-          { label: 'You receive (at least)', usd: legUsd(p.assetA, p.minOut), detail: assetAmountText(p.assetA, p.minOut) },
-          { label: 'Trading fee (about 0.10% of the fill)', usd: legUsd(p.assetB, Number(p.budget) * 0.001) },
-          appFeeLine('Wallet fee (0.25%, at most)', legUsd(p.assetB, Number(p.budget) * 0.0025) != null ? legUsd(p.assetB, Number(p.budget) * 0.0025) : legUsd(p.assetA, Number(p.minOut) * 0.0025)),
-          feeLine()],
-        warning: WARN_IRREVERSIBLE + ' The fill never pays out less than the minimum shown. Only confirm if you started this swap in the app.' }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-      return _tauriInvoke('dapp_provider_swap_execute', {
-                            assetAHex: p.assetA, assetBHex: p.assetB,
-                            budget: Math.max(0, Math.round(Number(p.budget) || 0)),
-                            minOut: Math.max(0, Math.round(Number(p.minOut) || 0)),
-                            fromLevel: p.fromLevel != null ? Number(p.fromLevel) : null,
-                            span: p.span != null ? Number(p.span) : null });
+      const args = bookRequest(p), minOut = String(ionUnits(p.minOut));
+      if (minOut === '0') throw Error('A positive minimum is required. Nothing was sent.');
+      const q = await _tauriInvoke('dapp_provider_swap_quote',args);
+      const lines = bookReview(args,minOut,q);
+      if (!(await confirmCost({trade:true,title:'An app asks to swap',confirmLabel:'Swap',lines,
+        warning:q.rungs === 1 ? 'This order can fill only for the full amount shown. An executed swap cannot be undone.' :
+          'The totals assume all '+q.rungs+' orders fill. Each order can fill separately for the amounts listed below. An executed swap cannot be undone.'})))
+        throw Error('USER_DECLINED: the user cancelled in the wallet');
+      const {assetAHex,assetBHex,budget,fromLevel,span} = args;
+      return _tauriInvoke('dapp_provider_swap_execute',{assetAHex,assetBHex,budget,fromLevel,span,minOut,review:q.review});
     }
     // ── IONSWAP POOLS — pools people make. `ionPools` and `ionPool` read what every node publishes for a pool (its two
     //    balances, its share count, its price). `ionPosition` is THIS wallet's own notes, so the bridge answers it only
@@ -4721,7 +8659,7 @@ async function _dappProviderCall(method, params, ctx) {
     case 'ionPool':       return _tauriInvoke('dapp_provider_ion_pool', { token: String(p.token || '').toLowerCase() });
     case 'ionPosition':   return _tauriInvoke('dapp_provider_ion_position', { token: String(p.token || '').toLowerCase() });
     // the pool orders this run of the wallet sent and what each was paid: this wallet's own notes (the "balances" grant)
-    case 'ionOrders':     return _tauriInvoke('dapp_provider_ion_orders', {});
+    case 'ionOrders':     return readIonOrders();
     case 'ionAdd':
     case 'ionRemove':
     case 'ionRemoveLocked':
@@ -4736,121 +8674,169 @@ async function _dappProviderCall(method, params, ctx) {
       const T = (t) => (own ? t.charAt(0).toUpperCase() + t.slice(1) : 'An app asks to ' + t);
       const token = String(p.token || '').toLowerCase();
       // whole atomic units, exactly (a page sends decimal strings; a number this wide is never rounded through a float)
-      const units = (v) => { const t = String(v == null ? '' : v).trim(); if (!/^\d{1,19}$/.test(t)) throw new Error('That amount does not read. Nothing was sent.'); return BigInt(t); };
+      const units = ionUnits;
       // handed to the core as decimal text and parsed there, exactly (a token's supply passes what a JavaScript number holds)
       const fits = (b) => { if (b > 18446744073709551615n) throw new Error('That amount is too large. Nothing was sent.'); return b.toString(); };
       // the pool's own words, read from this wallet's node (never from the page): the token's symbol and the pool's price
       const seen = await _tauriInvoke('dapp_provider_ion_pool', { token });
       const pool = (seen && seen.pool) || {};
       const sym = String(pool.symbol || (seen && seen.asset && seen.asset.symbol) || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 32) || ('token ' + token.slice(0, 6) + '…');
-      const price = pool.price_e12 != null ? Number(pool.price_e12) / 1e12 : null; // USDm for one whole token
-      const tokText = (b) => (Number(b) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 }) + ' ' + sym;
-      const tokUsd = (b) => (price == null ? null : (Number(b) / 1e8) * price);
+      const tokText = (b) => potDecimal(b) + ' ' + sym;
       const ONLY = ' Only confirm if you started this in the app.';
       if (method === 'ionAdd') {
         const x = units(p.tokenAtomic), y = units(p.usdmAtomic);
         if (x <= 0n || y <= 0n) throw new Error('Adding liquidity brings both assets. Nothing was sent.');
-        if (!(await confirmCost({ title: T('add liquidity to the ' + sym + ' pool'), confirmLabel: 'Add liquidity',
-          lines: [{ label: 'You add', usd: Number(y) / 1e8, cost: true, detail: 'USDm' },
-            { label: 'You add', usd: tokUsd(x), cost: true, detail: tokText(x) },
-            { label: 'You receive', usd: null, detail: 'shares of the pool, held in this wallet. They are yours to hand back for both assets at any time' },
-            feeLine()],
-          warning: 'You can remove this liquidity whenever you want; nobody can refuse it. While it is in the pool its mix of ' + sym + ' and USDm follows the price: if the price moves you get back more of one and less of the other. What does not fit the pool\'s own ratio comes straight back.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-        return _tauriInvoke('dapp_provider_ion_order', { kind: 2, token, x: fits(x), y: fits(y), shares: '0', minOut: '0' });
+        if (own || seen?.found) ionReviewedPool(seen,token);
+        if (own && lpAmounts(pool,potDecimal(y)).tokenAtomic !== String(x))
+          throw Error('The pool price changed. Refresh the pool before adding liquidity.');
+        const read = await _tauriInvoke('dapp_provider_ion_position',{token,addToken:fits(x),addUsdm:fits(y)});
+        const q = read?.add_quote, parts = q?.parts, fee = ionOrderFee(q);
+        if (!confirmedWalletRead(read) || !confirmedWalletRead(q) || q.token !== token ||
+            q.token_atomic !== String(x) || q.usdm_atomic !== String(y) || BigInt(parts) > x ||
+            BigInt(parts) > y || !bondUnits(String(y + fee.usdAtomic))) {
+          throw Error('Cannot confirm these pool amounts and fees. Nothing was sent.');
+        }
+        if (!(await confirmCost({ trade:true, title: T('add liquidity to the ' + sym + ' pool'), confirmLabel: 'Add liquidity',
+          lines: [{ label:'You add', usdAtomic:y, exact:true, detail:potDecimal(y)+' USDm' },
+            ionTokenLine('You add',x,pool,sym,true),
+            { label:'Total USDm including fees', usdAtomic:y+fee.usdAtomic, exact:true, detail:potDecimal(y+fee.usdAtomic)+' USDm' },
+            fee],
+          warning: 'This cannot be undone. You receive shares when your orders settle. Orders can settle separately. The mix of ' + sym + ' and USDm can change with the pool price. Excess amounts are returned.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
+        if (own) ctx.submitting?.(parts);
+        return _tauriInvoke('dapp_provider_ion_order', { kind: 2, token, x: fits(x), y: fits(y), shares: '0', minOut: '0', parts });
       }
       if (method === 'ionClaim') {
-        const owedX = BigInt(String(pool.creator_owed_token_atomic || '0')), owedY = BigInt(String(pool.creator_owed_usdm_atomic || '0'));
-        if (!(seen && seen.found) || (owedX <= 0n && owedY <= 0n)) throw new Error('This pool holds no creator fees to collect right now. Nothing was sent.');
-        if (!(await confirmCost({ title: T('collect your creator fees from the ' + sym + ' pool'), confirmLabel: 'Collect fees',
-          lines: [{ label: 'You receive (about)', usd: Number(owedY) / 1e8, detail: 'USDm' },
-            { label: 'You receive (about)', usd: tokUsd(owedX), detail: tokText(owedX) },
-            feeLine()],
-          warning: 'These are the creator\'s part of this pool\'s trading fees, paid to the wallet that created ' + sym + '. The amounts are the pool\'s as it stands when your claim is paid, a block or two from now.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled collecting the fees.');
+        ionReviewedPool(seen,token);
+        const owedX = units(pool.creator_owed_token_atomic), owedY = units(pool.creator_owed_usdm_atomic);
+        if (!owedX && !owedY) throw new Error('This pool holds no creator fees to collect right now. Nothing was sent.');
+        const fee = units(seen.claim_cost?.fee_atomic), returned = units(seen.claim_cost?.return_atomic);
+        if (!returned || String(fee) !== String(paymentUnits(String(NETWORK_FEE_USD))) ||
+            !bondUnits(String(fee + returned)) || !bondUnits(String(owedY + returned))) {
+          throw Error('Cannot verify the claim cost or payout. Nothing was sent.');
+        }
+        const back = potDecimal(returned) + ' USDm returned';
+        if (!(await confirmCost({ trade: true, title: T('collect your creator fees from the ' + sym + ' pool'), confirmLabel: 'Collect fees',
+          lines: [{ label: 'Total debit now', usdAtomic: fee + returned, exact: true, detail: back + ' at settlement' },
+            { label: 'Estimated payout', usdAtomic: owedY + returned, exact: true, detail: potDecimal(owedY) + ' USDm in fees + ' + back },
+            ionTokenLine('Estimated token fees',owedX,pool,sym),
+            { label: 'Network fee (included)', usdAtomic: fee, exact: true }],
+          warning: 'This cannot be undone. Earnings can change before settlement. If another claim collects the fees first, you still pay the network fee.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled collecting the fees.');
         return _tauriInvoke('dapp_provider_ion_claim', { token });
       }
       if (method === 'ionLaunch') {
         const x = units(p.tokenAtomic);
         if (x <= 0n) throw new Error('A launch puts tokens on the curve. Nothing was sent.');
         if (seen && seen.found) throw new Error('This token already has a pool or a curve. Nothing was sent.');
-        if (!(await confirmCost({ title: T('put ' + sym + ' on a launch curve'), confirmLabel: 'Launch for good',
+        if (!(await confirmCost({ trade:true, title: T('put ' + sym + ' on a launch curve'), confirmLabel: 'Launch for good',
           lines: [{ label: 'You put on the curve', usd: null, cost: true, detail: tokText(x) },
             { label: 'You receive', usd: null, detail: 'nothing now. As the creator you earn part of every trade\'s fee' },
+            ionCreatorLine(seen),
             feeLine()],
           warning: 'These ' + sym + ' do not come back to you. Buyers buy them along the curve, and what buyers pay becomes the pool\'s permanent liquidity: nobody, you included, can ever take it out. This cannot be undone.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled the launch.');
         return _tauriInvoke('dapp_provider_ion_order', { kind: 4, token, x: fits(x), y: '0', shares: '0', minOut: '0' });
       }
-      // ⭐ LIQUIDITY LOCKS (spec §14). A lock week is the Monday 00:00 UTC it begins on (the chain's own grid); the sheet
-      // states that date in words, read from the week itself, never from the page's text.
-      const week = (v) => { const w = Math.floor(Number(v)); if (!Number.isFinite(w) || w < 0 || w > 4294967295) throw new Error('That date does not read. Nothing was sent.'); return w; };
-      const weekDate = (w) => new Date((345600 + w * 604800) * 1000).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-      const nowWeek = pool.lock && Number.isFinite(Number(pool.lock.now_week)) ? Number(pool.lock.now_week) : null;
-      const shareWorth = (s) => { const total = BigInt(String(pool.shares || '0')), bx = BigInt(String(pool.token_atomic || '0')), by = BigInt(String(pool.usdm_atomic || '0')); return total > 0n ? [(bx * s) / total, (by * s) / total] : [0n, 0n]; };
-      if (method === 'ionLock') {
-        const shares = units(p.shares), from = week(p.fromWeek || 0), until = week(p.untilWeek);
-        if (!(seen && seen.found)) throw new Error('This token has no pool. Nothing was sent.');
-        if (nowWeek == null || until <= nowWeek || until > nowWeek + 208) throw new Error('A lock ends on a Monday after this week and at most four years away. Nothing was sent.');
-        if (until <= from) throw new Error('A lock can only be made longer. Nothing was sent.');
-        const [ox, oy] = shareWorth(shares);
-        if (!(await confirmCost({ title: T('LOCK your liquidity in the ' + sym + ' pool'), confirmLabel: 'Lock until ' + weekDate(until),
-          lines: [{ label: 'You lock (worth about)', usd: Number(oy) / 1e8 * 2, detail: (shares === 0n ? 'all of these shares' : 'your shares') + ' — about ' + tokText(ox) + ' and ' + (Number(oy) / 1e8).toFixed(2) + ' USDm today' },
-            { label: 'Unlocks on', usd: null, detail: weekDate(until) + ' (00:00 UTC)' },
-            { label: 'Meanwhile', usd: null, detail: 'the shares stay in this wallet and keep earning their part of every trade\'s fee' },
-            feeLine()],
-          warning: 'Until ' + weekDate(until) + ' NOBODY can take this liquidity out — not you, not the token\'s creator, not anyone. A lock can be made longer later, never shorter, and it cannot be undone. Anyone can see that this many shares of the pool are locked until that day; nobody can see that they are yours.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-        return _tauriInvoke('dapp_provider_ion_lock', { token, shares: fits(shares), fromWeek: from, untilWeek: until });
-      }
-      if (method === 'ionUnlock') {
-        const shares = units(p.shares), w = week(p.week);
-        if (nowWeek == null || nowWeek < w) throw new Error('These shares are locked until ' + weekDate(w) + '. Nothing was sent.');
-        if (!(await confirmCost({ title: T('unlock your liquidity in the ' + sym + ' pool'), confirmLabel: 'Unlock',
-          lines: [{ label: 'Locked until', usd: null, detail: weekDate(w) + ' (that day has come)' },
-            { label: 'You receive', usd: null, detail: 'the same number of ordinary shares, yours to take out at any time' },
-            feeLine()],
-          warning: 'Your liquidity stays in the pool and keeps earning; only the lock ends.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-        return _tauriInvoke('dapp_provider_ion_unlock', { token, shares: fits(shares), week: w });
-      }
-      if (method === 'ionRemoveLocked') {
-        const shares = units(p.shares), w = week(p.week);
-        if (nowWeek == null || nowWeek < w) throw new Error('These shares are locked until ' + weekDate(w) + ': they can be taken out from that day on. Nothing was sent.');
-        const [ox, oy] = shareWorth(shares);
-        if (!(await confirmCost({ title: T('take your unlocked liquidity out of the ' + sym + ' pool'), confirmLabel: 'Remove liquidity',
-          lines: [{ label: 'You receive (about)', usd: Number(oy) / 1e8, detail: 'USDm' },
-            { label: 'You receive (about)', usd: tokUsd(ox), detail: tokText(ox) },
-            { label: 'You hand back', usd: null, detail: 'your shares that were locked until ' + weekDate(w) },
-            feeLine()],
-          warning: 'Both assets return to this wallet. The exact amounts are the pool\'s as it stands when your order is paid, a block or two from now.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-        return _tauriInvoke('dapp_provider_ion_remove_locked', { token, shares: fits(shares), week: w });
-      }
-      if (method === 'ionRemove') {
-        const shares = units(p.shares);
-        const total = BigInt(String(pool.shares || '0')), bx = BigInt(String(pool.token_atomic || '0')), by = BigInt(String(pool.usdm_atomic || '0'));
-        const outX = total > 0n ? (bx * shares) / total : 0n, outY = total > 0n ? (by * shares) / total : 0n;
-        if (!(await confirmCost({ title: T('take your liquidity out of the ' + sym + ' pool'), confirmLabel: 'Remove liquidity',
-          lines: [{ label: 'You receive (about)', usd: Number(outY) / 1e8, detail: 'USDm' },
-            { label: 'You receive (about)', usd: tokUsd(outX), detail: tokText(outX) },
-            { label: 'You hand back', usd: null, detail: 'your shares of the pool' },
-            feeLine()],
-          warning: 'Both assets return to this wallet. The exact amounts are the pool\'s as it stands when your order is paid, a block or two from now.' + (own ? '' : ONLY) }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-        return _tauriInvoke('dapp_provider_ion_remove', { token, shares: fits(shares) });
+      // ⭐ LIQUIDITY LOCKS (spec §14; user 2026-11-29 "a custom amount of time locked that can be any time"). A lock unit is one
+      // minute of the chain clock (the chain's own grid, `ion_pool_tx::lock_unit_of`); the sheet states that moment in words, read
+      // from the unit itself, never from the page's text.
+      const unit = v => {
+        const w = typeof v === 'string' && /^(0|[1-9][0-9]{0,9})$/.test(v) ? Number(v) : v;
+        if (!Number.isSafeInteger(w) || w < 0 || w > 4294967295) throw Error('Invalid lock time. Nothing was sent.');
+        return w;
+      };
+      const unitDate = (u) => new Date(u * 60000).toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC';
+      const LOCK_UNITS_MAX = 4 * 365 * 24 * 60; // four years of minutes (ion_pool_tx::ION_LOCK_UNITS_MAX)
+      if (['ionLock','ionUnlock','ionRemoveLocked','ionRemove'].includes(method)) {
+        ionReviewedPool(seen,token);
+        const locking = method === 'ionLock', unlocking = method === 'ionUnlock';
+        const plain = method === 'ionRemove';
+        const from = plain ? 0 : unit(locking ? (p.fromUnit ?? 0) : p.unit);
+        const until = locking ? unit(p.untilUnit) : 0;
+        if (!plain) {
+          const now = unit(pool.lock?.now_unit);
+          if (locking && (until <= now || until <= from || until > now + LOCK_UNITS_MAX))
+            throw Error('Choose a later lock date within four years. Nothing was sent.');
+          if (!locking && (!from || now < from)) throw Error('These shares are unavailable until ' + unitDate(from) + '. Nothing was sent.');
+        }
+        const requested = units(p.shares);
+        // Resolve "all" locally. The website never receives this wallet read.
+        const value = locking || unlocking;
+        const reserves = [pool.token_atomic,pool.usdm_atomic,pool.shares,pool.locked_shares];
+        if (!value && (pool.kind!=='pool' || !reserves.every(n=>typeof n==='string' && bondUnits(n))))
+          throw Error('Cannot verify the pool reserves. Nothing was sent.');
+        const read = await _tauriInvoke('dapp_provider_ion_position',{token,quoteShares:String(requested),lockFrom:from,
+          ...(!value ? {removalPool:reserves} : {})});
+        const q = read?.share_quote, parts = q?.parts;
+        const qty = units(q?.shares), fee = ionOrderFee(q);
+        const total = units(pool.shares);
+        if (!confirmedWalletRead(read) || !confirmedWalletRead(q) || q.token !== token || q.unit !== from ||
+            !qty || qty > total || (requested && qty !== requested) || BigInt(parts) > qty) {
+          throw Error('Cannot confirm the shares and network fee. Nothing was sent.');
+        }
+        // Locks keep the whole position. Withdrawals each round down at
+        // their own remaining reserves. The native quote uses the ledger
+        // rule on the wallet's actual notes without exposing them here.
+        let x = units(pool.token_atomic) * qty / total, y = units(pool.usdm_atomic) * qty / total;
+        if (!value) {
+          const out=q.removal;
+          // Each division loses less than a unit. The retained fraction
+          // belongs to the remaining shares, so the aggregate never grows.
+          const within=(n,whole)=>typeof n==='string' && bondUnits(n) &&
+            BigInt(n)<=whole && whole-BigInt(n)<BigInt(parts);
+          if (!confirmedWalletRead(out) || !Array.isArray(out.reserves) || out.reserves.length!==reserves.length ||
+              !reserves.every((n,i)=>out.reserves[i]===n) || qty+BigInt(pool.locked_shares)>total ||
+              !within(out.token_atomic,x) || !within(out.usdm_atomic,y))
+            throw Error('Cannot verify the estimated withdrawal. Review the pool again.');
+          x=BigInt(out.token_atomic);
+          y=BigInt(out.usdm_atomic);
+        }
+        const title = locking ? 'LOCK your liquidity in the ' : unlocking ? 'unlock your liquidity in the ' :
+          plain ? 'take your liquidity out of the ' : 'take your unlocked liquidity out of the ';
+        const lines = [
+          {label:locking?'You lock':unlocking?'You unlock':'You hand back',detail:potDecimal(qty)+' shares'},
+          {label:value?'USDm in pool (estimated)':'Estimated payout',usdAtomic:y,exact:true,detail:potDecimal(y)+' USDm'},
+          ionTokenLine(value?'Tokens in pool (estimated)':'Estimated payout',x,pool,sym)
+        ];
+        if (from) lines.push({label:'Locked until',detail:unitDate(from)});
+        if (locking) lines.push({label:'Unlocks on',detail:unitDate(until)});
+        const creator = ionCreatorLine(seen,parts);
+        lines.push(creator,fee);
+        const warning = locking ? 'Nobody can withdraw the locked shares until the date shown. A lock can only be extended. The locked quantity and date are public.' :
+          unlocking ? 'Your shares stay in the pool and continue earning fees.' :
+          'Both assets return to this wallet. Amounts depend on the pool when each order settles.';
+        if (!(await confirmCost({trade:true,title:T(title+sym+' pool'),lines,
+            confirmLabel:locking?'Lock shares':unlocking?'Unlock':'Remove liquidity',
+            warning:'This cannot be undone. '+warning+(parts>1?' Orders can settle separately. Only submitted orders incur a fee.':'')+(own?'':ONLY)})))
+          throw Error('USER_DECLINED: the user cancelled in the wallet');
+        const args = {token,shares:String(qty),parts};
+        if (locking) return _tauriInvoke('dapp_provider_ion_lock',{...args,fromUnit:from,untilUnit:until});
+        if (unlocking) return _tauriInvoke('dapp_provider_ion_unlock',{...args,unit:from});
+        if (plain) {
+          if (own) ctx.submitting?.(parts,creator.unit);
+          return _tauriInvoke('dapp_provider_ion_remove',args);
+        }
+        return _tauriInvoke('dapp_provider_ion_remove_locked',{...args,unit:from});
       }
       const least = units(p.minOut);
       if (method === 'ionBuy') {
         const y = units(p.usdmAtomic);
         if (y <= 0n) throw new Error('Enter what you pay. Nothing was sent.');
-        const fee = pool.kind === 'curve' ? 0.008 : 0.003;
-        if (!(await confirmCost({ title: 'An app asks to buy ' + sym + ' from its pool', confirmLabel: 'Buy',
-          lines: [{ label: 'You pay', usd: Number(y) / 1e8, cost: true, detail: 'USDm' },
-            { label: 'You receive (at least)', usd: tokUsd(least), detail: tokText(least) },
-            { label: 'Pool fee (' + (fee * 100).toFixed(2) + '% of what you pay, inside the amount above)', usd: (Number(y) / 1e8) * fee },
+        const rate = ionTradeRate(seen,token);
+        if (!(await confirmCost({ title: 'An app asks to buy ' + sym + ' from its pool', confirmLabel: 'Buy', trade:true,
+          lines: [{ label: 'You pay', usdAtomic:y, exact:true, detail:potDecimal(y)+' USDm' },
+            ionTokenLine('You receive (at least)',least,pool,sym),
+            ionTradeFee('Pool fee included',rate,y),
             feeLine()],
           warning: WARN_IRREVERSIBLE + ' If the block\'s price would give you less than the amount shown, your whole payment comes back instead.' + ONLY }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
         return _tauriInvoke('dapp_provider_ion_order', { kind: 0, token, x: '0', y: fits(y), shares: '0', minOut: fits(least) });
       }
       const x = units(p.tokenAtomic);
       if (x <= 0n) throw new Error('Enter what you sell. Nothing was sent.');
-      if (!(await confirmCost({ title: 'An app asks to sell ' + sym + ' into its pool', confirmLabel: 'Sell',
-        lines: [{ label: 'You sell', usd: tokUsd(x), cost: true, detail: tokText(x) },
-          { label: 'You receive (at least)', usd: Number(least) / 1e8, detail: 'USDm' },
+      const rate = ionTradeRate(seen,token);
+      if (!(await confirmCost({ title: 'An app asks to sell ' + sym + ' into its pool', confirmLabel: 'Sell', trade:true,
+        lines: [ionTokenLine('You sell',x,pool,sym,true),
+          { label: 'You receive (at least)', usdAtomic:least,exact:true,detail:potDecimal(least)+' USDm' },
+          ionTradeFee('Pool fee included',rate,x,pool,sym),
+          ionCreatorLine(seen),
           feeLine()],
         warning: WARN_IRREVERSIBLE + ' If the block\'s price would give you less than the amount shown, everything you sold comes back instead.' + ONLY }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
       return _tauriInvoke('dapp_provider_ion_order', { kind: 1, token, x: fits(x), y: '0', shares: '0', minOut: fits(least) });
@@ -4862,30 +8848,26 @@ async function _dappProviderCall(method, params, ctx) {
     case 'ionSwap': {
       const from = String(p.from || '').toLowerCase(), to = String(p.to || '').toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(from) || !/^[0-9a-f]{64}$/.test(to) || from === to) throw new Error('A swap names two different tokens. Nothing was sent.');
-      const units = (v) => { const t = String(v == null ? '' : v).trim(); if (!/^\d{1,19}$/.test(t)) throw new Error('That amount does not read. Nothing was sent.'); return BigInt(t); };
-      const fits = (b) => { if (b > 18446744073709551615n) throw new Error('That amount is too large. Nothing was sent.'); return b.toString(); };
+      const x = ionUnits(p.tokenAtomic), leastUsdm = ionUnits(p.minUsdm), least = ionUnits(p.minOut);
       const [seenA, seenB] = [await _tauriInvoke('dapp_provider_ion_pool', { token: from }), await _tauriInvoke('dapp_provider_ion_pool', { token: to })];
       if (!(seenA && seenA.found)) throw new Error('The token you are selling has no pool yet. Nothing was sent.');
       if (!(seenB && seenB.found)) throw new Error('The token you want has no pool yet. Nothing was sent.');
       const word = (seen, id) => String((seen.pool && seen.pool.symbol) || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 32) || ('token ' + id.slice(0, 6) + '…');
       const [symA, symB] = [word(seenA, from), word(seenB, to)];
-      const priceOf = (seen) => (seen.pool && seen.pool.price_e12 != null ? Number(seen.pool.price_e12) / 1e12 : null);
-      const [priceA, priceB] = [priceOf(seenA), priceOf(seenB)];
-      const text = (b, sym) => (Number(b) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 }) + ' ' + sym;
-      const worth = (b, price) => (price == null ? null : (Number(b) / 1e8) * price);
-      const x = units(p.tokenAtomic), leastUsdm = units(p.minUsdm), least = units(p.minOut);
       if (x <= 0n) throw new Error('Enter what you sell. Nothing was sent.');
       if (leastUsdm <= 0n || least <= 0n) throw new Error('A swap states the least it accepts on each leg. Nothing was sent.');
-      const feeOf = (seen) => (seen.pool && seen.pool.kind === 'curve' ? 0.008 : 0.003);
-      const sold = worth(x, priceA);
-      if (!(await confirmCost({ title: 'An app asks to swap ' + symA + ' for ' + symB, confirmLabel: 'Swap',
-        lines: [{ label: 'You sell', usd: sold, cost: true, detail: text(x, symA) },
-          { label: 'You receive (at least)', usd: worth(least, priceB), detail: text(least, symB) },
-          { label: 'Or, if the ' + symB + ' pool cannot give that (at least)', usd: Number(leastUsdm) / 1e8, detail: 'USDm instead' },
-          { label: 'Pool fees (' + (feeOf(seenA) * 100).toFixed(2) + '% in the ' + symA + ' pool, then ' + (feeOf(seenB) * 100).toFixed(2) + '% in the ' + symB + ' pool, inside the amounts above)', usd: sold == null ? null : sold * (feeOf(seenA) + feeOf(seenB)) },
+      const rateA = ionTradeRate(seenA,from), rateB = ionTradeRate(seenB,to);
+      if (!(await confirmCost({ title: 'An app asks to swap ' + symA + ' for ' + symB, confirmLabel: 'Swap', trade:true,
+        lines: [ionTokenLine('You sell',x,seenA.pool,symA,true),
+          ionTokenLine('You receive (at least)',least,seenB.pool,symB),
+          { label: 'If the second pool cannot fill, at least', usdAtomic:leastUsdm,exact:true,detail:potDecimal(leastUsdm)+' USDm instead' },
+          ionTradeFee('First pool fee included',rateA,x,seenA.pool,symA),
+          { ...ionTradeFee('Second pool fee at the USDm minimum',rateB,leastUsdm),
+            detail:'Included if filled. The fee can be higher if the first pool pays more USDm.' },
+          ionCreatorLine(seenA),
           feeLine()],
         warning: WARN_IRREVERSIBLE + ' The swap runs through two pools, one block after the other, each at its pool\'s one price for that block. If the first pool would give less USDm than shown, everything you sold comes back. If the second pool would give less ' + symB + ' than shown, you receive the USDm instead. Only confirm if you started this in the app.' }))) throw new Error('USER_DECLINED: the user cancelled in the wallet');
-      return _tauriInvoke('dapp_provider_ion_swap', { from, to, x: fits(x), minUsdm: fits(leastUsdm), minOut: fits(least) });
+      return _tauriInvoke('dapp_provider_ion_swap', { from, to, x: String(x), minUsdm: String(leastUsdm), minOut: String(least) });
     }
     // What an LP position would COST, per asset, before they commit to it. Read-only.
     // ⭐ DEPTH — what a user calls "the pool": everyone's resting orders counted per price level. Every
@@ -4900,11 +8882,29 @@ async function _dappProviderCall(method, params, ctx) {
     // ⭐ ONE limit order, one side. `give`/`get` are the two assets; a bid and an ask are the same
     //    primitive with the assets exchanged. Nothing is transferred — the order is an authorisation
     //    over a note this wallet already holds. NOT the ladder, which always posts both sides.
-    case 'orderPost':     return _tauriInvoke('dapp_provider_order_post', {
-                            giveHex: p.give, getHex: p.get,
-                            lot: Number(p.lot) || 0,
-                            pay: Number(p.pay) || 0,
-                            expiresAtHeight: Number(p.expires) || 0 });
+    case 'orderPost': {
+      const giveHex = String(p.give || '').toLowerCase(), getHex = String(p.get || '').toLowerCase();
+      if (![giveHex, getHex].every(tag => /^[0-9a-f]{48}$/.test(tag)) || giveHex === getHex)
+        throw Error('Choose two different assets. Nothing was posted.');
+      const requested = [p.lot, p.pay, p.expires].map(v => String(ionUnits(v)));
+      if (requested.includes('0')) throw Error('A positive amount, price and expiry are required.');
+      const [lot, pay, expiresAtHeight] = requested;
+      const q = await _tauriInvoke('dapp_provider_order_terms', {giveHex, getHex, lot, pay, expiresAtHeight});
+      if (!confirmedWalletRead(q) || q.give !== giveHex || q.get !== getHex ||
+          !Array.isArray(q.input) || q.input.length !== 3 || !requested.every((v,i) => v === q.input[i]) ||
+          ![q.lot, q.pay, q.expires].every(n => bondUnits(n) && n !== '0') ||
+          BigInt(q.lot) > BigInt(lot) || BigInt(q.pay) > BigInt(pay) || BigInt(q.expires) < BigInt(expiresAtHeight))
+        throw Error('Cannot verify the order terms. Nothing was posted.');
+      if (!(await confirmCost({
+        trade: true, title: 'An app asks to post an order', confirmLabel: 'Post order',
+        lines: [bookLeg('You offer', giveHex, q.lot), bookLeg('You request', getHex, q.pay),
+          {label:'Expires', detail:'Block ' + q.expires}, {label:'Posting fee', usd:0}],
+        warning: 'The order book rounds amounts down and expiry up. Posting authorizes a future trade at the terms shown. A fill is not guaranteed. An executed trade cannot be undone.'
+      }))) throw Error('Order cancelled. Nothing was posted.');
+      return _tauriInvoke('dapp_provider_order_post', {
+        giveHex, getHex, lot: q.lot, pay: q.pay, expiresAtHeight: q.expires
+      });
+    }
     case 'ladderPost':    return _tauriInvoke('dapp_provider_ladder_post', {
                             baseHex: p.base, quoteHex: p.quote,
                             lot: Number(p.lot) || 0,
@@ -4949,12 +8949,19 @@ async function loadBridgeCoins() {
 }
 // How each pair is traded: `coin` = one action here (deposit one coin, the other is paid out); `add` / `cashout` = one leg
 // of the same bridge; `wallet` = the sealed-batch SAT market, placed on the wallet's own Buy / Sell page.
+function coinSwapTarget(asset) {
+  // Only the existing two-leg command supports these two destination kinds.
+  const other = {vault:'subaddress',subaddress:'vault'}[reserveCoin(asset)?.usdm_destination];
+  return other && BRIDGE_COINS.find(c=>reserveCoin(c.sym)?.usdm_destination===other && c.usdm_cashout===true);
+}
 function _nativeRoute(from, to) {
   const coin = (s) => BRIDGE_COINS.some((c) => c.sym === s);
-  if (coin(from) && coin(to) && from !== to) return { kind: 'coin', fee_pct: 0.20, legs: [from, 'USDm', to] };
-  if (coin(from) && to === 'USDm') return { kind: 'add', fee_pct: 0.10, legs: [from, 'USDm'] };
-  if (from === 'USDm' && coin(to)) return { kind: 'cashout', fee_pct: 0.10, legs: ['USDm', to] };
-  if ((coin(from) && to === 'SAT') || (from === 'SAT' && coin(to))) return { kind: 'wallet', fee_pct: null, legs: [from, to] };
+  if (coin(to) && coinSwapTarget(from)?.sym === to) return { kind: 'coin', fee_pct: 0.20, legs: [from, 'USDm', to] };
+  if (reserveCoin(from) && to === 'USDm') return { kind: 'add', fee_pct: 0.10, legs: [from, 'USDm'] };
+  if (from === 'USDm' && reserveCoin(to)?.usdm_cashout === true) return { kind: 'cashout', fee_pct: 0.10, legs: ['USDm', to] };
+  if ((to === 'SAT' && hasSatPool(satCoinRow(from))) || (from === 'SAT' && hasSatPool(satCoinRow(to)))) {
+    return { kind: 'wallet', fee_pct: null, legs: [from, to] };
+  }
   return null;
 }
 async function _nativeSwapCall(method, p) {
@@ -4975,7 +8982,6 @@ async function _nativeSwapCall(method, p) {
       return { usd: Number(p && p.usd) || null, price_source: 'chain price mark', price_epoch: epoch };
     } catch (_) { return { usd: null }; }
   };
-  const price = async (sym) => (await priced(sym)).usd;
   await loadBridgeCoins();
   if (method === 'autoOpsec') { await refreshAutoOpsec(); return { on: state.autoOpsec }; }
   if (method === 'setAutoOpsec') {
@@ -5008,6 +9014,7 @@ async function _nativeSwapCall(method, p) {
   const usd = Number(p.usd);
   if (!(usd > 0)) throw new Error('enter an amount above 0');
   const payout = String(p.payoutTo || '').trim();
+  const revision = _paymentRevision, net = state.net, view = state.view;
   await refreshAutoOpsec();
   const opsec = state.autoOpsec;
   if (route.kind === 'wallet') {
@@ -5015,43 +9022,33 @@ async function _nativeSwapCall(method, p) {
     switchView('buy');
     return { kind: 'wallet_page', note: 'SAT trades are placed on the wallet\'s Buy / Sell page: it is open now.' };
   }
-  const [pf, pt] = [await price(from), await price(to)];
-  if (!pf || !pt) throw new Error('the chain has not priced this pair yet — try again in a moment');
-  const fees = usd * route.fee_pct / 100;
-  const outUsd = Math.max(0, usd - fees);
-  const delivery = to === 'USDm' ? 'in this wallet, private'
-    : (opsec ? 'in standard pieces, each to ' + (to === 'BTC' && !payout ? 'a fresh address of your own vault' : 'your address') + ', each in its own later batch (Auto-OPSEC)'
-             : 'in the next batch — NOT private (Auto-OPSEC is off)');
-  const ok = await confirmCost({
-    title: 'Swap ' + from + ' to ' + to, confirmLabel: route.kind === 'cashout' ? 'Swap' : 'Get deposit address',
-    lines: [
-      { label: 'You pay', usd, detail: '≈ ' + (usd / pf).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' ' + from },
-      { label: 'You receive', usd: outUsd, detail: '≈ ' + (outUsd / pt).toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' ' + to + ' · ' + delivery },
-      appFeeLine('Wallet fees (' + route.fee_pct.toFixed(2) + '%)', fees), feeLine()],
-    warning: (route.kind === 'cashout' ? 'What does not fit a payout piece stays USDm in this wallet — never lost. '
-      : 'Send exactly the amount shown next, on the ' + from + ' network, to that address only. ' + (from === 'XMR' ? 'Monero has no self-refund: a deposit that never mints cannot be reclaimed by you. ' : '')) +
-      (opsec ? 'Auto-OPSEC is on: the pieces arrive spread out so nobody watching the two chains can match what came in to what went out.' : 'Auto-OPSEC is OFF: this swap can be matched across the two chains by anyone watching them.') });
-  if (!ok) return { kind: 'declined' };
   if (route.kind === 'cashout') {
-    const r = await walletCore('wallet_cash_out', { usdm_amount: usd, asset: to, payout_to: payout, fast: !opsec });
-    return { kind: 'cashout', plan: r };
+    if (!paymentUnits(String(p.usd))) throw Error('Enter a positive amount with up to eight decimal places.');
+    const form = {amount:usd, asset:to, payout, outside:!!payout, fast:!opsec, revision, net, view};
+    const current = () => revision === _paymentRevision && state.net === net && state.view === view &&
+      state.autoOpsec === opsec && !state.openingWallet;
+    const quote = await cashOutQuote(form);
+    if (!current()) throw Error('The cash-out changed. Review it again.');
+    if (!(await reviewCashOut(form,quote))) return {kind:'declined'};
+    if (!current()) throw Error('The cash-out changed. Review it again.');
+    const plan = await submitCashOut(form, quote);
+    if (!current()) throw Error('The wallet changed. Check your plans before trying again.');
+    return {kind:'cashout', plan};
   }
-  if (route.kind === 'add') {
-    if (from === 'BTC' && opsec) {
-      // the private Bitcoin deposit (entry rounds with other people's coins) is funded from the vault's own address
-      const q = await walletCore('wallet_mix_quote', { btc: usd / pf });
-      const r = await walletCore('wallet_mix_start');
-      state.mixPlanId = r.plan && r.plan.plan_id; renderMixPlans([r.plan]); startMixPoll();
-      return { kind: 'private_deposit', plan: r.plan, quote: q };
-    }
-    const q = await walletCore('wallet_buy_swap', { asset: from, usdm_amount: usd });
-    state.activeSwap = q.swap_id; startSwapPoll(q.swap_id);
-    return { kind: 'deposit', swap: q };
+  if (route.kind === 'coin' || route.kind === 'add') {
+    const selection = {asset:from, payout, privateDeposit:opsec, typed:usd, raw:String(p.usd), usdMode:true};
+    const current = () => {
+      if (revision !== _paymentRevision || net !== state.net || view !== state.view ||
+          opsec !== state.autoOpsec || state.openingWallet) throw Error('The wallet changed. Check your orders.');
+    };
+    current();
+    const quote = await buyAmounts(selection);
+    current();
+    if (route.kind === 'coin') return doCoinSwap(selection, quote, null, current);
+    if (reserveCoin(from)?.deposit_opsec === 'entry_mix' && opsec) return doPrivateBtcDeposit(quote.cryptoAmt,quote.price,null,current);
+    return reviewedCashDeposit(selection,quote,null,current);
   }
-  const q = await walletCore('wallet_coin_swap', { from, to, usdm_amount: usd, payout_to: payout });
-  if (q.private) { state.mixPlanId = q.plan && q.plan.plan_id; renderMixPlans([q.plan]); startMixPoll(); return { kind: 'private_deposit', plan: q.plan }; }
-  state.activeSwap = q.swap_id; startSwapPoll(q.swap_id);
-  return { kind: 'deposit', swap: q };
+  throw Error('This swap route is unavailable.');
 }
 // Announce presence to a freshly-loaded framed app so it installs its window.monerousd
 // shim and points its backend at the wallet bridge (→ node), not its serving origin (VPS).
@@ -5095,13 +9092,18 @@ setInterval(_pollLetterUnread, 5000);
 // note that landed in a block shows within one poll of the node serving it — the same sub-1s local read the view
 // makes on entry, never a remote query. Other views keep their own loaders; nothing polls while the app is hidden.
 setInterval(() => {
-  if (document.hidden || !state) return;
-  if (state.view === 'wallet') loadWallet();
+  if (document.hidden || !holdingCurrent(state.holdings)) return;
+  if (state.view === 'wallet') loadWallet(true);
+  else if (state.view === 'activity') loadPaymentNotices('activityRecovery', false);
   // §17.6 (lane funds-brb33): the Earn view is a live mirror too — a stake the chain has not folded yet reads "confirming"
   // with Unstake disabled, and must flip to ready on its own while the user watches, never only on a tab re-entry. MEASURED
   // (brb33/p1-pins.log, F9): the one post-stake read left Unstake disabled for the flow's whole 15-minute wait.
   // `keepStatus` leaves the fresh "✓ Staked" line in place.
   else if (state.view === 'earn') loadEarn({ keepStatus: true });
+  else if (state.view === 'governance') {
+    refreshBondAvail(true);
+    refreshDelegations(true);
+  }
 }, 5000);
 (function _letterBadgeCss() {
   const st = document.createElement('style');
@@ -5593,42 +9595,72 @@ const VIEW_LOADERS = { wallet: loadWallet, send: loadSend, receive: loadReceive,
 // liquidation price, with a warning under 15 %.
 let _borrowOpts = null;
 let _borrowPoll = null;
+let borrowOptionsRead = 0, borrowOpening = null;
+function borrowBtc(sats) {
+  const digits = sats.padStart(9,'0');
+  return digits.slice(0,-8) + '.' + digits.slice(-8) + ' BTC';
+}
+function borrowFigures(x, mark) {
+  const q = x?.offer;
+  if (!q || ![x.l,x.k].every(n=>Number.isInteger(n) && n>=0 && n<=255) || q.l!==x.l || q.k!==x.k ||
+      ![mark,q.scale,q.liquidation_word,q.principal_atomic,q.collateral_sats,q.deposit_sats,q.sweep_sats].every(s=>bondUnits(s)&&s!=='0') ||
+      !bondUnits(q.fee_atomic) || ![q.rate_bps,q.cash_bps].every(n=>Number.isInteger(n)&&n>=0&&n<=10000)) return null;
+  const price=BigInt(mark), scale=BigInt(q.scale), floor=BigInt(q.liquidation_word), principal=BigInt(q.principal_atomic);
+  if (floor>price || BigInt(q.collateral_sats)+BigInt(q.sweep_sats)!==BigInt(q.deposit_sats) ||
+      principal*BigInt(q.cash_bps)/10000n!==BigInt(q.fee_atomic) || principal!==ledgerUnitsAt(String(x.usdm),8) ||
+      floor*100000000n%scale!==0n) return null;
+  const marked = sats=>(BigInt(sats)*price+scale/2n)/scale;
+  return {deposit:borrowBtc(q.deposit_sats),sweep:borrowBtc(q.sweep_sats),collateral:borrowBtc(q.collateral_sats),
+    gross:marked(q.deposit_sats),sweepUsd:marked(q.sweep_sats),floor:floor*100000000n/scale,
+    apr:atomicDecimal(q.rate_bps,2),interest:principal*BigInt(q.rate_bps)/10000n,
+    drop:Number((price-floor)*1000n/price)/10};
+}
+function clearBorrowOptions() {
+  _borrowOpts = null;
+  for (const id of ['borrowSizes','borrowSize','borrowBand','borrowQuote','borrowPrice','borrowSizeNote'])
+    document.getElementById(id)?.replaceChildren();
+  document.getElementById('btnBorrow').disabled = true;
+}
 async function loadBorrow() {
   // the loans list follows the chain while the page is open (a deposit minting, a close landing)
   // and the page opens by itself once the network has what borrowing needs (a Bitcoin price from the validators)
   if (!_borrowPoll) _borrowPoll = setInterval(() => { if (state.view === 'borrow') { mintPendingBorrows(); renderBorrowPositions(); if (!_borrowOpts) loadBorrow(); } }, 5000);
   const st = document.getElementById('borrowStatus');
   const sizeSel = document.getElementById('borrowSize');
+  const read = ++borrowOptionsRead, session = state.holdings, network = state.net;
+  const current = ()=>read===borrowOptionsRead && session===state.holdings && network===state.net && !state.openingWallet;
   try {
     const o = await walletCore('wallet_borrow_options');
-    _borrowOpts = o;
-    document.getElementById('borrowPrice').textContent = 'BTC ' + usdText(Number(o.usd_per_btc));
-    const sizes = [...new Set(o.options.map((x) => x.l))];
+    if (!current()) return;
+    if (!walletReplyOk(o) || !Array.isArray(o.options) || !o.default) throw Error('Loan quote unavailable.');
+    const options=o.options.map(x=>({...x,figures:borrowFigures(x,o.price_word)})).filter(x=>x.figures);
+    if (!options.length || new Set(options.map(x=>x.l+'-'+x.k)).size!==options.length)
+      throw Error('Cannot verify the Bitcoin deposit amounts.');
+    _borrowOpts = {...o,options};
+    document.getElementById('borrowPrice').textContent = 'BTC ' + usdText(Number(o.price_word)/Number(options[0].offer.scale));
+    const sizes = [...new Set(options.map((x) => x.l))];
     sizeSel.innerHTML = sizes.map((l) => {
-      const u = o.options.find((x) => x.l === l).usdm;
+      const u = options.find((x) => x.l === l).usdm;
       return '<option value="' + l + '"' + (l === o.default.l ? ' selected' : '') + '>' + Number(u).toLocaleString() + ' USDm</option>';
     }).join('');
     // the standard sizes, one tap each, and the amount box showing the one that is chosen
     const chips = document.getElementById('borrowSizes');
     if (chips) {
       chips.innerHTML = sizes.map((l) => '<button type="button" class="chip bw-size" data-l="' + Number(l) + '">' +
-        Number(o.options.find((x) => x.l === l).usdm).toLocaleString() + '</button>').join('');
+        Number(options.find((x) => x.l === l).usdm).toLocaleString() + '</button>').join('');
       chips.querySelectorAll('.bw-size').forEach((b) => b.addEventListener('click', () => borrowPickSize(Number(b.dataset.l), true)));
     }
     const typed = document.getElementById('borrowAmount');
-    if (typed && !(parseFloat(typed.value) > 0)) borrowPickSize(Number(o.default.l), true); else borrowTyped();
-    document.getElementById('btnBorrow').disabled = false;
+    if (typed && !typed.value) borrowPickSize(sizes.includes(o.default.l) ? o.default.l : sizes[0], true); else borrowTyped();
+    document.getElementById('btnBorrow').disabled = !!borrowOpening || !borrowChoice();
     st.textContent = '';
   } catch (e) {
     // no price on this network yet, or no wallet behind the page: said in words, and nothing looks like a dead box
-    _borrowOpts = null;
-    document.getElementById('btnBorrow').disabled = true;
-    const chips = document.getElementById('borrowSizes');
-    if (chips) chips.textContent = '';
-    const note = document.getElementById('borrowSizeNote');
-    if (note) note.textContent = '';
+    if (!current()) return;
+    clearBorrowOptions();
+    // Do not expose internal wallet errors or invite payment against an old quote.
     st.textContent = (e && e.notInApp) ? 'Open the MoneroUSD app to borrow.'
-      : 'Borrowing is not open on this network yet: ' + String(e && (e.message || e)) + '. This page opens by itself as soon as it is.';
+      : 'We couldn’t verify a loan quote. This page will retry automatically. Wait for a new quote before borrowing.';
   }
   renderBorrowPositions();
 }
@@ -5658,13 +9690,18 @@ function borrowPickSize(l, fill) {
 function borrowTyped() {
   const amount = parseFloat((document.getElementById('borrowAmount') || {}).value);
   if (!_borrowOpts) return;
-  if (!(amount > 0)) { const note = document.getElementById('borrowSizeNote'); if (note) note.textContent = 'Enter how much USDm you want to borrow.'; return; }
+  if (!(amount > 0)) {
+    document.getElementById('borrowSizeNote').textContent = 'Enter how much USDm you want to borrow.';
+    renderBorrowQuote();
+    return;
+  }
   const near = borrowNearestSize(amount);
   if (near) borrowPickSize(near.l, false);
 }
 document.getElementById('borrowAmount')?.addEventListener('input', borrowTyped);
 function borrowChoice() {
-  if (!_borrowOpts) return null;
+  if (!_borrowOpts || !validatorSatUnits(document.getElementById('borrowAmount').value) ||
+      !document.getElementById('borrowSize').value || !document.getElementById('borrowBand').value) return null;
   const l = Number(document.getElementById('borrowSize').value);
   const k = Number(document.getElementById('borrowBand').value);
   return _borrowOpts.options.find((x) => x.l === l && x.k === k) || null;
@@ -5677,51 +9714,77 @@ function renderBorrowBands() {
   const had = document.getElementById('borrowBand').value;
   const keep = had !== '' && bands.some((x) => x.k === Number(had)) ? Number(had) : _borrowOpts.default.k;
   document.getElementById('borrowBand').innerHTML = bands.map((x) =>
-    '<option value="' + x.k + '"' + (x.k === keep ? ' selected' : '') + '>Liquidated below ' + usdText(x.liquidation_usd) +
-    ' (Bitcoin −' + x.drop_pct.toFixed(0) + '%) · deposit ' + x.deposit_btc.toFixed(8) + ' BTC</option>').join('');
+    '<option value="' + x.k + '"' + (x.k === keep ? ' selected' : '') + '>Liquidated below ' + usdAtomicText(x.figures.floor) +
+    ' (Bitcoin −' + x.figures.drop + '%) · deposit ' + x.figures.deposit + '</option>').join('');
   renderBorrowQuote();
 }
 function renderBorrowQuote() {
   const x = borrowChoice();
   const q = document.getElementById('borrowQuote');
+  document.getElementById('btnBorrow').disabled = !!borrowOpening || !x;
   if (!x) { q.textContent = ''; return; }
-  q.textContent = 'You deposit ' + x.deposit_btc.toFixed(8) + ' BTC (' + usdText(x.collateral_usd) + ') and receive ' + Number(x.usdm).toLocaleString() +
-    ' USDm. Interest is ' + _borrowOpts.rate_apr_pct + '% a year, paid when you repay. If Bitcoin falls below ' + usdText(x.liquidation_usd) +
-    ' (' + x.drop_pct.toFixed(1) + '% below today) your Bitcoin repays the loan and you keep the USDm.';
+  const f=x.figures;
+  q.textContent = 'Deposit ' + f.deposit + ' (about ' + usdAtomicText(f.gross) + '), including ' + f.sweep +
+    ' to move it into custody. You receive ' + potDecimal(x.offer.principal_atomic) + ' USDm. Interest is ' +
+    f.apr + '% a year, paid when you repay. Below ' + usdAtomicText(f.floor) + ' (' + f.drop +
+    '% below today) your Bitcoin repays the loan and you keep the USDm.';
 }
 document.getElementById('borrowSize')?.addEventListener('change', renderBorrowBands);
 document.getElementById('borrowBand')?.addEventListener('change', renderBorrowQuote);
 document.getElementById('btnBorrow')?.addEventListener('click', doBorrow);
 async function doBorrow() {
-  const st = document.getElementById('borrowStatus');
+  const st = document.getElementById('borrowStatus'), btn = document.getElementById('btnBorrow');
+  if (borrowOpening || state.openingWallet) return;
   const x = borrowChoice();
   if (!x) { st.textContent = 'Choose how much and how safe first.'; return; }
-  const ok = await confirmCost({
-    title: 'Borrow ' + Number(x.usdm).toLocaleString() + ' USDm against Bitcoin',
-    confirmLabel: 'Get my deposit address',
-    lines: [
-      { label: 'You deposit', usd: x.collateral_usd, detail: x.deposit_btc.toFixed(8) + ' BTC, including the Bitcoin network fee that moves it into custody' },
-      { label: 'You receive', usd: x.usdm, detail: Number(x.usdm).toLocaleString() + ' USDm' },
-      { label: 'Interest', usd: x.usdm * _borrowOpts.rate_apr_pct / 100, cost: true, detail: _borrowOpts.rate_apr_pct + '% a year, charged only when you repay' },
-      appFeeLine('Wallet fee (0.10%, once the deposit mints)', x.usdm * 0.001),
-      { label: 'Liquidation price', usd: x.liquidation_usd, detail: 'Bitcoin ' + x.drop_pct.toFixed(1) + '% below today' },
-    ],
-    warning: 'If Bitcoin falls below ' + usdText(x.liquidation_usd) + ', your Bitcoin is used to repay this loan and you do not get it back — you keep the ' +
-      Number(x.usdm).toLocaleString() + ' USDm. Send exactly the amount shown, on the Bitcoin network, to the address on the next screen only.',
-  });
-  if (!ok) { st.textContent = ''; return; }
-  st.textContent = 'Opening your loan…';
+  const q = x.offer, f = x.figures, amount = document.getElementById('borrowAmount').value;
+  const revision = _paymentRevision, session = state.holdings, network = state.net;
+  const ticket = borrowOpening = {};
+  const current = ()=>borrowOpening===ticket && !state.openingWallet && revision===_paymentRevision &&
+    session===state.holdings && network===state.net;
+  const unchanged = ()=>borrowChoice()===x && amount===document.getElementById('borrowAmount').value;
+  const dep = document.getElementById('borrowDeposit');
+  const principal = potDecimal(q.principal_atomic) + ' USDm';
+  btn.disabled = true;
+  let requested = false;
   try {
-    const r = await walletCore('wallet_borrow_open', { l: x.l, k: x.k });
-    const dep = document.getElementById('borrowDeposit');
-    dep.innerHTML = depositBlockHtml('Send ' + Number(r.deposit_btc).toFixed(8) + ' BTC to', r.deposit_address,
-      'Your ' + Number(r.usdm).toLocaleString() + ' USDm arrive once the deposit confirms.');
-    fillDepositBlock(dep, 'BTC', r.deposit_address);
+    const ok = await confirmCost({
+      title:'Borrow ' + principal + ' against Bitcoin', confirmLabel:'Get my deposit address',
+      lines:[
+        {label:'You deposit',usdAtomic:f.gross,exact:true,detail:f.deposit + ' at the current Bitcoin price'},
+        {label:'Included Bitcoin network fee',usdAtomic:f.sweepUsd,exact:true,detail:f.sweep + ' to move the deposit into custody'},
+        {label:'You receive',usdAtomic:q.principal_atomic,exact:true,detail:principal + ' against ' + f.collateral + ' in collateral'},
+        {label:'Interest',usdAtomic:f.interest,exact:true,detail:f.apr + '% a year, charged only when you repay'},
+        {label:'Wallet fee (' + (q.cash_bps / 100).toFixed(2) + '%, once the deposit mints)',usdAtomic:q.fee_atomic,exact:true,detail:APP_FEE_DETAIL},
+        {label:'Liquidation price',usdAtomic:f.floor,exact:true,detail:'Bitcoin ' + f.drop + '% below today'}
+      ],
+      warning:'If Bitcoin falls below ' + usdAtomicText(f.floor) + ', your Bitcoin repays the loan and you do not get it back. You keep the ' +
+        principal + '. Send exactly the amount shown to the next address on the Bitcoin network.'
+    });
+    if (!current() || !ok) return;
+    if (!unchanged()) { st.textContent='The loan changed. Review it again. Nothing was requested.'; return; }
+    dep.replaceChildren();
+    requested = true;
+    st.textContent = 'Requesting your deposit address…';
+    const r = await walletCore('wallet_borrow_open',{l:x.l,k:x.k,reviewed:q});
+    if (!current()) return;
+    if (!unchanged() || !walletReplyOk(r) || typeof r.swap_id!=='string' || !r.swap_id.trim() ||
+        typeof r.deposit_address!=='string' || !/^\S{40,}$/.test(r.deposit_address) ||
+        !Object.keys(q).every(key=>r.offer?.[key]===q[key])) {
+      st.textContent='Cannot match this address to the reviewed loan. Do not send Bitcoin.';
+      return;
+    }
+    dep.innerHTML = depositBlockHtml('Send ' + f.deposit + ' to',r.deposit_address,
+      'Collateral ' + f.collateral + ' · included fee ' + f.sweep + '. You receive ' + principal + ' after confirmation.');
+    fillDepositBlock(dep,'BTC',r.deposit_address);
     st.textContent = '';
     startSwapPoll(r.swap_id);
     renderBorrowPositions();
   } catch (e) {
-    st.textContent = 'The loan was not opened: ' + String(e && (e.message || e));
+    if (current()) st.textContent = requested ? 'Deposit address unconfirmed. Do not send Bitcoin. ' + String(e?.message || e) :
+      'Nothing was requested.';
+  } finally {
+    if (borrowOpening===ticket) { borrowOpening=null; btn.disabled=!borrowChoice(); }
   }
 }
 // The honest auto-mint for a loan's deposit (the Buy page's `wallet_try_mint`): the node mints only once the real deposit has
@@ -5742,58 +9805,128 @@ async function mintPendingBorrows() {
     _borrowMinting = false;
   }
 }
+let borrowRead = 0, repayReview = null;
+function resetBorrowPositions() {
+  borrowRead++;
+  borrowOptionsRead++;
+  borrowOpening = null;
+  clearBorrowOptions();
+  document.getElementById('borrowAmount').value = '';
+  document.getElementById('borrowStatus').textContent = '';
+  repayReview = null;
+  document.getElementById('borrowPositions')?.replaceChildren();
+  document.getElementById('borrowDeposit')?.replaceChildren();
+}
+function repaymentAmounts(q) {
+  if (![q?.principal_atomic,q?.debt_atomic,q?.fee_atomic,q?.collateral_sats].every(bondUnits) ||
+      q.fee_atomic !== String(paymentUnits(String(NETWORK_FEE_USD))) || q.collateral_sats === '0') return null;
+  const principal = BigInt(q.principal_atomic), debt = BigInt(q.debt_atomic), total = debt + BigInt(q.fee_atomic);
+  if (!principal || debt < principal || !bondUnits(String(total))) return null;
+  return {principal, debt, total, interest:debt - principal, btc:potDecimal(q.collateral_sats)};
+}
+function repaymentRelay(r, id, addr, quote, total) {
+  return walletReplyOk(r) && r.relayed === true && r.swap_id === id && r.payout_to === addr &&
+    Object.keys(quote).every(key=>r.repayment?.[key] === quote[key]) &&
+    bondUnits(r.input_atomic) && bondUnits(r.change_atomic) && BigInt(r.input_atomic) === total + BigInt(r.change_atomic);
+}
 async function renderBorrowPositions() {
   const box = document.getElementById('borrowPositions');
-  if (!box) return;
-  let p;
-  try { p = await walletCore('wallet_borrow_positions'); } catch (_) { return; }
-  if (!p.positions || !p.positions.length) { box.innerHTML = '<div class="settings-empty">No loans yet.</div>'; return; }
-  // A repaid loan ('closing': its repayment is relayed) says so from its own state, so the message survives every re-render
-  // and a reload — it never owes anything and can no longer be liquidated.
-  box.innerHTML = p.positions.map((x) => '<div class="settings-row borrow-pos" data-swap="' + escapeHtml(x.swap_id) + '">' +
-    '<div><b>' + Number(x.usdm).toLocaleString() + ' USDm</b> · ' + escapeHtml(x.status) + ' · ' +
-    (x.status === 'closing' ? 'repaid' : 'owes ' + Number(x.debt_usdm).toFixed(2) + ' USDm') + ' · ' +
-    Number(x.collateral_btc).toFixed(8) + ' BTC</div>' +
-    (x.status === 'closing' ? '' :
-      '<div class="muted">Liquidated below ' + usdText(x.liquidation_usd) + ' — Bitcoin is ' + Number(x.drop_pct).toFixed(1) + '% above it</div>') +
-    (x.warning ? '<div class="confirm-warning borrow-warning">⚠ Close to liquidation: Bitcoin is less than 15% above this loan\'s liquidation price. Repay now to keep your Bitcoin.</div>' : '') +
-    (x.status === 'minted' ? '<input class="amt-input borrow-payout" placeholder="Bitcoin address for your collateral" />' +
-      '<button class="btn btn-primary borrow-repay">Repay and get my Bitcoin back</button>' : '') +
-    '<div class="send-status borrow-repay-status">' +
-    (x.status === 'closing' ? 'Repaid — ' + Number(x.collateral_btc).toFixed(8) + ' BTC is on its way back over the next payout batches.' : '') +
-    '</div></div>').join('');
-  box.querySelectorAll('.borrow-repay').forEach((b) => b.addEventListener('click', () => doRepay(b.closest('.borrow-pos'), p)));
+  if (!box || repayReview || state.openingWallet) return;
+  const read = ++borrowRead, session = state.holdings, network = state.net;
+  const p = await walletCore('wallet_borrow_positions').catch(()=>null);
+  if (read !== borrowRead || repayReview || session !== state.holdings || network !== state.net || state.openingWallet) return;
+  if (!walletReplyOk(p) || !Array.isArray(p.positions) ||
+      p.positions.some(x=>typeof x?.swap_id !== 'string' || !x.swap_id) ||
+      new Set(p.positions.map(x=>x.swap_id)).size !== p.positions.length) {
+    box.textContent = 'Loan status unavailable. Waiting for a fresh balance.';
+    return;
+  }
+  if (!p.positions.length) { box.innerHTML = '<div class="settings-empty">No loans yet.</div>'; return; }
+  // Leave a partly entered payout address alone on an unchanged five-second refresh.
+  const html = p.positions.map(x=>{
+    const bill = repaymentAmounts(x.repayment), closing = x.status === 'closing';
+    const head = '<div class="settings-row borrow-pos" data-swap="' + escapeHtml(x.swap_id) + '">';
+    if (!bill) return head + '<div>Exact loan amounts unavailable. Check again after refresh.</div></div>';
+    const summary = '<div><b>' + potDecimal(bill.principal) + ' USDm</b> · ' + escapeHtml(x.status) +
+      (closing || x.status === 'liquidated' ? '' : ' · owes ' + potDecimal(bill.debt) + ' USDm') + ' · ' + bill.btc + ' BTC</div>';
+    if (closing) return head + summary + '<div class="send-status borrow-repay-status">Repayment submitted. Finality and Bitcoin return unconfirmed.</div></div>';
+    return head + summary +
+      (x.status === 'liquidated' ? '' : '<div class="muted">Liquidated below ' + usdText(x.liquidation_usd) + ' — Bitcoin is ' + Number(x.drop_pct).toFixed(1) + '% above it</div>') +
+      (x.warning && x.status === 'minted' ? '<div class="confirm-warning borrow-warning">⚠ Close to liquidation. Bitcoin is less than 15% above this loan’s liquidation price. Repay now to keep your Bitcoin.</div>' : '') +
+      (x.status === 'minted' ? '<input class="amt-input borrow-payout" placeholder="Bitcoin address for your collateral" />' +
+        '<button class="btn btn-primary borrow-repay">Repay and get my Bitcoin back</button>' : '') +
+      '<div class="send-status borrow-repay-status"></div></div>';
+  }).join('');
+  const drafts = new Map();
+  for (const row of box.querySelectorAll('.borrow-pos')) {
+    const input = row.querySelector('.borrow-payout');
+    if (input) drafts.set(row.dataset.swap,{value:input.value,focused:input===document.activeElement});
+  }
+  box.innerHTML = html;
+  for (const button of box.querySelectorAll('.borrow-repay')) {
+    const row = button.closest('.borrow-pos'), draft = drafts.get(row.dataset.swap);
+    if (draft) {
+      const input = row.querySelector('.borrow-payout');
+      input.value = draft.value;
+      if (draft.focused) input.focus({preventScroll:true});
+    }
+    button.addEventListener('click',()=>doRepay(row,p));
+  }
 }
 async function doRepay(row, p) {
-  const id = row.dataset.swap;
-  const x = p.positions.find((y) => y.swap_id === id);
-  const st = row.querySelector('.borrow-repay-status');
-  const addr = (row.querySelector('.borrow-payout').value || '').trim();
+  const id = row.dataset.swap, x = p.positions.find(y=>y.swap_id === id);
+  const st = row.querySelector('.borrow-repay-status'), btn = row.querySelector('.borrow-repay');
+  const field = row.querySelector('.borrow-payout'), addr = field?.value.trim();
+  const q = x?.repayment, bill = repaymentAmounts(q);
+  if (!bill || x.status !== 'minted' || !btn || btn.disabled || repayReview || state.openingWallet || !row.isConnected) return;
   if (!addr) { st.textContent = 'Enter the Bitcoin address your collateral returns to.'; return; }
-  const ok = await confirmCost({
-    title: 'Repay and get your Bitcoin back',
-    confirmLabel: 'Repay',
-    lines: [
-      { label: 'You repay', usd: x.debt_usdm, cost: true, detail: Number(x.debt_usdm).toFixed(2) + ' USDm: the loan plus its interest' },
-      feeLine(2),
-      { label: 'Bitcoin returned', usd: x.collateral_btc * Number(p.usd_per_btc), detail: Number(x.collateral_btc).toFixed(8) + ' BTC to ' + addr },
-    ],
-    warning: 'Repaying burns ' + Number(x.debt_usdm).toFixed(2) + ' USDm. Your Bitcoin arrives in pieces over the next payout batches at the address above — check it: Bitcoin sent to a wrong address cannot be recovered.',
-  });
-  if (!ok) { st.textContent = ''; return; }
-  st.textContent = 'Repaying…';
+  const ticket = repayReview = {}, revision = _paymentRevision, network = state.net, session = state.holdings;
+  const current = ()=>repayReview === ticket && !state.openingWallet && session === state.holdings &&
+    network === state.net && revision === _paymentRevision && row.isConnected;
+  borrowRead++;
+  btn.disabled = true;
+  let sent = false;
   try {
-    const r = await walletCore('wallet_borrow_close', { swap_id: id, payout_to: addr });
-    st.textContent = 'Repaid ' + Number(r.debt_usdm).toFixed(2) + ' USDm — ' + Number(r.collateral_btc).toFixed(8) + ' BTC is on its way back.';
-    renderBorrowPositions();
+    const approved = await confirmCost({
+      title:'Repay and get your Bitcoin back', confirmLabel:'Repay',
+      lines:[
+        {label:'Principal',usdAtomic:bill.principal,exact:true},
+        {label:'Interest',usdAtomic:bill.interest,exact:true},
+        {label:'You repay',usdAtomic:bill.debt,exact:true,detail:potDecimal(bill.debt) + ' USDm including interest'},
+        {label:'Network fee',usdAtomic:q.fee_atomic,exact:true},
+        {label:'Total debit',usdAtomic:bill.total,exact:true,detail:potDecimal(bill.total) + ' USDm from one note'},
+        {label:'Bitcoin returned',usd: Number(q.collateral_sats) / 1e8 * Number(p.usd_per_btc),
+          detail:bill.btc + ' BTC to ' + addr}
+      ],
+      warning:'Check the full address. Bitcoin sent to a wrong address cannot be recovered. The return may arrive in multiple batches.'
+    });
+    if (!current() || !approved) return;
+    if (addr !== field.value.trim() || row.dataset.swap !== id) {
+      st.textContent = 'Repayment changed. Nothing was submitted.';
+      return;
+    }
+    st.textContent = 'Submitting repayment…';
+    sent = true;
+    const r = await walletCore('wallet_borrow_close',{swap_id:id,payout_to:addr,reviewed:q});
+    if (!current()) return;
+    st.textContent = repaymentRelay(r,id,addr,q,bill.total) ?
+      'Repayment submitted. ' + potDecimal(bill.total) + ' USDm including fee · ' + potDecimal(r.change_atomic) +
+      ' USDm change. Finality and Bitcoin return unconfirmed.' :
+      'Repayment unconfirmed. Check the loan before trying again.';
   } catch (e) {
-    st.textContent = 'Not repaid: ' + String(e && (e.message || e));
+    if (current()) st.textContent = sent ? 'Repayment unconfirmed. Check the loan before trying again.' : 'Nothing was submitted.';
+  } finally {
+    if (repayReview === ticket) {
+      repayReview = null;
+      if (!sent) btn.disabled = false;
+    }
   }
 }
 
 // The view router — activate one nav item + one view, then load that view's live data.
 function switchView(name) {
   if (!VIEW_LOADERS[name]) return;
+  _paymentRevision++;
   // Leaving the Browser tab: park the embedded dApp webview off-screen so it never floats over another view.
   // Leaving the Browser tab closes the open app (wallet audit W21, lane speed5 2026-11-18): MEASURED in the shipped app,
   // after the Testnet Tap page was opened and the person moved to Receive and then Pay, the wallet's views stopped
@@ -5864,12 +9997,13 @@ document.getElementById('nav').addEventListener('click', (e) => {
     const net = b.dataset.net; close();
     if (net === state.net || b.disabled || !NET_OPEN(net)) return;
     state.net = net;
+    resetWalletSessionState();
+    openNativeHoldings().then(open => { if (open) { renderBalance(); homeStatusPoll(); } });
     try { localStorage.setItem('monerousd.net', net); } catch (_) { /* private mode — session-only is fine */ }
     // Drive the SAME control the welcome screen uses: sync its toggle + re-probe the node on the chosen network.
     document.querySelectorAll('#netToggle button').forEach((t) => t.classList.toggle('active', t.dataset.net === net));
     reflect();
     if (typeof probeNode === 'function') probeNode();
-    if (typeof homeStatusPoll === 'function') homeStatusPoll();
   }));
   document.addEventListener('click', (e) => { if (!menu.hidden && !menu.contains(e.target) && e.target !== btn) close(); });
 })();
@@ -5923,6 +10057,7 @@ async function addMoneyWithBitcoin() {
 }
 
 async function openHome() {
+  if (!await openNativeHoldings()) return;
   showScreen('screen-home');
   switchView('wallet');
   homeStatusPoll();
@@ -5930,26 +10065,32 @@ async function openHome() {
 
 // Home status is a live mirror of the node too — poll the O(1) /get_info so the block height stays
 // live in BOTH the sidebar footer and the Wallet view header.
-let _homeStatusTimer = null;
-let _lastPolledHeight = null; // last chain height the live poll saw — balance auto-re-renders when it advances
-let _netInfo = null; // canonical network descriptor (net + live chain_id) — loaded once, mirrors the backend live
 async function homeStatusPoll() {
-  if (_homeStatusTimer) { clearTimeout(_homeStatusTimer); _homeStatusTimer = null; }
+  const session = state.holdings;
+  if (!holdingCurrent(session) || session.polling) return;
   const foot = document.getElementById('homeStatus');
   const conn = document.getElementById('homeConn');
   if (!foot) return;
+  clearTimeout(session.homeTimer);
+  session.polling = true;
   try {
     const info = await nodeRpc('/get_info');
+    if (!holdingCurrent(session)) return;
     // Canonical GHOSTDAG height = selected-tip blue_score (see probeNode); `blocks` is only the in-memory DAG size.
     const h = info && (info.blue_score != null ? info.blue_score : (info.height != null ? info.height : info.blocks));
     if (h != null) {
-      _nodeStartingSince = 0;
+      session.startingSince = 0;
       const txt = '● block ' + Number(h).toLocaleString();
-      foot.textContent = txt; foot.style.color = 'var(--good)';
+      foot.textContent = txt; foot.style.color = 'var(--good)'; foot.title = '';
       // Live mirror of the canonical network descriptor: show which network this node is on. Loaded once
       // (net is per-session), and the door is open for a chain-parity warning once the canonical chain_id
-      // is published (compare _netInfo.live_chain_id to the canonical → auto-surface a fork, never silent).
-      if (_netInfo === null) { try { _netInfo = learnSiteHost(await walletCore('wallet_network_info')); } catch (_) { _netInfo = {}; } }
+      // is published. Retry an unavailable descriptor at the next poll.
+      if (!session.netInfo) {
+        const descriptor = await walletCore('wallet_network_info').catch(() => null);
+        if (!holdingCurrent(session)) return;
+        if (descriptor) session.netInfo = learnSiteHost(descriptor);
+      }
+      const _netInfo = session.netInfo;
       // Chain-split auto-detector: green ✓ when the node is on THE canonical chain, red warning if it drifted
       // onto a fork/stale chain (surfaced, never silent). Neutral when unknown (unreachable / not-yet-pinned).
       const netLabel = (_netInfo && _netInfo.net)
@@ -5963,6 +10104,7 @@ async function homeStatusPoll() {
       const mtbNetLabel = document.getElementById('mtbNetLabel');
       if (mtbNetLabel) mtbNetLabel.textContent = (_netInfo && _netInfo.net) || state.net;
       if (conn) {
+        conn.title = '';
         // JOIN-MESH-OR-NOTHING mirror (same rule as probeNode): amber "Joining mesh…" until this node has
         // adopted/grafted from a live peer; green "Connected" only once it is actually on the mesh chain.
         if (info.mesh_joined === false) {
@@ -5976,17 +10118,21 @@ async function homeStatusPoll() {
       // AUTO-AGGREGATE, NO REFRESH: whenever the chain advances (a new block may carry a note received or a spend),
       // re-read + re-render the balance and AUTO-PERSIST the owned-note store. The total stays live on its own —
       // the user never clicks Refresh. Height-gated so an idle chain does no needless re-scan / disk write.
-      if (h !== _lastPolledHeight) {
-        _lastPolledHeight = h;
-        if (document.getElementById('homeBalance')) renderBalance();
+      if (h !== session.lastHeight) {
+        session.lastHeight = h;
+        if (document.getElementById('homeBalance')) renderBalanceLater();
       }
     } else {
-      await showNodeStarting(foot, conn);
+      await showNodeStarting(foot, conn, session);
     }
   } catch (_) {
-    await showNodeStarting(foot, conn);
+    if (holdingCurrent(session)) await showNodeStarting(foot, conn, session);
+  } finally {
+    session.polling = false;
+    if (holdingCurrent(session)) session.homeTimer = setTimeout(() => {
+      if (holdingCurrent(session)) homeStatusPoll();
+    }, 4000);
   }
-  _homeStatusTimer = setTimeout(homeStatusPoll, 4000);
 }
 
 // THE NODE'S STATE IS NEVER A MYSTERY (wallet audit W3, lane speed5 2026-11-18). "starting your node…" used to stay up
@@ -6015,11 +10161,10 @@ async function homeStatusPoll() {
     setTimeout(() => { t.textContent = label; b.disabled = false; b.classList.remove('tt-ok', 'tt-err'); }, 12000);
   });
 })();
-let _nodeStartingSince = 0;
-async function showNodeStarting(foot, conn) {
-  if (!_nodeStartingSince) _nodeStartingSince = Date.now();
+async function showNodeStarting(foot, conn, session) {
+  if (!session.startingSince) session.startingSince = Date.now();
   let text = 'starting your node…', color = 'var(--text-3)', title = '';
-  if (Date.now() - _nodeStartingSince > 55000) {
+  if (Date.now() - session.startingSince > 55000) {
     try {
       const p = await walletCore('wallet_node_problem');
       if (p && p.running_from_image) {
@@ -6033,6 +10178,7 @@ async function showNodeStarting(foot, conn) {
       }
     } catch (_) { /* outside the app: keep the plain line */ }
   }
+  if (!holdingCurrent(session)) return;
   foot.textContent = text; foot.style.color = color; foot.title = title;
   if (conn) { conn.textContent = text; conn.style.color = color; conn.title = title; }
 }
@@ -6063,15 +10209,25 @@ if (_btnRefresh) _btnRefresh.addEventListener('click', async () => {
 const _btnSend = document.getElementById('btnSend');
 if (_btnSend) {
   _btnSend.addEventListener('click', async () => {
+    if (state.openingWallet || _btnSend.disabled || _btnSend.dataset.busy) return;
+    const session = _activitySession;
+    _btnSend.dataset.busy = '1';
+    _btnSend.disabled = true;
     const st = document.getElementById('sendStatus');
     try {
       if (st) { st.className = 'send-status'; st.textContent = '◌ Send pressed — preparing…'; }
       console.log('[send] button pressed');
       await doSend();
     } catch (e) {
+      if (session !== _activitySession) return;
       const msg = (e && (e.message || e)) || 'unknown error';
       console.error('[send] FAILED before completing:', e);
       if (st) { st.className = 'send-status err'; st.textContent = '✗ Send failed: ' + msg; }
+    } finally {
+      if (session === _activitySession) {
+        delete _btnSend.dataset.busy;
+        gateSendOnSpendable();
+      }
     }
   });
 } else {
@@ -6100,11 +10256,51 @@ if (_btnUnbond) _btnUnbond.addEventListener('click', doUnbond);
 
 // Governance: create a proposal (each proposal's Vote button is wired per-row in loadGovernance).
 const _btnPropose = document.getElementById('btnPropose');
-if (_btnPropose) _btnPropose.addEventListener('click', doPropose);
+if (_btnPropose) {
+  _btnPropose.addEventListener('click', () => reviewGovernance());
+  document.getElementById('propKind').addEventListener('change', function () {
+    const band = this.value === 'withdraw_fee_band';
+    const value = document.getElementById('propValue'), ceiling = document.getElementById('propCeiling');
+    value.value = ceiling.value = '';
+    ceiling.hidden = !band;
+    value.placeholder = band ? 'Floor (bps)' : 'New value, e.g. 64';
+    value.setAttribute('aria-label', band ? 'Withdrawal fee floor in basis points' : 'New value');
+  });
+}
 
 // USDm Pay: claim a @username handle mapped to this wallet's address.
 const _btnClaimName = document.getElementById('btnClaimName');
 if (_btnClaimName) _btnClaimName.addEventListener('click', doClaimName);
+// ⭐ G7 — CREATE A #GROUP HANDLE (`wallet_register_dir`, kind group): a paid directory entry with a display name and a topic, priced by
+// the chain before anything is signed (`wallet_dir_price` what=group) and shown in dollars; published like a @username (PENDING until
+// the chain carries it, every node alike).
+async function doClaimGroup() {
+  const st = document.getElementById('groupStatus');
+  const key = ((document.getElementById('groupInput') || {}).value || '').trim().replace(/^[#@]+/, '');
+  const display = ((document.getElementById('groupDisplay') || {}).value || '').trim();
+  const topic = ((document.getElementById('groupTopic') || {}).value || '').trim();
+  if (!key) { st.className = 'send-status err'; st.textContent = 'Enter a group handle.'; return; }
+  let chain;
+  try { chain = await walletCore('wallet_dir_price', { what: 'group', key, display, topic }); }
+  catch (e) { st.className = 'send-status err'; st.textContent = 'The price of publishing a group could not be read: ' + ((e && e.message) || e); return; }
+  if (!(await confirmCost({ title: 'Create the group #' + key, confirmLabel: 'Create group',
+    lines: [{ label: 'Chain fee to publish it', usd: Number(chain.usd), cost: true, detail: 'paid once, for the space the entry takes on every node' },
+      { label: 'Network fee', usd: Number(chain.network_fee_usd), cost: true }],
+    warning: 'The group #' + key + (display ? ' (' + display + ')' : '') + ' is published to the chain with its topic and stands for this wallet. It cannot be made private again.' }))) return;
+  st.className = 'send-status'; st.textContent = 'Signing + publishing #' + key + '…';
+  try {
+    const r = await walletCore('wallet_register_dir', { kindGroup: true, key, display, topic });
+    if (r && (r.result === 'REGISTERED' || r.result === 'UPDATED')) {
+      st.className = 'send-status ok'; st.textContent = '✓ #' + key + ' is published.';
+    } else if (r && r.result === 'PENDING') {
+      st.className = 'send-status'; st.textContent = 'Group sent. #' + key + ' is published when the chain confirms it, usually within a few minutes.';
+    } else {
+      st.className = 'send-status err'; st.textContent = 'Not published: ' + ((r && (r.detail || r.result)) || 'the node did not take it');
+    }
+  } catch (e) { st.className = 'send-status err'; st.textContent = 'Not published: ' + (e && (e.message || e)); }
+}
+const _btnClaimGroup = document.getElementById('btnClaimGroup');
+if (_btnClaimGroup) _btnClaimGroup.addEventListener('click', doClaimGroup);
 
 // Copy the receive address.
 const _btnCopyAddr = document.getElementById('btnCopyAddr');
@@ -6221,32 +10417,62 @@ async function awaitAndPayCharge(setMsg) {
     return;
   }
   setMsg('', '◌ Merchant found' + (distCm != null ? ' · ' + distCm + ' cm' : '') + ' — verifying…');
+  // Read available cash before the verified charge can reserve a note.
+  const balance = await walletCore('wallet_balance').catch(() => null);
+  if (token !== _tapPayToken || state.openingWallet) return;
+  if (!verifiedHomeRead(balance)) return setMsg('err', 'Could not verify the balance. Nothing was sent.');
   let verified = null;
   try { verified = await walletCore('wallet_pos_verify_charge', { charge }); } // ML-DSA-65 charge check first, fail-closed
-  catch (e) { setMsg('err', '⚠ ' + ((e && e.message) || e) + ' — charge check failed.'); return; }
+  catch (e) { if (token === _tapPayToken) setMsg('err', 'Charge verification failed. Nothing was sent.'); return; }
   if (token !== _tapPayToken) return;
-  // DB-319: the amount shown is the amount the merchant SIGNED, as the verify returned it — never the charge's own
-  // unsigned float. wallet_pos_pay below sends exactly that signed amount, once (the radio call above never pays).
-  const amt = Number(verified && verified.amount_usdm) || 0;
-  if (!(await confirmCost({ title: 'Pay ' + usdText(amt) + ' in person', confirmLabel: 'Pay',
-    lines: [{ label: 'You pay the merchant', usd: amt, detail: amt.toLocaleString(undefined, { minimumFractionDigits: 2 }) + ' USDm — the amount the merchant signed' }, feeLine()],
-    warning: WARN_IRREVERSIBLE }))) { setMsg('', 'Payment cancelled — nothing was sent.'); return; }
-  if (token !== _tapPayToken) return;
-  setMsg('', '◌ Paying ' + amt.toLocaleString(undefined, { minimumFractionDigits: 2 }) + ' USDm…');
+  // A signed amount, a submitted payment and a merchant's final receipt
+  // are different observations. The payer's command reports submission.
+  const matches = reply => reply?.amount_atomic === charge.amount_atomic &&
+    reply.amount_usdm === charge.amount_atomic / 1e8 && reply.to === charge.address &&
+    reply.charge_id === charge.nonce;
+  if (!livePosCharge(charge) || verified?.verified !== true || !matches(verified)) {
+    setMsg('err', 'The merchant or amount could not be verified. Nothing was sent.');
+    return;
+  }
+  const units = verified.amount_atomic, display = posAmountText(units);
+  const current = () => token === _tapPayToken && !state.openingWallet;
+  let quote;
   try {
-    const r = await walletCore('wallet_pos_pay', { charge }); // re-runs the gate + broadcasts the WHIR carrier
-    if (token !== _tapPayToken) return;
-    if (r && r.paid) {
-      clearActiveCharge();
-      const card = document.getElementById('debitCard'), nfcLabel = document.getElementById('dcNfcLabel'), nfcSub = document.getElementById('dcNfcSub');
-      if (card) card.classList.add('dc-paid');
-      if (nfcLabel) nfcLabel.textContent = '✓ Paid';
-      if (nfcSub) nfcSub.textContent = amt.toLocaleString(undefined, { minimumFractionDigits: 2 }) + ' USDm' + (r.height ? ' · block ' + Number(r.height).toLocaleString() : '');
-      setMsg('ok', '✓ Paid ' + amt.toLocaleString(undefined, { minimumFractionDigits: 2 }) + ' USDm' + (r.height ? ' · block ' + Number(r.height).toLocaleString() : ''));
-      if (typeof renderBalance === 'function') renderBalance();
-      setTimeout(() => { if (token === _tapPayToken) dismissCard(); }, 2400);
-    } else { setMsg('err', 'Payment did not complete.'); }
-  } catch (e) { setMsg('err', '' + ((e && e.message) || e)); }
+    quote = await quotedAssetFee(balance, 'USDM', units, verified);
+    if (!current()) return;
+    if (!Number.isSafeInteger(units + quote.max_fee_atomic) || units + quote.max_fee_atomic > balance.atomic)
+      throw Error('Insufficient balance');
+  } catch (_) {
+    if (current()) setMsg('err', 'Could not verify the balance and network fee. Nothing was sent.');
+    return;
+  }
+  const stillValid = () => livePosCharge(charge) && matches(verified);
+  if (!stillValid()) return setMsg('err', 'Charge expired or changed. Nothing was sent.');
+  const approved = await confirmCost({ title: 'Pay $' + display + ' in person', confirmLabel: 'Pay',
+    lines: [{ label: 'You pay the merchant', usdAtomic: units, exact: true, detail: display + ' USDm to ' + shortAddr(verified.to) },
+      { label: 'Network fee quote', usdAtomic: quote.max_fee_atomic, exact: true,
+        detail: quote.pieces > 1 ? quote.pieces + ' notes at ' + usdExactText(NETWORK_FEE_USD) + ' each' : '' },
+      { label: 'Quoted total', usdAtomic: units + quote.max_fee_atomic, exact: true }],
+    warning: WARN_IRREVERSIBLE });
+  if (!current()) return;
+  if (!approved) return setMsg('', 'Payment cancelled. Nothing was sent.');
+  if (!stillValid()) return setMsg('err', 'Charge expired or changed. Nothing was sent.');
+  setMsg('', 'Submitting ' + display + ' USDm…');
+  const uncertain = () => setMsg('err', 'Payment status uncertain. Check with the merchant before trying again.');
+  try {
+    const r = await walletCore('wallet_pos_pay', { charge, max_fee_atomic: quote.max_fee_atomic });
+    if (!current()) return;
+    if (r?.paid !== true || !matches(r) || r.pieces !== quote.pieces ||
+        r.fee_atomic !== quote.max_fee_atomic || r.total_atomic !== units + r.fee_atomic) return uncertain();
+    const label = document.getElementById('dcNfcLabel'), sub = document.getElementById('dcNfcSub');
+    if (label) label.textContent = 'Submitted';
+    if (sub) sub.textContent = display + ' USDm · confirmation pending';
+    setMsg('', 'Submitted ' + display + ' USDm + ' + posAmountText(r.fee_atomic) +
+      ' fee · ' + posAmountText(r.total_atomic) + ' USDm total · merchant confirmation pending.');
+    renderBalanceLater();
+  } catch (_) {
+    if (current()) uncertain();
+  }
 }
 
 // "Pay in person" pressed: present the card (Apple-Pay lift to center) + take Face ID, then wait-for-tap + settle.
@@ -6262,6 +10488,7 @@ async function doTapStart() {
   setMsg('', '');
   if (card) card.classList.remove('dc-paid');
   presentCard();
+  const presentation = _tapPayToken;
   if (nfcLabel) nfcLabel.textContent = 'Authorizing…';
   if (nfcSub) nfcSub.textContent = 'Face ID · post-quantum';
   // ⛔ LET THE LIFT COMMIT BEFORE ANY AWAIT. Two rAFs is the yield that guarantees a COMMITTED frame:
@@ -6278,6 +10505,10 @@ async function doTapStart() {
   // the main thread stays free for the whole tap flow — through the prompt AND through the BLE scan,
   // which is where the user reported the lag.
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  if (!_presenting || presentation !== _tapPayToken) {
+    if (startBtn) startBtn.disabled = false;
+    return;
+  }
   // ⛔ DB-373 — NO PROMPT HERE. The approval is the core's: `wallet_pos_pay` verifies the merchant's signed charge and
   // THEN asks Face ID / Touch ID with the VERIFIED amount and merchant — the user approves the charge itself, not "a
   // tap". A pre-tap prompt in this page gated only this page; any script reaching `invoke` paid unprompted.
@@ -6300,7 +10531,11 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && _prese
 // once; tap an item to add its price to the running sale; Charge sends the buyer the exact total (the confidential
 // part is the ML-DSA-signed charge). Stored in localStorage — the merchant's own product list, not a chain asset.
 const POS_CAT_KEY = 'musd.pos.catalog.v1';
-let posCart = 0;
+let posCartAtomic = 0;
+function posProductLabel(price) {
+  const units = paymentUnits(String(price));
+  return units ? posAmountText(units) + ' USDm' : 'Price unavailable';
+}
 function loadPosCatalog() { try { const a = JSON.parse(localStorage.getItem(POS_CAT_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch (_) { return []; } }
 function savePosCatalog(list) { try { localStorage.setItem(POS_CAT_KEY, JSON.stringify(list)); } catch (_) {} }
 function renderPosProducts() {
@@ -6311,17 +10546,29 @@ function renderPosProducts() {
     '<div class="pos-product" data-i="' + Number(i) + '" title="' + escapeHtml(p.name) + '"><span class="pp-del" data-del="' + Number(i) + '" title="Remove">×</span>' +
     (p.img ? '<img class="pp-img" src="' + escapeHtml(p.img) + '" alt="">' : '<span class="pp-img pp-img-ph" aria-hidden="true"></span>') +
     '<span class="pp-name">' + escapeHtml(p.name) + '</span>' +
-    '<span class="pp-price">' + Number(p.price).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm</span></div>'
+    '<span class="pp-price">' + posProductLabel(p.price) + '</span></div>'
   ).join('');
   const empty = document.getElementById('posCatEmpty');
   if (empty) empty.hidden = list.length > 0;
 }
-function setPosCart(total) {
-  posCart = Math.max(0, Math.round((Number(total) || 0) * 100) / 100);
+function setPosCart(total, manual = false) {
+  const note = document.getElementById('posEntryError');
+  const text = total ? potDecimal(total) : '';
+  if (total && (!Number.isSafeInteger(total) || paymentUnits(text) !== total)) {
+    note.textContent = 'This total cannot be charged exactly. The item was not added.';
+    note.hidden = false;
+    return;
+  }
+  note.hidden = true;
+  posCartAtomic = total;
   const cart = document.getElementById('posCart'), tot = document.getElementById('posCartTotal'), amt = document.getElementById('reqAmount');
-  if (tot) tot.textContent = posCart.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' USDm';
-  if (cart) cart.hidden = posCart <= 0;
-  if (amt) amt.value = posCart > 0 ? String(posCart) : '';
+  if (tot) tot.textContent = posAmountText(total) + ' USDm';
+  if (cart) cart.hidden = total === 0;
+  if (amt && !manual) amt.value = text;
+  const preview = document.getElementById('posFeePreview'), amount = paymentUnits(amt.value);
+  const terms = amount && posSaleTerms(amount);
+  preview.hidden = !terms;
+  preview.textContent = terms ? 'Merchant fee ' + terms.fee + ' · Net after weekly fee ' + terms.net : '';
 }
 // Downscale a chosen image to a small JPEG thumbnail (data URL) so localStorage stays light even with many products.
 function downscaleImage(file, max, cb) {
@@ -6359,9 +10606,17 @@ function wirePosCatalog() {
   const addBtn = document.getElementById('btnPosAdd');
   if (addBtn && !addBtn.dataset.w) { addBtn.dataset.w = '1'; addBtn.addEventListener('click', () => {
     const n = document.getElementById('posAddName'), pr = document.getElementById('posAddPrice');
-    const name = ((n && n.value) || '').trim(), price = parseFloat(pr && pr.value);
-    if (!name || !(price > 0)) { if (n) n.focus(); return; }
-    const list = loadPosCatalog(); list.push({ name: name.slice(0, 40), price: Math.round(price * 100) / 100, img: pendingPhoto || '' });
+    const name = ((n && n.value) || '').trim(), price = paymentUnits(pr?.value || '');
+    if (!name) { if (n) n.focus(); return; }
+    if (!price) {
+      const note = document.getElementById('posEntryError');
+      note.textContent = 'Enter a positive product price with up to eight decimal places.';
+      note.hidden = false;
+      pr?.focus();
+      return;
+    }
+    document.getElementById('posEntryError').hidden = true;
+    const list = loadPosCatalog(); list.push({ name: name.slice(0, 40), price: potDecimal(price), img: pendingPhoto || '' });
     savePosCatalog(list);
     if (n) n.value = ''; if (pr) pr.value = ''; resetPhoto(); renderPosProducts(); if (n) n.focus();
   }); }
@@ -6370,12 +10625,17 @@ function wirePosCatalog() {
     const del = ev.target.closest('.pp-del');
     if (del) { const i = Number(del.getAttribute('data-del')); const list = loadPosCatalog(); if (i >= 0 && i < list.length) { list.splice(i, 1); savePosCatalog(list); renderPosProducts(); } ev.stopPropagation(); return; }
     const tile = ev.target.closest('.pos-product');
-    if (tile) { const p = loadPosCatalog()[Number(tile.getAttribute('data-i'))]; if (p) setPosCart(posCart + Number(p.price)); }
+    if (tile) {
+      const p = loadPosCatalog()[Number(tile.getAttribute('data-i'))];
+      const units = paymentUnits(String(p?.price));
+      if (units) setPosCart(posCartAtomic + units);
+    }
   }); }
   const clr = document.getElementById('btnPosCartClear');
   if (clr && !clr.dataset.w) { clr.dataset.w = '1'; clr.addEventListener('click', () => setPosCart(0)); }
 }
 wirePosCatalog();
+document.getElementById('reqAmount')?.addEventListener('input', () => setPosCart(0, true));
 const _btnPosCancel = document.getElementById('btnPosCancel');
 if (_btnPosCancel) _btnPosCancel.addEventListener('click', () => { posReset(); const a = document.getElementById('reqAmount'); if (a) a.focus(); });
 // §17.6 (lane funds-brb33): what the balance says is still CONFIRMING (owned, its member leg not ready) and when it is ready —
@@ -6385,34 +10645,69 @@ function confirmingNote(b) {
   if (!(c > 0)) return '';
   return ' ' + c.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm is confirming — ' + String((b && b.pending_reason) || 'ready once the chain folds it') + '.';
 }
-let _sendGateBal = null;
-async function gateSendOnSpendable() {
-  const amtEl = document.getElementById('sendAmount');
+// The button and both balance displays follow the same ordered response.
+// No remembered balance survives a logout or a newer read. A refresh never
+// submits a payment or reopens a button held by the current confirmation.
+function usdSendHold(amount, b) {
+  if (!verifiedHomeRead(b)) return 'Checking spendable balance…';
+  if (amount <= b.usdm) return '';
+  return b.usdm.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm spendable now.' + confirmingNote(b);
+}
+function paintSendGate(b) {
   const btn = document.getElementById('btnSend');
+  if (!btn || btn.dataset.busy) return;
+  const amount = parseFloat(document.getElementById('sendAmount')?.value);
+  const asset = document.getElementById('sendAsset')?.value || 'USDm';
+  const cash = amount > 0 && asset !== 'SAT' && !asset.startsWith('tag:');
+  const hold = cash ? usdSendHold(amount, b) : '';
+  btn.disabled = !!hold;
   const st = document.getElementById('sendStatus');
-  if (!amtEl || !btn) return;
-  const amount = parseFloat(amtEl.value);
-  if (!(amount > 0)) { btn.disabled = false; return; }
-  try { _sendGateBal = await walletCore('wallet_balance'); } catch (_) { btn.disabled = false; return; }
-  const sel = document.getElementById('sendAsset');
-  if (sel && sel.value === 'SAT') { btn.disabled = false; return; }
-  const spend = Number((_sendGateBal && _sendGateBal.usdm) || 0);
-  const over = amount > spend + 1e-9;
-  btn.disabled = over;
-  if (st && over) { st.className = 'send-status'; st.textContent = spend.toLocaleString(undefined, { maximumFractionDigits: 8 }) + ' USDm spendable now.' + confirmingNote(_sendGateBal); }
-  else if (st && st.className === 'send-status' && /spendable now/.test(st.textContent)) { st.textContent = ''; }
+  if (st && (!st.textContent || st.textContent === st.dataset.balanceHint)) {
+    st.className = 'send-status';
+    st.textContent = hold;
+    st.dataset.balanceHint = hold;
+  }
+  return cash;
+}
+function gateSendOnSpendable() {
+  if (paintSendGate(null)) return renderUsdBalance();
 }
 const _sendAmountEl = document.getElementById('sendAmount');
-if (_sendAmountEl) _sendAmountEl.addEventListener('input', () => { gateSendOnSpendable(); });
-const _sendTo = document.getElementById('sendTo');
-if (_sendTo) _sendTo.addEventListener('input', () => {
-  const u = parsePayUri(_sendTo.value);
-  if (u) {
-    _sendTo.value = u.address;
-    const amtEl = document.getElementById('sendAmount');
-    if (u.amount != null && !amtEl.value) amtEl.value = u.amount;
-  }
+if (_sendAmountEl) _sendAmountEl.addEventListener('input', () => { _paymentRevision++; gateSendOnSpendable(); });
+document.getElementById('sendTo')?.addEventListener('input', () => { _paymentRevision++; });
+// AMOUNT-BOX: the Send page's box follows the asset picked — USDm (already dollars: no flip) or SAT (a dollar flip at its last price)
+function setSendAsset() {
+  const sel = document.getElementById('sendAsset'), f = document.getElementById('sendAmountField');
+  _paymentRevision++;
+  const opt = sel.selectedOptions[0];
+  const tag = sel.value.startsWith('tag:') ? sel.value.slice(4) : '';
+  const nft = !!opt?.dataset.nft;
+  const t = tag ? (opt.dataset.symbol || 'asset') : sel.value === 'SAT' ? 'SAT' : 'USDm';
+  if (tag) f.dataset.tag = tag; else delete f.dataset.tag;
+  f.dataset.ticker = t;
+  f.classList.toggle('amt-nft', nft);
+  f.classList.toggle('amt-dollars', !tag && t === 'USDm');
+  const coin = f.querySelector('.amt-coin');
+  coin.readOnly = nft;
+  coin.value = nft ? '1' : '';
+  f.querySelector('.amt-usd').value = '';
+  f.querySelector('.amt-flip').hidden = !!tag || t === 'USDm';
+  f.querySelector('.amt-avail').dataset.max = '';
+  amtSetMode(f, 'coin');
+  return f;
+}
+document.getElementById('sendAsset')?.addEventListener('change', () => {
+  const f = setSendAsset();
+  if (!f.dataset.tag && f.dataset.ticker === 'SAT') amtPrice('SAT').then(() => amtAlt(f));
+  amtAvail(f);
+  gateSendOnSpendable();
 });
+const _sendTo = document.getElementById('sendTo');
+_sendTo?.addEventListener('input', event => {
+  // A keyboard can still be entering the address after the scheme.
+  if (event.inputType !== 'insertText' || event.data?.length !== 1) applyPayUri(true);
+});
+_sendTo?.addEventListener('change', () => applyPayUri(true));
 
 // Settings: the SOUND authoritative "verify all funds" scan — decapsulates EVERY served note locally,
 // clue-independent, so no corrupted or withheld detection clue (from a sender or a node) can hide a note you own.
@@ -6449,15 +10744,59 @@ if (_btnVerifyFunds) _btnVerifyFunds.addEventListener('click', doVerifyFunds);
 //     node keeps running; the wallet auto-manages it — only YOUR keys leave). Both the sidebar
 //     "Logout" and the Settings "Lock wallet" button call this ONE path. ---
 async function logoutWallet() {
+  resetWalletSessionState();
   { const bx = document.getElementById('viewSeedBox'); if (bx) { bx.classList.add('hidden'); bx.textContent = ''; } const bt = document.getElementById('btnViewSeed'); if (bt) bt.textContent = 'View recovery seed'; }
   try { await walletCore('wallet_lock'); } catch (_) {}
-  if (_homeStatusTimer) { clearTimeout(_homeStatusTimer); _homeStatusTimer = null; }
-  document.getElementById('homeBalance').textContent = '—';
   showScreen('screen-welcome');
+  offerSavedWallets(); // MANY SEEDS: the welcome screen lists every wallet saved here, the one just locked included
   probeNode();
 }
 const _btnLogout = document.getElementById('btnLogout');
 if (_btnLogout) _btnLogout.addEventListener('click', logoutWallet);
+// ⭐ MANY SEEDS, ANY DEVICE — Settings → Wallets on this device: each saved wallet with its name and short address; the open one
+// says so, every other opens in one tap (the core locks the open one first, so nothing of its session carries over); Rename keeps a
+// name on this device only; Remove from this device deletes only the saved phrase here, after a plain warning that its money stays
+// on the chain and comes back with its 24 words. Add another wallet locks this one and goes to Create / Restore.
+async function renderWalletsList() {
+  const el = document.getElementById('walletsList'); if (!el) return;
+  let r = null;
+  try { r = await walletCore('wallet_saved'); } catch (_) { r = null; }
+  const ws = (r && r.wallets) || [];
+  const openId = (r && r.open) || null;
+  el.innerHTML = '';
+  for (const w of ws) {
+    const row = document.createElement('div'); row.className = 'settings-row wallet-row'; row.dataset.id = w.id;
+    const isOpen = w.id === openId;
+    row.innerHTML = '<span class="wallet-name"><b>' + escapeHtml(walletName(w)) + '</b> <span style="opacity:.7">' + escapeHtml(String(w.address_short || '')) + '…</span>' + (isOpen ? ' <span class="chip-note">open now</span>' : '') + '</span>' +
+      '<span class="wallet-actions">' + (isOpen ? '' : '<button type="button" class="chip" data-w-open>Open</button>') +
+      '<button type="button" class="chip" data-w-rename>Rename</button><button type="button" class="chip" data-w-forget>Remove</button></span>';
+    const openB = row.querySelector('[data-w-open]');
+    if (openB) openB.onclick = () => openSavedWallet(w.id, null);
+    // Rename: an inline field (the app's webview does not promise window.prompt), saved on Enter or Save
+    row.querySelector('[data-w-rename]').onclick = () => {
+      const nameEl = row.querySelector('.wallet-name');
+      nameEl.innerHTML = '<input class="amt-input wallet-label-input" maxlength="40" placeholder="A name, kept on this device only"> <button type="button" class="chip" data-w-save>Save</button>';
+      const inp = nameEl.querySelector('input'); inp.value = w.label || ''; inp.focus();
+      const save = async () => { try { await walletCore('wallet_label', { id: w.id, label: inp.value }); } catch (_) {} renderWalletsList(); offerSavedWallets(); };
+      nameEl.querySelector('[data-w-save]').onclick = save;
+      inp.onkeydown = (e) => { if (e.key === 'Enter') save(); };
+    };
+    row.querySelector('[data-w-forget]').onclick = async () => {
+      if (!(await confirmCost({ title: 'Remove ' + walletName(w) + ' from this device?', confirmLabel: 'Remove from this device', lines: [],
+        warning: 'This deletes only the copy of its 24 words saved on this device. Its money stays on the chain: anyone with its 24 words opens it again, here or on any device. Without its 24 words written down, you cannot get this wallet back.' }))) return;
+      try { await walletCore('wallet_forget', { id: w.id }); } catch (e) { const n = row.querySelector('.wallet-name'); if (n) n.textContent = 'Not removed: ' + String((e && e.message) || e); return; }
+      for (const net of ['testnet', 'mainnet']) for (const { id } of COIN_SHELF) {
+        const key = heldKey(id, { owner:w.id, net });
+        if (key) try { localStorage.removeItem(key); } catch (_) {}
+      }
+      if (isOpen) { await logoutWallet(); return; }
+      renderWalletsList(); offerSavedWallets();
+    };
+    el.appendChild(row);
+  }
+}
+const _btnAddWallet = document.getElementById('btnAddWallet');
+if (_btnAddWallet) _btnAddWallet.addEventListener('click', logoutWallet);
 // ⭐ VIEW SEED (Settings): session-gated reveal of the persisted recovery phrase, for users who
 // forgot/lost it. Two clicks (arm + confirm) so a stray tap never exposes it; select-all styling so
 // it copies in one gesture; hidden again on Lock. cons: visible to anyone at the unlocked screen —

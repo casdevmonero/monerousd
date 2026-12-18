@@ -591,9 +591,9 @@ fn verify_tag_ledger_with(
 /// tags); its absorbed digest sits in cover rows' tuple cells, hidden by the aggregate. `None` when the prover refuses.
 #[must_use]
 pub fn null_cover_carrier(secret: Digest) -> Option<(Vec<u8>, Vec<Fa4>)> {
-    use crate::nf_sparse_air::{cover_tag_native, cover_tag_statement_bind, prove_spend_or_decoy_bytes, TagWitness};
+    use crate::nf_sparse_air::{cover_tag_statement_bind, prove_spend_or_decoy_bytes, TagWitness};
     let w = crate::settlement_delta::COVER_TAGS_PER_TUPLE;
-    let tags: Vec<Digest> = (0..w as u64).map(|s| cover_tag_native(secret, s)).collect();
+    let tags: Vec<Digest> = null_cover_tags(secret);
     let wit = vec![TagWitness::Decoy; w];
     let bytes = prove_spend_or_decoy_bytes(secret, &tags, &wit)?;
     Some((bytes, cover_tag_statement_bind(&tags)))
@@ -602,7 +602,8 @@ pub fn null_cover_carrier(secret: Digest) -> Option<(Vec<u8>, Vec<Fa4>)> {
 /// The tags of a decoy-only carrier under `secret` — what [`null_cover_carrier`] chained, for the rows that cite it.
 #[must_use]
 pub fn null_cover_tags(secret: Digest) -> Vec<Digest> {
-    (0..crate::settlement_delta::COVER_TAGS_PER_TUPLE as u64).map(|s| crate::nf_sparse_air::cover_tag_native(secret, s)).collect()
+    // ⭐ V3 piece 1b: the cover proof holds rows 2.. to row 0's lane 0 (one bucket a list), so the null list is spelled the same way
+    crate::nf_sparse_air::cover_tags_in_bucket(&[], secret, crate::settlement_delta::COVER_TAGS_PER_TUPLE)
 }
 
 #[cfg(test)]

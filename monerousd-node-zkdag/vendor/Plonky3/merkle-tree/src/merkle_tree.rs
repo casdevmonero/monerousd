@@ -19,6 +19,22 @@ use p3_symmetric::{CryptographicHasher, Hash, MerkleCap, PseudoCompressionFuncti
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
+/// ⭐ A-F232 (lane eco, 2026-12-06) — the bytes of coset rows [`MerkleTree::new_streamed`] computes at once: 256 MB, one coset
+/// of the wallet's wrapper commitment (2^22 rows × 16 × 4 B), so a device proves it one coset at a time and its peak is a
+/// constant of the shape, never of the core count. Cosets up to `256 MB / threads` keep every thread.
+pub const STREAMED_COSET_BUDGET_BYTES: usize = 1 << 28;
+
+/// ⭐ A-F232 — how many cosets of `coset_bytes` each a streamed build computes at once on `threads` threads within
+/// `budget_bytes`: `min(threads, budget / coset_bytes)`, never below one (a coset past the budget is computed alone).
+/// Pinned by `af232_the_streamed_batch_is_bounded_by_bytes`.
+#[must_use]
+pub const fn streamed_batch(threads: usize, coset_bytes: usize, budget_bytes: usize) -> usize {
+    let threads = if threads == 0 { 1 } else { threads };
+    let fit = if coset_bytes == 0 { threads } else { budget_bytes / coset_bytes };
+    let fit = if fit == 0 { 1 } else { fit };
+    if fit < threads { fit } else { threads }
+}
+
 /// An N-ary Merkle tree whose leaves are vectors of matrix rows.
 ///
 /// * `F` – scalar element type inside each matrix row.
@@ -202,7 +218,25 @@ impl<F: Clone + Send + Sync, W: Clone, M: Matrix<F>, const N: usize, const DIGES
     ///
     /// The tree (root, every layer, every opening) is byte-identical to `new(h, c, vec![leaf])` whenever
     /// `coset_rows(k)` agrees with `leaf`'s rows — pinned by `db371_a_streamed_tree_equals_the_classic_tree`.
-    pub fn new_streamed<P, PW, H, C, G>(h: &H, c: &C, leaf: M, cosets: usize, mut coset_rows: G) -> Self
+    /// ⭐ COMMIT-PAR (MonerousD 2026-11-29): the cosets are computed `rayon::current_num_threads()` at a time on DIRECT rayon
+    /// (each coset's rows are a pure function of `leaf` and `k`: the folded polynomial's coset DFT), then hashed in order into
+    /// their fixed positions, so the tree is byte-identical to the one-at-a-time build (`db371_a_streamed_tree_equals_the_classic_tree`
+    /// still holds: the leaf rows are the same values at the same positions). MEASURED why (one Solstice node, `[ssa-phase]`,
+    /// 2026-11-29): the 2^17 merge's commit took 9,982 ms at one thread and 7,144 ms at four — the DFTs ran one coset at a time.
+    /// Memory: at most [`streamed_batch`] cosets held at once — `threads` of them while they fit [`STREAMED_COSET_BUDGET_BYTES`],
+    /// fewer when they do not (⭐ A-F232, below).
+    ///
+    /// ⭐ A-F232 (lane eco, 2026-12-06, docs/WALLET-WRAPPER-MEM-DEEP-AUDIT-20261206.md) — THE BATCH IS BOUNDED BY BYTES, NOT BY
+    /// THREADS. MEASURED why (`absence_u` u7, the wallet's wrapper at `SPAN_FORM_SHAPE`, malloc stacks 15:42): the base
+    /// commitment is 2^24 rows in 4 cosets of 256 MB, and COMMIT-PAR computed all 4 at once (`threads` = 10), each with its own
+    /// DFT buffers: 2,915 MB peak footprint with the GPU path off, 3.9 GB with it on, in the background prove every wallet
+    /// runs once per note per epoch (24 such wallets held 17 GB on the rig and swapped the machine). Now
+    /// `batch = min(threads, max(1, budget / coset_bytes))`: small cosets keep every thread (the node's COMMIT-PAR speed-up
+    /// stands wherever `threads` cosets fit the budget), and a coset at or past the budget is computed alone (its DFT is
+    /// itself parallel). The tree is unchanged byte for byte (the batch decides only how many cosets are computed before
+    /// they are hashed into their fixed positions).
+    /// Scale: constant — the bytes in flight are `≤ max(budget, one coset)`, independent of nodes, items and height.
+    pub fn new_streamed<P, PW, H, C, G>(h: &H, c: &C, leaf: M, cosets: usize, coset_rows: G) -> Self
     where
         P: PackedValue<Value = F>,
         PW: PackedValue<Value = W>,
@@ -212,7 +246,25 @@ impl<F: Clone + Send + Sync, W: Clone, M: Matrix<F>, const N: usize, const DIGES
         C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>
             + PseudoCompressionFunction<[PW; DIGEST_ELEMS], N>
             + Sync,
-        G: FnMut(&M, usize) -> p3_matrix::dense::RowMajorMatrix<F>,
+        G: Fn(&M, usize) -> p3_matrix::dense::RowMajorMatrix<F> + Sync,
+        W: Default + Copy,
+    {
+        Self::new_streamed_within::<P, PW, H, C, G>(h, c, leaf, cosets, coset_rows, STREAMED_COSET_BUDGET_BYTES)
+    }
+
+    /// [`Self::new_streamed`] with the bytes of coset rows that may be in flight at once named by the caller (the pins
+    /// drive it at two budgets; every production caller goes through `new_streamed` and its constant).
+    pub fn new_streamed_within<P, PW, H, C, G>(h: &H, c: &C, leaf: M, cosets: usize, coset_rows: G, budget_bytes: usize) -> Self
+    where
+        P: PackedValue<Value = F>,
+        PW: PackedValue<Value = W>,
+        H: CryptographicHasher<F, [W; DIGEST_ELEMS]>
+            + CryptographicHasher<P, [PW; DIGEST_ELEMS]>
+            + Sync,
+        C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>
+            + PseudoCompressionFunction<[PW; DIGEST_ELEMS], N>
+            + Sync,
+        G: Fn(&M, usize) -> p3_matrix::dense::RowMajorMatrix<F> + Sync,
         W: Default + Copy,
     {
         const {
@@ -228,17 +280,28 @@ impl<F: Clone + Send + Sync, W: Clone, M: Matrix<F>, const N: usize, const DIGES
         );
         let default_digest = [W::default(); DIGEST_ELEMS];
         let mut first = vec![default_digest; padded_len(height, N)];
-        for k in 0..cosets {
-            let rows = coset_rows(&leaf, k);
-            assert_eq!(rows.height(), height / cosets, "coset {k} has the wrong height");
-            assert_eq!(rows.width(), leaf.width(), "coset {k} has the wrong width");
-            // SPEED G2: the accelerator's digests when it answers (`crate::accel`), this crate's own pass otherwise.
-            let digests = accel_leaves::<F, W, H, DIGEST_ELEMS>(h, &rows)
-                .unwrap_or_else(|| streamed_par::leaf_digests::<P, PW, H, N, DIGEST_ELEMS>(h, &rows));
-            for (j, d) in digests.into_iter().take(height / cosets).enumerate() {
-                first[k + cosets * j] = d;
+        // COMMIT-PAR: `batch` cosets are computed at once (their DFTs are independent), each hashed and laid as before; a
+        // batch's cosets are dropped before the next batch is computed, so at most `batch` cosets are held (A-F232: `batch`
+        // is bounded by the bytes they hold, `streamed_batch`)
+        let coset_bytes = (height / cosets).saturating_mul(leaf.width()).saturating_mul(core::mem::size_of::<F>());
+        let batch = streamed_batch(rayon::current_num_threads(), coset_bytes, budget_bytes);
+        for k0 in (0..cosets).step_by(batch) {
+            let k1 = (k0 + batch).min(cosets);
+            let batch: Vec<(usize, p3_matrix::dense::RowMajorMatrix<F>)> = {
+                use rayon::prelude::*;
+                rayon::iter::IntoParallelIterator::into_par_iter(k0..k1).map(|k| (k, coset_rows(&leaf, k))).collect()
+            };
+            for (k, rows) in batch {
+                assert_eq!(rows.height(), height / cosets, "coset {k} has the wrong height");
+                assert_eq!(rows.width(), leaf.width(), "coset {k} has the wrong width");
+                // SPEED G2: the accelerator's digests when it answers (`crate::accel`), this crate's own pass otherwise.
+                let digests = accel_leaves::<F, W, H, DIGEST_ELEMS>(h, &rows)
+                    .unwrap_or_else(|| streamed_par::leaf_digests::<P, PW, H, N, DIGEST_ELEMS>(h, &rows));
+                for (j, d) in digests.into_iter().take(height / cosets).enumerate() {
+                    first[k + cosets * j] = d;
+                }
+                // `rows` (one coset of the codeword) is dropped here
             }
-            // `rows` (one coset of the codeword) is dropped here, before the next is computed
         }
         let leaf_height_npt = height.next_power_of_two();
         let mut digest_layers = vec![first];

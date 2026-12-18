@@ -47,7 +47,7 @@ impl<EF, F, Dft, MT, Challenger, L> MultilinearPcs<EF, Challenger>
 where
     F: TwoAdicField + Ord + p3_field::PrimeField64,
     EF: ExtensionField<F> + TwoAdicField,
-    Dft: TwoAdicSubgroupDft<F>,
+    Dft: TwoAdicSubgroupDft<F> + Sync,
     MT: Mmcs<F> + Sync,
     MT::Proof: Send,
     MT::ProverData<CodewordRows<F>>: Sync,

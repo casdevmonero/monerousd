@@ -63,7 +63,7 @@ fn market_sides(n: usize, lines: [u64; 4], orders: &[(u64, bool)], seed: u8) -> 
     let mut dealings = Vec::new();
     let mut shares = Vec::new();
     for (k, (a, on_x)) in orders.iter().enumerate() {
-        let (d, commits, epoch_ct, sealed, _proof) =
+        let (d, commits, epoch_ct, sealed, _proof, change_note, change_clue) =
             dcu::order_parts(0, *on_x, &eks, t as u32, 0, &epoch_pk, *a, NO_MAX, [0x0D, k as u64, u64::from(seed), 2, 3, 4, 5, 6], owner_of(k as u64, seed), [0x1C; 8], 0, &[seed.wrapping_add(k as u8 + 1); 32])
                 .expect("the order deals");
         let order = db::DefiOrderTx {
@@ -79,7 +79,9 @@ fn market_sides(n: usize, lines: [u64; 4], orders: &[(u64, bool)], seed: u8) -> 
             leaf_commit: d.spend_publics().2,
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
-            index: 0,
+            index: 0, tag_epoch: 0,
+            change_note,
+            change_clue,
         };
         let ek = dcu::order_epoch_key(&epoch_pk, &epoch_sk, &order).expect("the released epoch key opens the order's layer");
         shares.push((0..n).map(|i| Some(dcu::capture_order_share(&kems[i].1, &ek, i, &order).expect("custodian i captures its share"))).collect::<Vec<_>>());
@@ -110,13 +112,13 @@ fn claim_obj(amount: u64, a_blind: [u64; 8], bucket: usize, p_num: u128, p_den: 
         s_den: 1,
         out,
         out_blind: [0x0B, 1, 2, 3, 4, 5, 6, 7],
-        lc_blind: [0x1C, 7, 6, 5, 4, 3, 2, 1],
+        lc_blind: [0x1C, 7, 6, 5, 4, 3, 2, 1], tag_epoch: 0,
     };
     let (nf, lc, oc, pays_y) = cw.publics();
     let claim_proof = dcu::claim_proof(&cw)?;
     let owner = usdm_decider::whir_rec_block::NoteOwner::from_test_key([0xC1; 8]);
     let asset = if pays_y { db::pair_y_tag(0) } else { crate::satoshi::asset_tag() };
-    let (mint, cm, _dc) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(out, asset, &owner.opening(), &cw.out_blind)?;
+    let (mint, cm, _dc) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(out, asset, db::claim_mint_kind(pays_y), &owner.opening(), &cw.out_blind)?;
     let mut note = vec![0x7Au8; crate::cover::PQ_NOTE_BYTES];
     note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cm));
     Some(DefiClaimTx {
@@ -130,7 +132,7 @@ fn claim_obj(amount: u64, a_blind: [u64; 8], bucket: usize, p_num: u128, p_den: 
         member_tuple: Vec::new(),
         mint_carrier: mint,
         note,
-        owner_clue: vec![0xC2; crate::peg_in_tx::OWNER_CLUE_MAX],
+        owner_clue: vec![0xC2; crate::peg_in_tx::OWNER_CLUE_MAX], tag_epoch: 0,
     })
 }
 
@@ -172,6 +174,9 @@ fn br15_only_the_clearing_price_is_opened() {
                 ("member_carrier", "proof"),
                 ("member_tuple", "proof"),
                 ("index", "OPENED: the income index its batch opened at (the book's batch_index — every order of the batch alike)"),
+                ("tag_epoch", "OPENED: the epoch its spend states (PERFECT-CHAIN B4 — every spend on the chain, a payment's alike, states its tag's epoch; a cover the epoch of its own leg)"),
+                ("change_note", "note payload (NW1-SPLIT: the order's change sealed to its owner, or a cover's noise of the same width)"),
+                ("change_clue", "note clue (uniform; noise when the order keeps no change)"),
             ],
         ),
         (
@@ -205,6 +210,7 @@ fn br15_only_the_clearing_price_is_opened() {
                 ("mint_carrier", "proof"),
                 ("note", "note payload"),
                 ("owner_clue", "note clue"),
+                ("tag_epoch", "OPENED: the epoch its spend states (PERFECT-CHAIN B4 — every spend on the chain, a payment's alike, states its tag's epoch)"),
             ],
         ),
         (
@@ -265,7 +271,9 @@ fn br15_only_the_clearing_price_is_opened() {
         leaf_commit: dealings[k].spend_publics().2,
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
-        index: 0,
+        index: 0, tag_epoch: 0,
+        change_note: vec![0; crate::cover::PQ_NOTE_BYTES],
+        change_clue: vec![0; crate::peg_in_tx::OWNER_CLUE_MAX],
     };
     let keys = |v: serde_json::Value| -> Vec<String> { v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default() };
     let carried: Vec<(&str, Vec<String>)> = vec![
@@ -303,6 +311,64 @@ fn br15_every_batch_publishes_one_price_whether_or_not_it_traded() {
     let x = open(&run.next.iter().map(|c| c.lines[0]).collect::<Vec<_>>(), 1);
     let y = open(&run.next.iter().map(|c| c.lines[1]).collect::<Vec<_>>(), 1);
     assert_eq!((x, y), (ba::fsmall(3_000_000), ba::fsmall(1_500_000)), "⛔ an empty batch moved the pool");
+}
+
+/// ⭐ ONE BOND AT LAUNCH — the founding custodian ALONE (n = 1, t = 0, the launch's shape and the netsim's) settles an empty batch
+/// and a batch with a real buy, and the verdict every node runs accepts both; the buy moves the pool. MEASURED why (netsim
+/// `ui-live-coin-swaps`, 71c16cf9b, 12-10): with one custodian the fold refused settlements "a statement's weighted sum does not
+/// open to zero" and "a custodian's audit does not verify", so no swap ever paid.
+#[test]
+fn a_lone_founding_custodian_settles_a_real_buy_and_every_node_accepts_it() {
+    let (book, custodians, _d, _s, _k) = market(1, (1_000_000, 2_000_000), &[], 61);
+    let run = dcu::run_batch(&book, &custodians, &[], &[62; 32]).expect("the lone custodian settles an empty batch");
+    assert_eq!(run.settle.verdict(&book), Ok(Vec::new()), "⛔ a node refused a lone custodian's empty settlement");
+    let (book, custodians, _d, shares, _k) = market(1, (1_000_000, 2_000_000), &[5_000], 63);
+    let run = dcu::run_batch(&book, &custodians, &shares, &[64; 32]).expect("the lone custodian settles a buy");
+    assert_eq!(run.settle.verdict(&book), Ok(run.settle.leaves.clone()), "⛔ a node refused a lone custodian's settlement of a real buy");
+    let y = open(&run.next.iter().map(|c| c.lines[1]).collect::<Vec<_>>(), 0);
+    assert_ne!(y, ba::fsmall(2_000_000), "⛔ the buy did not move the pool");
+    // the batch AFTER the fill (live: batch 3, the one carrying the buyer's claim, refused "a custodian's audit does not verify"
+    // on both nodes, `ui-live-coin-swaps` 68f5443e7, 12-10): the buy's settlement folds, and the custodian settles the next batch
+    // from the state that settlement left it
+    let mut after = book.clone();
+    db::apply_settlement(&mut after, &run.settle, 40, 1_000_000);
+    assert_eq!(after.batch, book.batch + 1, "CALIBRATION: the fill's settlement opens the next batch");
+    assert!(run.next.iter().enumerate().all(|(i, s)| s.is_the_books(&after, i)), "CALIBRATION: the custodian's next state is the book's");
+    let run2 = dcu::run_batch(&after, &run.next, &[], &[65; 32]).expect("the lone custodian settles the batch after a fill");
+    assert_eq!(run2.settle.verdict(&after), Ok(run2.settle.leaves.clone()), "⛔ a node refused the lone custodian's settlement of the batch after a fill");
+}
+
+/// ⭐ THE LIVE LAUNCH POOL'S SHAPE, ONE CUSTODIAN: the SAT/BTC launch pool is `(P, Y, 0, Y)` over 112,500 SAT (`defi_launch.rs`,
+/// "the full-range curve on the position's own SAT"), and the person swaps 0.01 BTC into it (`ui-live-coin-swaps`). The fill
+/// settles, then the batch after it (live: refused "a custodian's audit does not verify" on both nodes, 68f5443e7, 12-10).
+/// TWO-PARTY-REVIEWED: one custodian is the launch's own roster (one founding seat); every node's verdict is `verdict(book)`.
+#[test]
+fn a_lone_custodian_settles_a_btc_buy_on_the_launch_pool_and_the_batch_after_it() {
+    let p = crate::defi_launch::LAUNCH_POOL_SAT * crate::satoshi::BASE_UNITS_PER_SAT;
+    let (book, custodians, _d, shares, _k) = market_sides(1, [p, p, 0, p], &[(1_000_000, false)], 66);
+    let run = dcu::run_batch(&book, &custodians, &shares, &[67; 32]).expect("the lone custodian settles a 0.01 BTC buy on the launch pool");
+    assert_eq!(run.settle.verdict(&book), Ok(run.settle.leaves.clone()), "⛔ a node refused the fill on the launch pool");
+    let mut after = book.clone();
+    db::apply_settlement(&mut after, &run.settle, 40, 1_000_000);
+    assert!(run.next.iter().enumerate().all(|(i, s)| s.is_the_books(&after, i)), "CALIBRATION: the custodian's next state is the book's");
+    let run2 = dcu::run_batch(&after, &run.next, &[], &[68; 32]).expect("the lone custodian settles the launch pool's batch after a fill");
+    assert_eq!(run2.settle.verdict(&after), Ok(run2.settle.leaves.clone()), "⛔ a node refused the launch pool's batch after a fill");
+}
+
+/// ⭐ A-F300 (lane speed5-tests, 2026-12-10) — AN EMPTY POOL HAS NO CLEARING TICK, SO ITS BATCH IS NEVER SETTLED: IT EXPIRES. The
+/// custody set's own check before publishing (`run_batch`: `settle.verdict(book)`) refuses the run's settlement, exactly as every
+/// node's door would. MEASURED netsim `ui-live-coin-swaps` 9320199cc: the node's custody lane published that settlement anyway
+/// (pairs 2, 3, 4: open, no liquidity, no order), every node refused it ("a statement's weighted sum does not open to zero"), and
+/// the lane's resend sent it again until expiry. The lane now checks as `run_batch` does (`defi_lane::settlement_to_publish`).
+/// TWO-PARTY-REVIEWED: the custodian's run (`run_batch`) is one side, the door every node runs (`verdict`) the other.
+#[test]
+fn af300_an_empty_pools_orderless_batch_has_no_settlement_the_door_takes() {
+    let (book, custodians, _d, shares, _k) = market_sides(1, [0, 0, 0, 0], &[], 70);
+    assert_eq!(
+        dcu::run_batch(&book, &custodians, &shares, &[71; 32]).err(),
+        Some("a statement's weighted sum does not open to zero (the tick or the booking is not the rule's)"),
+        "an empty pool's batch has no settlement the door takes: the custody set's own check refuses it before it is published"
+    );
 }
 
 /// ⭐ `br15_a_coalition_below_one_third_learns_nothing_of_a_sealed_order` — THE DISTINGUISHING GAME AT CHANCE. A coalition of
@@ -484,8 +550,8 @@ fn br15_the_launch_position_has_no_withdrawal_path_and_a_sell_pays_only_what_buy
         let d = dcu::deal_order_on(0, on_x, 7_000, NO_MAX, [4; 8], 4, 1, &[41; 32]);
         let (r1, io, w) = ba::order_share_circuit(&d).expect("builds");
         let proof = usdm_decider::spartan_ccs::prove_committed(&r1, &io, &w).expect("proves");
-        let (_, nf, lc) = d.spend_publics();
-        let stated = ba::order_share_io(&d.amount_commit(), &d.limit_commit(), &d.share_commits(), &d.binding, &nf, &lc, d.index);
+        let (_, _, lc) = d.spend_publics();
+        let stated = ba::order_share_io(&d.amount_commit(), &d.limit_commit(), &d.share_commits(), &d.binding, &d.published_tag(), &lc, d.index, d.tag_epoch, &d.change_cm());
         assert!(usdm_decider::spartan_ccs::verify_committed(&shape, &stated, &proof), "⛔ an order of side {on_x} does not verify under the one statement");
     }
     // (3) buys keep every unit of the coin
@@ -611,7 +677,7 @@ fn br15_the_cross_layer_linkability_attacker_cannot_beat_chance() {
 fn br15_an_erased_epoch_key_opens_no_earlier_batch() {
     let (book, _c, _d, _s, dks) = market(4, (1_000_000, 1_000_000), &[], 61);
     let (pk, sk) = crate::epoch_release::test_epoch_keypair();
-    let (d, commits, epoch_ct, sealed, proof) = dcu::order_parts(0, false, &book.eks, book.t, 3, &pk, 8_000, NO_MAX, [6; 8], owner_of(62, 6), [0x1C; 8], book.batch_index, &[62; 32]).expect("deals");
+    let (d, commits, epoch_ct, sealed, proof, change_note, change_clue) = dcu::order_parts(0, false, &book.eks, book.t, 3, &pk, 8_000, NO_MAX, [6; 8], owner_of(62, 6), [0x1C; 8], book.batch_index, &[62; 32]).expect("deals");
     let order = db::DefiOrderTx {
         pair: 0,
         amount_commit: d.amount_commit(),
@@ -625,7 +691,9 @@ fn br15_an_erased_epoch_key_opens_no_earlier_batch() {
         leaf_commit: d.spend_publics().2,
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
-        index: book.batch_index,
+        index: book.batch_index, tag_epoch: 0,
+        change_note,
+        change_clue,
     };
     let k = dcu::order_epoch_key(&pk, &sk, &order).expect("the released epoch secret opens the epoch layer");
     for (i, dk) in dks.iter().enumerate() {
@@ -812,7 +880,9 @@ fn br15_the_custody_hands_the_pool_to_a_new_roster_and_the_new_roster_settles() 
         leaf_commit: probe.spend_publics().2,
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
-        index: 0,
+        index: 0, tag_epoch: 0,
+        change_note: vec![0; crate::cover::PQ_NOTE_BYTES],
+        change_clue: vec![0; crate::peg_in_tx::OWNER_CLUE_MAX],
     };
     let frozen_slots = db::DefiSlotsTx { pair: 0, batch: b.batch, part: 0, orders: vec![order; db::PART_SLOTS], claims: Vec::new() };
     assert_eq!(frozen_slots.verdict(&b, db::BATCH_STEPS), Err("the pool is frozen for a custody handover"), "⛔ a batch's orders applied while the pool was frozen");
@@ -923,9 +993,9 @@ fn br15_every_batch_carries_exactly_k_orders_and_k_claims_and_a_lone_one_is_refu
         .iter()
         .enumerate()
         .map(|(k, a)| {
-            let (d, commits, epoch_ct, sealed, share_proof) =
+            let (d, commits, epoch_ct, sealed, share_proof, change_note, change_clue) =
                 dcu::order_parts(0, false, &book.eks, t, 0, &pk, *a, NO_MAX, [0x3D, k as u64, 1, 2, 3, 4, 5, 6], owner_of(k as u64, 141), [0x3C, k as u64, 0, 0, 0, 0, 0, 1], book.batch_index, &[142 + k as u8; 32]).expect("deals");
-            let (_, nf, lc) = d.spend_publics();
+            let (_, _, lc) = d.spend_publics();
             let o = db::DefiOrderTx {
                 pair: 0,
                 amount_commit: d.amount_commit(),
@@ -935,11 +1005,14 @@ fn br15_every_batch_carries_exactly_k_orders_and_k_claims_and_a_lone_one_is_refu
                 epoch_ct,
                 sealed,
                 share_proof,
-                nullifier: nf,
+                // ⛔ A-F255: what the share proof publishes (`OrderDealing::published_tag`), never the raw nullifier
+                nullifier: d.published_tag(),
                 leaf_commit: lc,
                 member_carrier: vec![1],
                 member_tuple: vec![1],
-                index: book.batch_index,
+                index: book.batch_index, tag_epoch: 0,
+                change_note,
+                change_clue,
             };
             (d, o)
         })
@@ -948,13 +1021,19 @@ fn br15_every_batch_carries_exactly_k_orders_and_k_claims_and_a_lone_one_is_refu
         assert_eq!(o.self_valid(t), None, "a real slot verifies");
     }
     // the covers' legs: any held leaf (the node's member leg is the fold's check; here the cross-bind is formed honestly)
-    let leg = |nf: [u64; 8], blind: [u64; 8]| -> Option<dcu::CoverLeg> {
+    // ⛔ A-F292 (lane speed5-tests, 2026-12-09): the word each cover's leg was laid at, so its published tag is checked against it
+    let laid = std::cell::Cell::new(None::<u64>);
+    let leg = |nf: [u64; 8], blind: [u64; 8], word: u64| -> Option<dcu::CoverLeg> {
+        laid.set(Some(word));
         let leaf = [0x77, 1, 2, 3, 4, 5, 6, 7];
         Some((leaf, vec![1], vec![1], ba::claim_leaf_commit(&leaf, &nf, &blind)))
     };
     let mut orders: Vec<db::DefiOrderTx> = reals.iter().map(|(_, o)| o.clone()).collect();
     while orders.len() < db::SLOTS {
-        let c = dcu::cover_order(&book, 0, &pk, &leg, &[150 + orders.len() as u8; 32]).expect("a cover order builds");
+        let c = dcu::cover_order(&book, 0, &pk, &leg, &[150 + orders.len() as u8; 32], 0).expect("a cover order builds");
+        // ⛔ A-F292: a cover order publishes its tag under the key word its leg (and so its held wrapper) was laid at; a tag under
+        // another word is looked up apart from its wrapper, and the batch's publication refuses every part
+        assert_eq!(Some(c.nullifier[0]), laid.get(), "⛔ a cover order's published tag names another key word than its leg's");
         assert_eq!(c.encode().expect("encodes").len(), reals[0].1.encode().expect("encodes").len(), "⛔ a cover order's bytes are not a real one's length");
         assert_eq!(c.self_valid(t), None, "a cover order verifies against the one order shape");
         orders.push(c);
@@ -965,7 +1044,7 @@ fn br15_every_batch_carries_exactly_k_orders_and_k_claims_and_a_lone_one_is_refu
     real_claim.member_tuple = vec![1];
     let mut claims = vec![real_claim.clone()];
     while claims.len() < db::SLOTS {
-        let c = dcu::cover_claim(0, &leg, &[170 + claims.len() as u8; 32]).expect("a cover claim builds");
+        let c = dcu::cover_claim(0, &leg, &[170 + claims.len() as u8; 32], 0).expect("a cover claim builds");
         assert_eq!(c.encode().expect("encodes").len(), real_claim.encode().expect("encodes").len(), "⛔ a cover claim's bytes are not a real one's length");
         assert_eq!(c.self_valid(), None, "a cover claim verifies against the one claim shape");
         claims.push(c);

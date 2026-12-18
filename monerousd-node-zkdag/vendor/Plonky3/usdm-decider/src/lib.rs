@@ -40,10 +40,12 @@ pub mod member_path_gate; // DB-223: the member-path class — a block proves ev
 pub mod committed_weld; // §BD-2: the bound step, the transcript sponge and their cross-ties in ONE proof
 pub mod recursion_bound; // §BD-2(b): the outer AIR evaluates the INNER constraint on the opened row
 pub mod committed_air; // §BD: an AIR carrier whose opened values are BOUND to a trace commitment
+pub mod da_whir; // PERFECT-CHAIN B6: erasure-coded data availability by the WHIR commitment (plan §22)
 pub mod hiding_decider;
 pub mod light_commit; // DB-452: the light decider's openings, bound to a WHIR commitment
 pub mod gpu_grind; // SPEED G1: the proof-of-work grind on the GPU (Apple Metal), every witness checked on the CPU
 pub mod background_prove;
+pub mod thread_tier; // A-F213e: a runtime-lock holder > the block prover pool > background proofs, one ordering for every thread
 pub mod light_batch_merge; // R4 lever 4: several light-decider statements proved as ONE batch (one WHIR pair, not three)
 pub mod whir_rec_block;
 pub mod nullifier_insert_air;
@@ -74,6 +76,9 @@ pub mod limb_gadgets; // 8-bit-limb arithmetic + in-circuit ≥ gadgets (survive
 // proven A4.5.1 composed-AIR reduction) — the constraint-verify layer that replaces the ~11s FRI
 // rec prove. The rec-block AIRs drive their constraints through `prove/verify_air_zerocheck`.
 pub mod air_zerocheck;
+pub mod claim_batch; // ⭐ ROOT-1 §10 step 1: many weighted-sum claims carried to one point (the accumulator's first step)
+pub mod accum_commit; // ⭐ ROOT-1 §10 step 2 (native): the children's codewords combined, committed, and the per-position relation
+pub mod vote_sig; // ⭐ CERT-SETTLE-HASHSIG: a lock vote signed by a Poseidon2 hash-based (generalized XMSS, target-sum) signature
 /// ⭐ Test-only FREE-CELL CENSUS: which cells of an honest trace does its constraint leave free? Hooked in
 /// `prove_air_zerocheck`, env-gated by `FREE_CELL_CENSUS`. See the module doc.
 #[cfg(test)]
@@ -83,6 +88,7 @@ pub(crate) mod mutation_census;
 pub(crate) mod rank_census;
 pub mod note_member_row;
 pub mod br15_audit;
+pub mod sim_double; // the ONE prover-double arm (netsim test builds only; `usdm_agg::tree_ssa` delegates to it)
 pub mod spartan_ccs;
 pub mod spartan_gadgets;
 pub mod uniform_r1cs;

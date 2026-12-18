@@ -283,7 +283,7 @@ pub fn storage_quote(root_hex: &str, paid_len: u64) -> Result<serde_json::Value,
             break;
         }
         if round + 1 < 15 {
-            std::thread::sleep(Duration::from_secs(2));
+            crate::sim_clock::nap(Duration::from_secs(2));
         }
     }
     let holders = last.get("holders").and_then(|h| h.as_array()).cloned().unwrap_or_default();
@@ -371,7 +371,7 @@ pub fn store(blob: &[u8]) -> Result<serde_json::Value, String> {
     let mut kept = 0u64;
     if want > 0 {
         for _ in 0..40 {
-            std::thread::sleep(Duration::from_secs(3));
+            crate::sim_clock::nap(Duration::from_secs(3));
             kept = items.iter().map(|item| put(item).map(|(_, k)| k)).collect::<Result<Vec<u64>, String>>()?.into_iter().min().unwrap_or(0);
             if kept >= want {
                 break;
@@ -405,7 +405,7 @@ pub fn read(root_hex: &str, wait_secs: u64) -> Result<Vec<u8>, String> {
                 if started.elapsed().as_secs() >= wait_secs {
                     return Err("it has not arrived on your node yet. Try again in a moment.".to_string());
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                crate::sim_clock::nap(Duration::from_secs(2));
             }
             other => return Err(format!("your node could not read it ({})", other.unwrap_or("no answer"))),
         }

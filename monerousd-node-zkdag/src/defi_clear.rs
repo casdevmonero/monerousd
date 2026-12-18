@@ -82,6 +82,21 @@ impl F255 {
         l[(k / 64) as usize] = 1u64 << (k % 64);
         F255(l)
     }
+    /// 2^(-k) for a public shift. (p + 1)/2 = 2^254 - 9 is the field half.
+    /// Binary powering uses only the public width. No shares, masks or opened
+    /// values are saved between rounds, restarts or changes of chain.
+    #[must_use]
+    pub(crate) fn inverse_pow2(k: u32) -> F255 {
+        const HALF: F255 = F255([u64::MAX - 8, u64::MAX, u64::MAX, (1u64 << 62) - 1]);
+        let mut r = Self::ONE;
+        for bit in (0..(u32::BITS - k.leading_zeros())).rev() {
+            r = r.square();
+            if (k >> bit) & 1 == 1 {
+                r = r.mul(HALF);
+            }
+        }
+        r
+    }
     fn geq_p(l: &[u64; 4]) -> bool {
         for i in (0..4).rev() {
             if l[i] != P255[i] {
@@ -146,6 +161,36 @@ impl F255 {
             }
             w[i + 4] += carry;
         }
+        Self::reduce_product(w)
+    }
+    // Symmetric schoolbook square (HAC 14.16). Form six cross products
+    // once, then double them and add four diagonal products. Each cross
+    // accumulation fits a u128 just as in mul. Splitting the diagonal
+    // before adding the doubled limbs keeps the last carry below 2^66.
+    fn square(self) -> F255 {
+        let mut w = [0u128; 8];
+        let mask = u128::from(u64::MAX);
+        for i in 0..3 {
+            let mut carry = 0;
+            for j in i + 1..4 {
+                let p = u128::from(self.0[i]) * u128::from(self.0[j]) + w[i + j] + carry;
+                w[i + j] = p & mask;
+                carry = p >> 64;
+            }
+            w[i + 4] = carry;
+        }
+        let mut carry = 0;
+        for (pair, &v) in w.chunks_exact_mut(2).zip(&self.0) {
+            let d = u128::from(v) * u128::from(v);
+            let lo = 2 * pair[0] + (d & mask) + carry;
+            let hi = 2 * pair[1] + (d >> 64) + (lo >> 64);
+            pair[0] = lo & mask;
+            pair[1] = hi & mask;
+            carry = hi >> 64;
+        }
+        Self::reduce_product(w)
+    }
+    fn reduce_product(w: [u128; 8]) -> F255 {
         // x = lo + 2^256·hi ≡ lo + 38·hi
         let mut r = [0u128; 5];
         let mut carry = 0u128;
@@ -185,28 +230,82 @@ impl F255 {
         }
         r
     }
+    /// `self^(2^k)`: k squarings.
+    #[must_use]
+    fn sqr_n(self, k: u32) -> F255 {
+        (0..k).fold(self, |r, _| r.square())
+    }
+    /// `(self^11, self^(2^250 − 1))`: the shared head of the inverse and the square root, by the curve25519 addition chain
+    /// (ref10's `fe_invert` / `fe_pow22523`, borrowed): 249 squarings and 11 products, where the square-and-multiply of
+    /// [`F255::pow`] spends 255 squarings and one product per set exponent bit (~250 for these all-ones exponents).
+    fn chain_head(self) -> (F255, F255) {
+        let z2 = self.square();
+        let z9 = z2.sqr_n(2).mul(self);
+        let z11 = z9.mul(z2);
+        let z_5 = z11.square().mul(z9); // 2^5 − 1
+        let z_10 = z_5.sqr_n(5).mul(z_5);
+        let z_20 = z_10.sqr_n(10).mul(z_10);
+        let z_40 = z_20.sqr_n(20).mul(z_20);
+        let z_50 = z_40.sqr_n(10).mul(z_10);
+        let z_100 = z_50.sqr_n(50).mul(z_50);
+        let z_200 = z_100.sqr_n(100).mul(z_100);
+        let z_250 = z_200.sqr_n(50).mul(z_50);
+        (z11, z_250)
+    }
+    /// The inverse `a^(p − 2)` (`p − 2 = 2^255 − 21 = (2^250 − 1)·2^5 + 11`); `0` for `0`, as Fermat's form gives.
     #[must_use]
     pub fn inv(self) -> F255 {
-        let mut e = P255;
-        e[0] -= 2;
-        self.pow(&e)
+        let (z11, z_250) = self.chain_head();
+        z_250.sqr_n(5).mul(z11)
     }
-    /// A square root (p ≡ 5 mod 8, Atkin's form): `x = a^((p+3)/8)`, times `√−1` when `x² = −a`. `None` for a non-square.
+    /// `√−1 = 2^((p − 1)/4) mod p` (RFC 7748 / ref10's `sqrtm1`), a constant: computed once here, never per root.
+    pub const SQRT_M1: F255 = F255([0xc4ee_1b27_4a0e_a0b0, 0x2f43_1806_ad2f_e478, 0x2b4d_0099_3dfb_d7a7, 0x2b83_2480_4fc1_df0b]);
+    /// A square root (p ≡ 5 mod 8, Atkin's form): `x = a^((p+3)/8) = a · a^(2^252 − 3)`, times `√−1` when `x² = −a`. `None`
+    /// for a non-square. The same root as square-and-multiply gives (`defi_clear::tests::chains_equal_square_and_multiply`).
     #[must_use]
     pub fn sqrt(self) -> Option<F255> {
-        // (p + 3) / 8 = 2^252 − 2
-        let mut e = [u64::MAX, u64::MAX, u64::MAX, 0x0FFF_FFFF_FFFF_FFFF];
-        e[0] = u64::MAX - 1;
-        let x = self.pow(&e);
-        if x.mul(x) == self {
-            return Some(x);
+        self.checked_root().map(|(x, _)| x)
+    }
+    // Atkin's intermediate before the final product is x/a, hence
+    // exactly 1/x when x² = a != 0. Correct both by the same sqrt(-1)
+    // and retain the original square check, including the second branch.
+    fn checked_root(self) -> Option<(F255, F255)> {
+        let (_, z_250) = self.chain_head();
+        let r = z_250.sqr_n(2).mul(self);
+        let x = r.mul(self);
+        if x.square() == self {
+            return Some((x, r));
         }
-        // √−1 = 2^((p − 1)/4), (p − 1)/4 = 2^253 − 5
-        let mut q = [u64::MAX, u64::MAX, u64::MAX, 0x1FFF_FFFF_FFFF_FFFF];
-        q[0] = u64::MAX - 4;
-        let i = F255::from_u128(2).pow(&q);
-        let y = x.mul(i);
-        (y.mul(y) == self).then_some(y)
+        let y = x.mul(Self::SQRT_M1);
+        (y.square() == self).then(|| (y, r.mul(Self::SQRT_M1)))
+    }
+    /// The factor for one opened random square. Both engines redraw
+    /// zero and nonsquares. No root or masks are cached between rounds.
+    pub(crate) fn opening_weight(self, half: F255) -> Option<F255> {
+        if self == Self::ZERO { return None; }
+        self.checked_root().map(|(_, inv)| inv.mul(half))
+    }
+    /// Every inverse of `xs` by Montgomery's trick: one [`F255::inv`] and three products per element. A zero element's slot
+    /// reads 0 and leaves the others exact (it is skipped in the running product).
+    #[must_use]
+    pub fn batch_inv(xs: &[F255]) -> Vec<F255> {
+        let mut pre = Vec::with_capacity(xs.len());
+        let mut acc = F255::ONE;
+        for x in xs {
+            pre.push(acc);
+            if *x != F255::ZERO {
+                acc = acc.mul(*x);
+            }
+        }
+        let mut inv = acc.inv();
+        let mut out = vec![F255::ZERO; xs.len()];
+        for i in (0..xs.len()).rev() {
+            if xs[i] != F255::ZERO {
+                out[i] = inv.mul(pre[i]);
+                inv = inv.mul(xs[i]);
+            }
+        }
+        out
     }
     /// The low 128 bits (a reduced element below 2^128 reads back exactly).
     #[must_use]
@@ -365,16 +464,17 @@ impl ThresholdRun {
     /// `b = (a/√a² + 1)/2`) — OFFLINE: one product and one opening for any count. A zero square is redrawn, never patched.
     pub fn random_bits(&mut self, count: usize) -> Vec<Shared> {
         let (r0, e0) = (self.rounds, self.online_elements);
-        let half = F255::from_u128(2).inv();
+        let half = F255::inverse_pow2(1);
         let mut out = Vec::with_capacity(count);
         while out.len() < count {
             let need = count - out.len();
             let rs: Vec<Shared> = (0..need).map(|_| { let v = reduce_field(self.prg.field()); self.share(v) }).collect();
             let sq = self.mul_many(&rs.iter().map(|r| (r, r)).collect::<Vec<_>>());
             let opened = self.open_many(&sq);
-            for (r, a2) in rs.iter().zip(opened) {
-                let Some(root) = (a2 != F255::ZERO).then(|| a2.sqrt()).flatten() else { continue };
-                out.push(Self::add_const(&Self::scale(r, root.inv().mul(half)), half));
+            for (a2, r) in opened.into_iter().zip(&rs) {
+                if let Some(weight) = a2.opening_weight(half) {
+                    out.push(Self::add_const(&Self::scale(r, weight), half));
+                }
             }
         }
         self.offline_rounds += self.rounds - r0;
@@ -435,7 +535,8 @@ impl ThresholdRun {
                 })
                 .collect();
         }
-        level.into_iter().map(|mut l| l.remove(0).0).collect()
+        // An empty unsigned word is zero. No nonnegative c is less than zero.
+        level.into_iter().map(|l| l.into_iter().next().map_or_else(|| vec![F255::ZERO; n], |pair| pair.0)).collect()
     }
     /// ⭐ `[a ≥ b]` for MANY shared pairs together (`|a − b| < 2^(K255 − 1)`): lift `z = a − b + 2^L` (L = K − 1, so
     /// `z ∈ [0, 2^K)` and the answer is z's bit L), mask it with a preprocessed `r = r_lo + 2^L·r_hi` (r_lo's L bits shared,
@@ -458,7 +559,7 @@ impl ThresholdRun {
         let opened = self.open_many(&masked);
         let c_lo: Vec<F255> = opened.iter().map(|c| c.mod_pow2(l)).collect();
         let borrow = self.public_lt_many(&c_lo, &lo_bits);
-        let inv_lift = lift.inv();
+        let inv_lift = F255::inverse_pow2(l);
         (0..ab.len())
             .map(|i| {
                 let z_mod = Self::lin(&Self::add_const(&Self::scale(&r_lo[i], F255::ONE.neg()), c_lo[i]), F255::ONE, &borrow[i], lift);
@@ -478,9 +579,36 @@ fn reduce_field(x: F255) -> F255 {
 /// step multiplies (or divides) by 1.001 in ppm, rounding down, and renormalizes. For `|t| ≤ TICK_RANGE`.
 #[must_use]
 pub fn tick_mantissa(t: i64) -> (u128, i64) {
-    let (mut m, mut e) = (1u128 << 23, 0i64);
-    for _ in 0..t.unsigned_abs() {
-        if t > 0 {
+    // The grid is public and independent of balances. Save the exact rounded state every
+    // 512 steps at compile time. These two immutable tables use 2816 bytes across all
+    // pools and do not retain observations across batches, restarts or changes of chain.
+    static UP: [(u64, i64); TICK_POINTS] = tick_checkpoints(true);
+    static DOWN: [(u64, i64); TICK_POINTS] = tick_checkpoints(false);
+    let distance = t.unsigned_abs();
+    let index = (distance / TICK_STRIDE).min((TICK_POINTS - 1) as u64);
+    let table = if t > 0 { &UP } else { &DOWN };
+    let (m, e) = advance_ticks(table[index as usize], t > 0, distance - index * TICK_STRIDE);
+    (u128::from(m), e)
+}
+
+const TICK_STRIDE: u64 = 512;
+const TICK_POINTS: usize = (TICK_RANGE as u64 / TICK_STRIDE) as usize + 1;
+
+const fn tick_checkpoints(up: bool) -> [(u64, i64); TICK_POINTS] {
+    let mut grid = [(1u64 << 23, 0i64); TICK_POINTS];
+    let mut i = 1;
+    while i < TICK_POINTS {
+        grid[i] = advance_ticks(grid[i - 1], up, TICK_STRIDE);
+        i += 1;
+    }
+    grid
+}
+
+// m is normalized below 2^24 at every step. The largest intermediate product is below
+// 2^44, so u64 preserves every division and floor in the original integer recurrence.
+const fn advance_ticks((mut m, mut e): (u64, i64), up: bool, mut steps: u64) -> (u64, i64) {
+    while steps != 0 {
+        if up {
             m = m * 1_001_000 / 1_000_000;
             if m >= 1 << 24 {
                 m >>= 1;
@@ -493,6 +621,7 @@ pub fn tick_mantissa(t: i64) -> (u128, i64) {
                 e -= 1;
             }
         }
+        steps -= 1;
     }
     (m, e)
 }
@@ -709,6 +838,37 @@ mod tests {
         assert_eq!(clear(0, 5, &[1], &[]), None, "a pool with no depth prices nothing");
     }
 
+    #[test]
+    fn tick_checkpoints_match_every_step() {
+        // Walk the old u128 recurrence once in each direction, independently of the tables.
+        assert_eq!(tick_mantissa(0), (1 << 23, 0));
+        for sign in [-1, 1] {
+            let (mut m, mut e) = (1u128 << 23, 0i64);
+            for d in 1..=TICK_RANGE {
+                if sign > 0 {
+                    m = m * 1_001_000 / 1_000_000;
+                    if m >= 1 << 24 {
+                        m >>= 1;
+                        e += 1;
+                    }
+                } else {
+                    m = m * 1_000_000 / 1_001_000;
+                    if m < 1 << 23 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                }
+                let t = d * sign;
+                assert_eq!(tick_mantissa(t), (m, e), "tick {t}");
+                let (num, den) = tick_ratio(t);
+                assert!(candidate_holds(den, num, t), "exact price at {t}");
+                assert!(!candidate_holds(den, num - 1, t), "one unit below price at {t}");
+            }
+        }
+        assert!(candidate_holds(1, 1, 0));
+        assert!(!candidate_holds(1, 0, 0));
+    }
+
     /// The tick grid: [`rule_tick`] lands on the largest `t` whose exact test holds, the same on every node, monotone in the
     /// price; the mantissa grid steps 0.1 % (within its rounding) and renormalizes at each doubling.
     #[test]
@@ -772,6 +932,70 @@ mod tests {
             }
         }
         assert!(one_price_broke, "CALIBRATION: one price for both sides must break the invariant on some batch");
+    }
+
+    #[test]
+    fn public_inverse_scales_match_field_inversion_and_zero_width() {
+        for k in 0..255 {
+            let scale = F255::inverse_pow2(k);
+            assert_eq!(scale, F255::pow2(k).inv());
+            assert_eq!(scale.mul(F255::pow2(k)), F255::ONE);
+            assert_ne!(F255::inverse_pow2(k + 1).mul(F255::pow2(k)), F255::ONE);
+        }
+        let mut run = ThresholdRun::new(4, 71);
+        assert_eq!(run.public_lt_many(&[F255::ZERO, F255::ONE], &[vec![], vec![]]), vec![vec![F255::ZERO; 4]; 2]);
+    }
+
+    #[test]
+    fn opening_weights_match_checked_roots_without_a_second_inversion() {
+        let half = F255::from_u128(2).inv();
+        let mut prg = Prg::keyed(&[19; 32]);
+        let mut xs = vec![F255::ZERO, F255::ONE, F255::ONE.neg(), F255::from_u128(2), F255::SQRT_M1];
+        for _ in 0..256 {
+            let r = reduce_field(prg.field());
+            xs.extend([r, r.mul(r)]);
+        }
+        let roots: Vec<_> = xs.iter().map(|x| x.sqrt().unwrap_or(F255::ZERO)).collect();
+        let old = F255::batch_inv(&roots);
+        for (i, &a) in xs.iter().enumerate() {
+            let expected = (old[i] != F255::ZERO).then(|| old[i].mul(half));
+            assert_eq!(a.opening_weight(half), expected);
+            assert_eq!(a.sqr_n(1), a.mul(a));
+        }
+        assert!(roots.contains(&F255::ZERO));
+    }
+
+    /// ⭐ MPC-FIELD-CHAINS (lane speed5-tests, 2026-12-11; the real-work inventory's `defi_clear::sqrt` / `defi_clear::inv` roots,
+    /// 16.4 % of run 401dcdc7c's busy samples): the addition-chain inverse and square root, the constant √−1 and the batch
+    /// inverse give EXACTLY what square-and-multiply gives, on 300 random elements and the edges (0, 1, −1, 2, √−1, p − 2).
+    /// CALIBRATION: square-and-multiply with a wrong exponent (p − 3) differs, so the comparison can fail.
+    #[test]
+    fn chains_equal_square_and_multiply() {
+        let p_minus = |k: u64| { let mut e = P255; e[0] -= k; e };
+        let ref_inv = |a: F255| a.pow(&p_minus(2));
+        let ref_sqrt = |a: F255| {
+            let x = a.pow(&[u64::MAX - 1, u64::MAX, u64::MAX, 0x0FFF_FFFF_FFFF_FFFF]);
+            if x.mul(x) == a { return Some(x); }
+            let i = F255::from_u128(2).pow(&[u64::MAX - 4, u64::MAX, u64::MAX, 0x1FFF_FFFF_FFFF_FFFF]);
+            let y = x.mul(i);
+            (y.mul(y) == a).then_some(y)
+        };
+        assert_eq!(F255::from_u128(2).pow(&[u64::MAX - 4, u64::MAX, u64::MAX, 0x1FFF_FFFF_FFFF_FFFF]), F255::SQRT_M1, "√−1 = 2^((p−1)/4)");
+        assert_eq!(F255::SQRT_M1.mul(F255::SQRT_M1), F255::ONE.neg());
+        let mut prg = Prg::keyed(&[11; 32]);
+        let mut xs = vec![F255::ZERO, F255::ONE, F255::ONE.neg(), F255::from_u128(2), F255::SQRT_M1, F255(p_minus(2))];
+        xs.extend((0..300).map(|_| reduce_field(prg.field())));
+        for a in &xs {
+            assert_eq!(a.inv(), ref_inv(*a), "inv by the chain = a^(p−2)");
+            assert_eq!(a.sqrt(), ref_sqrt(*a), "sqrt by the chain = Atkin's square-and-multiply");
+            let sq = a.mul(*a);
+            assert_eq!(sq.sqrt(), ref_sqrt(sq));
+        }
+        assert_ne!(xs[3].pow(&p_minus(3)), xs[3].inv(), "CALIBRATION: a wrong exponent differs");
+        let batch = F255::batch_inv(&xs);
+        for (a, b) in xs.iter().zip(&batch) {
+            assert_eq!(*b, if *a == F255::ZERO { F255::ZERO } else { ref_inv(*a) }, "batch inverse = each inverse, a zero slot 0");
+        }
     }
 
     /// The field: the reduction, inverse and square root agree with their definitions on random and edge elements.

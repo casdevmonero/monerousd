@@ -71,6 +71,9 @@ cc = "1"
 # prover's own sources, lockfiles, compiler and prover env — so the node's certificate cache and the decider's proof
 # cache share ONE key spelling. Enabled by the node's dev-dependency on this crate, never by a production build.
 test-support = []
+# ⛔ SIMULATOR ONLY (lane speed5-tests, 2026-12-09): the DA root memo (`da_whir::commitment_root`). Enabled only through usdm-agg's
+# `sim-double`, which only the node crate's TEST builds enable (a dev-dependency; resolver 2 keeps it out of every release binary).
+sim-double = ["p3-whir/sim-tripwire"]
 
 [dev-dependencies]
 p3-sumcheck = { workspace = true, features = ["test-util"] }

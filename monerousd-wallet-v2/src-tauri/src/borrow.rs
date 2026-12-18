@@ -78,6 +78,51 @@ fn debt_on(t: &du::UnitTerms, today: u64) -> Result<u64, String> {
     u64::try_from(if exact { d } else { d + 1 }).map_err(|_| "the debt does not fit".to_string())
 }
 
+// The Bitcoin deposit includes the sweep. The pledged collateral excludes
+// it. The changing dollar mark is an estimate, the band floor is fixed.
+fn borrow_offer(l: usize, k: usize, scale: u128) -> Result<(serde_json::Value, u64), String> {
+    let unit = du::UNIT_ATOMIC.get(l).copied().ok_or("no such unit size")?;
+    if k >= du::BANDS || scale == 0 {
+        return Err("no such price band".into());
+    }
+    let principal = u64::try_from(unit).map_err(|_| "the principal does not fit")?;
+    let sats = u64::try_from(du::collateral_sats(l, k)).map_err(|_| "the collateral does not fit")?;
+    let deposit = sats.checked_add(SWEEP_FEE_SATS).ok_or("the Bitcoin deposit does not fit")?;
+    Ok((serde_json::json!({
+        "l": l, "k": k, "principal_atomic": principal.to_string(),
+        "collateral_sats": sats.to_string(), "sweep_sats": SWEEP_FEE_SATS.to_string(),
+        "deposit_sats": deposit.to_string(), "liquidation_word": du::band_price_word(k).to_string(),
+        "scale": scale.to_string(), "rate_bps": du::UNIT_RATE_BPS, "cash_bps": FEE_BPS_CASH,
+        "fee_atomic": interface_fee(principal, FEE_BPS_CASH).to_string(),
+    }), deposit))
+}
+
+fn reviewed_borrow_offer(l: u8, k: u8, scale: u128, reviewed: &serde_json::Value) -> Result<u64, String> {
+    let (terms, deposit) = borrow_offer(usize::from(l), usize::from(k), scale)?;
+    if terms != *reviewed {
+        return Err("the loan terms changed. Review the deposit again before continuing".into());
+    }
+    Ok(deposit)
+}
+
+#[cfg(test)]
+#[test]
+fn borrow_offer_rejects_a_different_deposit_or_band() {
+    let (quote, deposit) = borrow_offer(0, 5, 1_000_000).unwrap();
+    assert_eq!(deposit, u64::try_from(du::collateral_sats(0, 5)).unwrap() + SWEEP_FEE_SATS);
+    assert_eq!(quote["fee_atomic"], "1000000");
+    assert_eq!(reviewed_borrow_offer(0, 5, 1_000_000, &quote).unwrap(), deposit);
+    for field in ["principal_atomic","deposit_sats","sweep_sats","collateral_sats","liquidation_word","fee_atomic"] {
+        let mut other = quote.clone();
+        other[field] = (quote[field].as_str().unwrap().parse::<u128>().unwrap() + 1).to_string().into();
+        assert!(reviewed_borrow_offer(0, 5, 1_000_000, &other).is_err());
+    }
+    assert!(reviewed_borrow_offer(0, 6, 1_000_000, &quote).is_err());
+    assert!(reviewed_borrow_offer(1, 5, 1_000_000, &quote).is_err());
+    assert!(reviewed_borrow_offer(0, 5, 1, &quote).is_err());
+    assert!(borrow_offer(0, du::BANDS, 1).is_err());
+}
+
 /// ⭐ THE OPTIONS — every size at the seven bands at and under the chain's price, each priced in dollars before anything moves.
 pub(crate) fn borrow_options_blocking() -> Result<serde_json::Value, String> {
     let b = unit_book()?;
@@ -88,6 +133,7 @@ pub(crate) fn borrow_options_blocking() -> Result<serde_json::Value, String> {
     let mut options = Vec::new();
     for l in 0..du::UNIT_ATOMIC.len() {
         for k in (lowest..=top).rev() {
+            let (offer, deposit) = borrow_offer(l, k, scale)?;
             let sats = du::collateral_sats(l, k);
             let floor = du::band_price_word(k) as f64 / scale as f64;
             let usdm = du::UNIT_ATOMIC[l] as f64 / 1e8;
@@ -95,7 +141,7 @@ pub(crate) fn borrow_options_blocking() -> Result<serde_json::Value, String> {
                 "l": l, "k": k, "usdm": usdm,
                 "collateral_btc": sats as f64 / 1e8,
                 "collateral_usd": sats as f64 / 1e8 * usd,
-                "deposit_btc": (sats as u64).saturating_add(SWEEP_FEE_SATS) as f64 / 1e8,
+                "offer": offer, "deposit_btc": deposit as f64 / 1e8,
                 "liquidation_usd": floor,
                 "drop_pct": (1.0 - floor / usd) * 100.0,
                 "ratio_pct": sats as f64 / 1e8 * usd / usdm * 100.0,
@@ -105,10 +151,10 @@ pub(crate) fn borrow_options_blocking() -> Result<serde_json::Value, String> {
     // the default: 1,000 USDm at the first band that leaves Bitcoin at least 30 % of room to fall (the lowest offered if none)
     let safe = conservative_band(lowest, top, usd, scale);
     Ok(serde_json::json!({
-        "usd_per_btc": usd,
+        "usd_per_btc": usd, "price_word": price.to_string(),
         "day": book_day(&b)?,
         "rate_apr_pct": du::UNIT_RATE_BPS as f64 / 100.0,
-        "cash_in_fee_pct": 0.10,
+        "cash_in_fee_pct": FEE_BPS_CASH as f64 / 100.0,
         "sweep_fee_btc": SWEEP_FEE_SATS as f64 / 1e8,
         "default": { "l": 2, "k": safe },
         "options": options,
@@ -142,13 +188,14 @@ fn fresh_unit_half(b: &serde_json::Value, l: u8, k: u8, reserve_address: &str) -
 }
 
 /// ⭐ OPEN — a deposit address whose mint opens one unit of size `l` at band `k`.
-pub(crate) fn borrow_open_blocking(l: u8, k: u8) -> Result<serde_json::Value, String> {
+pub(crate) fn borrow_open_blocking(l: u8, k: u8, reviewed: serde_json::Value) -> Result<serde_json::Value, String> {
     let b = unit_book()?;
     let (price, scale) = book_price(&b)?;
     let top = du::band_of_price(price).ok_or("Bitcoin is priced under the lowest band — no unit can open")?;
     if usize::from(k) > top {
         return Err("this band's floor is above Bitcoin's price: the unit would be liquidated at once — pick a lower band".into());
     }
+    let deposit = reviewed_borrow_offer(l, k, scale, &reviewed)?;
     let u = du::UNIT_ATOMIC.get(usize::from(l)).copied().ok_or("no such unit size")?;
     let swap = buy_swap_inner("BTC".to_string(), u as f64 / 1e8, false)?;
     let swap_id = swap["swap_id"].as_str().ok_or("the deposit record has no id")?.to_string();
@@ -162,11 +209,10 @@ pub(crate) fn borrow_open_blocking(l: u8, k: u8) -> Result<serde_json::Value, St
     let idx = list.iter().position(|s| s.swap_id == swap_id).ok_or("the deposit record vanished")?;
     list[idx].unit = Some(unit);
     write_swaps(&list);
-    let sats = du::collateral_sats(usize::from(l), usize::from(k));
     Ok(serde_json::json!({
         "swap_id": swap_id,
         "deposit_address": reserve_address,
-        "deposit_btc": (sats as u64).saturating_add(SWEEP_FEE_SATS) as f64 / 1e8,
+        "offer": reviewed, "deposit_btc": deposit as f64 / 1e8,
         "usdm": u as f64 / 1e8,
         "liquidation_usd": du::band_price_word(usize::from(k)) as f64 / scale as f64,
     }))
@@ -186,8 +232,50 @@ pub(crate) fn current_unit_half(list: &mut [SwapRec], idx: usize) -> Result<Opti
     list[idx].unit = Some(fresh);
     list[idx].mint_note = None; // the mint request names the unit's deposit id: a fresh poll seals its note again
     list[idx].mint_clue = None;
+    list[idx].mint_slot_tag = None; // MINT-CLAIM: the tag is derived with the clue, never kept apart from it
+    list[idx].mint_claim_d = None;
     write_swaps(list);
     Ok(Some(part))
+}
+
+// Only the USDm leg pays a network fee. Preserve all units across the
+// WebView boundary and check the same terms after native approval.
+fn repayment_quote(principal: u64, debt: u64, fee: u64, collateral: u64) -> Result<(serde_json::Value, u64), String> {
+    if principal == 0 || debt < principal || collateral == 0 {
+        return Err("loan amounts unavailable".into());
+    }
+    let total = debt.checked_add(fee).ok_or("the debt and fee do not fit")?;
+    Ok((serde_json::json!({
+        "principal_atomic": principal.to_string(),
+        "debt_atomic": debt.to_string(),
+        "fee_atomic": fee.to_string(),
+        "collateral_sats": collateral.to_string(),
+    }), total))
+}
+
+fn reviewed_repayment(quote: (serde_json::Value, u64), reviewed: &serde_json::Value) -> Result<u64, String> {
+    if quote.0 != *reviewed {
+        return Err("repayment terms changed. Review this loan again. Nothing was submitted".into());
+    }
+    Ok(quote.1)
+}
+
+#[cfg(test)]
+#[test]
+fn repayment_keeps_every_unit_and_rejects_changed_terms() {
+    let debt = 9_007_199_254_740_993;
+    let quote = repayment_quote(debt - 1, debt, 100_000, 1_234_567).unwrap();
+    let shown = &quote.0;
+    assert_eq!(shown["debt_atomic"], "9007199254740993");
+    assert_eq!(reviewed_repayment(quote.clone(), shown).unwrap(), debt + 100_000);
+    for field in ["principal_atomic", "debt_atomic", "fee_atomic", "collateral_sats"] {
+        let mut changed = shown.clone();
+        changed[field] = (shown[field].as_str().unwrap().parse::<u64>().unwrap() + 1).to_string().into();
+        assert!(reviewed_repayment(quote.clone(), &changed).is_err());
+    }
+    assert!(repayment_quote(1, u64::MAX, 100_000, 1).is_err());
+    assert!(repayment_quote(2, 1, 100_000, 1).is_err());
+    assert!(repayment_quote(1, 1, 100_000, 0).is_err());
 }
 
 /// ⭐ POSITIONS — each unit this wallet opened: its debt today, its collateral, the price at which it is liquidated and how
@@ -213,12 +301,18 @@ pub(crate) fn borrow_positions_blocking() -> Result<serde_json::Value, String> {
         } else {
             s.status.as_str()
         };
+        let debt = debt_on(&t, today)?;
+        let collateral = du::collateral_sats(usize::from(t.l), usize::from(t.k));
+        let repayment = u64::try_from(ua).ok().zip(u64::try_from(collateral).ok())
+            .and_then(|(u, sats)| repayment_quote(u, debt, wr::PROTOCOL_FEE_ATOMIC, sats).ok())
+            .map(|(quote, _)| quote);
         out.push(serde_json::json!({
             "swap_id": s.swap_id,
             "status": status,
+            "repayment": repayment,
             "usdm": ua as f64 / 1e8,
-            "debt_usdm": debt_on(&t, today)? as f64 / 1e8,
-            "collateral_btc": du::collateral_sats(usize::from(t.l), usize::from(t.k)) as f64 / 1e8,
+            "debt_usdm": debt as f64 / 1e8,
+            "collateral_btc": collateral as f64 / 1e8,
             "liquidation_usd": floor,
             "drop_pct": drop,
             "warning": !liquidated && drop < 15.0,
@@ -229,13 +323,16 @@ pub(crate) fn borrow_positions_blocking() -> Result<serde_json::Value, String> {
 }
 
 /// ⭐ CLOSE — burn the unit note and its debt under one Bitcoin ticket to `payout_to`; custody returns the collateral.
-pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Result<serde_json::Value, String> {
+pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String, reviewed: serde_json::Value) -> Result<serde_json::Value, String> {
     let payout_to = payout_to.trim().to_string();
     if payout_to.is_empty() {
         return Err("enter the Bitcoin address your collateral returns to".into());
     }
     let mut list = read_swaps();
     let idx = list.iter().position(|s| s.swap_id == swap_id).ok_or("no such borrow")?;
+    if list[idx].status != "minted" || list.iter().filter(|s| s.swap_id == swap_id).count() != 1 {
+        return Err("cannot identify one open loan to repay".into());
+    }
     let unit = list[idx].unit.clone().ok_or("this deposit opened no unit")?;
     if unit.close_nf.is_some() {
         return Err("this unit's close is already on its way".into());
@@ -251,34 +348,49 @@ pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Resul
     let debt = debt_on(&terms, today)?;
     let collateral = u64::try_from(du::collateral_sats(usize::from(terms.l), usize::from(terms.k))).map_err(|_| "the collateral does not fit")?;
     let fee = wr::PROTOCOL_FEE_ATOMIC;
+    let total = reviewed_repayment(repayment_quote(u, debt, fee, collateral)?, &reviewed)?;
     let (my_ek, loc_sk, out_sk, keys) = {
         let g = locked(&WALLET);
         let w = g.as_ref().ok_or_else(|| "no wallet open".to_string())?;
         (w.scan_ek.clone(), w.loc_sk, w.out_sk, w.note_keys())
     };
     // the unit note this wallet holds, and a USDm note that covers the debt and the network fee
-    let (unit_seed, debt_in) = {
+    // ⭐ RELAYED-INPUT-HOLD (lane eco, 2026-12-07): the USDm note is chosen by the one spendable rule (`pot_buy_pick`, DB-305), so
+    // the close never builds on a note the wallet spent, a remainder in flight, an order's or a self-claim's input, a note another
+    // spend is building or another relayed request's input; both inputs are this close's while it builds (A-F263) and, once
+    // relayed, while the wallet keeps re-sending it (`relayed_keep`'s inputs). MEASURED why (READ): the debt note was chosen from
+    // every owned USDm note and nothing held either input after the relay.
+    let (unit_in, debt_in) = {
+        let held = locked(&PROVEN_SPENT).clone();
         let s = locked(&SCAN);
         let st = s.as_ref().ok_or("the wallet has not scanned yet")?;
-        let unit_seed = st
+        let unit_in = st
             .owned
             .iter()
             .find(|n| n.note.len() >= 32 && n.note[..32] == part.claim.unit_cm[..])
-            .map(|n| n.seed)
+            .map(|n| (n.amount, n.seed, n.nf))
             .ok_or("this wallet does not hold the unit's note yet (it arrives when the deposit mints)")?;
-        let debt_in = st
-            .owned
-            .iter()
-            .filter(|n| n.asset == [0, 0, 0] && n.amount >= debt + fee)
-            .min_by_key(|n| n.amount)
-            .map(|n| (n.amount, n.seed, n.note.clone()))
-            .ok_or("no single USDm note covers the debt and the network fee — nothing was spent")?;
-        (unit_seed, debt_in)
+        let debt_in = pot_buy_pick(st, &held, total)
+            .map_err(|_| "no single USDm note spendable now covers the debt and the network fee — nothing was spent".to_string())?;
+        (unit_in, debt_in)
     };
+    let (unit_amount, unit_seed, unit_held_nf) = unit_in;
+    let (value_in, in_seed, in_note, debt_held_nf) = debt_in;
+    let _building = reserve_building_inputs(&[(unit_amount, unit_seed), (value_in, in_seed)])?;
     let unit_owner = keys.owner(unit_seed);
     let unit_nf = pq_spend::note_nullifier_asset(u, &unit_owner, terms.tag());
-    // the ticket over the unit note's nullifier (the node seals one share per custodian)
-    let (rc, parts_hex, _leg_blind) = cashout_ticket_for(&unit_nf, &payout_to, 0, collateral, b"unit-close")?;
+    let in_owner = keys.owner(in_seed);
+    let input_nf = pq_spend::note_nullifier_asset(value_in, &in_owner, [0, 0, 0]);
+    // ⭐ PERFECT-CHAIN B4: the ONE epoch the close states, read before either burn proves: both legs publish their notes' TAGS
+    // for it, and the ticket and the debt burn bind the unit's tag (the value every node and custodian reads)
+    let unit_leaf = wr::asset_note_cm(u, terms.tag(), unit_owner.opening());
+    let debt_leaf = wr::asset_note_cm(value_in, [0, 0, 0], in_owner.opening());
+    let (unf_in, dnf_in) = (pq_spend::cm_bytes_to_leaf(&unit_nf), pq_spend::cm_bytes_to_leaf(&input_nf));
+    let tag_epoch = object_spend_epoch(&[(unf_in, unit_leaf), (dnf_in, debt_leaf)], "unit close")?;
+    let unit_tag = leaf4_to_bytes(wr::epoch_tag_keyed(&unf_in, tag_epoch, &unit_owner.seed)); // ⭐ U1g'
+    // the ticket over the unit note's tag (the node seals one share per custodian); the close clue tells this wallet's own node the
+    // key it keeps is a close's, owed while any ladder piece is (A-F348)
+    let (rc, parts_hex, _leg_blind) = cashout_ticket_for(&unit_tag, &payout_to, 0, collateral, usdmd_node::unit_close_tx::UNIT_CLOSE_CLUE)?;
     let ticket: usdmd_node::peg_out_tx::TicketParts =
         postcard::from_bytes(&hex::decode(&parts_hex).map_err(|e| format!("ticket hex: {e}"))?).map_err(|e| format!("the node's ticket does not decode: {e}"))?;
     // 1) the unit note dies: U of its tag into the output bound to this close, zero change
@@ -295,25 +407,24 @@ pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Resul
         out1_value: 0,
         out1_opening: opening,
         asset: terms.tag(),
+        epoch: tag_epoch,
     };
     let (unit_burn_carrier, _ucms, unf, ulc) = wr::prove_asset_bond_validity_carrier_bytes(&aw, u).ok_or("the unit burn did not prove — nothing was spent")?;
-    if leaf4_to_bytes(unf) != unit_nf {
+    if leaf4_to_bytes(unf) != unit_tag {
         return Err("refusing: the unit burn's nullifier is not the ticket's — nothing was spent".into());
     }
-    let unit_cm_in = leaf4_to_bytes(wr::asset_note_cm(u, terms.tag(), unit_owner.opening()));
+    let unit_cm_in = leaf4_to_bytes(unit_leaf);
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
-    let (umem, utip) = membership_bind_for(&agent, &unit_cm_in, unf, ulc_blind).ok_or("the unit note's membership cannot be proved yet — nothing was spent")?;
+    let (umem, utip) = membership_bind_for(&agent, &unit_cm_in, unf_in, ulc_blind).ok_or("the unit note's membership cannot be proved yet — nothing was spent")?;
     // 2) the debt burn: `debt` USDm into the output bound to this close and the unit's nullifier, change back to this wallet
-    let (value_in, in_seed, in_note) = debt_in;
-    let in_owner = keys.owner(in_seed);
-    let input_nf = pq_spend::note_nullifier_asset(value_in, &in_owner, [0, 0, 0]);
     let change = value_in - fee - debt;
-    let reservation = reserve_chg_indices(usize::from(change > 0), &[input_nf])?;
-    let dom = chg_domain();
+    // ⭐ A-F201-CLASS (lane o1, 2026-12-02): from the one slot-aware door (decided: a dense `chg` index as before; undecided: the input's
+    // own input-owned locator, which a seed-only restore probes), so a restored install closes its loan at once
+    let (locs, reservation) = self_note_locators(usize::from(change > 0), &[input_nf])?;
     let my_dk = own_scan_dk()?;
-    let j_change = reservation.indices.first().copied();
-    let (change_note, change_opening) = match j_change {
-        Some(j) => pq::seal_change_with_record(&my_ek, &keys.spk, &in_note, &my_dk, change, &out_sk, &input_nf, &dom, j),
+    let l_change = locs.into_iter().next();
+    let (change_note, change_opening) = match &l_change {
+        Some((d, j)) => pq::seal_change_with_record(&my_ek, &keys.spk, &in_note, &my_dk, change, &out_sk, &input_nf, d, *j),
         None => pq::seal_note_full_asset(&my_ek, &keys.spk, 0, [0, 0, 0]),
     }
     .ok_or("could not seal the change — nothing was spent")?;
@@ -325,29 +436,29 @@ pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Resul
         fee,
         lc_blind: dlc_blind,
         out0_value: debt,
-        out0_opening: usdmd_node::unit_close_tx::debt_burn_opening(&terms, &rc, &unit_nf),
+        out0_opening: usdmd_node::unit_close_tx::debt_burn_opening(&terms, &rc, &unit_tag),
         out1_value: change,
         out1_opening: change_opening,
     };
-    let (debt_burn_carrier, cms, dnf, dlc) = wr::prove_bond_validity_carrier_with_commit_bytes(&w, debt).ok_or("the debt burn did not prove — nothing was spent")?;
-    if leaf4_to_bytes(dnf) != input_nf || change_note[..32] != leaf4_to_bytes(cms[1])[..] {
+    let (debt_burn_carrier, cms, dnf, dlc) = wr::prove_bond_validity_carrier_with_commit_bytes(&w, debt, tag_epoch).ok_or("the debt burn did not prove — nothing was spent")?;
+    if !wr::tag_is_of(&dnf, &dnf_in, tag_epoch) || change_note[..32] != leaf4_to_bytes(cms[1])[..] {
         return Err("refusing: the debt burn's nullifier or change is not this close's — nothing was spent".into());
     }
-    let cm_in = leaf4_to_bytes(wr::asset_note_cm(value_in, [0, 0, 0], in_owner.opening()));
-    let (dmem, dtip) = membership_bind_for(&agent, &cm_in, dnf, dlc_blind).ok_or("the USDm note's membership cannot be proved yet — nothing was spent")?;
+    let cm_in = leaf4_to_bytes(debt_leaf);
+    let (dmem, dtip) = membership_bind_for(&agent, &cm_in, dnf_in, dlc_blind).ok_or("the USDm note's membership cannot be proved yet — nothing was spent")?;
     let change_cm = leaf4_to_bytes(cms[1]);
-    let recs = self_note_clue_records(&loc_sk, &[change_cm], &[j_change]);
+    let recs = self_note_clue_records_at(&loc_sk, &[change_cm], &[l_change]);
     let change_clue = recs.get(34..).filter(|c| !c.is_empty()).map(<[u8]>::to_vec).ok_or("the change's clue could not be derived — nothing was spent")?;
     let z = [0; usdm_decider::poseidon2_compress::DIGEST_LANES];
     let req = usdmd_node::unit_close_tx::UnitCloseTx {
         terms,
-        unit_nullifier: unit_nf,
+        unit_nullifier: unit_tag,
         unit_leaf_commit: leaf4_to_bytes(ulc),
         unit_burn_carrier,
         unit_membership_carrier: hex::decode(&umem).map_err(|e| format!("member leg hex: {e}"))?,
         unit_membership_tip: hex::decode(&utip).map_err(|e| format!("member tip hex: {e}"))?,
         debt_atomic: debt,
-        debt_nullifier: input_nf,
+        debt_nullifier: leaf4_to_bytes(dnf),
         debt_leaf_commit: leaf4_to_bytes(dlc),
         debt_burn_carrier,
         debt_membership_carrier: hex::decode(&dmem).map_err(|e| format!("member leg hex: {e}"))?,
@@ -361,6 +472,7 @@ pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Resul
         retire_leg: Vec::new(),
         release_leg: Vec::new(),
         attestors: Vec::new(),
+        tag_epoch,
     };
     if !req.carriers_verify() {
         return Err("refusing: the close does not verify against its own burns — nothing was spent".into());
@@ -371,13 +483,7 @@ pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Resul
             "request_hex": hex::encode(req.encode().ok_or("the close does not encode")?),
             // A-F114: both burns' absence wrappers, unit then debt (the order the node reads the close's legs); the node
             // relays them to the custodian that publishes (empty before the network upgrade)
-            "canon_absence_hex": object_canon_hex(
-                &[
-                    (unf, wr::asset_note_cm(u, terms.tag(), unit_owner.opening()), ulc_blind),
-                    (dnf, wr::asset_note_cm(value_in, [0, 0, 0], in_owner.opening()), dlc_blind),
-                ],
-                "unit close",
-            )?,
+            "canon_absence_hex": object_canon_hex(&[(unf_in, unit_leaf, ulc_blind), (dnf_in, debt_leaf, dlc_blind)], "unit close", tag_epoch)?,
         }))
         .map_err(|e| format!("the node refused the close: {}", node_refusal(e)))
         .and_then(|r| r.into_json().map_err(|e| format!("close reply json: {e}")))?;
@@ -388,19 +494,20 @@ pub(crate) fn borrow_close_blocking(swap_id: String, payout_to: String) -> Resul
         });
     }
     reservation.commit(input_nf);
-    list[idx].unit = Some(UnitSwap { close_nf: Some(unit_nf), ..unit });
+    list[idx].unit = Some(UnitSwap { close_nf: Some(unit_tag), ..unit });
     write_swaps(&list);
     // A-F114: kept so both burns' fresh wrappers are re-sent while custody gathers (`relayed_send_again`)
     relayed_keep(
         "/unit_close",
         &hex::encode(req.encode().ok_or("the close does not encode")?),
-        &[
-            (unf, wr::asset_note_cm(u, terms.tag(), unit_owner.opening()), ulc_blind),
-            (dnf, wr::asset_note_cm(value_in, [0, 0, 0], in_owner.opening()), dlc_blind),
-        ],
+        &[(unf_in, unit_leaf, ulc_blind), (dnf_in, debt_leaf, dlc_blind)],
+        tag_epoch,
+        &[unit_held_nf, debt_held_nf],
     );
     Ok(serde_json::json!({
         "relayed": true,
+        "swap_id": swap_id, "payout_to": payout_to,
+        "repayment": reviewed, "input_atomic": value_in.to_string(), "change_atomic": change.to_string(),
         "debt_usdm": debt as f64 / 1e8,
         "interest_usdm": (debt - u) as f64 / 1e8,
         "collateral_btc": collateral as f64 / 1e8,

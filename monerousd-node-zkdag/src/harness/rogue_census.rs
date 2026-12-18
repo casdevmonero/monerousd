@@ -449,6 +449,14 @@ pub const CELLS: &[(&str, &str, Cell)] = &[
     ("MinerPayout", "substitute", Cell::Pinned("a_miner_payout_whose_note_was_swapped_carried_by_a_rogue_producer_pays_nothing_on_the_peer")),
     ("MinerPayout", "replay", Cell::Pinned("a_miner_payout_re_carried_by_a_rogue_producer_is_paid_once_on_the_peer")),
     ("MinerPayout", "burn", Cell::Pinned("a_refused_miner_payout_naming_a_victims_note_does_not_stop_its_real_payout_on_the_peer")),
+    // ── ProverPayout (2026-11-23, lane speed5-b4: V8 prover market piece 3, docs/PROVER-PAYOUT-DEEP-AUDIT-20261123.md) ── the
+    // root's io absorbs each paid merge's opening (`tree_ssa::merge_io`; pin `market3_a_merge_binds_its_provers_payout_and_a_swap
+    // _is_refused` refuses a swapped, dropped and re-stated payout at the ROOT); the node-level cells below are owed real-node pins
+    ("ProverPayout", "forge", Cell::Open("a rogue producer carrying a payout object whose opening is not in its block's `solstice_payouts` (or a list longer than its payments): the fold must pay none (`prover_payouts_bound`) and the door refuse a list the root does not prove — not yet mounted on a peer")),
+    ("ProverPayout", "strip", Cell::Open("a block carrying its root's payouts list with a payout OBJECT stripped: the fold's carried-vs-named check must pay none of the block's payouts on the peer — not yet mounted")),
+    ("ProverPayout", "substitute", Cell::Open("a producer that lays a holder's bundle and replaces the holder's opening with its own in `solstice_payouts`: the door must refuse the block (the bundle root's io binds the holder's) — the root-level refusal is pinned in usdm-agg, the peer's door refusal is not yet mounted")),
+    ("ProverPayout", "replay", Cell::Open("a payout object re-carried in a later block: `payout_nf(cm)` in the spent set must refuse the second — not yet mounted")),
+    ("ProverPayout", "burn", Cell::Open("a refused payout naming another prover's note must not stop that prover's real payout — not yet mounted")),
     ("SatoshiReward", "burn", Cell::Open("a refused reward whose lane names a VICTIM's nullifier, judged on the peer: the arm retires `satoshi::reward_nf`, derived from the reward's own key and index — whether a rogue can point it at another owner's note, and that the owner still spends on the peer, is not yet mounted")),
     ("SatBond", "burn", Cell::Open("a refused, stranger-signed SAT bond or re-bond naming V's locked or change note, carried by a rogue block: `a_stranger_signed_rebond_owns_no_nullifier_and_vs_own_owns_both` proves the ONE shared site (`object_own_nullifiers`) names no right for it; the peer-level pin (V's real bond still lands on the peer) is not yet mounted")),
     ("Equivocation", "burn", Cell::NotApplicable("its destruction is a SLASH of the accused's bond, not a retired id: an innocent's bond burned IS this class's forge cell")),

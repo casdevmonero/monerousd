@@ -1041,6 +1041,46 @@ mod tests {
         }
     }
 
+    /// THE READER'S THREE STEPS, each by itself: two holders' read answers parse to their side tickets, XOR to the site's index
+    /// (bound by its root) and to chunk 0 (bound by the index's hash); one flipped byte in either answer, or an answer cut short,
+    /// is refused. `Client::on_answer` runs these three on every read; here each is asked directly.
+    /// TWO-PARTY-REVIEWED: two holders, each its own store, answer one reader's asks; neither sees the other's answer.
+    #[test]
+    fn two_holders_answers_combine_to_the_rooted_index_and_chunk_and_a_flipped_byte_is_refused() {
+        let (mut a, _ta) = host("comb-a", 8);
+        let (mut b, _tb) = host("comb-b", 8);
+        let blob = bytes(2 * CHUNK_BYTES + 321, 4);
+        let (root, site) = holding(&mut a, &blob);
+        holding(&mut b, &blob);
+        let inv = |h: &mut SiteHost| parse_inventory(&answer_inventory(h, &inventory_ask(&[6; 16])).expect("answers")).expect("parses").1;
+        let agreed = agreed_slots(&inv(&mut a), &inv(&mut b));
+        let both = |n: u64, a: &mut SiteHost, b: &mut SiteHost| {
+            let asks = read_asks(read_slot(&root, n, 0), &agreed, &[n as u8 ^ 0x33; 64], &[n as u8; 16]).expect("asks");
+            let pa = answer_read(a, &asks[0]).expect("holder a answers");
+            let pb = answer_read(b, &asks[1]).expect("holder b answers");
+            (pa, pb)
+        };
+        // the index
+        let (pa, pb) = both(WANT_INDEX, &mut a, &mut b);
+        let (ta, xa) = parse_read_answer(&pa).expect("a read answer parses");
+        let (tb, xb) = parse_read_answer(&pb).expect("a read answer parses");
+        assert_ne!(ta, tb, "the two sides carry their own halves of the ticket");
+        assert_eq!(combine_index(&root, xa, xb).expect("the two answers XOR to the rooted index"), site.index_bytes());
+        let mut bent = xb.to_vec();
+        bent[3] ^= 1;
+        assert_eq!(combine_index(&root, xa, &bent), None, "⛔ an index one holder bent was taken");
+        assert_eq!(parse_read_answer(&pa[..pa.len() - 1]), None, "⛔ an answer cut short parsed");
+        // chunk 0
+        let (pa, pb) = both(0, &mut a, &mut b);
+        let (_, xa) = parse_read_answer(&pa).expect("parses");
+        let (_, xb) = parse_read_answer(&pb).expect("parses");
+        let first = site.pieces(&blob).next().expect("a first chunk").to_vec();
+        assert_eq!(combine_chunk(&site, 0, xa, xb), Some(first), "the two answers XOR to chunk 0");
+        let mut bent = xa.to_vec();
+        bent[0] ^= 0x80;
+        assert_eq!(combine_chunk(&site, 0, &bent, xb), None, "⛔ a chunk one holder bent was taken");
+    }
+
     /// TWO-PARTY-REVIEWED: a holder and a reader, each its own store; the lie is told on the path between them.
     #[test]
     fn a_holder_that_answers_wrong_is_caught_by_the_root_and_asked_again() {

@@ -150,6 +150,15 @@ pub fn grind_tries(nonce: u64) -> u64 {
     nonce.saturating_sub(NONCE_BASE) + 1
 }
 
+/// Pacing between two successive attempts, shared with the simulator's virtual clock.
+/// A winning hash returns immediately. Its producer accounts for the
+/// interval before the next job. An interruption is still handled at once.
+#[must_use]
+pub fn grind_rest_ns(hash_ns: u128, duty_milli: u64) -> u128 {
+    let duty = duty_milli.clamp(1, 1_000);
+    hash_ns.saturating_mul(u128::from(1_000 - duty)) / u128::from(duty)
+}
+
 /// The node's #73 PoUW miner+verifier: its per-node coinbase secrets + the PQ-PoUW Poseidon2 hasher seeded to
 /// the epoch. `mine` grinds a block; `verify` checks a gossiped one. Held by a producing node.
 pub struct PowMiner {
@@ -213,6 +222,14 @@ impl PowMiner {
     /// SCALE: one hash and one comparison a try; nothing grows with nodes, height or items. cons: the producing node's thread is
     /// busy at its duty all the time (the security), at the lowest priority the caller sets.
     pub fn mine_paced(&self, header: &mut BlockHeader, duty_milli: u64, max_tries: u64, stop: &dyn Fn() -> bool) -> Result<Vec<u8>, u64> {
+        self.mine_paced_with_cost(header, duty_milli, max_tries, stop).map(|(proof, _)| proof)
+    }
+
+    /// Also return the elapsed nanoseconds of the winning attempt alone.
+    /// A producer can publish the result before pacing the next template.
+    pub fn mine_paced_with_cost(
+        &self, header: &mut BlockHeader, duty_milli: u64, max_tries: u64, stop: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u128), u64> {
         header.miner_commitment = Hash32::ZERO;
         header.pow_bind = Hash32::ZERO;
         header.nonce = NONCE_BASE;
@@ -223,7 +240,8 @@ impl PowMiner {
             let digest = self.hasher.hash(&header.preimage());
             tries += 1;
             if hash_meets_target(&digest, header.work) {
-                return Ok(digest.as_bytes().to_vec());
+                let winning_ns = t0.elapsed().as_nanos();
+                return Ok((digest.as_bytes().to_vec(), winning_ns));
             }
             header.nonce = header.nonce.wrapping_add(1);
             if tries >= max_tries || stop() {
@@ -231,7 +249,7 @@ impl PowMiner {
             }
             if duty < 1_000 {
                 // rest = elapsed × (1000 − duty) / duty, exact in nanoseconds (an integer 1000/duty would round 300 ‰ to 333 ‰)
-                let ns = t0.elapsed().as_nanos().saturating_mul((1_000 - duty) as u128) / duty as u128;
+                let ns = grind_rest_ns(t0.elapsed().as_nanos(), duty);
                 std::thread::sleep(std::time::Duration::from_nanos(ns.min(u64::MAX as u128) as u64));
             }
         }
@@ -333,6 +351,23 @@ pub mod tests {
             transitions_root: crate::block::empty_transitions_root(),
             cover_seed_commit: crate::hash::Hash32::ZERO,
             member_ring_commit: crate::hash::Hash32::ZERO,
+            solstice_root: crate::hash::Hash32::ZERO,
+            solstice_pay: 0,
+            solstice_objects: crate::hash::Hash32::ZERO,
+            solstice_ledger_bind: 0,
+            pair_notes_root: crate::hash::Hash32::ZERO,
+            solstice_part_ios: Vec::new(),
+            solstice_part_ledger_ios: Vec::new(),
+            solstice_parts_root: Hash32::ZERO,
+            solstice_sidecars_root: Hash32::ZERO,
+            solstice_parts: 0,
+            solstice_ledger_tree_io: Hash32::ZERO,
+            solstice_part_da_roots: Vec::new(),
+            solstice_part_bodies: Vec::new(),
+            solstice_spacing_ms: 0,
+            solstice_part_sidecars: Vec::new(),
+            solstice_part_counts: Vec::new(),
+            solstice_held: 0,
             account_targets_root: crate::block::da_sidecar_root_of(&[]),
             bond_set_root: crate::block::da_sidecar_root_of(&[]),
             dir_set_root: crate::block::da_sidecar_root_of(&[]),

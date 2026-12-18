@@ -38,7 +38,7 @@ use usdm_decider::hiding_decider::{Ea4, Fa4};
 use crate::fold_claims::{emit_fold, Claim, Cols};
 use crate::ssa::{lay, Addr, Builder, Ext, Program, RATE, ZERO};
 use crate::ssa_inner::{emit_ssa_child, ssa_gate_program, ChildShape};
-use crate::tree_ssa::{e4, sponge_addrs, sponge_words, stated, u4};
+use crate::tree_ssa::{e4, sponge_addrs, sponge_words, u4};
 use crate::verify_whir_ssa::WhirOnSsa;
 
 /// Items (tags, or output leaves) one chain step absorbs.
@@ -50,8 +50,38 @@ pub const ABS_MAX_BYTES: usize = 4 << 20;
 pub type Lanes = [Fa4; RATE];
 /// A chunk: its [`CHUNK_TAGS`] items and its aux lanes (its role in the record).
 pub type Chunk = (Vec<Lanes>, Lanes);
-/// A list entry: a nullifier and its note's leaf.
-pub type Entry = (Lanes, Lanes);
+/// A list entry: a nullifier, its note's leaf, and its BUCKET word β (⭐ B4 layer 7: every key the carrier proves absent has
+/// lane 0 = `β · 2^BUCKET_SHIFT`, the published tag's form; an owner-held note's β is its opening's, a DeFi entry's 0).
+pub type Entry = (Lanes, Lanes, Fa4);
+/// An entry's words in every program and in its list digest: nf, leaf, β.
+pub const ENTRY_W: usize = 2 * RATE + 1;
+
+/// [`Entry`]'s words, in the one order every program loads and [`nfs_digest`] hashes.
+pub fn entry_words(e: &Entry) -> impl Iterator<Item = Fa4> + '_ {
+    e.0.iter().chain(e.1.iter()).copied().chain(core::iter::once(e.2))
+}
+
+/// TEST FIXTURES: an entry's epoch tag in bucket 0, the form a fixture's `(nf, leaf, 0)` entry is keyed by.
+#[cfg(test)]
+pub(crate) fn tag_lanes_b0(nf: &Lanes, e: u64) -> Lanes {
+    bucketed_lanes(&crate::epoch_tag::tag_lanes(nf, e), Fa4::ZERO)
+}
+
+/// IN CIRCUIT: a key's lane 0, the entry's β word itself — ⭐ U1: β IS the note's KEY WORD
+/// (`usdm_decider::whir_rec_block::key_word_of`, its bucket on top), bound by the list digest; its range is the gate's, held to
+/// the published tag by the spend door (and walked to 2^24 by the bucket tree where a carrier walks it).
+pub fn emit_bucket_lane(_b: &mut Builder, beta: Addr) -> Addr {
+    beta
+}
+
+/// ⭐ B4 layer 7 / ⭐ U1 — a key in its bucket: lane 0 replaced by the entry's key word `β`
+/// (`usdm_decider::whir_rec_block::bucketed_tag`).
+#[must_use]
+pub fn bucketed_lanes(t: &Lanes, beta: Fa4) -> Lanes {
+    let mut k = *t;
+    k[0] = beta;
+    k
+}
 
 /// One record as the chain absorbs it: its tag chunks, then its output-leaf chunks (the last one carries [`end_aux`]).
 #[derive(Clone, Debug)]
@@ -104,7 +134,7 @@ pub fn filler_tag(i: u64) -> Lanes {
 /// The digest of a list, in order: each entry's nullifier lanes, then its leaf lanes.
 #[must_use]
 pub fn nfs_digest(entries: &[Entry]) -> Lanes {
-    let words: Vec<Fa4> = entries.iter().flat_map(|(n, l)| n.iter().chain(l.iter()).copied()).collect();
+    let words: Vec<Fa4> = entries.iter().flat_map(crate::absence_ssa::entry_words).collect();
     sponge_words(&words)
 }
 
@@ -209,7 +239,8 @@ fn cached(k: &AbsKind) -> Option<std::sync::Arc<Program>> {
     program_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()
 }
 fn remember(k: &AbsKind, p: Program) -> std::sync::Arc<Program> {
-    let a = std::sync::Arc::new(p);
+    // ⭐ PHONE-RAM: a cached program keeps its rows only (every prover lays its own program fresh before proving)
+    let a = std::sync::Arc::new(p.without_dense());
     program_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.clone(), a.clone());
     a
 }
@@ -235,7 +266,7 @@ pub(crate) fn created_here(entries: &[Entry], f_start: &[bool], recs: &[Record])
     entries
         .iter()
         .zip(f_start)
-        .map(|((_, leaf), &fs)| !fs && recs.iter().any(|rec| rec.outs.iter().any(|(items, _)| items.contains(leaf))))
+        .map(|((_, leaf, _), &fs)| !fs && recs.iter().any(|rec| rec.outs.iter().any(|(items, _)| items.contains(leaf))))
         .collect()
 }
 
@@ -286,12 +317,12 @@ pub(crate) fn span_leaf_builder(k: usize, t: usize, o: usize, s: usize, vals: Op
     };
     // the entries, their digest, their combinations
     let e_words: Vec<Fa4> = match vals {
-        Some(v) => v.entries.iter().flat_map(|(n, l)| n.iter().chain(l.iter()).copied()).collect(),
-        None => vec![Fa4::ZERO; k * 2 * RATE],
+        Some(v) => v.entries.iter().flat_map(crate::absence_ssa::entry_words).collect(),
+        None => vec![Fa4::ZERO; k * crate::absence_ssa::ENTRY_W],
     };
     let ea = b.load(&e_words);
     let list_d = sponge_addrs(&mut b, &ea);
-    let nprime: Vec<Ext> = (0..k).map(|j| horner(&mut b, &ea[j * 2 * RATE..j * 2 * RATE + RATE])).collect();
+    let nprime: Vec<Ext> = (0..k).map(|j| horner(&mut b, &ea[j * crate::absence_ssa::ENTRY_W..j * crate::absence_ssa::ENTRY_W + RATE])).collect();
     // the bits: F_start boolean, created boolean and never on an already-created entry, F_end = F_start + created
     let created_v: Vec<bool> = match vals {
         Some(v) => v.force_created.map_or_else(|| created_here(v.entries, v.f_start, v.recs), <[bool]>::to_vec),
@@ -320,7 +351,7 @@ pub(crate) fn span_leaf_builder(k: usize, t: usize, o: usize, s: usize, vals: Op
     let mut acc: Vec<[Ext; RATE]> = vec![[Ext::ZERO; RATE]; k];
     let mut marks: Vec<Ext> = vec![Ext::ZERO; k];
     let leaf_v: Vec<Lanes> = match vals {
-        Some(v) => v.entries.iter().map(|(_, l)| *l).collect(),
+        Some(v) => v.entries.iter().map(|(_, l, _)| *l).collect(),
         None => vec![zero; k],
     };
     let mut marked: Vec<bool> = vec![false; k];
@@ -377,7 +408,7 @@ pub(crate) fn span_leaf_builder(k: usize, t: usize, o: usize, s: usize, vals: Op
                     let nmk = b.sub(Ext::ZERO, mk);
                     b.assert_mul_add_zero(mk, mk, nmk); // boolean
                     for l in 0..RATE {
-                        let d = b.sub(base(ia[it * RATE + l]), base(ea[j * 2 * RATE + RATE + l]));
+                        let d = b.sub(base(ia[it * RATE + l]), base(ea[j * crate::absence_ssa::ENTRY_W + RATE + l]));
                         acc[j][l] = b.mul_add(mk, d, acc[j][l]);
                     }
                     marks[j] = b.add(marks[j], mk);
@@ -522,7 +553,7 @@ fn merge_builder(kids: [&Kid<'_>; 2], k: usize, ends: Option<&Ends>) -> Result<(
     let mut out_lanes: Vec<Addr> = Vec::new();
     for (kind, claims) in &groups {
         let prog = cached(kind).ok_or("a child kind's program is not built")?;
-        let f = emit_fold(&mut b, claims, prog.nvars, with_values.then_some(&prog.fixed[..]))?;
+        let f = emit_fold(&mut b, claims, prog.nvars, with_values.then_some(crate::fold_claims::FixedSrc::Rows(&prog.table)))?;
         let ev = |e: &Ext| u4(b.ext_val(*e));
         out.push(AbsClaim { kind: kind.clone(), y: f.y.iter().map(ev).collect(), v: f.v.iter().map(ev).collect() });
         for e in f.y.iter().chain(&f.v) {
@@ -596,7 +627,7 @@ fn join_builder(child: &Kid<'_>, n: usize, vals: Option<(&AbsProof, &[Entry], &[
     let with_values = vals.is_some();
     let z = |v: Fa4| if with_values { v } else { Fa4::ZERO };
     let zero = [Fa4::ZERO; RATE];
-    let words_of = |es: &[Entry]| -> Vec<Fa4> { es.iter().flat_map(|(nf, l)| nf.iter().chain(l.iter()).copied()).collect() };
+    let words_of = |es: &[Entry]| -> Vec<Fa4> { es.iter().flat_map(crate::absence_ssa::entry_words).collect() };
     let (old_w, add_w, cs_v, ce_v, fs_v, fe_v) = match vals {
         Some((ap, old, add)) => {
             if old.len() != k || add.len() != n || ap.nfs_d != lanes_u32(&nfs_digest(old)) {
@@ -611,7 +642,7 @@ fn join_builder(child: &Kid<'_>, n: usize, vals: Option<(&AbsProof, &[Entry], &[
                 ap.f_end.iter().map(|&x| bit(x)).collect::<Vec<_>>(),
             )
         }
-        None => (vec![Fa4::ZERO; k * 2 * RATE], vec![Fa4::ZERO; n * 2 * RATE], zero, zero, vec![Fa4::ZERO; k], vec![Fa4::ZERO; k]),
+        None => (vec![Fa4::ZERO; k * crate::absence_ssa::ENTRY_W], vec![Fa4::ZERO; n * crate::absence_ssa::ENTRY_W], zero, zero, vec![Fa4::ZERO; k], vec![Fa4::ZERO; k]),
     };
     let oa = b.load(&old_w);
     let aa = b.load(&add_w);
@@ -657,7 +688,7 @@ fn join_builder(child: &Kid<'_>, n: usize, vals: Option<(&AbsProof, &[Entry], &[
     let mut out_lanes: Vec<Addr> = Vec::new();
     for (kind, claims) in &groups {
         let prog = cached(kind).ok_or("a child kind's program is not built")?;
-        let f = emit_fold(&mut b, claims, prog.nvars, with_values.then_some(&prog.fixed[..]))?;
+        let f = emit_fold(&mut b, claims, prog.nvars, with_values.then_some(crate::fold_claims::FixedSrc::Rows(&prog.table)))?;
         let ev = |e: &Ext| u4(b.ext_val(*e));
         out.push(AbsClaim { kind: kind.clone(), y: f.y.iter().map(ev).collect(), v: f.v.iter().map(ev).collect() });
         for e in f.y.iter().chain(&f.v) {
@@ -777,7 +808,7 @@ pub fn verify(bytes: &[u8], list_d: &Lanes, c_start: &Lanes, f_start: &[bool], c
     if svals.len() != prog.statement.len() || ap.nvars != prog.nvars {
         return false;
     }
-    crate::ssa_door::verify(&ap.proof, &stated(&prog, &svals))
+    crate::ssa_door::verify(&ap.proof, &crate::tree_ssa::stated_view(&prog, &svals))
 }
 
 // ============================================================================================================================
@@ -830,7 +861,7 @@ fn wrap_builder(child: &Kid<'_>, vals: Option<&WrapVals<'_>>) -> Result<(Builder
     // the statement, natively
     let (nf_v, leaf_v, lc_v, ce_v) = match vals {
         Some(v) => {
-            let (nf, leaf) = *v.entries.get(v.j).ok_or("the spent entry is not in the list")?;
+            let (nf, leaf, _) = *v.entries.get(v.j).ok_or("the spent entry is not in the list")?;
             let inner = usdm_decider::poseidon2_compress::compress(&lanes_digest(&leaf), &lanes_digest(&v.binder));
             let lc = usdm_decider::poseidon2_compress::compress(&inner, &lanes_digest(&v.blind));
             (nf, leaf, digest_lanes(&lc), lanes_of_u32(&v.carrier.c_end).ok_or("a non-canonical end")?)
@@ -847,8 +878,8 @@ fn wrap_builder(child: &Kid<'_>, vals: Option<&WrapVals<'_>>) -> Result<(Builder
     let cea = b.load(&ce_v);
     // the list, the carrier's start and bits (hidden)
     let e_words: Vec<Fa4> = match vals {
-        Some(v) => v.entries.iter().flat_map(|(n, l)| n.iter().chain(l.iter()).copied()).collect(),
-        None => vec![Fa4::ZERO; k * 2 * RATE],
+        Some(v) => v.entries.iter().flat_map(crate::absence_ssa::entry_words).collect(),
+        None => vec![Fa4::ZERO; k * crate::absence_ssa::ENTRY_W],
     };
     let ea = b.load(&e_words);
     let list_d = sponge_addrs(&mut b, &ea);
@@ -867,19 +898,26 @@ fn wrap_builder(child: &Kid<'_>, vals: Option<&WrapVals<'_>>) -> Result<(Builder
     let mut acc_nf = [Ext::ZERO; RATE];
     let mut acc_leaf = [Ext::ZERO; RATE];
     let mut acc_bit = Ext::ZERO;
+    // ⛔ A-F119 (class S-START-BIT, lane eco 2026-12-03): the spent slot's START bit, accumulated by the same mark — this older
+    // wrapper read only F_end, the hole `absence_u`'s wrapper closed on 2026-11-23: a carrier that ASSUMED its note made (F_start = 1,
+    // an assumption only a merge discharges) over real records would spend a note no record made (inflation). No door on main
+    // verifies this wrapper (every door calls `absence_u::verify_spend`), but it is a public prover function: closed here too, by
+    // construction, so the class has no site left. cons: k multiply-adds and one equality.
+    let mut acc_start = Ext::ZERO;
     for i in 0..k {
         let m = b.load_ext(Ea4::from(bit(vals.is_some_and(|v| v.j == i))));
         let nm = b.sub(Ext::ZERO, m);
         b.assert_mul_add_zero(m, m, nm);
         msum = b.add(msum, m);
         for l in 0..RATE {
-            let dn = b.sub(base(ea[i * 2 * RATE + l]), base(nfa[l]));
+            let dn = b.sub(base(ea[i * crate::absence_ssa::ENTRY_W + l]), base(nfa[l]));
             acc_nf[l] = b.mul_add(m, dn, acc_nf[l]);
-            let dl = b.sub(base(ea[i * 2 * RATE + RATE + l]), base(la[l]));
+            let dl = b.sub(base(ea[i * crate::absence_ssa::ENTRY_W + RATE + l]), base(la[l]));
             acc_leaf[l] = b.mul_add(m, dl, acc_leaf[l]);
         }
         let unset = b.sub(Ext::ONE, base(fea[i]));
         acc_bit = b.mul_add(m, unset, acc_bit);
+        acc_start = b.mul_add(m, base(fsa[i]), acc_start); // ⛔ A-F119: the spent entry started uncreated
     }
     b.assert_eq(msum, Ext::ONE);
     for l in 0..RATE {
@@ -887,6 +925,7 @@ fn wrap_builder(child: &Kid<'_>, vals: Option<&WrapVals<'_>>) -> Result<(Builder
         b.assert_eq(acc_leaf[l], Ext::ZERO);
     }
     b.assert_eq(acc_bit, Ext::ZERO);
+    b.assert_eq(acc_start, Ext::ZERO);
     // the leaf bound to the spend's member tuple: P(P(leaf, binder), blind) = leaf_commit
     let blind_v = vals.map_or(zero, |v| v.blind);
     let bla = b.load(&blind_v);
@@ -931,7 +970,7 @@ fn wrap_builder(child: &Kid<'_>, vals: Option<&WrapVals<'_>>) -> Result<(Builder
     let mut out_lanes: Vec<Addr> = Vec::new();
     for (kind, claims) in &groups {
         let prog = cached(kind).ok_or("a child kind's program is not built")?;
-        let f = emit_fold(&mut b, claims, prog.nvars, with_values.then_some(&prog.fixed[..]))?;
+        let f = emit_fold(&mut b, claims, prog.nvars, with_values.then_some(crate::fold_claims::FixedSrc::Rows(&prog.table)))?;
         let ev = |e: &Ext| u4(b.ext_val(*e));
         out.push(AbsClaim { kind: kind.clone(), y: f.y.iter().map(ev).collect(), v: f.v.iter().map(ev).collect() });
         for e in f.y.iter().chain(&f.v) {
@@ -975,7 +1014,7 @@ fn wrap_program(child: &AbsKind) -> Result<std::sync::Arc<Program>, String> {
     let kid = Kid { kind: child.clone(), prog, claims, proof: None };
     let (b, _) = wrap_builder(&kid, None)?;
     let (_, p) = lay(&b)?;
-    let a = std::sync::Arc::new(p);
+    let a = std::sync::Arc::new(p.without_dense()); // ⭐ PHONE-RAM: rows only
     wrap_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(child.clone(), a.clone());
     Ok(a)
 }
@@ -1041,7 +1080,7 @@ pub fn verify_spend(bytes: &[u8], nf: &Lanes, binder: &Lanes, leaf_commit: &Lane
     if svals.len() != prog.statement.len() || sp.nvars != prog.nvars {
         return false;
     }
-    crate::ssa_door::verify(&sp.proof, &stated(&prog, &svals))
+    crate::ssa_door::verify(&sp.proof, &crate::tree_ssa::stated_view(&prog, &svals))
 }
 
 /// The lanes of a value as the door's `Ea4` sees them (for callers building statements from base lanes).
@@ -1113,7 +1152,7 @@ mod tests {
     /// moved start, a moved end, another list, a flipped end bit and a flipped byte (the lying prover: false in one place).
     #[test]
     fn a1_a_leaf_proves_absence_and_the_door_refuses_a_moved_statement() {
-        let e = vec![(lanes(7), lanes(70))];
+        let e = vec![(lanes(7), lanes(70), Fa4::ZERO)];
         let (c0, r) = (lanes(1), rec(1));
         let p = prove_leaf(&e, c0, &[true], &r).expect("an absent created entry proves");
         let c1 = step_rec(&c0, &r);
@@ -1121,7 +1160,7 @@ mod tests {
         assert!(verify(&p, &nd, &c0, &[true], &c1, &[true]), "the door accepts its own statement");
         assert!(!verify(&p, &nd, &lanes(2), &[true], &c1, &[true]), "LYING PROVER: a moved start is refused");
         assert!(!verify(&p, &nd, &c0, &[true], &lanes(3), &[true]), "LYING PROVER: a moved end is refused");
-        assert!(!verify(&p, &nfs_digest(&[(lanes(8), lanes(70))]), &c0, &[true], &c1, &[true]), "LYING PROVER: another list");
+        assert!(!verify(&p, &nfs_digest(&[(lanes(8), lanes(70), Fa4::ZERO)]), &c0, &[true], &c1, &[true]), "LYING PROVER: another list");
         assert!(!verify(&p, &nd, &c0, &[false], &c1, &[false]), "LYING PROVER: flipped bits are another statement");
         let mut bad = p.clone();
         let n = bad.len();
@@ -1135,11 +1174,11 @@ mod tests {
     fn a2_a_spent_created_nullifier_has_no_leaf() {
         let r = rec(1);
         let spent = r.tags[0].0[13];
-        assert!(prove_leaf(&[(spent, lanes(70))], lanes(1), &[true], &r).is_none(), "a created entry's spent nullifier");
-        assert!(prove_leaf(&[(lanes(7), lanes(70)), (spent, lanes(71))], lanes(1), &[true, true], &r).is_none(), "one sinks the list");
+        assert!(prove_leaf(&[(spent, lanes(70), Fa4::ZERO)], lanes(1), &[true], &r).is_none(), "a created entry's spent nullifier");
+        assert!(prove_leaf(&[(lanes(7), lanes(70), Fa4::ZERO), (spent, lanes(71), Fa4::ZERO)], lanes(1), &[true, true], &r).is_none(), "one sinks the list");
         let made_here = r.outs[0].0[4];
-        assert!(prove_leaf(&[(spent, made_here)], lanes(1), &[false], &r).is_none(), "made in this record and spent in it");
-        let p = prove_leaf(&[(spent, lanes(71))], lanes(1), &[false], &r).expect("not yet made: not checked");
+        assert!(prove_leaf(&[(spent, made_here, Fa4::ZERO)], lanes(1), &[false], &r).is_none(), "made in this record and spent in it");
+        let p = prove_leaf(&[(spent, lanes(71), Fa4::ZERO)], lanes(1), &[false], &r).expect("not yet made: not checked");
         let ap: AbsProof = postcard::from_bytes(&p).unwrap();
         assert_eq!(ap.f_end, vec![false], "an entry not made here stays uncreated");
     }
@@ -1148,7 +1187,7 @@ mod tests {
     /// flipped meeting bit do not merge.
     #[test]
     fn a3_meeting_leaves_merge_and_a_gap_does_not() {
-        let e = vec![(lanes(7), lanes(70))];
+        let e = vec![(lanes(7), lanes(70), Fa4::ZERO)];
         let nd = nfs_digest(&e);
         let c0 = lanes(1);
         let (x, y) = (rec(1), rec(2));
@@ -1162,7 +1201,7 @@ mod tests {
         assert!(!verify(&m, &nd, &c1, &[true], &c2, &[true]), "LYING PROVER: the right half's start");
         let far = prove_leaf(&e, lanes(99), &[true], &y).expect("a leaf elsewhere");
         assert!(prove_merge(&l, &far).is_none(), "a GAP cannot be merged");
-        let other = prove_leaf(&[(lanes(8), lanes(70))], c1, &[true], &y).expect("another list");
+        let other = prove_leaf(&[(lanes(8), lanes(70), Fa4::ZERO)], c1, &[true], &y).expect("another list");
         assert!(prove_merge(&l, &other).is_none(), "two lists cannot be merged");
         let unmade = prove_leaf(&e, c1, &[false], &y).expect("the right half stated uncreated");
         assert!(prove_merge(&l, &unmade).is_none(), "a flipped meeting bit cannot be merged");
@@ -1177,7 +1216,7 @@ mod tests {
         let mut rs: Vec<Record> = (1..=4).map(rec).collect();
         let leaf = rs[1].outs[0].0[9]; // made in record 2
         let nf = rs[0].tags[0].0[5]; // a tag of record 1: before the note existed
-        let e = vec![(nf, leaf)];
+        let e = vec![(nf, leaf, Fa4::ZERO)];
         let mut c = c0;
         let mut f = vec![false];
         let mut proofs = Vec::new();
@@ -1207,7 +1246,7 @@ mod tests {
     /// output chunk with no END have no leaf.
     #[test]
     fn a7_a_chunk_whose_role_is_not_its_place_has_no_leaf() {
-        let e = vec![(lanes(7), lanes(70))];
+        let e = vec![(lanes(7), lanes(70), Fa4::ZERO)];
         let mut r = rec(1);
         r.tags[0].1 = out_aux();
         assert!(prove_leaf(&e, lanes(1), &[true], &r).is_none(), "a tag chunk with the output role");
@@ -1222,12 +1261,12 @@ mod tests {
     fn a8_a_forced_created_bit_for_a_leaf_not_made_here_has_no_leaf() {
         let r = rec(1);
         let fake = lanes(424_242);
-        assert!(prove_leaf_with(&[(lanes(7), fake)], lanes(1), &[false], &r, Some(&[true])).is_none(), "a note never made");
+        assert!(prove_leaf_with(&[(lanes(7), fake, Fa4::ZERO)], lanes(1), &[false], &r, Some(&[true])).is_none(), "a note never made");
         let mut near = r.outs[0].0[3];
         near[7] += Fa4::ONE;
-        assert!(prove_leaf_with(&[(lanes(7), near)], lanes(1), &[false], &r, Some(&[true])).is_none(), "one lane off");
+        assert!(prove_leaf_with(&[(lanes(7), near, Fa4::ZERO)], lanes(1), &[false], &r, Some(&[true])).is_none(), "one lane off");
         let real = r.outs[0].0[3];
-        assert!(prove_leaf_with(&[(lanes(7), real)], lanes(1), &[false], &r, Some(&[true])).is_some(), "CALIBRATION: a real one");
+        assert!(prove_leaf_with(&[(lanes(7), real, Fa4::ZERO)], lanes(1), &[false], &r, Some(&[true])).is_some(), "CALIBRATION: a real one");
     }
 
     /// ⭐ W1 — THE SPEND WRAPPER: a note made in record 2 of a three-record carrier over a list of two is spent by a proof
@@ -1239,7 +1278,7 @@ mod tests {
         let rs: Vec<Record> = (1..=3).map(rec).collect();
         let leaf = rs[1].outs[0].0[6];
         let other_leaf = lanes(777); // never made
-        let e = vec![(lanes(7), leaf), (lanes(8), other_leaf)];
+        let e = vec![(lanes(7), leaf, Fa4::ZERO), (lanes(8), other_leaf, Fa4::ZERO)];
         let mut c = lanes(1);
         let mut f = vec![false, false];
         let mut ps = Vec::new();
@@ -1276,7 +1315,7 @@ mod tests {
         let r1 = rec(1);
         let r2 = rec(2);
         let (la, lb) = (r1.outs[0].0[2], r2.outs[0].0[5]);
-        let (a, b) = ((lanes(71), la), (lanes(72), lb));
+        let (a, b) = ((lanes(71), la, Fa4::ZERO), (lanes(72), lb, Fa4::ZERO));
         let c0 = lanes(1);
         let p1 = prove_leaf(&[a], c0, &[false], &r1).expect("record 1 makes A");
         let c1 = step_rec(&c0, &r1);
@@ -1288,7 +1327,7 @@ mod tests {
         let c2 = step_rec(&c1, &r2);
         let m = prove_merge(&j, &p2).expect("the joined carrier merges on");
         assert!(verify(&m, &nfs_digest(&both), &c0, &[false, false], &c2, &[true, true]), "both made in the span");
-        for (idx, (nf, leaf)) in both.iter().enumerate() {
+        for (idx, (nf, leaf, _)) in both.iter().enumerate() {
             let (binder, blind) = (lanes(40 + idx as u64), lanes(50 + idx as u64));
             let w = prove_spend(&both, idx, &m, binder, blind).expect("each note of the one list spends");
             assert!(verify_spend(&w, nf, &binder, &leaf_commit(leaf, &binder, &blind), &c2), "the door accepts the spend of entry {idx}");
@@ -1299,7 +1338,7 @@ mod tests {
     /// as nvars growing), every root verifies at its span and is refused one record short.
     #[test]
     fn a5_the_merge_reaches_a_fixed_size_at_depth() {
-        let e = vec![(lanes(7), lanes(70)), (lanes(8), lanes(80))];
+        let e = vec![(lanes(7), lanes(70), Fa4::ZERO), (lanes(8), lanes(80), Fa4::ZERO)];
         let nd = nfs_digest(&e);
         let mut c = lanes(1);
         let mut ends = vec![c];
@@ -1331,7 +1370,7 @@ mod tests {
     /// in circuit — the merge door checks the child under the merge's own parts, never the child's say-so.
     #[test]
     fn a4_a_child_of_another_span_is_refused_in_circuit() {
-        let e = vec![(lanes(7), lanes(70))];
+        let e = vec![(lanes(7), lanes(70), Fa4::ZERO)];
         let c0 = lanes(1);
         let (x, y) = (rec(1), rec(2));
         let c1 = step_rec(&c0, &x);

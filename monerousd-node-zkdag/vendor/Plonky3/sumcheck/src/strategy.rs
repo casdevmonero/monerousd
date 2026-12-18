@@ -8,7 +8,13 @@
 
 use p3_challenger::{FieldChallenger, GrindingChallenger};
 use p3_field::{Algebra, ExtensionField, Field, PrimeCharacteristicRing};
-use p3_maybe_rayon::prelude::*;
+// ⭐ SUMCHECK-PAR (MonerousD 2026-11-29): the round's two hot loops on DIRECT rayon, never the graph-wide `parallel` feature of
+// `p3-maybe-rayon` (§CA: that feature made other crates' proving nondeterministic). Both loops are sums of field elements, and
+// field addition is exact, associative and commutative, so a parallel fold with any reduce order gives the serial loop's value
+// byte for byte (pinned by usdm-agg `ssa_door` `the_parallel_merge_prove_is_byte_identical_to_a_one_thread_prove`). MEASURED why
+// (one Solstice node, `[ssa-phase]`, 2026-11-29): the 2^17 merge's WHIR opening took 5,742 ms at one thread and 4,304 ms at four —
+// these loops ran serially under the shim.
+use rayon::prelude::*;
 use p3_multilinear_util::point::Point;
 use p3_multilinear_util::poly::Poly;
 
@@ -129,7 +135,7 @@ where
                     .par_chunks_exact(K)
                     .zip(w_hi_main.par_chunks_exact(K)),
             )
-            .par_fold_reduce(
+            .fold(
                 || (A::ZERO, A::ZERO),
                 |acc, ((e_lo_c, e_hi_c), (w_lo_c, w_hi_c))| {
                     let chunk = chunk_round_step::<B, A>(
@@ -140,8 +146,8 @@ where
                     );
                     round_reduce(acc, chunk)
                 },
-                round_reduce,
             )
+            .reduce(|| (A::ZERO, A::ZERO), round_reduce)
     } else {
         e_lo_main
             .chunks_exact(K)
@@ -219,7 +225,7 @@ where
         evals_main
             .par_chunks_exact(2 * K)
             .zip(weights_main.par_chunks_exact(2 * K))
-            .par_fold_reduce(
+            .fold(
                 || (A::ZERO, A::ZERO),
                 |acc, (e_chunk, w_chunk)| {
                     let (e_lo, e_hi) = gather_pairs::<B>(e_chunk);
@@ -227,8 +233,8 @@ where
                     let chunk = chunk_round_step::<B, A>(&e_lo, &e_hi, &w_lo, &w_hi);
                     round_reduce(acc, chunk)
                 },
-                round_reduce,
             )
+            .reduce(|| (A::ZERO, A::ZERO), round_reduce)
     } else {
         evals_main
             .chunks_exact(2 * K)
@@ -470,6 +476,35 @@ mod tests {
 
     type F = BabyBear;
     type EF = BinomialExtensionField<BabyBear, 4>;
+
+    /// ⭐ SUMCHECK-PAR PIN (MonerousD 2026-11-29): above `PAR_THRESHOLD` the round coefficients are summed on direct rayon in
+    /// whatever order the pool gives; this pins them equal to one serial fold over the pairs (`round_step`, the same arithmetic
+    /// in index order), for both bindings, at 2^15 and 2^16 pairs, and equal between the global pool and a one-thread pool.
+    #[test]
+    fn the_parallel_round_coefficients_equal_the_serial_pair_fold() {
+        use super::{round_step, sumcheck_coefficients_prefix, sumcheck_coefficients_suffix, PAR_THRESHOLD};
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a one-thread pool");
+        let mut rng = SmallRng::seed_from_u64(0x5ca1_ab1e);
+        for log in [15usize, 16] {
+            let n = 1usize << log;
+            assert!(n / 2 > PAR_THRESHOLD, "the size takes the parallel path");
+            let evals: Vec<F> = (0..n).map(|_| rng.random()).collect();
+            let weights: Vec<EF> = (0..n).map(|_| rng.random()).collect();
+            // prefix: pair i is (evals[i], evals[i + n/2]) with (weights[i], weights[i + n/2])
+            let half = n / 2;
+            let ser_prefix = (0..half).fold((EF::ZERO, EF::ZERO), |acc, i| round_step(acc, evals[i], evals[i + half], weights[i], weights[i + half]));
+            let par_prefix = sumcheck_coefficients_prefix(&evals, &weights);
+            let one_prefix = one.install(|| sumcheck_coefficients_prefix(&evals, &weights));
+            assert_eq!(par_prefix, ser_prefix, "⛔ prefix at 2^{log}: the parallel coefficients differ from the serial pair fold");
+            assert_eq!(par_prefix, one_prefix, "⛔ prefix at 2^{log}: the global pool and one thread differ");
+            // suffix: pair i is (evals[2i], evals[2i + 1]) with (weights[2i], weights[2i + 1])
+            let ser_suffix = (0..half).fold((EF::ZERO, EF::ZERO), |acc, i| round_step(acc, evals[2 * i], evals[2 * i + 1], weights[2 * i], weights[2 * i + 1]));
+            let par_suffix = sumcheck_coefficients_suffix(&evals, &weights);
+            let one_suffix = one.install(|| sumcheck_coefficients_suffix(&evals, &weights));
+            assert_eq!(par_suffix, ser_suffix, "⛔ suffix at 2^{log}: the parallel coefficients differ from the serial pair fold");
+            assert_eq!(par_suffix, one_suffix, "⛔ suffix at 2^{log}: the global pool and one thread differ");
+        }
+    }
 
     // Reference implementation: evaluate each constraint's combined polynomial at
     // the appropriately sliced challenge and sum. Used to cross-check the fast path.

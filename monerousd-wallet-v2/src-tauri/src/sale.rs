@@ -129,8 +129,10 @@ static OFFERS: LazyLock<Mutex<Vec<serde_json::Value>>> = LazyLock::new(|| Mutex:
 static DONE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// Bonds this wallet has said it is posting (its own letters to itself): never posted a second time.
 static POSTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-/// SELLER: the deposit each sale expects: sale id → (reference, amount).
-static DEPOSITS: LazyLock<Mutex<HashMap<String, ([u8; 16], u64)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Rebuilt from the seller's letters. Switching wallets keeps another
+/// seller's sale identifiers, references and amounts out of the response.
+type DepositBook = HashMap<([u8; 32], String), ([u8; 16], u64)>;
+static DEPOSITS: LazyLock<Mutex<DepositBook>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// RELAY: pickups this wallet agreed to hold: bond id → (buyer, title).
 static PICKUPS: LazyLock<Mutex<HashMap<String, (String, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// BUYER: one download that arrived. It is written to the device's downloads folder the moment its key opens it, so a
@@ -153,8 +155,9 @@ static PINS: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(|| 
 /// BUYER: a tracking number a seller named and this wallet's owner has not accepted: sale id → tracking number. It
 /// proves nothing and releases nothing. O1-FOOTPRINT-REVIEWED: RAM only, one entry per open purchase.
 static PIN_OFFERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-/// SELLER: the download parts this wallet has taken with its key this session (each is taken once).
-static DELIVERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// The same session-only entry per submitted download part also records
+/// the checked gross amount. An unknown output still prevents resubmission.
+static DELIVERED: LazyLock<Mutex<HashMap<String, Option<u64>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// RELAY: does this wallet take pickups? Off at every start; its owner switches it on.
 static RELAY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -195,8 +198,11 @@ struct Terms {
 }
 
 /// The seller's mark over an offer: only the wallet that made the offer can produce or check it.
-fn offer_mark(t: &Terms, nonce: &str, title_in_link: &str) -> Result<String, String> {
-    let out_sk = WALLET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.out_sk).ok_or_else(|| "no wallet open".to_string())?;
+fn offer_mark(t: &Terms, nonce: &str, title_in_link: &str) -> Result<(String, [u8; 32]), String> {
+    // The seller identity is local only. Capture it with the wallet that
+    // authenticates the terms, never from a later selection.
+    let (out_sk, seller) = WALLET.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .map(|w| (w.out_sk, wallet_log_key_id(&w.scan_ek))).ok_or_else(|| "no wallet open".to_string())?;
     let key = blake3::derive_key("MonerousD 2026-11-10 sale offer mark v2", &out_sk);
     let mut h = blake3::Hasher::new_keyed(&key);
     for v in [t.amount, t.hours, t.period, t.deposit, t.bond] {
@@ -212,7 +218,7 @@ fn offer_mark(t: &Terms, nonce: &str, title_in_link: &str) -> Result<String, Str
             h.update(f.as_bytes());
         }
     }
-    Ok(hex::encode(&h.finalize().as_bytes()[..16]))
+    Ok((hex::encode(&h.finalize().as_bytes()[..16]), seller))
 }
 
 /// An offer's fields as one object: `{s, a, h, p, n, k, t}` and `d`, `b` (zero when the link leaves them out).
@@ -353,7 +359,7 @@ fn offer_made(terms: Terms, t: &str, nonce: Option<String>, as_name: Option<&str
             hex::encode(raw)
         }
     };
-    let k = offer_mark(&terms, &nonce, t)?;
+    let (k, _) = offer_mark(&terms, &nonce, t)?;
     let mut link = format!("{LINK_HEAD}s={seller}&a={amount}&h={hours}&p={period}&n={nonce}&k={k}&t={t}");
     if deposit != 0 {
         link.push_str(&format!("&d={deposit}"));
@@ -397,9 +403,11 @@ pub fn read(link: &str) -> Result<serde_json::Value, String> {
             "mode": "subscription", "status": "open", "merchant": who, "title": t.title,
             "amount_atomic": t.amount, "amount_usdm": atomic_to_usdm(t.amount), "period": t.period,
             "sentence": format!(
-                "Subscribe to {1} from {who}: ${0:.2} now, then ${0:.2} every {every}. Cancel any time; a payment for a period that has not started is refunded.",
-                atomic_to_usdm(t.amount),
-                approval_short(&t.title, 60)
+                "Subscribe to {1} from {who} for {0} now, then {0} every {every}. A cancellation before the next period can return {2} after a {3} fee on that payment. Check Wallet for confirmation.",
+                crate::usd_plain(t.amount),
+                approval_short(&t.title, 60),
+                crate::usd_plain(vault_ops::claim_credit(t.amount).ok_or("The payment does not cover its fee.")?),
+                crate::usd_plain(P2P_FEE_ATOMIC)
             ),
         }));
     }
@@ -408,22 +416,22 @@ pub fn read(link: &str) -> Result<serde_json::Value, String> {
             "mode": "download", "status": "open", "merchant": who, "title": t.title,
             "amount_atomic": t.amount, "amount_usdm": atomic_to_usdm(t.amount), "hours": t.hours,
             "sentence": format!(
-                "Buy {} from {who} for ${:.2}: a download. Your wallet checks the file's proof before it asks you to pay; the file's key arrives with your payment, or the payment returns within {days}.",
+                "Buy {} from {who} for {}: a download. Your wallet checks the file's proof before it asks you to pay. After {days}, check Wallet to claim any undelivered payment.",
                 approval_short(&t.title, 60),
-                atomic_to_usdm(t.amount)
+                crate::usd_plain(t.amount)
             ),
         }));
     }
     let mut sentence = format!(
-        "Pay ${:.2} to {who} for {}. Held in escrow until you confirm receipt; refunded to you if it is not delivered within {days}.",
-        atomic_to_usdm(t.amount),
+        "Pay {} to {who} for {}. Held in escrow until you confirm receipt. You can request a refund if it is not delivered within {days}.",
+        crate::usd_plain(t.amount),
         approval_short(&t.title, 60)
     );
     if t.deposit != 0 {
-        sentence.push_str(&format!(" ${:.2} of it is a deposit: paid to the seller now and not refundable.", atomic_to_usdm(t.deposit)));
+        sentence.push_str(&format!(" {} of it is a deposit. It goes to the seller now and is not refundable.", crate::usd_plain(t.deposit)));
     }
     if t.bond != 0 {
-        sentence.push_str(&format!(" The seller locks a ${:.2} delivery bond that becomes yours if it is not delivered.", atomic_to_usdm(t.bond)));
+        sentence.push_str(&format!(" The seller locks a {} delivery bond that becomes yours if it is not delivered.", crate::usd_plain(t.bond)));
     }
     Ok(serde_json::json!({
         "mode": "protected", "status": "open", "merchant": who, "title": t.title,
@@ -448,10 +456,77 @@ fn deposit_reference(offer: &serde_json::Value, sale: &str) -> [u8; 16] {
     out
 }
 
+// Recompute on every review and before consent. Each escrow part costs
+// one fee to fund and one to return. The separate deposit never enters
+// this subtotal. The quoted parts are the ones used for the requests.
+fn sale_funding(mode: &str, amount: u64, deposit: u64, parts: &[u64]) -> Result<serde_json::Value, String> {
+    if parts.len() > MAX_PARTS || (mode == "subscription" && parts.len() != 1) {
+        return Err("Your money is in too many small pieces for this. Nothing was sent.".to_string());
+    }
+    let escrow = amount.checked_sub(deposit).ok_or("Invalid deposit.")?;
+    let (fees, total, refund) = vault_ops::funding_costs(escrow, parts).ok_or("Cannot verify the purchase price and fees.")?;
+    amount.checked_add(fees).ok_or("Cannot represent the purchase total.")?;
+    Ok(serde_json::json!({
+        "mode": mode, "amount_atomic": amount, "deposit_atomic": deposit, "parts": parts.len(),
+        "funding_fee_atomic": fees.to_string(), "funding_total_atomic": total.to_string(),
+        "refund_atomic": refund.to_string()
+    }))
+}
+
+fn sale_plan(shown: &serde_json::Value) -> Result<(Vec<u64>, serde_json::Value), String> {
+    let amount = shown["amount_atomic"].as_u64().ok_or("No purchase amount.")?;
+    let mode = shown["mode"].as_str().ok_or("No purchase type.")?;
+    let deposit = if mode == "protected" { shown["deposit_atomic"].as_u64().ok_or("Invalid deposit.")? } else { 0 };
+    let parts = vault_ops::parts_for(amount.checked_sub(deposit).ok_or("Invalid deposit.")?)?;
+    let funding = sale_funding(mode, amount, deposit, &parts)?;
+    Ok((parts, funding))
+}
+
+fn funding_sentence(quote: &serde_json::Value, review: Option<&serde_json::Value>) -> Result<String, String> {
+    if review.is_some_and(|seen| seen != quote) {
+        return Err("The sale price, deposit or fees changed. Review the link again. Nothing was sent.".into());
+    }
+    let money = |key: &str| quote[key].as_str().and_then(|s| s.parse::<u64>().ok()).map(crate::usd_plain)
+        .ok_or("Invalid funding quote.");
+    let fee = money("funding_fee_atomic")?;
+    let label = if quote["deposit_atomic"] != 0 {
+        "The deposit has a separate network fee that is not included. Escrow subtotal"
+    } else if quote["mode"] == "subscription" {
+        "Total per period"
+    } else {
+        "Total"
+    };
+    Ok(format!(" {label} {} including {fee} in funding fees. Returning all parts would credit {} after another {fee} in fees.",
+        money("funding_total_atomic")?, money("refund_atomic")?))
+}
+
+#[test]
+fn sale_review_binds_the_funding_cost_of_all_parts() {
+    let q = sale_funding("protected", 125_000_001, 0, &[75_000_001, 50_000_000]).expect("two parts");
+    let text = funding_sentence(&q, Some(&q)).expect("same terms");
+    assert!(text.contains("$1.25200001") && text.contains("$0.002") && text.contains("$1.24800001"));
+    for key in ["parts","mode","amount_atomic","deposit_atomic","funding_fee_atomic","funding_total_atomic","refund_atomic"] {
+        let mut altered = q.clone();
+        altered[key] = serde_json::Value::Null;
+        assert!(funding_sentence(&q, Some(&altered)).is_err());
+    }
+    let deposit = sale_funding("protected", 125_000_001, 25_000_000, &[50_000_001,50_000_000]).expect("deposit");
+    let subtotal = funding_sentence(&deposit, Some(&deposit)).expect("escrow only");
+    assert!(subtotal.contains("separate") && subtotal.contains("$1.00200001") && subtotal.contains("$0.99800001"));
+    assert!(sale_funding("subscription", 125_000_001, 0, &[75_000_001, 50_000_000]).is_err());
+    assert!(sale_funding("protected", 1, 2, &[1]).is_err());
+    assert!(sale_funding("protected", u64::MAX, 100_000_000, &[u64::MAX - 100_000_000]).is_err());
+    assert!(sale_funding("download", 17_000_000, 0, &[1_000_000; 17]).is_err());
+}
+
 /// BUYER: buy what the link offers. `approve` is asked the one sentence first. The request goes to the seller's wallet;
 /// the money is locked by [`sync`] the moment the seller's wallet answers. `relay` is a pickup point the buyer chose
 /// (a @name or an address): its wallet is asked to hold the parcel under a custody bond.
 pub fn buy(link: &str, relay: Option<&str>, approve: &dyn Fn(String) -> Result<(), String>) -> Result<serde_json::Value, String> {
+    buy_reviewed(link, relay, None, approve)
+}
+
+fn buy_reviewed(link: &str, relay: Option<&str>, review: Option<&serde_json::Value>, approve: &dyn Fn(String) -> Result<(), String>) -> Result<serde_json::Value, String> {
     let offer = offer_fields(link)?;
     let shown = read(link)?;
     let t = terms_of(&offer)?;
@@ -493,6 +568,11 @@ pub fn buy(link: &str, relay: Option<&str>, approve: &dyn Fn(String) -> Result<(
         }
         None => None,
     };
+    // Choose the actual parts before approval. The requests below use
+    // this same split, so every fee in the displayed total is accounted for.
+    let (parts, mut order) = sale_plan(&shown)?;
+    sentence.push_str(&funding_sentence(&order, review)?);
+    order["waiting_for_seller"] = true.into();
     approve(sentence)?;
     let now = node_chain_time_ms();
     if now == 0 {
@@ -500,11 +580,6 @@ pub fn buy(link: &str, relay: Option<&str>, approve: &dyn Fn(String) -> Result<(
     }
     // a subscription's first period starts now (the merchant collects it within the hour); a purchase is held for `h`
     let (due, kind) = if t.period != 0 { (now, "sub") } else { (now.saturating_add(t.hours.saturating_mul(HOUR_MS)), "") };
-    // one part per note that funds the purchase: one, unless no single note covers what goes into escrow
-    let parts = vault_ops::parts_for(t.amount - t.deposit)?;
-    if parts.len() > MAX_PARTS || (t.period != 0 && parts.len() != 1) {
-        return Err("your money is in too many small pieces for this. Nothing was sent.".to_string());
-    }
     let mut requests = match &t.dl {
         // a download: every part is locked under the listing's one delivery lock
         Some(dl) => parts.iter().map(|a| vault_ops::key_request(&t.title, *a, due, &dl.lock)).collect::<Result<Vec<_>, _>>()?,
@@ -520,7 +595,8 @@ pub fn buy(link: &str, relay: Option<&str>, approve: &dyn Fn(String) -> Result<(
         Buying { seller: seller.clone(), offer: offer.clone(), requests: requests.clone(), fundeds: vec![None; requests.len()], period: t.period, deposit_paid: false, relay, custody: None, download },
     );
     send(&seller, "request", &serde_json::json!({ "offer": offer, "requests": requests }))?;
-    Ok(serde_json::json!({ "id": id, "waiting_for_seller": true, "amount_atomic": t.amount, "parts": parts.len() }))
+    order["id"] = id.into();
+    Ok(order)
 }
 
 /// BUYER: confirm receipt. The codes go to the seller's wallet (and the relay's, for a pickup), which take their money
@@ -555,12 +631,13 @@ pub fn call_off(id: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Is this offer one THIS wallet made, unaltered? The seller's whole memory of an offer is this check.
-fn own_offer(offer: &serde_json::Value) -> Result<Terms, String> {
+fn own_offer(offer: &serde_json::Value) -> Result<(Terms, [u8; 32]), String> {
     let t = terms_of(offer)?;
-    if offer_mark(&t, word(offer, "n"), word(offer, "t"))? != word(offer, "k") {
+    let (mark, seller) = offer_mark(&t, word(offer, "n"), word(offer, "t"))?;
+    if mark != word(offer, "k") {
         return Err("that request is not for a sale this wallet offered".to_string());
     }
-    Ok(t)
+    Ok((t, seller))
 }
 
 /// Do these requests ask for exactly what the offer states: the escrowed price in the purchase parts, and the delivery
@@ -578,6 +655,40 @@ fn requests_match(t: &Terms, requests: &[serde_json::Value]) -> bool {
         }
     });
     price == Some(t.amount - t.deposit) && bond_ok && kind_ok
+}
+
+// One claim fee per distinct vault. This summarizes local submissions
+// only. A file arriving and a merchant's final balance are separate facts.
+fn download_proceeds(requests: &[serde_json::Value], submitted: &HashMap<String, Option<u64>>) -> Option<(u64, u64)> {
+    let mut seen = HashSet::new();
+    let (mut gross, mut credit) = (0u64, 0u64);
+    for request in requests {
+        let id = id_of(request);
+        let amount = amount_of(request);
+        if id.is_empty() || !seen.insert(id.clone()) || submitted.get(&id) != Some(&Some(amount)) {
+            return None;
+        }
+        gross = gross.checked_add(amount)?;
+        credit = credit.checked_add(vault_ops::claim_credit(amount)?)?;
+    }
+    (credit > 0).then_some((credit, gross.checked_sub(credit)?))
+}
+
+#[test]
+fn download_proceeds_require_each_submitted_part() {
+    let a = 9_007_199_254_740_993u64;
+    let b = P2P_FEE_ATOMIC + 1;
+    let parts = [serde_json::json!({"id":"a","amount":a}), serde_json::json!({"id":"b","amount":b})];
+    let mut submitted = HashMap::from([("a".to_string(), Some(a))]);
+    assert_eq!(download_proceeds(&parts, &submitted), None);
+    for value in [None, Some(b - 1), Some(b + 1)] {
+        submitted.insert("b".into(), value);
+        assert_eq!(download_proceeds(&parts, &submitted), None);
+    }
+    submitted.insert("b".into(), Some(b));
+    assert_eq!(download_proceeds(&parts, &submitted), Some((a - P2P_FEE_ATOMIC + 1, 2 * P2P_FEE_ATOMIC)));
+    assert_eq!(download_proceeds(&[parts[0].clone(), parts[0].clone()], &submitted), None);
+    assert_eq!(download_proceeds(&[], &submitted), None);
 }
 
 /// SELLER: the key and salt of a download this wallet listed, re-derived from the offer's nonce. `None` when they are
@@ -663,13 +774,41 @@ fn save_file_in(folder: &std::path::Path, name: &str, bytes: &[u8]) -> Result<st
     }
 }
 
-/// How much of a deposit this wallet has received: its own notes that name the deposit's reference.
-fn deposit_received(reference: &[u8; 16]) -> u64 {
-    let Ok(dk) = own_scan_dk() else { return 0 };
-    let s = SCAN.lock().unwrap_or_else(|e| e.into_inner());
-    s.as_ref()
-        .map(|st| st.owned.iter().filter(|n| n.asset == pq::USDM_ASSET_TAG && pq::note_carries_reference(&n.note, &dk, reference)).fold(0u64, |sum, n| sum.saturating_add(n.amount)))
-        .unwrap_or(0)
+fn seller_deposits(book: &DepositBook, merchant: [u8; 32]) -> Vec<(String, ([u8; 16], u64))> {
+    book.iter().filter(|((owner, _), _)| *owner == merchant)
+        .map(|((_, id), entry)| (id.clone(), *entry)).collect()
+}
+
+#[test]
+fn deposit_does_not_follow_a_wallet_switch() {
+    let mut book = DepositBook::new();
+    book.insert(([1; 32], "shared".into()), ([1; 16], 50));
+    book.insert(([2; 32], "shared".into()), ([2; 16], 60));
+    book.insert(([2; 32], "different".into()), ([3; 16], 70));
+    assert_eq!(seller_deposits(&book, [1; 32]), vec![("shared".into(), ([1; 16], 50))]);
+    assert_eq!(seller_deposits(&book, [2; 32]).len(), 2);
+    assert!(seller_deposits(&book, [3; 32]).is_empty());
+}
+
+fn deposit_summary(amount: u64, verified: bool, (received, finalized, parts): (u64, u64, usize)) -> serde_json::Value {
+    let complete = verified && amount > 0 && parts > 0 && amount == received && amount == finalized;
+    serde_json::json!({ "amount_atomic": amount, "received_atomic": received,
+        "amount_exact": amount.to_string(), "received_exact": received.to_string(),
+        "final_exact": finalized.to_string(), "received_parts": parts, "final": complete })
+}
+
+#[test]
+fn deposit_finality_requires_all_referenced_money() {
+    let n = 9_007_199_254_740_993;
+    let complete = deposit_summary(n, true, (n,n,2));
+    assert_eq!(complete["final"], true);
+    assert_eq!(complete["final_exact"], "9007199254740993");
+    assert_eq!(complete["received_parts"], 2);
+    for row in [(n,n-1,2),(n+1,n,3),(n-1,n-1,1),(n,n,0)] {
+        assert_eq!(deposit_summary(n, true, row)["final"], false);
+    }
+    assert_eq!(deposit_summary(n, false, (n,n,2))["final"], false);
+    assert_eq!(deposit_summary(0, true, (0,0,0))["final"], false);
 }
 
 /// POSTER: post a bond exactly once. The note-to-self goes first: a wallet restarted between the two finds the note
@@ -691,7 +830,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
         // SELLER: a buyer asks. Accept only this wallet's own offer, on its terms, with no shorter deadline.
         "request" => {
             let (offer, requests) = (part("offer")?, list(v, "requests")?);
-            let Ok(t) = own_offer(&offer) else { return Ok(None) };
+            let Ok((t, _)) = own_offer(&offer) else { return Ok(None) };
             let now = node_chain_time_ms();
             if now == 0 {
                 return Err("the node did not answer".to_string());
@@ -773,7 +912,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
                     }
                     return Err("the seller's wallet named no address for the deposit".to_string());
                 }
-                if let Err(e) = wallet_send_atomic_referenced_blocking(pay_to, t.deposit, deposit_reference(&now.offer, &sale)) {
+                if let Err(e) = wallet_send_atomic_referenced_blocking(pay_to, t.deposit, deposit_reference(&now.offer, &sale), None) {
                     if let Some(entry) = locked(&BUYING).get_mut(&sale) {
                         entry.deposit_paid = false;
                     }
@@ -797,7 +936,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
         // SELLER: the buyer says the money is locked. Recompute each vault; the wallet's own node says when it is held.
         "funded" | "code" => {
             let (offer, requests, fundeds) = (part("offer")?, list(v, "requests")?, list(v, "fundeds")?);
-            let Ok(t) = own_offer(&offer) else { return Ok(None) };
+            let Ok((t, seller)) = own_offer(&offer) else { return Ok(None) };
             let title = t.title.clone();
             if !requests_match(&t, &requests) || requests.len() != fundeds.len() {
                 return Ok(None);
@@ -808,7 +947,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
             }
             let sale = id_of(&requests[0]);
             if t.deposit != 0 {
-                locked(&DEPOSITS).insert(sale.clone(), (deposit_reference(&offer, &sale), t.deposit));
+                locked(&DEPOSITS).insert((seller, sale.clone()), (deposit_reference(&offer, &sale), t.deposit));
             }
             let in_escrow = |r: &serde_json::Value| vault_ops::order_status(&id_of(r)).is_ok_and(|st| st["locked"] == true);
             if let Some(dl) = &t.dl {
@@ -819,21 +958,27 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
                 let mut waiting = false;
                 for request in &requests {
                     let id = id_of(request);
-                    if locked(&DELIVERED).contains(&id) {
+                    if locked(&DELIVERED).contains_key(&id) {
                         continue;
                     }
                     if !in_escrow(request) {
                         waiting = true;
                         continue;
                     }
-                    vault_ops::order_deliver(&id, key, salt)?;
-                    locked(&DELIVERED).insert(id);
+                    let sent = vault_ops::order_deliver(&id, key, salt)?;
+                    let amount = amount_of(request);
+                    let checked = vault_ops::claim_summary(&id, amount, &sent).map(|_| amount);
+                    locked(&DELIVERED).insert(id, checked);
                 }
                 if waiting {
                     return Err("part of the buyer's payment is not in escrow yet".to_string());
                 }
                 let _ = send(from, "key", &serde_json::json!({ "offer": offer, "sale": sale, "key": vault_ops::lanes_hex(&key) }));
-                return Ok(Some(format!("Paid: {title}. The buyer has the download's key.")));
+                return Ok(Some(match download_proceeds(&requests, &locked(&DELIVERED)) {
+                    Some((credit, fees)) => format!("Download claim submitted for {title}. {} pending after {} in fees. Final credit and buyer receipt unverified.",
+                        crate::usd_plain(credit), crate::usd_plain(fees)),
+                    None => format!("Download claim status uncertain for {title}. Check Activity."),
+                }));
             }
             if kind == "funded" {
                 if let Some(bond) = requests.iter().find(|r| is_bond(r)) {
@@ -857,7 +1002,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
                 }
                 vault_ops::order_release(code)?;
             }
-            Ok(Some(format!("Paid: {title}.")))
+            Ok(Some(format!("Payment claimed for {title}. Final credit unverified.")))
         }
         // BUYER: the seller's letter with a download's key (the same key its payment published on the chain). Taken only
         // if it is the key of the lock the offer states and it opens the sealed content this wallet checks again here.
@@ -943,7 +1088,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
             match notice::check(&notice::carriers(), &sale, &tracking, pinned_at, &shown, &proof) {
                 Ok(carrier) => {
                     i_have_it(&sale)?;
-                    Ok(Some(format!("{title}: {carrier} delivered it. Your payment was released to the seller.")))
+                    Ok(Some(format!("{title}: {carrier} delivered it. Confirmation sent. Seller credit unverified.")))
                 }
                 Err(why) => Ok(Some(format!("{title}: a delivery proof arrived and was not accepted ({why}). Nothing was released."))),
             }
@@ -1018,7 +1163,7 @@ fn handle(kind: &str, from: &str, v: &serde_json::Value) -> Result<Option<String
         // parcel is never picked up. Watched only for this wallet's own offer and for at least its price.
         "custody" => {
             let (offer, fields) = (part("offer")?, part("fields")?);
-            let Ok(t) = own_offer(&offer) else { return Ok(None) };
+            let Ok((t, _)) = own_offer(&offer) else { return Ok(None) };
             if amount_of(&fields) < t.amount {
                 return Ok(None);
             }
@@ -1304,8 +1449,14 @@ fn collect_started() -> Vec<String> {
     let mut said = Vec::new();
     for o in vault_ops::open_orders().into_iter().filter(|o| o.kind == "sub" && o.role == "seller" && o.state == "locked") {
         let Ok(st) = vault_ops::order_status(&o.id) else { continue };
-        if st["locked"] == true && st["deadline_passed"] == true && vault_ops::order_collect(&o.id).is_ok() {
-            said.push(format!("Collected: {} ${:.2}.", o.title, atomic_to_usdm(o.amount)));
+        if st["locked"] == true && st["deadline_passed"] == true {
+            let Ok(sent) = vault_ops::order_collect(&o.id) else { continue };
+            let net = sent["collection"]["credit_atomic"].as_str().and_then(|s| s.parse::<u64>().ok());
+            said.push(match net {
+                Some(amount) => format!("Collection submitted for {}. {} pending after a {} fee. Final credit unverified.",
+                    o.title, crate::usd_plain(amount), crate::usd_plain(P2P_FEE_ATOMIC)),
+                None => format!("Collection status uncertain for {}. Check Activity.", o.title),
+            });
         }
     }
     said
@@ -1317,7 +1468,7 @@ fn claim_due() -> Vec<String> {
     for o in vault_ops::open_orders().into_iter().filter(|o| o.kind == "bond" && o.role == "beneficiary" && o.state == "locked") {
         let Ok(st) = vault_ops::order_status(&o.id) else { continue };
         if st["locked"] == true && st["deadline_passed"] == true && vault_ops::order_reclaim(&o.id).is_ok() {
-            said.push(format!("{}: not picked up. The relay's custody bond of ${:.2} is yours.", o.title, atomic_to_usdm(o.amount)));
+            said.push(format!("{} was not picked up. The relay's custody bond of {} is yours.", o.title, crate::usd_plain(o.amount)));
         }
     }
     said
@@ -1343,36 +1494,79 @@ fn renew_started() -> Vec<String> {
         if send(&b.seller, "request", &serde_json::json!({ "offer": b.offer, "requests": [request.clone()] })).is_err() {
             continue;
         }
-        let mut all = locked(&BUYING);
-        all.remove(&key);
-        all.insert(id_of(&request), Buying { requests: vec![request], fundeds: vec![None], download: None, ..b });
-        said.push(format!("Subscription renewed: the next payment for {title} is scheduled."));
+        if advance_subscription(&mut locked(&BUYING), &key, request) {
+            said.push(format!("Next payment requested for {title}. Funding unverified."));
+        }
     }
     said
 }
 
-/// SUBSCRIBER: stop a subscription. The payment set aside for a period that has not started comes back now; nothing
-/// further is set aside.
+// The session map is the sole schedule. A stale read awaiting the seller
+// cannot reinstate a cancelled subscription or advance the same period twice.
+fn advance_subscription(all: &mut HashMap<String, Buying>, key: &str, request: serde_json::Value) -> bool {
+    let Some(previous) = all.remove(key) else { return false };
+    all.insert(id_of(&request), Buying { requests: vec![request], fundeds: vec![None], download: None, ..previous });
+    true
+}
+
+#[test]
+fn cancelled_or_advanced_period_cannot_restart() {
+    let mut all = HashMap::new();
+    let next = serde_json::json!({"id":"next"});
+    assert!(!advance_subscription(&mut all, "old", next.clone()));
+    assert!(all.is_empty());
+    all.insert("old".to_string(), Buying {
+        seller: String::new(), offer: serde_json::Value::Null, requests: vec![serde_json::json!({"id":"old"})],
+        fundeds: vec![Some(serde_json::Value::Null)], period: 24, deposit_paid: false, relay: None, custody: None, download: None,
+    });
+    assert!(advance_subscription(&mut all, "old", next.clone()));
+    assert!(!advance_subscription(&mut all, "old", serde_json::json!({"id":"other"})));
+    assert_eq!(all.len(), 1);
+    assert_eq!(all["next"].requests, vec![next]);
+    assert_eq!(all["next"].fundeds, vec![None]);
+}
+
+fn subscription_order(id: &str) -> Result<vault_ops::VaultOrder, String> {
+    vault_ops::open_orders().into_iter().find(|o| o.id == id && o.role == "buyer" && o.kind == "sub")
+        .ok_or_else(|| "Check the latest subscription period in Wallet.".to_string())
+}
+
+/// Stopping local renewal, submitting a refund and seeing a final wallet
+/// credit are distinct. Never infer a started period from a failed call.
 pub fn cancel(id: &str) -> Result<serde_json::Value, String> {
-    let key = locked(&BUYING).iter().find(|(_, b)| b.requests.iter().any(|r| id_of(r) == id)).map(|(k, _)| k.clone());
-    if let Some(k) = key {
-        locked(&BUYING).remove(&k);
+    let order = subscription_order(id)?;
+    // Each subscription period is exactly one note, keyed by its own id.
+    let stopped = locked(&BUYING).remove(id).is_some();
+    let mut out = serde_json::json!({"id": id, "renewal_stopped": stopped, "refund_status": "uncertain"});
+    let now = node_chain_time_ms();
+    if now > 0 && now / HOUR_MS >= order.t_h {
+        out["refund_status"] = "period_started".into();
+    } else if let Ok(sent) = vault_ops::order_cancel(id) {
+        if let Some(refund) = sent.get("refund") {
+            out["refund_status"] = "submitted".into();
+            out["refund"] = refund.clone();
+        }
     }
-    match vault_ops::order_cancel(id) {
-        Ok(_) => Ok(serde_json::json!({ "cancelled": true, "returned": true })),
-        // the period it paid for has started: that payment is the merchant's; nothing more will be set aside
-        Err(_) => Ok(serde_json::json!({ "cancelled": true, "returned": false })),
-    }
+    Ok(out)
 }
 
 /// SELLER: what each sale's deposit stands at: sale id → `{amount_atomic, received_atomic}`.
-pub fn deposits() -> serde_json::Value {
-    let all: Vec<(String, ([u8; 16], u64))> = locked(&DEPOSITS).iter().map(|(k, v)| (k.clone(), *v)).collect();
+pub fn deposits() -> Result<serde_json::Value, String> {
     let mut out = serde_json::Map::new();
+    let (checkout, dk) = {
+        let wallet = WALLET.lock().unwrap_or_else(|e| e.into_inner());
+        let w = wallet.as_ref().ok_or("No wallet open.")?;
+        (CheckoutIdentity::new(&w.scan_ek), w.scan_dk.to_vec())
+    };
+    let all = seller_deposits(&locked(&DEPOSITS), checkout.merchant);
+    if all.is_empty() { return Ok(serde_json::Value::Object(out)); }
+    let balance = wallet_balance_impl()?;
+    let verified = balance["balance_verified"] == true && balance["verdict"] == "verified";
     for (sale, (reference, amount)) in all {
-        out.insert(sale, serde_json::json!({ "amount_atomic": amount, "received_atomic": deposit_received(&reference) }));
+        out.insert(sale, deposit_summary(amount, verified, checkout.received(&dk, &reference)?));
     }
-    serde_json::Value::Object(out)
+    if !checkout.still_open() { return Err("Wallet changed during the deposit check.".into()); }
+    Ok(serde_json::Value::Object(out))
 }
 
 /// RELAY: the pickups this wallet agreed to hold, each with whether its bond is ready to post or already locked.
@@ -1426,12 +1620,14 @@ pub async fn sale_offer_download(title: String, amount_usdm: f64, hours: u64, na
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = veil_site::b64_decode(&base64).ok_or_else(|| "the file could not be read".to_string())?;
         let price = usdmd_node::veil::storage_price_atomic(bytes.len() as u64 + 400_000);
+        let amount = usdm_to_atomic(amount_usdm)?;
         require_user_approval(format!(
-            "List {} as a download for ${amount_usdm:.2}. Its sealed copy is stored on the network for about ${:.2}, paid once",
+            "List {} as a download for {}. Its sealed copy is stored on the network for about {}, paid once",
             approval_short(&title, 60),
-            atomic_to_usdm(price)
+            crate::usd_plain(amount),
+            crate::usd_plain(price)
         ))?;
-        offer_download(&title, usdm_to_atomic(amount_usdm)?, hours, &name, &bytes, as_name.as_deref())
+        offer_download(&title, amount, hours, &name, &bytes, as_name.as_deref())
     })
     .await
     .map_err(|e| format!("sale_offer_download task failed: {e}"))?
@@ -1500,7 +1696,12 @@ pub async fn sale_download_saved(id: String) -> Result<serde_json::Value, String
 #[tauri::command]
 pub async fn sale_cancel(id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        require_user_approval("Cancel this subscription".to_string())?;
+        let o = subscription_order(&id)?;
+        let net = vault_ops::claim_credit(o.amount).ok_or("The subscription amount does not cover its fee.")?;
+        require_user_approval(format!(
+            "Stop renewal for {}? If the {} payment is held and its period has not started, request {} back after a {} fee.",
+            approval_short(&o.title, 60), crate::usd_plain(o.amount), crate::usd_plain(net), crate::usd_plain(P2P_FEE_ATOMIC)
+        ))?;
         cancel(&id)
     })
     .await
@@ -1519,12 +1720,17 @@ pub async fn sale_groups() -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 pub async fn sale_read(link: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || read(&link)).await.map_err(|e| format!("sale_read task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut shown = read(&link)?;
+        shown["funding"] = sale_plan(&shown)?.1;
+        Ok(shown)
+    }).await.map_err(|e| format!("sale_read task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn sale_buy(link: String, relay: Option<String>) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || buy(&link, relay.as_deref(), &require_user_approval)).await.map_err(|e| format!("sale_buy task failed: {e}"))?
+pub async fn sale_buy(link: String, relay: Option<String>, review: serde_json::Value) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || buy_reviewed(&link, relay.as_deref(), Some(&review), &require_user_approval))
+        .await.map_err(|e| format!("sale_buy task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1554,7 +1760,7 @@ pub async fn sale_sync() -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 pub async fn sale_deposits() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(deposits).await.map_err(|e| format!("sale_deposits task failed: {e}"))
+    tauri::async_runtime::spawn_blocking(deposits).await.map_err(|e| format!("sale_deposits task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1581,8 +1787,8 @@ pub async fn sale_parcel_received(id: String) -> Result<serde_json::Value, Strin
     tauri::async_runtime::spawn_blocking(move || {
         let amount = vault_ops::order_status(&id)?.get("amount").and_then(|a| a.as_u64()).unwrap_or(0);
         require_user_approval(format!(
-            "Take custody of this parcel: ${:.2} of your money is locked as a bond until the buyer picks it up, and is lost if it is not picked up by the deadline",
-            atomic_to_usdm(amount)
+            "Taking custody locks {} of your money as a bond until the buyer picks up the parcel. You lose the bond if the buyer misses the deadline.",
+            crate::usd_plain(amount)
         ))?;
         parcel_received(&id)
     })
@@ -1625,6 +1831,10 @@ mod tests {
     fn a_deposit_and_a_bond_are_said_before_the_tap_and_bad_terms_are_refused() {
         let with = "monerousd:sale?s=@corner&a=42000000000&h=72&p=0&n=00aa11bb22cc33dd&k=0123456789abcdef0123456789abcdef&t=Table&d=10000000000&b=2100000000";
         let shown = read(with).expect("a readable offer");
+        let precise = read(&with.replace("42000000000", "42000000001").replace("10000000000", "10000000001")
+            .replace("2100000000", "2100000001")).expect("a sub-cent price");
+        let text = precise["sentence"].as_str().unwrap();
+        assert!(text.contains("$420.00000001") && text.contains("$100.00000001") && text.contains("$21.00000001"), "{text}");
         let s = shown["sentence"].as_str().unwrap();
         assert!(s.contains("$100.00 of it is a deposit") && s.contains("$21.00 delivery bond"), "{s}");
         assert_eq!((shown["deposit_atomic"].as_u64(), shown["bond_atomic"].as_u64()), (Some(10_000_000_000), Some(2_100_000_000)));

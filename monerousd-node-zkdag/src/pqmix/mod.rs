@@ -55,7 +55,7 @@ pub fn crowd() -> usize {
     CROWD.load(Ordering::Relaxed)
 }
 
-pub(crate) fn note_crowd(n: usize) {
+pub fn note_crowd(n: usize) {
     CROWD.store(n, Ordering::Relaxed);
 }
 
@@ -73,7 +73,7 @@ pub fn band_ids() -> Option<(String, Vec<String>)> {
     }
 }
 
-pub(crate) fn note_band_ids(me: &[u8; 32], others: &[[u8; 32]]) {
+pub fn note_band_ids(me: &[u8; 32], others: &[[u8; 32]]) {
     let text = |id: &[u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let own = format!("mix:{}", text(me));
     let mut all: Vec<String> = others.iter().map(|o| format!("mix:{}", text(o))).collect();
@@ -155,7 +155,7 @@ static TOR_OUTAGE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// reach a live process without root. Unset, this is one cached read per call and is always false, so a node without the variable is unchanged.
 /// Limit: a peer's in-flight bulk answer can still finish, and this node still answers a bulk ask a peer opened over Tor.
 pub fn tor_outage() -> bool {
-    let Some(path) = TOR_OUTAGE_FILE.get_or_init(|| std::env::var_os("MONEROUSD_TEST_TOR_OUTAGE_FILE").map(std::path::PathBuf::from)) else {
+    let Some(path) = TOR_OUTAGE_FILE.get_or_init(|| crate::penv::var_os("MONEROUSD_TEST_TOR_OUTAGE_FILE").map(std::path::PathBuf::from)) else {
         return false;
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -179,13 +179,82 @@ pub fn push_route() -> bool {
     PUSH_ROUTE.load(Ordering::Relaxed)
 }
 
-pub(crate) fn note_push_route(on: bool) {
+pub fn note_push_route(on: bool) {
     PUSH_ROUTE.store(on, Ordering::Relaxed);
 }
 
 /// What carries this node now, as the move rule decided it (`runtime::tick_mode`): Tor until Tor is down Tor-wide and the debounce has passed,
 /// never Tor's reachability second by second, so a stall the rule rides out is never reported as a move.
-pub(crate) fn note_network_state(tor_carries: bool, mix_links: usize) {
+/// ⭐⭐ LF-6 — whether an aimed ask (a lock ask to a named committee member) rides OUR network now: the person chose our network
+/// alone, or Tor is down and this network carries this node (`note_network_state`). Otherwise Tor carries it, measured at a lock
+/// certificate in 8.0 s (run 34c); the node asks by the member's onion then, and by its hidden service address here.
+#[must_use]
+pub fn aimed_on_own() -> bool {
+    network_choice() == NetworkChoice::OwnOnly || NETWORK_STATE.load(Ordering::Relaxed) == STATE_MIX
+}
+
+/// ⭐⭐ LF-6 — the hidden services this node knows how to reach: address → (KEM key, intros), filed from peers' signed service
+/// gossip (`peer_directory::MixServiceGossip`). Bounded by [`SERVICES_KNOWN_MAX`] (the peer directory's own bound): the oldest
+/// filing leaves first. O1-FOOTPRINT-REVIEWED: at most 4,096 × (1,184 + 2 × 32 + 40) B ≈ 5.3 MB of RAM, f(fixed constants).
+static SERVICES: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], (Vec<u8>, Vec<packet::NodeId>, u64)>>> = std::sync::Mutex::new(None);
+pub const SERVICES_KNOWN_MAX: usize = crate::peer_directory::MAX_PEERS;
+static SERVICES_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// File (or refresh) a service's KEM key and intros.
+pub fn note_service(addr: [u8; 32], kem_pk: Vec<u8>, intros: Vec<packet::NodeId>) {
+    if !packet::kem_pk_is_valid(&kem_pk) || intros.len() > runtime::SERVICE_INTROS {
+        return;
+    }
+    let seq = SERVICES_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut g = SERVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.get_or_insert_with(std::collections::HashMap::new);
+    if !m.contains_key(&addr) && m.len() >= SERVICES_KNOWN_MAX {
+        if let Some(oldest) = m.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| *k) {
+            m.remove(&oldest);
+        }
+    }
+    m.insert(addr, (kem_pk, intros, seq));
+}
+
+/// A known service's KEM key and intros.
+#[must_use]
+pub fn service_of(addr: &[u8; 32]) -> Option<(Vec<u8>, Vec<packet::NodeId>)> {
+    let g = SERVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.as_ref()?.get(addr).map(|(k, i, _)| (k.clone(), i.clone()))
+}
+
+/// This node's own service, for its signed announcement: (address, KEM key, intros, generation). `None` while no mix runs.
+#[must_use]
+pub fn own_service() -> Option<([u8; 32], Vec<u8>, Vec<packet::NodeId>, u64)> {
+    runtime::running().map(|s| s.service_announcement())
+}
+
+/// The address form a `mix:` aimed ask names: `mix:` and the 64 hex digits of the service address.
+#[must_use]
+pub fn service_addr_string(addr: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(4 + 64);
+    s.push_str("mix:");
+    for b in addr {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// The service address a `mix:` string names (`None` for anything else).
+#[must_use]
+pub fn parse_service_addr(s: &str) -> Option<[u8; 32]> {
+    let hex = s.strip_prefix("mix:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn note_network_state(tor_carries: bool, mix_links: usize) {
     let state = if tor_carries {
         STATE_TOR
     } else if mix_links > 0 {
@@ -220,7 +289,7 @@ impl MixLeg {
             set_network_choice(c);
         }
         let _ = CHOICE_FILE.set(choice_path);
-        let mut seed_text = std::env::var("MONEROUSD_MIX_SEEDS").unwrap_or_default();
+        let mut seed_text = crate::penv::var("MONEROUSD_MIX_SEEDS").unwrap_or_default();
         if let Ok(file) = std::fs::read_to_string(state_dir.join("mix-seeds")) {
             for line in file.lines() {
                 let line = line.split('#').next().unwrap_or("").trim();
@@ -235,11 +304,14 @@ impl MixLeg {
             match CarrierAddr::parse(t) {
                 Some(a) if !seeds.contains(&a) && seeds.len() < MIX_SEEDS_MAX => seeds.push(a),
                 Some(_) => {}
-                None => eprintln!("[mix] a seed that is not a carrier address was refused"),
+                // MIX-SEED-PATH (lane o1, 2026-12-02): name the refused seed. MEASURED why: run 37's rig refused both its seeds for a
+                // '+' in a socket path and the line did not say which text, so an islanded rig took a code search to explain.
+                // DIGITAL-CASH-PRIVACY-REVIEWED: an operator's own seed setting (a relay face or a local socket path), to its own log.
+                None => eprintln!("[mix] a seed that is not a carrier address was refused: {:?} (a unix: path takes letters, digits and / _ - . only)", t.chars().take(120).collect::<String>()),
             }
         }
-        let unix_listen = std::env::var("MONEROUSD_MIX_UNIX").ok().map(std::path::PathBuf::from);
-        let relay_text = std::env::var("MONEROUSD_MIX_RELAY")
+        let unix_listen = crate::penv::var("MONEROUSD_MIX_UNIX").ok().map(std::path::PathBuf::from);
+        let relay_text = crate::penv::var("MONEROUSD_MIX_RELAY")
             .ok()
             .or_else(|| std::fs::read_to_string(state_dir.join("mix-relay-face")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()));
         let relay_face = match relay_text {
@@ -289,6 +361,17 @@ impl CellTransport for MixLeg {
             return false;
         }
         self.shared.ask(req, None, None, runtime_ask_idle_ms(req))
+    }
+    /// ⭐⭐ LF-6 — AN AIMED ASK ON OUR OWN NETWORK: a `mix:` address names a hidden service; the ask is sealed to it and carried
+    /// through one of its intros, and its answer returns on this node's own single-use reply block (`Shared::service_ask`). Only an
+    /// own-lock ask is carried today: its answer is one lock, which fits one reply block; any other aimed kind answers false and takes
+    /// the Tor leg (named open: the multi-block answer, docs/LOCK-FINAL-DEEP-AUDIT-20261202.md LF-6).
+    fn mix_request_to(&self, addr: &str, req: &[u8]) -> bool {
+        if !own_allowed() || req.first() != Some(&crate::spend_lock::BULK_REQ_KIND_LOCK_OWN) {
+            return false;
+        }
+        let Some(a) = parse_service_addr(addr) else { return false };
+        self.shared.service_ask(&a, req)
     }
     /// One follow per neighbour, through the same shared bound as the Tor lane's. A followed block is public, so this is the relay plane.
     fn bulk_follow_request(&self, req: &[u8]) -> usize {
@@ -463,6 +546,20 @@ mod floor_tests {
     /// MUST-STAY-GREEN: every `pqmix` pin; `NET_OWN=1` rigs (choice "own": our network carries, as before); `NET_OWN=relay` pay.
     /// TWO-PARTY-REVIEWED: one node's own choice of carrier, which has no second side; the crossing is `NET_OWN=relay` pay on real
     /// processes (Tor cut, crowd 0: the payment went at once).
+    /// A node started without `MONEROUSD_TEST_TOR_OUTAGE_FILE` never sees a Tor outage: every read answers false, so its links
+    /// behave exactly as before the switch existed (the outage is a real-node check's own lever, never a default).
+    /// TWO-PARTY-REVIEWED: one process's own switch read, which has no second side; the outage it makes is crossed on real
+    /// processes by the checks that set the variable (`NET_OWN=relay` pay with Tor cut).
+    #[test]
+    fn a_node_without_the_outage_switch_never_sees_tor_down() {
+        if crate::penv::var_os("MONEROUSD_TEST_TOR_OUTAGE_FILE").is_some() {
+            return; // this process was started as an outage check's node: the switch is that check's to read
+        }
+        for _ in 0..3 {
+            assert!(!tor_outage(), "⛔ no switch, no outage");
+        }
+    }
+
     #[test]
     fn the_floor_picks_tor_for_a_small_crowd_and_never_holds_a_payment_when_tor_is_down() {
         if network_choice() == NetworkChoice::OwnOnly {
@@ -474,6 +571,21 @@ mod floor_tests {
         let p = |n: usize| (1.0f64 / n as f64).powi(packet::HOPS as i32);
         assert!(p(ANON_FLOOR) <= 2f64.powi(-15) + 1e-15, "the floor holds a full-route compromise to 2^-15");
         assert!(p(ANON_FLOOR - 1) > 2f64.powi(-15), "and is the smallest crowd that does (derived, not tuned)");
+    }
+
+    /// A `mix:` service address is exactly `mix:` and 64 hex digits (the service's 32-byte key); a short, long, non-hex or
+    /// unprefixed string names no service, so nothing else is ever dialled as one.
+    // TWO-PARTY-REVIEWED: a parser over one string; the service it names (a peer's mix intro) is reached on real nodes by the mix
+    // lane (`runtime::ask`, the rig's `[mix-service]` lines).
+    #[test]
+    fn a_mix_service_address_is_mix_and_64_hex_digits_only() {
+        let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_service_addr(&format!("mix:{hex}")), Some(key), "the key round-trips");
+        assert_eq!(parse_service_addr(&format!("mix:{}", hex.to_uppercase())), Some(key), "upper-case hex names the same key");
+        for bad in [hex.clone(), format!("mix:{}", &hex[1..]), format!("mix:{hex}0"), format!("mix:{}zz", &hex[2..]), "mix:".to_string()] {
+            assert_eq!(parse_service_addr(&bad), None, "⛔ {bad} named a service");
+        }
     }
 }
 
@@ -536,6 +648,13 @@ pub fn relay_faces_ask_due(now_ms: u64) -> bool {
     }
     RELAY_FACES_LAST_ASK_MS.store(now_ms, Ordering::Relaxed);
     true
+}
+
+/// ⭐⭐ FIN-ASK-INBOX — hand a mix link that arrived over Tor on the onion mix port to the running mix (dropped when none runs).
+pub fn accept_onion_link(stream: carrier::BoxStream) {
+    if let Some(s) = runtime::running() {
+        s.accept_link(stream);
+    }
 }
 
 /// How long an ask may go without a fragment arriving. A follow waits on the server's hold first.

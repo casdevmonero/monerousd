@@ -141,6 +141,29 @@ impl<
     }
 }
 
+impl<
+    F: PrimeCharacteristicRing,
+    LinearLayers,
+    const WIDTH: usize,
+    const SBOX_DEGREE: u64,
+    const SBOX_REGISTERS: usize,
+    const HALF_FULL_ROUNDS: usize,
+    const PARTIAL_ROUNDS: usize,
+> Poseidon2Air<F, LinearLayers, WIDTH, SBOX_DEGREE, SBOX_REGISTERS, HALF_FULL_ROUNDS, PARTIAL_ROUNDS>
+{
+    /// MoneroUSD (SOLSTICE V8-c): evaluate ONE permutation's constraints over its columns inside an enclosing AIR (the batch
+    /// verifier lays permutations beside its own wiring columns); the same constraints this AIR's own `eval` emits.
+    pub fn eval_perm<AB: AirBuilder<F = F>>(
+        &self,
+        builder: &mut AB,
+        local: &Poseidon2Cols<AB::Var, WIDTH, SBOX_DEGREE, SBOX_REGISTERS, HALF_FULL_ROUNDS, PARTIAL_ROUNDS>,
+    ) where
+        LinearLayers: GenericPoseidon2LinearLayers<WIDTH>,
+    {
+        eval(self, builder, local);
+    }
+}
+
 pub(crate) fn eval<
     AB: AirBuilder,
     LinearLayers: GenericPoseidon2LinearLayers<WIDTH>,

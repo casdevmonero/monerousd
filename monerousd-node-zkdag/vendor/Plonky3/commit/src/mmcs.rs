@@ -59,11 +59,14 @@ pub trait Mmcs<T: Send + Sync + Clone>: Clone {
     ///
     /// There is deliberately no default body: a default would have to hash through `leaf`'s rows, which for a
     /// recomputing matrix is one full evaluation per row — every implementation streams for real.
+    /// ⭐ COMMIT-PAR (MonerousD 2026-11-29): `coset_rows` is `Fn + Sync`, so a tree may compute several cosets at once on direct
+    /// rayon (each coset's rows are a pure function of `leaf` and `k`); the digests are laid at fixed positions, so the tree is
+    /// byte-identical to the one-coset-at-a-time build.
     fn commit_streamed<M: Matrix<T>>(
         &self,
         leaf: M,
         cosets: usize,
-        coset_rows: impl FnMut(&M, usize) -> RowMajorMatrix<T>,
+        coset_rows: impl Fn(&M, usize) -> RowMajorMatrix<T> + Sync,
     ) -> (Self::Commitment, Self::ProverData<M>);
 
     /// ⭐ SPEED R4 (2026-11-10) — the rows of a commitment's ONE lazily-opened matrix that [`Self::open_batch`] at

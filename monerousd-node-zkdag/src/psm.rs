@@ -82,6 +82,25 @@ pub trait BondQuorum {
     fn vault(&self, _vault: u32) -> Option<(VaultQuorum, u128)> {
         None
     }
+    /// ⭐ A-F224 — does index `vault` name a vault of this chain: a seated vault below [`Self::vault_count`], or the
+    /// founder-free twin of one (`custody_vaults::twin_parent`) when this quorum knows its vaults ([`Self::vault`] answers).
+    /// Every door asks this, never `vault < vault_count()`, so a twin's objects reach the twin's own quorum.
+    fn has_vault(&self, vault: u32) -> bool {
+        vault < self.vault_count() || crate::custody_vaults::twin_parent(vault).is_some_and(|p| p < self.vault_count() && self.vault(vault).is_some())
+    }
+    /// ⭐ A-F224 — is the twin at index `vault` LIVE: does its seated parent hold a member past a third of its bond
+    /// (`custody_vaults::heavy_member`)? Only a live twin is routed deposits and filled by a rebalance; a twin that is not
+    /// live has its parent's members and folds back into it. `false` for every seated index and every quorum that knows no
+    /// vaults.
+    fn twin_live(&self, _vault: u32) -> bool {
+        false
+    }
+    /// ⭐ A-F224 — must a vault's OWN two thirds sign beside the whole set's for an object of vault `vault`? On a chain of more
+    /// than one seated vault, always; on a one-vault chain only for a twin (its own members hold its openings and re-derive its
+    /// pairs; the whole set is vault 0 and needs nothing beside itself).
+    fn own_signers_needed(&self, vault: u32) -> bool {
+        self.vault_count() > 1 || crate::custody_vaults::twin_parent(vault).is_some()
+    }
 }
 
 /// ⭐ SAFE AT SCALE — ONE CUSTODY VAULT AS A QUORUM: the bonded weight of each member and nothing else, so the ONE tally
@@ -116,10 +135,13 @@ impl BondQuorum for crate::validator::ValidatorSet {
         u32::try_from(self.custody_vaults().len()).unwrap_or(u32::MAX).max(1)
     }
     fn vault(&self, vault: u32) -> Option<(VaultQuorum, u128)> {
-        let members = self.custody_vaults().into_iter().nth(usize::try_from(vault).ok()?)?;
+        let members = self.custody_vault_at(vault)?;
         let members: Vec<([u8; 32], u128)> = members.into_iter().map(|m| (m, crate::validator::ValidatorSet::bond_of(self, &m))).collect();
         let bonds: Vec<u128> = members.iter().map(|(_, w)| *w).collect();
         Some((VaultQuorum { members }, crate::custody_vaults::forfeit(&bonds)))
+    }
+    fn twin_live(&self, vault: u32) -> bool {
+        self.custody_twin_live(vault)
     }
 }
 

@@ -203,6 +203,12 @@ mod tests {
         // same datadir only after node_b has ended (two live processes never share one datadir — the 68 GB twin lesson).
         let path_b = std::env::temp_dir().join(format!("musd-db358-restart-b-{}.snap", std::process::id()));
         let _ = std::fs::remove_file(&path_b);
+        // FIXTURE-DEFECT (lane o1, 2026-11-30, S-RESTART-PIN-BOOT): both of node_b's lives boot as the daemon's one boot does
+        // (`Node::boot` names the on-disk block window before the checkpoint resumes, persist.rs); the census found this pin
+        // restarting with its window in RAM only. The folder is this test's alone. No assertion is changed.
+        let window_b = std::env::temp_dir().join(format!("musd-db358-restart-b-{}-window", std::process::id()));
+        let _ = std::fs::remove_dir_all(&window_b);
+        node_b.enable_block_window(window_b.clone());
         assert_eq!(node_b.enable_persist(path_b.clone()), Ok(false), "node_b boots fresh, with no checkpoint yet");
         let b32 = crate::spend_frontier::leaf_to_cm_bytes;
         let witness = |out0: [u64; 4]| SpendValidityWitness {
@@ -310,6 +316,7 @@ mod tests {
         node_b.persist_blocking();
         drop(node_b);
         let mut node_b_restarted = crate::node::tests::testnet_party_with_fold_depth(2);
+        node_b_restarted.enable_block_window(window_b.clone());
         assert_eq!(
             node_b_restarted.enable_persist(path_b.clone()),
             Ok(true),
@@ -353,6 +360,7 @@ mod tests {
         let credited_after_restart = node_b_restarted.holds_record_with_cm(&out2);
         drop(node_b_restarted);
         let _ = std::fs::remove_file(&path_b);
+        let _ = std::fs::remove_dir_all(&window_b);
         assert!(
             !credited_after_restart,
             "⛔⛔⛔ THE RESTARTED NODE CREDITED A DOUBLE SPEND: it met the re-spend's lane before the restart, lost the \

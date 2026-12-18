@@ -78,7 +78,7 @@ fn fill_of(t: &OrderTerms, resting: &RestingOrder, tc: &[u8], tp: &TakerHalfPubl
         taker_membership_carrier: kc,
         taker_membership_tip: kt,
         notes: notes.clone(),
-        owner_clues: [owner(1), owner(2), owner(3)],
+        owner_clues: [owner(1), owner(2), owner(3)], tag_epoch: 0,
     }
 }
 
@@ -157,7 +157,7 @@ fn the_honest_fill_settles_on_both_nodes(node_a: &mut Node, node_b: &mut Node, m
         &m.notes[1],
         &m.notes[2],
         [owner(1), owner(2), owner(3)],
-        [Some(m.binds[0].clone()), Some(m.binds[1].clone())],
+        [Some(m.binds[0].clone()), Some(m.binds[1].clone())], 0,
     );
     assert_eq!(
         v,
@@ -255,7 +255,7 @@ fn a_refused_fill_naming_a_victim_makers_lot_carried_by_a_rogue_producer_does_no
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes(9_001)),
         change_opening: lanes(9_011),
         payout_opening: lanes(9_021),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (atc, atp) = prove_order_taker_half(&attacker, &m.t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT)
         .expect("the attacker's taker half proves against the victim's public order");
@@ -436,6 +436,7 @@ fn wm_published(dep: [u8; 32], addr: &str) -> (Node, Node, [u8; 32], Vec<u8>) {
         usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(
             2_000,
             wtag,
+            crate::peg::mint_kind_of(WM_ASSET),
             &usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes(5)).opening(),
             &wdb,
         )
@@ -903,7 +904,7 @@ fn rogue_bond_lane_block(rogue: &mut Node, blob: Vec<u8>, lane: &[[u8; 32]], at:
     } else {
         crate::cover::pad_tx_nullifiers_to_fixed(lane, id.as_bytes()).expect("the lane pads").into_iter().map(Hash32).collect()
     };
-    let mut tx = crate::mempool::PqTx {
+    let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         id,
         weight: blob.len() as u32,
@@ -924,6 +925,7 @@ fn rogue_bond_lane_block(rogue: &mut Node, blob: Vec<u8>, lane: &[[u8; 32]], at:
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     let need = rogue.mempool().required_stamp_bits();
     tx.pow_stamp = (0..1u64 << 24).find(|s| {
@@ -1663,7 +1665,7 @@ fn pd_core_with(tag: u64, deposit: u64) -> (Node, Node, crate::node::PoolSnapsho
         deposit,
         owner_sk: lanes_of(&[0x9301, tag, 5, 5]),
         change_opening: lanes_of(&[0x9301, tag, 6, 6]),
-        dv_blind: lanes_of(&[0x9301, tag, 7, 7]),
+        dv_blind: lanes_of(&[0x9301, tag, 7, 7]), tag_epoch: 0,
     };
     let (carrier, stmt) = wr::prove_pool_deposit_bytes(&w, &grant.pd, &grant.sd, asset, grant.epoch).expect("the deposit proves");
     let (mem, tip) = crate::node::tests::one_step_membership_for_test(&node_a, &b32(cm), cm, stmt.nullifier, w.lc_blind)
@@ -1675,7 +1677,7 @@ fn pd_core_with(tag: u64, deposit: u64) -> (Node, Node, crate::node::PoolSnapsho
     };
     let out = node_a.execute_pool_deposit(
         stmt.clone(), &carrier, deposit, w.dv_blind, 7, &mem, &tip, &note_of(stmt.receipt_cm), &note_of(stmt.change_cm),
-        &[test_owner(), test_owner()],
+        &[test_owner(), test_owner()], 0,
     );
     assert!(matches!(out, crate::peg::PegOutcome::ConfidentialMinted), "PRECONDITION: node_a publishes the deposit: {out:?}");
     let wire = node_a
@@ -2061,7 +2063,7 @@ fn yc_publish(node_a: &mut Node, w: &usdm_decider::whir_rec_block::StakeWitness,
         out1_cm: o.out_cms[1],
         leaf_commit: o.leaf_commit,
         reward_commit: o.reward_commit,
-        new_paid_commit: usdm_decider::poseidon2_compress::zero_digest(),
+        new_paid_commit: usdm_decider::poseidon2_compress::zero_digest(), tag_epoch: 0,
     };
     let owner = crate::node::tests::test_owner();
     let out = node_a.execute_stake(stmt, &carrier, o.reward, w.reward_blind, &mem, &tip, &yc_note(o.out_cms[0]), &yc_note(o.out_cms[1]), &[owner.clone(), owner]);
@@ -2129,7 +2131,7 @@ fn yc_claim_published_full(
         out0_opening: yc_opening(tag, 5),
         out0_staked: true,
         out1_opening: lanes_of(&[0x2370, tag, 6, 6]),
-        reward_blind: lanes_of(&[0x2370, tag, 7, 7]),
+        reward_blind: lanes_of(&[0x2370, tag, 7, 7]), tag_epoch: 0,
     };
     let (out, staked) = yc_publish(&mut node_a, &w_stake, b32(cm), e1);
     assert!(matches!(out, crate::peg::PegOutcome::ConfidentialMinted), "PRECONDITION: node_a publishes the stake: {out:?}");
@@ -2147,7 +2149,7 @@ fn yc_claim_published_full(
         out0_opening: lanes_of(&[0x2370, tag, 9, 9]),
         out0_staked: !unstake,
         out1_opening: yc_opening(tag, 10),
-        reward_blind: lanes_of(&[0x2370, tag, 11, 11]),
+        reward_blind: lanes_of(&[0x2370, tag, 11, 11]), tag_epoch: 0,
     };
     // §BR-3 17.6: a reward is paid from the stakers' pool — it collects fees (the same credit on both nodes, as their folds of
     // the same fee payers make it) and epoch e2's first block snapshots it before the claim is built against it
@@ -2314,7 +2316,7 @@ fn pw_published(tag: u64) -> (Node, Node, [u8; 32], Vec<u8>) {
         d_blind2: lanes_of(&[0x9401, tag, 4, 4]),
         compounded: 600,
         out_opening: lanes_of(&[0x9401, tag, 5, 5]),
-        u_blind: lanes_of(&[0x9401, tag, 6, 6]),
+        u_blind: lanes_of(&[0x9401, tag, 6, 6]), tag_epoch: 0,
     };
     let asset = crate::peg::NATIVE_PEG_ASSET_ID;
     let (rc, rs) = wr::prove_pool_receipt_bytes(&rw, asset, grant.epoch).expect("the receipt carrier proves");
@@ -2322,7 +2324,7 @@ fn pw_published(tag: u64) -> (Node, Node, [u8; 32], Vec<u8>) {
         .expect("node_a holds the receipt");
     let out = node_a.execute_pool_withdraw(
         rs.clone(), &rc, 600, rw.d_blind2, grant.p, rw.p_blind2, grant.s, rw.s_blind2, 600, rw.u_blind, &rmem, &rtip,
-        &yc_note(rs.out_cm), &crate::node::tests::test_owner(), "bc1qrolerolewithdraw", lanes_of(&[0x9401, tag, 7, 7]),
+        &yc_note(rs.out_cm), &crate::node::tests::test_owner(), "bc1qrolerolewithdraw", lanes_of(&[0x9401, tag, 7, 7]), 0,
     );
     assert!(matches!(out, crate::peg::PegOutcome::ConfidentialMinted), "PRECONDITION: node_a publishes the withdrawal: {out:?}");
     let wire = node_a
@@ -2651,7 +2653,7 @@ fn as_published(dep: [u8; 32], addr: &str) -> (Node, Node, crate::asset_tx::Asse
             out0_opening: lanes(seed),
             out1_value: 2_000 - out0,
             out1_opening: lanes(seed + 10),
-            asset: wtag,
+            asset: wtag, epoch: 0,
         };
         let (validity_carrier, cms, nf, lc) = prove_asset_spend_validity_carrier_bytes(&w).expect("an honest transfer proves");
         let mut mc = NoteMembershipCarrier::new(want_leaf, root, Node::MEMBERSHIP_GENESIS_ACC, nf, crate::spend_frontier::TEST_LC_BLIND);
@@ -2670,7 +2672,7 @@ fn as_published(dep: [u8; 32], addr: &str) -> (Node, Node, crate::asset_tx::Asse
             tip_root,
             tip_acc,
             owner_clues: vec![vec![0x5a; crate::peg_in_tx::OWNER_CLUE_MAX]; crate::asset_tx::ASSET_SPEND_OUTPUTS],
-            slot_tag: None,
+            slot_tag: None, tag_epoch: 0,
         }
     };
     let t = build(700, 61);
@@ -2987,7 +2989,7 @@ fn a_re_staked_reward_compounds_by_exactly_the_closed_form_on_the_peer() {
         out0_opening: usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes_of(&[0x2371, 2, 2, 2])).opening(),
         out0_staked: true,
         out1_opening: lanes_of(&[0x2371, 3, 3, 3]),
-        reward_blind: lanes_of(&[0x2371, 4, 4, 4]),
+        reward_blind: lanes_of(&[0x2371, 4, 4, 4]), tag_epoch: 0,
     };
     let (out, restaked) = yc_publish(&mut node_a, &w_restake, b32(claim.out_cms[1]), e2);
     assert!(matches!(out, crate::peg::PegOutcome::ConfidentialMinted), "the reward note re-stakes on node_a: {out:?}");
@@ -3006,7 +3008,7 @@ fn a_re_staked_reward_compounds_by_exactly_the_closed_form_on_the_peer() {
         out0_opening: lanes_of(&[0x2371, 6, 6, 6]),
         out0_staked: true,
         out1_opening: lanes_of(&[0x2371, 7, 7, 7]),
-        reward_blind: lanes_of(&[0x2371, 8, 8, 8]),
+        reward_blind: lanes_of(&[0x2371, 8, 8, 8]), tag_epoch: 0,
     };
     yc_open_epoch(&mut node_a, &mut node_b, e3, 70);
     let (out, claim2) = yc_publish(&mut node_a, &w_claim2, staked, e3);

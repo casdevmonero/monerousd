@@ -127,14 +127,26 @@ impl Tx1559 {
     /// `None` for a secret that is not a valid key.
     #[must_use]
     pub fn sign(&self, secret: &[u8; 32]) -> Option<Vec<u8>> {
-        let (v, r, s) = crate::eth_vault::sign(secret, &self.signing_digest())?; // CLASSICAL-CRYPTO-EXEMPT: Ethereum's own transaction signature, the only one Ethereum carries (bridge endpoint)
+        crate::eth_vault::sign(secret, &self.signing_digest()).map(|vrs| self.signed(vrs)) // CLASSICAL-CRYPTO-EXEMPT: Ethereum's own transaction signature, the only one Ethereum carries (bridge endpoint)
+    }
+
+    /// The signed transaction with a nonce no earlier run used (`eth_vault::sign_fresh`): the same fields, fee and cost as
+    /// [`Self::sign`], and a hash no earlier transaction had. For a send whose receipt this node later reads as its own.
+    /// `None` for a secret that is not a valid key, or when the OS gave no random bytes.
+    #[must_use]
+    pub fn sign_fresh(&self, secret: &[u8; 32]) -> Option<Vec<u8>> {
+        crate::eth_vault::sign_fresh(secret, &self.signing_digest()).map(|vrs| self.signed(vrs)) // CLASSICAL-CRYPTO-EXEMPT: Ethereum's own transaction signature, nonce hedged with fresh bytes (bridge endpoint)
+    }
+
+    /// `0x02 ‖ rlp(fields ‖ y_parity ‖ r ‖ s)` for one signature `(v, r, s)` over [`Self::signing_digest`].
+    fn signed(&self, (v, r, s): (u8, [u8; 32], [u8; 32])) -> Vec<u8> {
         let mut items = self.fields();
         items.push(rlp_uint(u128::from(v - 27)));
         items.push(rlp_word(&r));
         items.push(rlp_word(&s));
         let mut raw = vec![0x02];
         raw.extend_from_slice(&rlp_list(&items));
-        Some(raw)
+        raw
     }
 
     /// The most wei this transaction can cost its sender: `gas_limit × max_fee_per_gas + value`. `None` on overflow.

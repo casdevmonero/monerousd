@@ -358,13 +358,13 @@ fn the_row_rule_refuses_every_row_that_states_what_no_transaction_proves() {
     let objects: HashSet<[u8; 32]> = [c(b"object-note"), c(b"object-tag")].into_iter().collect();
     let dec = |i: u8| c(&[b'd', i]);
     let cov = |i: u8| c(&[b'n', i]);
-    let head = SpendTuple { out0_cm: c(b"out0"), out1_cm: c(b"out1"), nullifier: c(b"nf"), leaf_commit: c(b"lc"), tag1: c(b"claim") };
+    let head = SpendTuple { fee_cm: [0u8; 32], out0_cm: c(b"out0"), out1_cm: c(b"out1"), nullifier: c(b"nf"), leaf_commit: c(b"lc"), tag1: c(b"claim"), tag_epoch: 0, };
     let tags: Vec<[u8; 32]> = [c(b"nf"), c(b"claim"), c(b"t2"), c(b"t3")].to_vec();
     let ev = vec![Arc::new(SpendEvidence { tx_id: Hash32::hash(b"tx"), tuple: head, filing_d: d4(7), clock_ms: 3_600_000, anchor: d4(9), tags })];
     let row = |t: SpendTuple, d: u64| Row { tuple: t, filing_d: d4(d), justified: [false; 4] };
-    let cover_row = row(SpendTuple { out0_cm: cov(0), out1_cm: cov(1), nullifier: dec(0), leaf_commit: c(b"lc'"), tag1: dec(1) }, 0);
-    let object_row = row(SpendTuple { out0_cm: c(b"object-note"), out1_cm: cov(2), nullifier: c(b"object-tag"), leaf_commit: c(b"lc''"), tag1: dec(2) }, 0);
-    let tail_row = row(SpendTuple { out0_cm: cov(3), out1_cm: cov(4), nullifier: c(b"t2"), leaf_commit: c(b"lc3"), tag1: c(b"t3") }, 0);
+    let cover_row = row(SpendTuple { fee_cm: [0u8; 32], out0_cm: cov(0), out1_cm: cov(1), nullifier: dec(0), leaf_commit: c(b"lc'"), tag1: dec(1), tag_epoch: 0, }, 0);
+    let object_row = row(SpendTuple { fee_cm: [0u8; 32], out0_cm: c(b"object-note"), out1_cm: cov(2), nullifier: c(b"object-tag"), leaf_commit: c(b"lc''"), tag1: dec(2), tag_epoch: 0, }, 0);
+    let tail_row = row(SpendTuple { fee_cm: [0u8; 32], out0_cm: cov(3), out1_cm: cov(4), nullifier: c(b"t2"), leaf_commit: c(b"lc3"), tag1: c(b"t3"), tag_epoch: 0, }, 0);
     let judge = |rows: &[Row], ev: &[Arc<SpendEvidence>], clock: u64| rows_evidenced(rows, &decoys, &cover_notes, &objects, ev, clock).map(|h| h.len());
     // CONTROL: the honest block — the spend's head, its tail, a cover row and an object's row
     assert_eq!(judge(&[row(head, 7), tail_row, cover_row, object_row], &ev, 3_600_000), Ok(1), "CONTROL: the honest rows are evidenced");
@@ -375,10 +375,10 @@ fn the_row_rule_refuses_every_row_that_states_what_no_transaction_proves() {
     let no_nf = SpendTuple { nullifier: dec(5), ..head };
     assert!(judge(&[row(no_nf, 7), cover_row], &ev, 3_600_000).is_err(), "⛔ outputs were credited without their nullifier");
     // 3. the nullifier burned on a row whose outputs are cover (the outputs never credited)
-    let burn = row(SpendTuple { out0_cm: cov(5), out1_cm: cov(6), nullifier: c(b"nf"), leaf_commit: c(b"lc5"), tag1: dec(6) }, 0);
+    let burn = row(SpendTuple { fee_cm: [0u8; 32], out0_cm: cov(5), out1_cm: cov(6), nullifier: c(b"nf"), leaf_commit: c(b"lc5"), tag1: dec(6), tag_epoch: 0, }, 0);
     assert!(judge(&[burn, cover_row], &ev, 3_600_000).is_err(), "⛔ a nullifier was burned without its spend's outputs");
     // 4. a victim's tag no stated spend carries
-    let foreign = row(SpendTuple { out0_cm: cov(5), out1_cm: cov(6), nullifier: c(b"victim"), leaf_commit: c(b"lc6"), tag1: dec(7) }, 0);
+    let foreign = row(SpendTuple { fee_cm: [0u8; 32], out0_cm: cov(5), out1_cm: cov(6), nullifier: c(b"victim"), leaf_commit: c(b"lc6"), tag1: dec(7), tag_epoch: 0, }, 0);
     assert!(judge(&[row(head, 7), foreign], &ev, 3_600_000).is_err(), "⛔ a tag no stated spend carries was admitted");
     // 5. one output swapped (a note the transaction never made)
     let other_out = SpendTuple { out1_cm: c(b"made-up"), ..head };
@@ -390,7 +390,7 @@ fn the_row_rule_refuses_every_row_that_states_what_no_transaction_proves() {
     assert!(judge(&[row(head, 7), row(head, 7)], &ev, 3_600_000).is_err(), "⛔ one transaction was stated as two rows");
     // 8. a JUSTIFIED cell is not the ledger's to admit (its object admits it or nothing does): a wrapper's padding tag on
     //    a justified cell asks for no evidence, and the same tag on a cell the ledger itself admits is refused (4 above)
-    let padding = Row { tuple: SpendTuple { out0_cm: cov(5), out1_cm: cov(6), nullifier: c(b"padding"), leaf_commit: c(b"lc7"), tag1: dec(7) }, filing_d: d4(0), justified: [false, false, true, false] };
+    let padding = Row { tuple: SpendTuple { fee_cm: [0u8; 32], out0_cm: cov(5), out1_cm: cov(6), nullifier: c(b"padding"), leaf_commit: c(b"lc7"), tag1: dec(7), tag_epoch: 0, }, filing_d: d4(0), justified: [false, false, true, false] };
     // (the spend's tail row rides along: a block that states a spend states all its tags, case 10)
     assert_eq!(judge(&[row(head, 7), tail_row, padding], &ev, 3_600_000), Ok(1), "a justified tag cell is the object door's, not this one's");
     // 9. a spend's head cannot hide a cell behind a justified flag
@@ -403,7 +403,7 @@ fn the_row_rule_refuses_every_row_that_states_what_no_transaction_proves() {
         judge(&[row(head, 7), cover_row, object_row], &ev, 3_600_000).is_err(),
         "⛔ a stated spend whose tail tags no row states was admitted"
     );
-    let half_tail = row(SpendTuple { out0_cm: cov(3), out1_cm: cov(4), nullifier: c(b"t2"), leaf_commit: c(b"lc3"), tag1: dec(3) }, 0);
+    let half_tail = row(SpendTuple { fee_cm: [0u8; 32], out0_cm: cov(3), out1_cm: cov(4), nullifier: c(b"t2"), leaf_commit: c(b"lc3"), tag1: dec(3), tag_epoch: 0, }, 0);
     assert!(judge(&[row(head, 7), half_tail, cover_row], &ev, 3_600_000).is_err(), "⛔ a stated spend with one tail tag left out was admitted");
 }
 

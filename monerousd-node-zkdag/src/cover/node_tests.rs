@@ -300,6 +300,65 @@ fn the_cover_lanes_stamp_under_the_asking_processs_network() {
     assert_eq!(ids.len(), covers.len(), "every cover is its own fresh note");
 }
 
+/// The simulator changes only the source of the empty carrier bytes. The
+/// physical shape, real pool checks and stamp are part of every payment test.
+#[test]
+fn simulated_padding_keeps_real_pool_stamps_and_distinct_empty_slots() {
+    use crate::budget_clock::{fork_entropy, seed_entropy_this_thread, sim_entropy_fill, SimEntropy};
+    let run = |fast: bool| std::thread::spawn(move || {
+        crate::params::set_thread_network_for_test(b"sim-cover-contract");
+        if fast {
+            crate::start_simulated_block_provers();
+        }
+        let mut pool = crate::mempool::Mempool::new();
+        let bits = pool.required_stamp_bits();
+        let initial = SimEntropy::new(37, 2, 1);
+        seed_entropy_this_thread(Some(initial));
+        let _ = fork_entropy();
+        let mut batch = [0u8; 32];
+        assert!(sim_entropy_fill(&mut batch));
+        let expected = cover_note_det(&batch, 0);
+        seed_entropy_this_thread(Some(initial));
+        let now = std::time::Instant::now();
+        let first = pad_to_fixed_shape(2, bits);
+        let second = pad_to_fixed_shape(0, bits);
+        eprintln!("[cover-contract] simulated={fast} two templates in {} us", now.elapsed().as_micros());
+        assert_eq!(first.len(), BLOCK_FIXED_TX_COUNT - 2);
+        assert_eq!(second.len(), BLOCK_FIXED_TX_COUNT);
+        assert_eq!(first[0].blob == expected, fast, "only an armed simulator uses the per-template cover stream");
+        let mut unique = HashSet::new();
+        for tx in first.iter().chain(&second) {
+            assert_eq!(tx.blob.len(), PQ_NOTE_BYTES);
+            assert_eq!(tx.id, PqTx::content_id(&tx.blob));
+            assert!(tx.output_notes.is_empty() && tx.pair_notes.is_empty() && tx.nullifiers.is_empty());
+            assert!(tx.bond_notes.is_empty() && tx.stake_notes.is_empty());
+            assert!(tx.stamp_work() >= bits);
+            assert!(unique.insert(tx.id));
+        }
+        if fast {
+            for (k, tx) in first.iter().enumerate() {
+                assert!(tx.blob == cover_note_det(&batch, k));
+            }
+            seed_entropy_this_thread(Some(initial));
+            let replay = pad_to_fixed_shape(2, bits);
+            assert!(replay.iter().map(|t| (t.id, t.pow_stamp)).eq(first.iter().map(|t| (t.id, t.pow_stamp))));
+        }
+        seed_entropy_this_thread(None);
+        for _ in 0..2 {
+            let fresh = pad_to_fixed_shape(BLOCK_FIXED_TX_COUNT - 3, bits);
+            assert_eq!(fresh.len(), 3);
+            assert!(fresh.iter().all(|tx| unique.insert(tx.id) && tx.stamp_work() >= bits));
+        }
+        let mut bad = first[0].clone();
+        bad.pow_stamp = 0;
+        while bad.stamp_work() >= bits && bad.pow_stamp < 1024 { bad.pow_stamp += 1; }
+        assert!(bad.stamp_work() < bits && pool.accept(bad).is_err());
+        assert_eq!(pool.accept(first[0].clone()).unwrap(), first[0].id);
+    }).join().unwrap();
+    run(false);
+    run(true);
+}
+
 #[test]
 fn block_tx_cap_rejects_only_over_cap() {
     assert!(within_block_tx_cap(0)); // empty block valid (no-halts)

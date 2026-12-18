@@ -303,7 +303,7 @@ pub fn log_at(path: std::path::PathBuf) {
 pub fn log() -> Option<std::sync::MutexGuard<'static, BlobLog>> {
     let slot = LOG.get_or_init(|| {
         let path = LOG_PATH.get()?;
-        let size = std::env::var("MONEROUSD_BLOB_LOG_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(LOG_BYTES, |m| (m << 20).min(LOG_BYTES));
+        let size = crate::penv::var("MONEROUSD_BLOB_LOG_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(LOG_BYTES, |m| (m << 20).min(LOG_BYTES));
         BlobLog::open(path, size).ok().map(std::sync::Mutex::new)
     });
     slot.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))

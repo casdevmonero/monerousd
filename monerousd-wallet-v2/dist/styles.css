@@ -172,6 +172,10 @@ a { color: inherit; text-decoration: none; }
   padding: 22px 22px 26px; box-shadow: 0 22px 64px rgba(0,0,0,0.5);
   animation: rise 0.5s var(--ease) both;
 }
+/* Keep onboarding controls stationary when the user requests reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  .welcome-card, .welcome > .sheet { animation: none; }
+}
 .sheet-head { display: flex; align-items: center; gap: 12px; }
 .sheet-head h2 { color: var(--text-0); font-size: 22px; font-weight: 700; letter-spacing: -0.4px; }
 .icon-btn {
@@ -274,6 +278,20 @@ a { color: inherit; text-decoration: none; }
   display: flex; flex-direction: column; gap: 14px;
 }
 .card-note { color: var(--text-3); font-size: 12.5px; line-height: 1.55; }
+.card-note.warn { color: var(--warn); }
+/* MANY SEEDS, ANY DEVICE: the saved wallets on the welcome screen and in Settings */
+.saved-wallets { display: flex; flex-direction: column; gap: 8px; }
+.saved-wallets .saved-wallet .sub { display: block; opacity: .7; font-size: 12px; }
+.wallet-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wallet-row .wallet-name { min-width: 0; overflow-wrap: anywhere; }
+.wallet-row .wallet-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.wallet-row .chip { padding: 6px 12px; }
+.wallet-row .chip-note { font-size: 11.5px; color: var(--text-3); border: 1px solid var(--stroke); border-radius: 8px; padding: 1px 6px; }
+.wallet-label-input { max-width: 220px; }
+/* SAT-ONLY-HOLDER: a SAT-only wallet sells one whole note with one tap (no USDm fee) */
+.sat-notes { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
+.sat-notes .sat-notes-head { flex: 0 0 100%; color: var(--text-3); font-size: 12.5px; }
+.sat-notes .chip { padding: 8px 14px; font-variant-numeric: tabular-nums; }
 /* Earn — the live stake terms row (governance-set lock + reward rate, mirrored from the node). */
 .stake-terms { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
   margin: 10px 0 8px; padding: 9px 12px; border: 1px solid var(--stroke); border-radius: var(--radius-m);
@@ -323,6 +341,41 @@ a { color: inherit; text-decoration: none; }
   font-variant-numeric: tabular-nums;
 }
 .balance-sub { font-size: 12.5px; color: var(--text-2); }
+/* TOTAL-USD (2026-12-02): the hero's big figure is everything held, in dollars; USDm stands on its own line under it */
+.balance-usdm { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 8px; font-size: 15px; font-weight: 600; color: var(--text-1); font-variant-numeric: tabular-nums; }
+.balance-usdm img { width: 18px; height: 18px; border-radius: 50%; }
+.balance-usdm b { color: var(--text-0); font-weight: 750; }
+#homeTotalNote { letter-spacing: .2px; text-transform: none; color: var(--text-3); }
+
+/* ⭐ AMOUNT-BOX (2026-12-02): one amount box for every asset — the amount large, its unit and a Max pill inside the box, and under it a
+   ⇅ dollars/coin flip with the other unit's figure, and what is held, in the coin and in dollars, at a size meant to be read */
+.amt-field { margin: 2px 0 14px; }
+.amt-box { position: relative; display: flex; align-items: center; }
+.amt-box .amt-input { font-size: 20px; font-weight: 650; padding: 13px 118px 13px 14px; font-variant-numeric: tabular-nums; letter-spacing: -.2px; -moz-appearance: textfield; }
+.amt-box .amt-input::-webkit-outer-spin-button, .amt-box .amt-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.amt-box .amt-input[hidden] { display: none; }
+.amt-unit { position: absolute; right: 66px; top: 50%; transform: translateY(-50%); font-size: 13px; font-weight: 700; color: var(--text-2); pointer-events: none; }
+.amt-max {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%); padding: 6px 11px; border-radius: 999px;
+  border: 1px solid rgba(255,106,0,.45); background: rgba(255,106,0,.10); color: var(--orange-2); font: inherit; font-size: 12px;
+  font-weight: 800; letter-spacing: .4px; cursor: pointer; transition: background .2s var(--ease), border-color .2s var(--ease);
+}
+.amt-max:hover { background: rgba(255,106,0,.18); border-color: var(--orange); }
+.amt-max:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+.amt-max.busy { opacity: .6; cursor: progress; }
+.amt-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 7px; }
+.amt-flip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px 4px 6px; border-radius: 999px; border: 1px solid var(--stroke);
+  background: var(--bg-1); color: var(--text-1); font: inherit; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.amt-flip svg { width: 15px; height: 15px; color: var(--orange-2); }
+.amt-flip:hover:not(:disabled) { border-color: #2f2f38; background: var(--bg-3); }
+.amt-flip:disabled { cursor: default; opacity: .7; }
+.amt-flip[hidden] { display: none; }
+.amt-avail { margin-left: auto; font-size: 13.5px; color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; }
+.amt-avail b { color: var(--text-0); font-weight: 700; }
+.amt-avail-usd { color: var(--text-1); font-weight: 600; }
+.amt-dollars .amt-box .amt-input { padding-right: 112px; }
 .balance-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
 .balance-actions .chip { white-space: nowrap; }
 .test-tap {
@@ -358,6 +411,28 @@ a { color: inherit; text-decoration: none; }
 
 /* Activity — received PQ notes, read live from the incremental owned-note set (real on-chain data). */
 .activity-list { display: flex; flex-direction: column; gap: 8px; }
+.payment-recovery {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border-inline-start: 3px solid var(--warn, #d9a441);
+  color: var(--text-1);
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.payment-recovery span { color: var(--text-2); font-size: 13px; }
+.local-payments {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.local-payments summary { color: var(--text-1); cursor: pointer; font-weight: 600; }
+.local-payments p { color: var(--text-2); margin: 8px 0 12px; }
+.local-payments .payment-recovery { border-inline-start-color: var(--text-2); }
 .activity-row {
   display: flex; align-items: center; justify-content: space-between;
   padding: 12px 14px; border-radius: var(--radius-s);
@@ -394,7 +469,10 @@ a { color: inherit; text-decoration: none; }
 .activity-empty { color: var(--text-3); font-size: 13px; padding: 8px 2px; }
 /* Governance — propose row + one row per open proposal with its live tally + a Vote button. */
 .gov-propose { display: flex; gap: 8px; margin-bottom: 10px; }
-.gov-propose > * { flex: 1; }
+.gov-propose > * { flex: 1; min-width: 0; }
+.gov-propose > [hidden] { display: none; }
+.gov-propose:has(#propCeiling:not([hidden])) { flex-wrap: wrap; }
+.gov-propose:has(#propCeiling:not([hidden])) select { flex-basis: 100%; }
 .gov-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px;
   border-radius: var(--radius-s); background: var(--bg-0); border: 1px solid #22222a; margin-bottom: 8px; }
 .gov-meta { font-size: 14px; color: var(--text-1, var(--text-2)); }
@@ -569,6 +647,12 @@ a { color: inherit; text-decoration: none; }
 .send-status { min-height: 18px; font-size: 12.5px; font-weight: 600; }
 .send-status.ok { color: #46c46a; }
 .send-status.err { color: #e5544b; }
+#propStatus { overflow-wrap: anywhere; }
+#potOrders { max-height: 17rem; overflow-y: auto; }
+#potOrders > div { border-top: 1px solid var(--stroke); padding-block: 10px; }
+#potOrders > div + div { margin-top: 3px; }
+#potTerms, #potOrders { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#potTerms, #potOrders .card-note { color: var(--text-1); }
 
 .addr-box {
   margin: 0;
@@ -621,6 +705,8 @@ a { color: inherit; text-decoration: none; }
 .pos-terminal { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 6px 0 2px; }
 .pos-amount { font-size: 52px; font-weight: 800; letter-spacing: -1.5px; color: var(--text-0, #f4f4f6); line-height: 1.05; }
 .pos-amount-cur { font-size: 18px; font-weight: 600; color: var(--text-2); margin-left: 8px; letter-spacing: 0; }
+#posAmount { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#posFeeAmount, #posFeePreview { color: var(--text-1); font-variant-numeric: tabular-nums; }
 .pos-merchant { margin-top: 4px; font-size: 13px; color: var(--text-2); }
 .pos-tap { margin: 22px 0 10px; display: flex; flex-direction: column; align-items: center; }
 .pos-tap-ring {
@@ -669,6 +755,8 @@ a { color: inherit; text-decoration: none; }
 .action-card .ac-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; gap: 10px; }
 .action-card .ac-title { font-size: 15px; font-weight: 650; color: var(--text-1); }
 .action-card .ac-head .send-avail { margin: 0; font-size: 12px; }
+#potCard .ac-head { flex-wrap: wrap; }
+#potAvail { overflow-wrap: anywhere; }
 
 .cta-link {
   display: flex; align-items: center; gap: 14px; margin-top: 16px; padding: 15px 18px; cursor: pointer;
@@ -1208,13 +1296,24 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
 .confirm-dialog { width: 100%; max-width: 420px; background: var(--bg-2); color: var(--text-1); border: 1px solid var(--stroke);
   border-radius: 16px; padding: 20px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
   /* CONFIRM-FITS (2026-11-28; user: "the update button should be visible under any window size"): the dialog never outgrows the window;
-     its title, cost lines and buttons keep their size and only the warning text scrolls, so the confirm button is always on screen */
+     payment details and warnings scroll separately when needed to keep the buttons on screen */
   display: flex; flex-direction: column; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); }
 .confirm-dialog > * { flex-shrink: 0; }
+.confirm-dialog > .confirm-payment { flex-shrink: 1; min-height: 0; overflow-y: auto; }
+.confirm-trade .confirm-row { flex-wrap: wrap; row-gap: 4px; overflow-wrap: anywhere; }
+.confirm-trade .confirm-row b { white-space: normal; }
 .confirm-dialog h3 { margin: 0 0 14px; color: var(--text-0); font-size: 18px; }
 .confirm-row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--stroke-soft); }
 .confirm-row b { color: var(--text-0); white-space: nowrap; }
 .confirm-detail { margin: -4px 0 6px; font-size: 12px; opacity: 0.75; overflow-wrap: anywhere; }
+.confirm-validator { margin-top: 4px; font-family: ui-monospace, monospace; user-select: text; }
+#bondStatus { overflow-wrap: anywhere; }
+.confirm-payee { margin: 4px 0 10px; font-size: 12px; color: var(--text-1); }
+.confirm-recipient {
+  display: block; margin-top: 4px; padding: 6px 8px; border: 1px solid var(--stroke); border-radius: 8px;
+  color: var(--text-0); font: 13px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: min(7em, 16vh); overflow: auto; user-select: text; -webkit-user-select: text;
+}
 .confirm-warning { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; background: rgba(255, 106, 0, 0.1);
   color: var(--orange-2); font-size: 13px; line-height: 1.4; white-space: pre-line; overflow-y: auto; }
 .confirm-dialog > .confirm-warning { flex: 0 1 auto; min-height: 3em; }
@@ -1248,6 +1347,17 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
 #settingsNetworkRow { flex-wrap: wrap; }
 #settingsNetworkSeg { flex: 1 1 100%; margin: 8px 0 0; }
 #settingsNetworkSeg .seg-btn { font-size: 12.5px; padding: 9px 6px; white-space: nowrap; }
+/* the Ether swap's four destinations fit one row at phone width: a smaller label, a tighter pad, never a wrapped word */
+.eth-swap-to { margin-top: 14px; }
+/* ⭐ ANY-TO-ANY (2026-12-02): a swap's target coins as a grid of logo chips — three across fits six on a phone as two even rows, never a
+   squeezed "T…"; wider screens let them sit on one line. */
+.seg.seg-coins { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 6px; }
+.seg.seg-coins .seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; padding: 9px 6px; }
+.seg.seg-coins .seg-coin { width: 18px; height: 18px; margin: 0; flex: 0 0 18px; }
+@media (min-width: 640px) { .seg.seg-coins { grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); } }
+#ethSwapSeg, #solSwapSeg { margin-top: 6px; }
+#ethSwapSeg .seg-btn, #solSwapSeg .seg-btn { font-size: 13px; padding: 9px 4px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+#ethSwapSeg .seg-coin, #solSwapSeg .seg-coin { flex: none; }
 .auto-opsec-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .auto-opsec-row .auto-opsec-state { font-weight: 600; }
 .auto-opsec-row.opsec-off .auto-opsec-state, #settingsOpsecState { color: var(--text-1); }
@@ -1327,6 +1437,9 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
 
 /* Wallet: money set aside for a purchase */
 #heldCard[hidden] { display: none; }
+/* the [hidden] attribute must win over .card's display: an empty "Your assets" card showed whenever no SAT or token was held (seen
+   2026-12-02 in the AMOUNT-BOX pin's screenshot) */
+#heldAssetsCard[hidden] { display: none; }
 #heldCard { margin: 14px 0; border-color: rgba(52,211,153,.28); }
 .goods-row-more summary { cursor: pointer; color: var(--text-3); font-size: 12.5px; padding: 2px 0; list-style: none; }
 .goods-row-more summary::-webkit-details-marker { display: none; }
@@ -1589,7 +1702,7 @@ html.m-phone .launchpad-web3 { display: none; } /* a phone's browser hands a sit
   }
   html.m-phone .view.active:not([data-view="browser"])::-webkit-scrollbar { display: none; }
   html.m-phone .view.active:not([data-view="browser"]) > * { flex: 0 0 auto; min-width: 0; }
-  html.m-phone [data-m-off], html.m-phone [data-m-never], html.m-phone #posFeeNote { display: none !important; }
+  html.m-phone [data-m-off], html.m-phone [data-m-never] { display: none !important; }
   /* the narrowest phones: the Add product button takes its own line instead of pushing the row past the screen */
   @media (max-width: 350px) {
     html.m-phone .pos-add-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
@@ -1993,7 +2106,13 @@ html.m-phone .update-banner { margin: 0; }
 .held-asset-name b { font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .held-asset-name span { font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .held-asset-kind { font-size: 10px; font-weight: 800; letter-spacing: .6px; padding: 2px 6px; border-radius: 999px; background: rgba(139,123,255,.18); color: #c7bcff; vertical-align: 1px; }
-.held-asset-amt { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.held-asset-amt { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; display: grid; justify-items: end; }
+/* UI-USD: the live dollars under each priced holding */
+.held-asset-amt .held-asset-usd { font-size: 12px; font-weight: 600; color: var(--text-2); }
+/* UI-SATTICK: the live total of this wallet's SAT rewards, under the SAT row's name */
+.held-asset-name .sat-rewards-tick { color: var(--good, #34d399); font-weight: 700; font-variant-numeric: tabular-nums; transition: text-shadow .3s; white-space: normal; overflow: visible; }
+.held-asset-name .sat-rewards-tick.ticking { text-shadow: 0 0 10px rgba(52,211,153,.55); }
+@media (prefers-reduced-motion: reduce) { .held-asset-name .sat-rewards-tick.ticking { text-shadow: none; } }
 @keyframes heldIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .held-asset { animation: none; } }
 
@@ -2013,20 +2132,78 @@ html.m-phone .update-banner { margin: 0; }
 .pt-refused { border-color: rgba(229,72,77,.6); color: var(--bad, #e5484d); }
 
 /* ⭐⭐ NATIVE HOLDINGS H1 — each coin held under the person's own keys: its logo, name, amount and dollars on one row */
-.coin-holdings .coin-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
-.coin-holdings .coin-logo { width: 32px; height: 32px; flex: 0 0 32px; border-radius: 50%; }
+/* HELD-NOTICE (2026-12-02; user: "make the coin balance you hold noticeable like on metamask … the current spendable amount is
+   currently tiny"): the amount held reads at a glance — a 40 px logo, the amount large and bold, its dollars right under it */
+.coin-holdings .coin-row { display: flex; align-items: center; gap: 14px; padding: 10px 0; }
+.coin-holdings .coin-logo { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 50%; }
 .coin-holdings .coin-main { flex: 1 1 auto; min-width: 0; }
-.coin-holdings .coin-name { font-weight: 600; }
+.coin-holdings .coin-name { font-weight: 650; font-size: 15.5px; color: var(--text-0); }
 .coin-holdings .coin-tag { font-size: 11px; font-weight: 500; opacity: .7; margin-left: 6px; }
 .coin-holdings .coin-sub { font-size: 12px; opacity: .75; overflow-wrap: anywhere; }
-.coin-holdings .coin-amt { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.coin-holdings .coin-amt { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; display: grid; justify-items: end; gap: 2px; }
+.coin-holdings .coin-amt > div:first-child { font-size: 17px; font-weight: 750; color: var(--text-0); letter-spacing: -.2px; }
+.coin-holdings .coin-amt > .coin-sub { font-size: 13.5px; font-weight: 600; color: var(--text-2); opacity: 1; }
+.coin-holdings .coin-item.coin-arrived { animation: coinArrived 2.4s var(--ease) both; border-radius: var(--radius-s); }
+@keyframes coinArrived {
+  0% { box-shadow: 0 0 0 0 rgba(255,106,0,0); background: transparent; }
+  18% { box-shadow: 0 0 0 2px rgba(255,106,0,.55), 0 0 28px -4px rgba(255,106,0,.45); background: rgba(255,106,0,.06); }
+  100% { box-shadow: 0 0 0 0 rgba(255,106,0,0); background: transparent; }
+}
+@media (prefers-reduced-motion: reduce) { .coin-holdings .coin-item.coin-arrived { animation: none; } }
+.held-asset-amt { font-size: 16px; }
+.held-asset-amt .held-asset-usd { font-size: 13px; }
 
 .coin-holdings .seg-coin { width: 16px; height: 16px; vertical-align: -3px; margin-right: 4px; border-radius: 50%; }
 .coin-holdings .addr-input { width: 100%; }
 .coin-holdings .coin-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0 4px; }
 .coin-holdings .coin-actions .chip { width: 100%; justify-content: center; text-align: center; }
-.coin-holdings .coin-row-next { border-top: 1px solid #22222a; margin-top: 10px; padding-top: 14px; }
 .coin-holdings .coin-actions-2 { grid-template-columns: repeat(2, 1fr); }
+
+/* ⭐ COIN-SHELF (2026-12-02): the coins held stand in "Your coins"; the rest wait behind ONE "Add a coin" row — their logos stacked
+   like a fanned hand, an arrow that turns as the list opens, the rows rising in one after another. Every colour, radius and curve
+   is the wallet's own token. */
+.coin-holdings .coin-item + .coin-item { border-top: 1px solid #22222a; margin-top: 10px; padding-top: 6px; }
+.coin-holdings .coin-held[hidden] { display: none; }
+.coin-more {
+  display: flex; align-items: center; gap: 14px; width: 100%; margin-top: 14px; padding: 12px 14px;
+  background: var(--bg-1); border: 1px solid var(--stroke); border-radius: var(--radius);
+  color: var(--text-1); font: inherit; text-align: left; cursor: pointer;
+  transition: background .2s var(--ease), border-color .2s var(--ease), border-radius .3s var(--ease);
+}
+.coin-more:hover { background: var(--bg-3); border-color: #2f2f38; }
+.coin-more:active { transform: scale(.995); }
+.coin-more:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+.coin-more[aria-expanded="true"] { border-bottom-left-radius: var(--radius-s); border-bottom-right-radius: var(--radius-s); }
+.coin-more[hidden] { display: none; }
+.coin-stack { display: inline-flex; flex: 0 0 auto; padding-left: 9px; }
+.coin-stack img {
+  width: 28px; height: 28px; border-radius: 50%; margin-left: -9px; background: var(--bg-1);
+  box-shadow: 0 0 0 2px var(--bg-1), 0 2px 6px rgba(0,0,0,.45);
+  transition: transform .35s var(--ease), box-shadow .2s var(--ease);
+}
+.coin-more:hover .coin-stack img { transform: translateX(calc(var(--i, 0) * 3px)); box-shadow: 0 0 0 2px var(--bg-3), 0 2px 6px rgba(0,0,0,.45); }
+.coin-more-txt { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.coin-more-txt b { color: var(--text-0); font-size: 14px; font-weight: 650; letter-spacing: -.1px; }
+.coin-more-txt span { color: var(--text-2); font-size: 12px; line-height: 1.4; }
+.coin-more-chev {
+  width: 30px; height: 30px; flex: 0 0 30px; padding: 6px; border-radius: 50%; color: var(--text-1);
+  background: var(--bg-2); border: 1px solid var(--stroke); transition: transform .35s var(--ease), color .2s var(--ease), border-color .2s var(--ease);
+}
+.coin-more:hover .coin-more-chev { color: var(--orange-2); border-color: rgba(255,106,0,.35); }
+.coin-more[aria-expanded="true"] .coin-more-chev { transform: rotate(180deg); color: var(--orange-2); }
+.coin-more-list { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .4s var(--ease); }
+.coin-more-list.open { grid-template-rows: 1fr; }
+.coin-more-inner { overflow: hidden; min-height: 0; }
+.coin-more-inner .coin-item { opacity: 0; transform: translateY(-8px); transition: opacity .3s var(--ease), transform .35s var(--ease); }
+.coin-more-inner .coin-item:first-child { padding-top: 8px; }
+.coin-more-list.open .coin-item { opacity: 1; transform: none; }
+.coin-more-list.open .coin-item:nth-child(2) { transition-delay: .05s; }
+.coin-more-list.open .coin-item:nth-child(3) { transition-delay: .1s; }
+.coin-more-list.open .coin-item:nth-child(4) { transition-delay: .15s; }
+.coin-more-list.open .coin-item:nth-child(5) { transition-delay: .2s; }
+@media (prefers-reduced-motion: reduce) {
+  .coin-more, .coin-stack img, .coin-more-chev, .coin-more-list, .coin-more-inner .coin-item { transition: none; }
+}
 .lp-card .seg-coin { width: 16px; height: 16px; vertical-align: -3px; margin-right: 2px; border-radius: 50%; }
 .lp-card .seg-coin + .seg-coin { margin-left: -6px; margin-right: 4px; box-shadow: 0 0 0 2px var(--bg-1); }
 .lp-card .lp-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
@@ -2035,3 +2212,112 @@ html.m-phone .update-banner { margin: 0; }
 .lp-card .lp-sub { font-size: 12px; opacity: .75; }
 .lp-card .lp-acts { display: flex; gap: 6px; }
 .lp-card .lp-form { flex: 1 1 100%; }
+
+/* ⭐ E1c — the Earn page's four pools and the deposit side (SAT, the pool's coin, or both). Four pools sit in one row on a wide
+   screen and two by two on a phone, each label on one line beside its two logos. */
+#earnCoinSeg { flex-wrap: wrap; }
+#earnCoinSeg .seg-btn { flex: 1 1 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; }
+#earnCoinSeg .seg-coin { flex: none; }
+.earn-side-head { margin-top: 14px; }
+.earn-side-seg { margin-top: 6px; }
+.earn-side-seg .seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap; }
+#earnCoinField { margin-top: 10px; }
+.earn-held { font-size: 12px; margin: 6px 2px 0; }
+@media (max-width: 520px) {
+  #earnCoinSeg .seg-btn { flex: 1 1 calc(50% - 4px); font-size: 12.5px; padding: 8px 4px; }
+}
+
+/* ── EARN: PROVIDE LIQUIDITY (user 2026-12-10: "Users should be able to deposit liquidity straight from the earn page in the wallet.
+   That wallet shouldnt be just for staking it should be for adding liquidity. And the adding liquidity front end should look high
+   quality like the rest of the wallet with moving designs") — the pool card leads the page: its emblem (SAT and the pool's coin in
+   orbit), three live figures, the pools as tiles. Transform and opacity only; a person who asked for less motion gets it still. ── */
+.lp-card { position: relative; overflow: hidden; isolation: isolate; }
+.lp-card::before {
+  content: ''; position: absolute; z-index: -1; width: 75%; aspect-ratio: 1; right: -22%; top: -48%; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(closest-side, rgba(255,106,0,.16), transparent 70%);
+}
+.lp-hero { display: flex; align-items: center; gap: 18px; padding: 4px 2px 14px; }
+.lp-orbit { position: relative; flex: 0 0 104px; width: 104px; height: 104px; }
+.lp-ring { position: absolute; inset: 6px; border-radius: 50%; border: 1px solid rgba(255,138,51,.28); }
+.lp-ring-2 { inset: -2px; border-color: rgba(255,138,51,.12); border-style: dashed; }
+.lp-orb { position: absolute; top: 50%; left: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%;
+  box-shadow: 0 6px 18px rgba(0,0,0,.5), 0 0 0 3px var(--bg-2); background: var(--bg-2); }
+.lp-orb-sat { transform: translate(-15px, -9px); z-index: 1; }
+.lp-orb-coin { transform: translate(15px, 9px); z-index: 2; }
+.lp-spark { position: absolute; width: 5px; height: 5px; border-radius: 50%; background: var(--orange-2); opacity: 0; top: 50%; left: 50%; }
+.lp-hero-txt { min-width: 0; }
+.lp-hero-kicker { font-size: 11px; font-weight: 700; letter-spacing: 1.4px; text-transform: uppercase; color: var(--orange-2); }
+.lp-hero-pair { font-size: 21px; font-weight: 750; color: var(--text-0); letter-spacing: -.4px; margin-top: 3px; }
+.lp-hero-sub { font-size: 12.5px; color: var(--text-2); line-height: 1.5; margin-top: 4px; }
+.lp-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 6px; }
+.lp-stat { background: linear-gradient(160deg, rgba(255,106,0,.07), rgba(23,23,27,.6) 55%); border: 1px solid var(--stroke); border-radius: 14px;
+  padding: 12px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lp-k { font-size: 10.5px; color: var(--text-3); letter-spacing: .4px; text-transform: uppercase; }
+.lp-v { font-size: 15px; font-weight: 700; color: var(--text-0); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#earnPositionRows .settings-row { overflow-wrap: anywhere; }
+@media (max-width: 680px) {
+  .lp-stats { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .lp-stat { padding: 9px 12px; }
+}
+.earn-section-head { display: flex; align-items: baseline; gap: 10px; margin: 26px 2px 12px; }
+.earn-section-head .esh-title { font-size: 17px; font-weight: 700; color: var(--text-0); letter-spacing: -.2px; }
+.earn-section-head .esh-sub { font-size: 12.5px; color: var(--text-3); }
+
+/* the pools as tiles: both coins, the coin's name, the pair */
+#earnCoinSeg.pool-tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: none; margin-top: 8px; }
+#earnCoinSeg.pool-tiles .seg-btn { position: relative; display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 12px 6px 10px;
+  background: var(--bg-2); border: 1px solid var(--stroke); border-radius: 14px; color: var(--text-1); white-space: normal; isolation: isolate; }
+#earnCoinSeg.pool-tiles .seg-btn:hover { background: var(--bg-3); border-color: #33333d; transform: translateY(-2px); }
+#earnCoinSeg.pool-tiles .seg-btn.active { background: linear-gradient(160deg, rgba(255,106,0,.18), rgba(23,23,27,.9) 60%); border-color: transparent;
+  color: var(--text-0); box-shadow: 0 8px 24px rgba(255,106,0,.16); }
+#earnCoinSeg.pool-tiles .seg-btn.active::before {
+  content: ''; position: absolute; inset: -1px; z-index: -1; border-radius: 15px; padding: 1px; pointer-events: none;
+  background: conic-gradient(from var(--pt-angle, 0deg), var(--orange), transparent 30%, var(--orange-2) 55%, transparent 80%, var(--orange));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
+}
+.pt-pair { display: inline-flex; }
+.pt-pair .seg-coin { width: 22px; height: 22px; border-radius: 50%; margin: 0; }
+.pt-pair .seg-coin + .seg-coin { margin-left: -7px; box-shadow: 0 0 0 2px var(--bg-2); }
+.pt-name { font-size: 13px; font-weight: 700; }
+.pt-sub { font-size: 10.5px; color: var(--text-3); letter-spacing: .3px; }
+#earnCoinSeg.pool-tiles .seg-btn.active .pt-sub { color: var(--orange-2); }
+@media (max-width: 720px) {
+  #earnCoinSeg.pool-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lp-hero { gap: 12px; }
+  .lp-orbit { flex-basis: 84px; width: 84px; height: 84px; }
+  .lp-orb { width: 38px; height: 38px; margin: -19px 0 0 -19px; }
+  .lp-hero-pair { font-size: 18px; }
+  .lp-v { font-size: 13.5px; }
+}
+
+@property --pt-angle { syntax: '<angle>'; initial-value: 0deg; inherits: false; }
+@media (prefers-reduced-motion: no-preference) {
+  /* the two coins circle each other, slowly: liquidity is both sides of a pool moving together */
+  .lp-orb-sat { animation: lpOrbitA 9s linear infinite; }
+  .lp-orb-coin { animation: lpOrbitB 9s linear infinite; }
+  @keyframes lpOrbitA { from { transform: rotate(0deg) translateX(-17px) rotate(0deg); } to { transform: rotate(360deg) translateX(-17px) rotate(-360deg); } }
+  @keyframes lpOrbitB { from { transform: rotate(0deg) translateX(17px) rotate(0deg); } to { transform: rotate(360deg) translateX(17px) rotate(-360deg); } }
+  .lp-ring { animation: lpBreathe 4.5s var(--ease) infinite; }
+  .lp-ring-2 { animation: lpTurn 38s linear infinite; }
+  @keyframes lpBreathe { 0%, 100% { transform: scale(1); opacity: .9; } 50% { transform: scale(1.07); opacity: .45; } }
+  @keyframes lpTurn { to { transform: rotate(360deg); } }
+  /* fees: sparks rise out of the pool now and then */
+  .lp-spark { animation: lpSpark 3.6s var(--ease) infinite; }
+  .lp-spark-2 { animation-delay: 1.2s; left: 34%; }
+  .lp-spark-3 { animation-delay: 2.4s; left: 66%; }
+  @keyframes lpSpark { 0% { transform: translateY(14px) scale(.4); opacity: 0; } 25% { opacity: .95; } 100% { transform: translateY(-46px) scale(1); opacity: 0; } }
+  /* a new pool chosen: its coin arrives */
+  .lp-hero.lp-swap .lp-orb-coin { animation: lpArrive .55s cubic-bezier(.3,1.5,.5,1), lpOrbitB 9s linear .55s infinite; }
+  .lp-hero.lp-swap .lp-hero-pair { animation: rise .45s var(--ease); }
+  @keyframes lpArrive { from { transform: translate(44px, 0) scale(.3); opacity: 0; } to { transform: rotate(0deg) translateX(17px) rotate(0deg); opacity: 1; } }
+  /* the chosen tile's edge turns, the figures rise in */
+  #earnCoinSeg.pool-tiles .seg-btn.active::before { animation: ptTurn 3.2s linear infinite; }
+  @keyframes ptTurn { to { --pt-angle: 360deg; } }
+  .lp-stat { animation: blockIn .5s var(--ease) backwards; }
+  .lp-stat:nth-child(2) { animation-delay: 70ms; }
+  .lp-stat:nth-child(3) { animation-delay: 140ms; }
+  #earnPositionRows .settings-row { animation: rowIn .38s var(--ease) backwards; }
+  #btnEarnGo { background-size: 200% 100%; background-image: linear-gradient(110deg, var(--orange) 0%, var(--orange-2) 45%, var(--orange) 70%);
+    animation: lpFlow 5s ease-in-out infinite; }
+  @keyframes lpFlow { 0%, 100% { background-position: 0% 0; } 50% { background-position: 100% 0; } }
+}

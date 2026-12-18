@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-carry"
+description = "Enables the wallet_carry command without any pre-configured scope."
+commands.allow = ["wallet_carry"]
+
+[[permission]]
+identifier = "deny-wallet-carry"
+description = "Denies the wallet_carry command without any pre-configured scope."
+commands.deny = ["wallet_carry"]

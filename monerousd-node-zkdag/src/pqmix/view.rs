@@ -175,6 +175,31 @@ impl View {
         Some(all[rng.below(all.len())])
     }
 
+    /// ⭐⭐ SOLSTICE LEAF-TO-PROVER — a routable node other than this one that offers proving threads, drawn with probability in
+    /// proportion to the threads its record states (`Record::prove`, each at most `PROVE_THREADS_MAX`); `None` when none offers
+    /// any (the push then goes to a random node, as every push did). SCALE: one pass over the routable view.
+    pub fn weighted_prover(&self, now_epoch: u64, rng: &mut Rng) -> Option<NodeId> {
+        let all: Vec<(NodeId, u64)> = self
+            .routable(now_epoch)
+            .iter()
+            .filter(|e| e.record.prove > 0)
+            .map(|e| (id_of(&e.record.dsa_pk), u64::from(e.record.prove)))
+            .filter(|(i, _)| !self.is_self(i))
+            .collect();
+        let total: u64 = all.iter().map(|x| x.1).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut at = rng.below(usize::try_from(total).ok()?) as u64;
+        for (id, w) in &all {
+            if at < *w {
+                return Some(*id);
+            }
+            at -= w;
+        }
+        None
+    }
+
     /// Up to `n` destinations for cells. Rendezvous hashing over the epoch: a node cannot choose who receives its cells to
     /// shape the graph, and the choice moves each epoch.
     pub fn fanout(&self, now_epoch: u64, n: usize) -> Vec<NodeId> {
@@ -274,6 +299,7 @@ mod tests {
             seq: 1,
             pow_nonce: 0,
             epoch_nonce: 0,
+            prove: 0,
         }
     }
 
@@ -439,6 +465,41 @@ mod tests {
             assert_eq!(relays.len(), HOPS - 1, "a relay was repeated while others were left");
             assert!(!relays.contains(&own) && !relays.contains(&dest));
         }
+    }
+
+    /// ⭐⭐ SOLSTICE LEAF-TO-PROVER — the draw follows the threads each record states: this node and a node offering none are never
+    /// drawn, a node stating three threads is drawn about three times as often as one stating one, and with no offer there is no
+    /// prover (the push goes to a random node).
+    /// TWO-PARTY-REVIEWED: a local choice over records other nodes signed; the second side (the prover answering a pushed leaf) is
+    /// the transport's, pinned by arti_transport's direct_and_subnet_tests and the rig's push checks.
+    #[test]
+    fn a_prover_is_drawn_by_its_stated_threads_and_never_this_node_or_one_offering_none() {
+        let mut own_rec = rec(0, 0);
+        own_rec.prove = 4;
+        let own = id_of(&own_rec.dsa_pk);
+        let mut v = View::new(own, false);
+        first_hand(&mut v, own_rec, NOW);
+        let (idle, _) = first_hand(&mut v, rec(1, 0), NOW);
+        let mut rng = Rng::new();
+        assert_eq!(v.weighted_prover(0, &mut rng), None, "⛔ a prover was drawn while only this node offers threads");
+        let mut one = rec(2, 0);
+        one.prove = 1;
+        let mut three = rec(3, 0);
+        three.prove = 3;
+        let (id1, _) = first_hand(&mut v, one, NOW);
+        let (id3, _) = first_hand(&mut v, three, NOW);
+        let (mut n1, mut n3) = (0u32, 0u32);
+        for _ in 0..4000 {
+            let p = v.weighted_prover(0, &mut rng).expect("two nodes offer threads");
+            assert!(p != own && p != idle, "⛔ this node or one offering no threads was drawn as the prover");
+            if p == id1 {
+                n1 += 1;
+            } else if p == id3 {
+                n3 += 1;
+            }
+        }
+        assert_eq!(n1 + n3, 4000);
+        assert!((2700..=3300).contains(&n3), "⛔ the draw does not follow the stated threads: {n3} of 4000 for three threads against one");
     }
 
     /// How the layer strengthens as nodes join: the entropy of a route's relay choice, printed at four sizes. A network of

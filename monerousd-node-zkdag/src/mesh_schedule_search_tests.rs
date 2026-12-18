@@ -117,6 +117,24 @@ mod tests {
         search("four-parties", 4, 1..=4, 40, 0x1656_67B1_9E37_79F9);
     }
 
+    /// THE SEED SWARM, ENGINE LEVEL (user 2026-11-29, "yes lets do 1-6", item 1 of docs/COMPLETION-GAP-DEEP-AUDIT-20261129.md).
+    /// The search above runs the SAME 22 seeds on every build, so it can only keep finding what those 22 schedules hold. This
+    /// is the same search over any seed range: `scratchpad/net/swarm.py` walks fresh ranges and files a red with its seed.
+    /// Knobs: `SWARM_SEED0` (default 1000) · `SWARM_SEEDS` (default 64) · `SWARM_PARTIES` (default 3) · `SWARM_STEPS`
+    /// (default 48). A red panics with the seed and the script in the case-file grammar (paste it into
+    /// `consensus_scenarios.txt`); replay it alone with `SWARM_SEED0=<seed> SWARM_SEEDS=1`. No clock here: what needs one
+    /// (a partition that lasts, downtime, a late fresh join) is `harness::swarm`.
+    #[test]
+    #[ignore = "the seed swarm: scratchpad/net/swarm.py walks fresh seed ranges"]
+    fn swarm_engine_random_schedules_over_a_seed_range() {
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
+        let (seed0, seeds) = (env("SWARM_SEED0", 1_000), env("SWARM_SEEDS", 64).max(1));
+        let (parties, steps) = (env("SWARM_PARTIES", 3).max(2) as usize, env("SWARM_STEPS", 48) as usize);
+        println!("SWARM engine: {parties} parties, seeds {seed0}..={}, {steps} steps a seed", seed0 + seeds - 1);
+        search("swarm", parties, seed0..=seed0 + seeds - 1, steps, 0x9FB2_1C65_1E98_DF25);
+        println!("SWARM-OK\tengine\t{seeds} seeds from {seed0}\t{parties} parties\t{steps} steps");
+    }
+
     /// The search's three-party seed 5 alone (lane stable 2026-11-01, stable/b1.log: "party 0 does not hold real record …"),
     /// so the class it found replays in seconds while it is worked; the search above keeps running every seed.
     #[test]

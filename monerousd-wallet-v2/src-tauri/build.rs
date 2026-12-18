@@ -1,6 +1,9 @@
 // Copyright (c) 2026, The MoneroUSD Protocol
 // SPDX-License-Identifier: Apache-2.0 (see LICENSE and NOTICE at the repository root)
 //
+#[path = "src/build_inputs.rs"]
+mod build_inputs;
+
 // Declaring the app commands in the manifest turns on Tauri's ACL for app commands: the wallet's OWN window is
 // granted every command by capabilities/default.json, while an EMBEDDED dApp origin (ion.monerousd.org … / the
 // sovereign node mirror) is granted ONLY the `dapp_provider_*` bridge by capabilities/dapp.json — so a remote page
@@ -94,7 +97,7 @@ fn emit_app_sites() {
         "usdm-pay",
     ];
     const FILE_MAX: u64 = 4 * 1024 * 1024;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../monerousd-node-zkdag/sites");
+    let root = manifest_root().join("../../monerousd-node-zkdag/sites");
     let mut out = String::from("pub static APP_SITES: &[(&str, &[(&str, &[u8])])] = &[\n");
     for site in SITES {
         let site_root = root.join(site);
@@ -130,7 +133,13 @@ fn emit_app_sites() {
     }
     out.push_str("];\n");
     let dest = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("app_sites.rs");
-    std::fs::write(&dest, out).expect("write the app-site table into OUT_DIR");
+    build_inputs::write_table(&dest, out.as_bytes()).expect("write the app-site table into OUT_DIR");
+}
+
+// Cargo can reuse the build-script binary across worktrees sharing a target
+// directory. Resolve the source tree of this invocation when the script runs.
+fn manifest_root() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo supplies the package directory").into()
 }
 
 // ⛔ EMBED THE BLUETOOTH USAGE DESCRIPTION INTO THE BARE BINARY.
@@ -145,7 +154,7 @@ fn emit_app_sites() {
 // CLI processes, not app bundles.
 #[cfg(target_os = "macos")]
 fn embed_info_plist() {
-    let plist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
+    let plist = manifest_root().join("Info.plist");
     if plist.exists() {
         println!("cargo:rerun-if-changed=Info.plist");
         println!(
@@ -173,38 +182,8 @@ fn emit_build_stamp() {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     println!("cargo:rustc-env=MONEROUSD_BUILD_UNIX={secs}");
 
-    // Source fingerprint: every .rs under src/, hashed by (path, len, mtime). Cheap, and it moves the instant
-    // any source moves — which is precisely the question "is this build current?" asks.
-    let mut acc: u64 = 0xcbf29ce484222325;
-    let mut stack = vec![std::path::PathBuf::from("src")];
-    let mut files = 0u64;
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort(); // deterministic: directory order is not stable across filesystems
-        for path in entries {
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|x| x.to_str()) != Some("rs") {
-                continue;
-            }
-            files += 1;
-            let mut feed = path.display().to_string();
-            if let Ok(m) = std::fs::metadata(&path) {
-                feed.push_str(&m.len().to_string());
-                if let Ok(t) = m.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))) {
-                    feed.push_str(&t.as_secs().to_string());
-                }
-            }
-            for b in feed.as_bytes() {
-                acc ^= *b as u64;
-                acc = acc.wrapping_mul(0x100000001b3);
-            }
-        }
-    }
-    println!("cargo:rustc-env=MONEROUSD_SRC_FINGERPRINT={acc:016x}");
+    let (id, files) = build_inputs::source_id(std::path::Path::new("src")).expect("read the complete wallet source tree");
+    println!("cargo:rustc-env=MONEROUSD_SRC_FINGERPRINT={id}");
     println!("cargo:rustc-env=MONEROUSD_SRC_FILES={files}");
     // Re-run whenever any source changes, so the stamp can never go stale while the binary is rebuilt.
     println!("cargo:rerun-if-changed=src");

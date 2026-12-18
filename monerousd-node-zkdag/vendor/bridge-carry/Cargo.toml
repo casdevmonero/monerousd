@@ -1,0 +1,15 @@
+[package]
+name = "bridge-carry-v76"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+description = "SH5-CARRY (A-F169): the bridge release's spend-wrapper door, frozen, so a Solstice node verifies a pre-Solstice note's carry with exactly the code that proved it."
+
+[lib]
+name = "bridge_carry_v76"
+
+[dependencies]
+usdm-agg = { path = "../Plonky3-v76/usdm-agg", package = "usdm-agg-v76" }
+usdm-decider = { path = "../Plonky3-v76/usdm-decider", package = "usdm-decider-v76" }
+p3-field = { path = "../Plonky3-v76/field", package = "p3-field-v76" }

@@ -30,37 +30,22 @@ use usdm_decider::dsol_cpu_air::ProvenCall;
 use usdm_decider::dsol_vm::Effect;
 
 use super::*;
-use usdm_decider::dsol_vm::{op, StorageTrie, VmCtx};
+use usdm_decider::dsol_vm::{StorageTrie, VmCtx};
 use usdm_decider::poseidon2_compress::lanes_of;
 use usdm_decider::whir_rec_block::{NoteOwner, SpendValidityWitness, PROTOCOL_FEE_ATOMIC};
 
-/// A program that writes one storage slot, emits one nullifier from THIS call's tx hash (so two calls of one contract emit
-/// two tags — one secret twice is one tag, rightly a double spend) and returns: `main: PUSH_BYTES "key"; PUSH_U64 7; SSTORE;
-/// TX_HASH; NULLIFIER; RETURN`.
-pub(crate) fn program() -> Vec<u8> {
-    let hdr = 5 + 8;
-    let mut out = vec![usdm_decider::dsol_vm::DSOL_VERSION];
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&usdm_decider::dsol_vm::entry_hash(b"main").to_le_bytes());
-    out.extend_from_slice(&(hdr as u32).to_le_bytes());
-    out.push(op::PUSH_BYTES);
-    out.extend_from_slice(&3u16.to_le_bytes());
-    out.extend_from_slice(b"key");
-    out.push(op::PUSH_U64);
-    out.extend_from_slice(&7u64.to_le_bytes());
-    out.push(op::SSTORE);
-    out.push(op::TX_HASH);
-    out.push(op::NULLIFIER);
-    out.push(op::RETURN);
-    out
+/// The reference contract (`usdm_ledger::dsol_call_tx::reference_program`, the one source the rig's `ui-live-dsol-call`
+/// deploys too): writes one storage slot, emits one nullifier from THIS call's tx hash and returns.
+pub fn program() -> Vec<u8> {
+    usdm_ledger::dsol_call_tx::reference_program()
 }
 
-pub(crate) const HEIGHT_CLASS: u8 = 14;
+pub const HEIGHT_CLASS: u8 = usdm_ledger::dsol_call_tx::REFERENCE_HEIGHT_CLASS;
 
 /// The caller's fee-note witness for a call of `cid` paying `fee` to the publisher's opening. The INPUT is one fixed
 /// note (10 USDm + F), whatever the fee, so its nullifier — and the `tx_hash` built on it — is the same for every fee a
 /// pin tries.
-pub(crate) fn fee_witness(publisher_opening: Digest4, fee: u64, tag: u64) -> SpendValidityWitness {
+pub fn fee_witness(publisher_opening: Digest4, fee: u64, tag: u64) -> SpendValidityWitness {
     let value_in = 10_000_000_000 + PROTOCOL_FEE_ATOMIC;
     assert!(fee <= 10_000_000_000, "the fixture's note covers fees up to 100 USDm");
     SpendValidityWitness {
@@ -77,14 +62,14 @@ pub(crate) fn fee_witness(publisher_opening: Digest4, fee: u64, tag: u64) -> Spe
 }
 
 /// The fee note's nullifier for `tag` (independent of the opening the outputs use).
-pub(crate) fn fee_nullifier(tag: u64) -> [u8; 32] {
+pub fn fee_nullifier(tag: u64) -> [u8; 32] {
     let w = fee_witness(usdm_decider::poseidon2_compress::zero_digest(), 0, tag);
     let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w).expect("a well-formed witness states its leaf");
     crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::whir_rec_block::note_nullifier(&w.owner.nk, &leaf))
 }
 
 /// Fund the caller's fee note on `a` and every peer (one block, folded).
-pub(crate) fn fund_fee_note(a: &mut crate::node::Node, peers: &mut [&mut crate::node::Node], tag: u64, ts: u64) -> u64 {
+pub fn fund_fee_note(a: &mut crate::node::Node, peers: &mut [&mut crate::node::Node], tag: u64, ts: u64) -> u64 {
     let w = fee_witness(usdm_decider::poseidon2_compress::zero_digest(), 0, tag);
     let (note, cm) = crate::node::tests::note_of_witness_for_test(&w);
     let (funding, _) = a.carry_notes_in_a_block_for_test(ts, &note);
@@ -102,7 +87,7 @@ pub(crate) fn fund_fee_note(a: &mut crate::node::Node, peers: &mut [&mut crate::
 /// A proven, signed, paid call of the deployed contract `d` whose state is `storage` (empty right after the deploy),
 /// built on `tree` (the prover's replica), to be carried in the block of blue score `carrying_blue`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn call(
+pub fn call(
     a: &crate::node::Node,
     d: &crate::dsol_deploy_tx::DsolDeployTx,
     tree: &crate::contract_state::ContractStateTree,
@@ -141,7 +126,7 @@ pub(crate) fn call(
     let w = fee_witness(opening, fee, tag);
     let (_note, cm) = crate::node::tests::note_of_witness_for_test(&w);
     let (carrier, cms, nf, lc) =
-        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, fee).expect("the fee spend proves");
+        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, fee, 0).expect("the fee spend proves");
     assert_eq!(crate::spend_frontier::leaf_to_cm_bytes(nf), fee_nf, "CALIBRATION: the carrier's nullifier is the one tx_hash derives from");
     let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w).expect("leaf");
     let (membership_carrier, membership_tip) =
@@ -168,7 +153,7 @@ pub(crate) fn call(
             membership_tip,
             publisher_note,
             change_note,
-            change_clue: vec![0x5du8; crate::peg_in_tx::OWNER_CLUE_MAX],
+            change_clue: vec![0x5du8; crate::peg_in_tx::OWNER_CLUE_MAX], tag_epoch: 0,
         },
         storage: {
             // D4: the contract's whole post-state, encrypted under the fixture key with a salt fresh to this proof, and

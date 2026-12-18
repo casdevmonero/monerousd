@@ -31,6 +31,15 @@ use crate::vault_rebalance_tx::{RebalanceStatement, VaultRebalance, VaultRebalan
 /// The rebalance signatures a node relays for vaults it is not party to, by digest: re-gossiped once each.
 pub const REBALANCE_RELAY_RING: usize = 1_024;
 
+/// ⭐ A-F359 — THE BRIDGE LEDGERS WHOSE COIN LANES MOVE A PART AND SEE ONE ARRIVE (the giving lane's move under
+/// `rebalance_send_key`, its lock as `rebalance_signed`; the receiving lane's `rebalance_arrived`). A carve takes a leg only of
+/// these ([`Node::rebalance_carve_due`]): a leg no lane moves would hold its slot forever (no take: nothing arrives; no cancel once
+/// another leg's coins moved), or be cancelled and carved again each day. A coin joins by its lanes' part move and one entry here.
+/// SAFE-FALLBACK: a vault past its authority in a coin not listed carves no leg of it; it sheds the listed coins' parts.
+/// ⭐ A-F359 v4: Zcash joins (zec_payout's part move, attested address, dead-round release and arrival), so every bridge coin sheds.
+pub const REBALANCE_COINS: [u32; 5] =
+    [crate::peg::NATIVE_PEG_ASSET_ID, crate::peg::XMR_PEG_ASSET_ID, crate::peg::ETH_PEG_ASSET_ID, crate::peg::SOL_PEG_ASSET_ID, crate::peg::ZEC_PEG_ASSET_ID];
+
 /// What one ledger kind of a step is proven from: a carve's part values, or the part opening a take or a cancel adds.
 #[derive(Clone, Copy, Debug)]
 enum StepPart {
@@ -48,7 +57,7 @@ pub struct RebalanceProveInputs {
     vault: u32,
     kinds: Vec<(u32, LedgerOpening, StepPart)>,
     /// a take: the receiving vault's two bridge openings now ([`BRIDGE_LEDGERS`] order) — its bound is proven over them after
-    bridge_now: Option<[LedgerOpening; 2]>,
+    bridge_now: Option<crate::peg::CoverOpenings>,
     forfeit: Option<u128>,
 }
 
@@ -103,7 +112,7 @@ impl Node {
     /// seats filled (it can sign its take alone), is named by no other part at rest and has none of its own out (a vault
     /// with a part out carries nothing on its own word, so it could not take alone), and is in no merge.
     /// CACHE-ONLY: read from the chain-derived seats, slots and merge rule; the carve door holds what matters.
-    pub(crate) fn rebalance_receiver_for(&self, from: u32) -> Option<u32> {
+    pub fn rebalance_receiver_for(&self, from: u32) -> Option<u32> {
         let vaults = self.validators.custody_vaults();
         let n = u64::try_from(vaults.len()).ok()?;
         if n <= 1 {
@@ -127,7 +136,7 @@ impl Node {
     /// ⭐ THE CARVE THIS CUSTODIAN'S CHAIN AND OPENINGS SAY IS DUE out of its own vault: `(from, into, per bridge kind (kind,
     /// its own opening, the part))`. `None` while the vault stands inside its authority, has a part at rest, is in a merge, or
     /// this custodian does not open both bridge ledgers.
-    pub(crate) fn rebalance_carve_due(&self) -> Option<(u32, u32, Vec<(u32, LedgerOpening, (u128, u128))>)> {
+    pub fn rebalance_carve_due(&self) -> Option<(u32, u32, Vec<(u32, LedgerOpening, (u128, u128))>)> {
         self.custodian_id()?;
         let from = self.vault_here();
         if self.peg.vault_part(from).is_some() || self.vault_merge_due().is_some_and(|(f, i)| f == from || i == from) {
@@ -141,7 +150,7 @@ impl Node {
             .iter()
             .zip(open)
             .zip(parts)
-            .filter(|((a, _), p)| *p != (0, 0) && self.peg.vault_ledger_moved(from, **a))
+            .filter(|((a, _), p)| *p != (0, 0) && REBALANCE_COINS.contains(*a) && self.peg.vault_ledger_moved(from, **a))
             .map(|((a, o), p)| (*a, o, p))
             .collect();
         (!legs.is_empty()).then_some((from, into, legs))
@@ -178,16 +187,18 @@ impl Node {
 
     /// Does this custodian's vault stand inside its own authority with vault `from`'s part added (its own openings and the
     /// part it was handed)? What it consents on.
+    /// ⭐ A-F359: what the vault stands at is every bridge slot's minted USDm (`PegLedger::vault_stood`, the ride's own figure),
+    /// never two of them: a receiver whose Ether, SOL or Zcash minted already fills its authority has no room.
     fn rebalance_room_for(&self, from: u32) -> bool {
         let (Some(parts), Some(open)) = (self.rebalance_take_parts(from), self.fresh_bridge_openings()) else { return false };
         let Some(authority) = self.validators.vault(self.vault_here()).and_then(|(_, f)| self.peg.vault_authority_usdm(f)) else { return false };
-        let added: u128 = parts.iter().filter(|(a, ..)| BRIDGE_LEDGERS.contains(a)).map(|(_, _, p)| p.2).sum();
-        open[0].2.saturating_add(open[1].2).saturating_add(added) <= authority
+        let added = parts.iter().filter(|(a, ..)| BRIDGE_LEDGERS.contains(a)).try_fold(0u128, |t, (_, _, p)| t.checked_add(p.2));
+        PegLedger::vault_stood(&open).zip(added).and_then(|(s, a)| s.checked_add(a)).is_some_and(|after| after <= authority)
     }
 
     /// The part's opening this custodian holds of vault `from`'s slot for ledger `asset` — the one it carved (its own vault's
     /// slot) or the one it was handed (a slot for its vault). What its coin lanes read the amount from.
-    pub(crate) fn rebalance_part_held(&self, from: u32, asset: u32) -> Option<LedgerOpening> {
+    pub fn rebalance_part_held(&self, from: u32, asset: u32) -> Option<LedgerOpening> {
         let slot = self.peg.vault_part(from)?;
         let leg = slot.legs.iter().find(|l| l.asset == asset)?;
         let key = if self.custodian_id().is_some() && self.vault_here() == from { Self::REBALANCE_PART } else { Self::REBALANCE_IN };
@@ -196,7 +207,7 @@ impl Node {
 
     /// The digest the coins of vault `from`'s slot are sent under: the slot's own (`PegLedger::vault_part_digest`), so the
     /// address on Bitcoin and the payment id on Monero are derived by both vaults from the chain alone, and differ per part.
-    pub(crate) fn rebalance_coin_seed(&self, from: u32, chain: &str) -> Option<[u8; 32]> {
+    pub fn rebalance_coin_seed(&self, from: u32, chain: &str) -> Option<[u8; 32]> {
         self.peg.vault_part(from)?;
         let mut h = blake3::Hasher::new_derive_key("musdm.rebalance.coin-seed.v1");
         h.update(chain.as_bytes());
@@ -209,7 +220,7 @@ impl Node {
     /// send only to it (and only while it is the receiver's current key: `rebalance_send_key`); the receiving vault's lanes
     /// look for the coins under it.
     /// CACHE-ONLY: read from this node's own book and chain; it decides only what THIS custodian signs.
-    pub(crate) fn rebalance_consented_key(&self, from: u32) -> Option<crate::peg::VaultKeyRow> {
+    pub fn rebalance_consented_key(&self, from: u32) -> Option<crate::peg::VaultKeyRow> {
         let slot = self.peg.vault_part(from)?;
         let (q, _) = self.validators.vault(slot.into)?;
         let verifier = crate::pqauth::MlDsaVerifier;
@@ -224,23 +235,80 @@ impl Node {
     }
 
     /// The consented key while it is the receiving vault's CURRENT key — what a giving custodian sends a part's coins to.
-    pub(crate) fn rebalance_send_key(&self, from: u32) -> Option<crate::peg::VaultKeyRow> {
+    pub fn rebalance_send_key(&self, from: u32) -> Option<crate::peg::VaultKeyRow> {
         let k = self.rebalance_consented_key(from)?;
         let into = self.peg.vault_part(from)?.into;
         (self.peg.vault_key_current(into).map(|c| c.since_tick) == Some(k.since_tick)).then_some(k)
     }
 
+    /// ⭐ A-F360 — MAY THIS CUSTODIAN GIVE A FRESH SIGNATURE TO A MOVE OF VAULT `from`'s PART? Only in the first half of the
+    /// cancel's wait: from the carve's tick until `opened_tick + ⌈window/2⌉`, read on its own chain tick. Its cancel is signed only
+    /// once the whole window has passed (`own_rebalance_sigs`, the cancel door's own test), so no custodian ever signs both a
+    /// move and a cancel of one part. Without this rule, a consent that arrived after some custodians signed the cancel drew their
+    /// move signatures too: both reached two thirds, the move paid and the cancel gave the giving vault's ledger back coins
+    /// that had left it. A custodian that signed a move holds its lane's lock while the slot is open, so it never signs the
+    /// cancel. Two thirds signing each side then need a custodian on both, and none signs both. The half window is a margin far beyond any
+    /// rewind of a tip's clock. Every coin lane reads it where it gives a fresh move signature (btc_payout `verify_rebalance_move`,
+    /// xmr_payout `verify_rebalance` and its proposer, eth_payout `co_sign` and its hold of a seen round). Sending, settling and
+    /// arrival never read it, so a move signed in time still pays after the gate.
+    /// SAFE-FALLBACK: a move short of its signatures by the gate is never finished. Its slot cancels once two thirds hold no lock
+    /// of it, else at the giving vault's next key (each lane's dead-round release). The part stays the giving vault's meanwhile.
+    /// ⭐ A-F362: and only while the vault's current key is still the key current at the carve (`PegLedger::vault_part_row`). The
+    /// cancel counts two thirds of that key, so every move must be that key's alone: a take of a new key ends the move's time at once
+    /// (SAFE-FALLBACK as above: the slot cancels after the day and the part is carved again).
+    #[must_use]
+    pub fn rebalance_move_open(&self, from: u32) -> bool {
+        self.peg.vault_part(from).is_some_and(|s| self.chain_tick() < s.opened_tick.saturating_add(self.vault_key_window_ticks().div_ceil(2)))
+            && self.peg.vault_part_row(from).zip(self.peg.vault_key_current(from)).is_some_and(|(r, c)| r.since_tick == c.since_tick)
+    }
+
+    /// ⭐ A-F362 — THE CANCEL OF VAULT `from`'s PART THAT TWO THIRDS OF ITS SEATS SIGNED, from this node's book: the one statement a
+    /// member of the part's key that holds no seat there co-signs. It holds none of that vault's openings to form one itself, and
+    /// it needs none: the door proves the posts (`now + part = after`); what its signature adds is that it holds no lock of a move.
+    fn rebalance_cancel_seated(&self, from: u32) -> Option<(RebalanceStatement, Vec<u8>)> {
+        let (q, _) = self.validators.vault(from)?;
+        let verifier = crate::pqauth::MlDsaVerifier;
+        self.rebalance_book
+            .values()
+            .find(|(st, msg, atts)| matches!(st, RebalanceStatement::Cancel { from: f, .. } if *f == from) && crate::peg::threshold_ok(&q, &verifier, msg, atts))
+            .map(|(st, msg, _)| (st.clone(), msg.clone()))
+    }
+
+    /// ⭐ A-F362 — IS `id` A MEMBER OF THE KEY THAT SIGNS VAULT `from`'s PART'S MOVE (`PegLedger::vault_part_row`), seated now or not?
+    fn rebalance_part_row_names(&self, from: u32, id: &[u8; 32]) -> bool {
+        self.peg.vault_part_row(from).is_some_and(|r| r.members.binary_search(id).is_ok())
+    }
+
+    /// ⭐ A-F362 — THIS NODE'S CO-SIGNATURES ON CANCELS OF VAULTS WHERE IT HOLDS NO SEAT NOW (its old vault, or any when it holds
+    /// none): for each slot whose part's key names it, once the day is over and `moved(from)` says its own lanes hold no lock of a
+    /// move, its signature on the cancel two thirds of that vault's seats signed (`rebalance_cancel_seated`). The cancel counts that
+    /// key's two thirds, so the members who could sign its move answer for it after they leave; they stay bonded while the key is
+    /// alive (R4), and the key is not retired while the slot is open (`PegLedger::vault_part_holds_row`).
+    /// O1-INFINITY-REVIEWED: at most one slot per vault (`vault_parts_all`), the walk the consent's makes in `own_rebalance_sigs`.
+    fn rebalance_cancel_cosigns(&self, pk: &[u8], sk: &[u8], moved: &dyn Fn(u32) -> bool) -> Vec<VaultRebalanceSig> {
+        let me = crate::pqauth::pubkey_id(pk);
+        let seated = (self.custodian_id() == Some(me)).then(|| self.vault_here());
+        let tick = self.chain_tick();
+        self.peg
+            .vault_parts_all()
+            .filter(|(from, slot)| seated != Some(*from) && tick >= slot.opened_tick.saturating_add(self.vault_key_window_ticks()) && self.rebalance_part_row_names(*from, &me) && !moved(*from))
+            .filter_map(|(from, _)| self.rebalance_cancel_seated(from))
+            .filter_map(|(stmt, msg)| crate::pqauth::ml_dsa_sign(&msg, sk).map(|sig| VaultRebalanceSig { stmt, pubkey: pk.to_vec(), sig }))
+            .collect()
+    }
+
     /// ⭐ THIS CUSTODIAN'S OWN REBALANCE SIGNATURES, each over what its own chain, openings and sources say:
     ///   • the CARVE its vault owes (`rebalance_carve_due`);
     ///   • the CANCEL of its vault's slot, a rotation day after the carve, only when `moved(from)` says its own coin lanes
-    ///     signed no move for the slot;
+    ///     signed no move for the slot (A-F360: a fresh move signature ends half that day in, `rebalance_move_open`);
     ///   • for a slot FOR its vault: the CONSENT (it holds the part and has room for it, its vault is in no merge), and the
-    ///     TAKE once `arrived(from, asset)` says its own source shows the part's coins for every leg.
-    /// Empty unless `pk` is this node's own custody identity.
+    ///     TAKE once `arrived(from, asset)` says its own source shows the part's coins for every leg;
+    ///   • ⭐ A-F362: its co-signature on another vault's cancel whose part's key names it (`rebalance_cancel_cosigns`).
+    /// Empty but for those co-signatures unless `pk` is this node's own seated custody identity.
     /// CACHE-ONLY: forms statements from chain state and this custodian's own openings; the doors decide at the fold.
     #[must_use]
     pub fn own_rebalance_sigs(&self, pk: &[u8], sk: &[u8], arrived: &dyn Fn(u32, u32) -> bool, moved: &dyn Fn(u32) -> bool) -> Vec<VaultRebalanceSig> {
-        let mut out = Vec::new();
+        let mut out = self.rebalance_cancel_cosigns(pk, sk, moved);
         if self.custodian_id() != Some(crate::pqauth::pubkey_id(pk)) {
             return out;
         }
@@ -301,14 +369,20 @@ impl Node {
     fn rebalance_signer_allowed(&self, s: &RebalanceStatement, signer: &[u8; 32]) -> bool {
         let seated = |v: u32| self.vault_seats_sorted(v).binary_search(signer).is_ok();
         match s {
-            RebalanceStatement::Carve { from, .. } | RebalanceStatement::Cancel { from, .. } => seated(*from),
+            RebalanceStatement::Carve { from, .. } => seated(*from),
+            // ⭐ A-F362: a cancel also by a member of the key that signs the part's move, seated now or not (the door counts its two thirds)
+            RebalanceStatement::Cancel { from, .. } => seated(*from) || self.rebalance_part_row_names(*from, signer),
             RebalanceStatement::Consent { from, .. } => self.peg.vault_part(*from).is_some_and(|p| seated(p.into)),
             RebalanceStatement::Take { .. } => self.validators.is_bonded_custodian(signer),
         }
     }
 
-    /// Is THIS custodian's vault party to `s` — the statements its own book keeps (the rest it relays once)?
+    /// Is THIS custodian's vault party to `s` — the statements its own book keeps (the rest it relays once)? ⭐ A-F362: a cancel is
+    /// also kept by a member of the key that signs the part's move, seated anywhere or nowhere: it co-signs the seats' statement.
     fn rebalance_party(&self, s: &RebalanceStatement) -> bool {
+        if matches!(s, RebalanceStatement::Cancel { .. }) && self.custodian_identity.as_ref().is_some_and(|(id, _)| self.rebalance_part_row_names(s.from(), id)) {
+            return true;
+        }
         if self.custodian_id().is_none() {
             return false;
         }
@@ -373,7 +447,9 @@ impl Node {
     fn rebalance_entry_met(&self, stmt: &RebalanceStatement, vault: u32, verifier: &dyn crate::pqauth::PqVerifier) -> Option<Vec<crate::psm::MintAttestor>> {
         let (_, msg, atts) = self.rebalance_book.get(&stmt.digest())?;
         let (q, _) = self.validators.vault(vault)?;
-        crate::peg::threshold_ok(&q, verifier, msg, atts).then(|| atts.clone())
+        // ⭐ A-F362: a cancel also holds two thirds of the key that signs the part's move (the door's own rule, `check_vault_cancel`)
+        let row = !matches!(stmt, RebalanceStatement::Cancel { .. }) || self.peg.vault_part_row(stmt.from()).is_none_or(|r| crate::peg::row_two_thirds(r, verifier, msg, atts));
+        (row && crate::peg::threshold_ok(&q, verifier, msg, atts)).then(|| atts.clone())
     }
 
     /// ⭐ A REBALANCE STEP THIS CUSTODIAN CAN FRAME: the statement its own openings derive reaches two thirds of the vault that

@@ -479,9 +479,19 @@ pub fn spend_delta_factory(
                 out0_cm: d(layout.tuple_at(0, 0)),
                 out1_cm: d(layout.tuple_at(1, 0)),
                 nullifier: d(layout.tuple_at(2, 0)),
+                // ⭐ B4: the stated epoch's words are the bind's eighth digest — read from the row's OWN tuple
+                epoch: d(layout.tuple_at(7, 0)),
                 bond_amount: None,
-                // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
-                fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+                // ⭐⭐ SC9-FEE-COMMIT: a spend row's fee is its hidden commitment (gate J), lanes 1..8 of the bind's clock digest —
+                // read from the row's OWN tuple like every public; no public fee weld
+                fee_amount: None,
+                payment: Some(crate::whir_rec_block::PaymentClass::new(
+                    {
+                        let ck = d(layout.tuple_at(6, 0));
+                        core::array::from_fn(|c| if c < crate::whir_rec_block::FEE_CM_LANES { ck[1 + c] } else { Ea4::ZERO })
+                    },
+                    crate::whir_rec_block::PROTOCOL_FEE_ATOMIC,
+                )),
                 leaf_commit: d(layout.tuple_at(3, 0)),
                 // DB-329 §7e: the claim tag is the bind's sixth digest (after D at 4) — read from the row's OWN tuple.
                 tag1: Some(d(layout.tuple_at(5, 0))),
@@ -642,9 +652,11 @@ pub fn note_class_shape(n: usize) -> Option<DeltaShape> {
             out0_cm: zero,
             out1_cm: zero,
             nullifier: zero,
+            epoch: zero,
             bond_amount: None,
-            // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
-            fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+            // ⭐⭐ SC9-FEE-COMMIT: the note class's hidden fee (gate J) counts in the shape, no public weld
+            fee_amount: None,
+            payment: Some(crate::whir_rec_block::PaymentClass::new(zero, crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
             leaf_commit: zero,
             tag1: Some(zero), // the note class carries the claim (DB-329 §7e): its residuals count in the shape
             vault: Some(crate::whir_rec_block::clock_const(0)), // and the vault region (spec §9.1): likewise
@@ -778,6 +790,42 @@ pub(crate) fn shape_of_layout(layout: DeltaLayout) -> DeltaShape {
 /// tuple, so a peer pads the same way and the committed shape stays the protocol constant (§BW).
 #[must_use]
 pub fn rows_digest_of(tuples: &[Vec<Fa4>], slots: usize, tuple_vals: usize) -> Option<Vec<Fa4>> {
+    // ⭐ ROWS-DIGEST-MEMO (lane speed5-tests, 2026-12-11): a pure function of its three arguments, asked for one block's
+    // published list by several readers (the ledger door `block_ledgers_admit`, the fold's `member_anchors_at_fold`,
+    // `finish_note_transition`, the ledger statement), each replaying the sponge over every padded row. The last `MEMO` answers
+    // are kept by a blake3 key of every argument (each value's canonical word, every tuple's length, the count, `slots`,
+    // `tuple_vals`); a cache of the function that decides nothing (a miss computes it, a refusal is remembered as `None` for the
+    // same bytes). MEASURED why (`sample` of the ecosystem run on 281e4a37b): `rows_digest_of` was the broadest Poseidon2 cost
+    // of the network quick proofs (204 samples under `block_ledgers_admit`, 78 under `member_anchors_at_fold`). SCALE: `MEMO`
+    // entries of one digest each, a constant. Held by `tests::rows_digest_memo_answers_the_function_and_a_changed_input_misses`.
+    use p3_field::PrimeField32;
+    const MEMO: usize = 64;
+    static SEEN: std::sync::Mutex<std::collections::VecDeque<([u8; 32], Option<Vec<Fa4>>)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    let mut h = blake3::Hasher::new_derive_key("MUSD settlement rows digest memo key");
+    for n in [slots, tuple_vals, tuples.len()] {
+        h.update(&(n as u64).to_le_bytes());
+    }
+    for t in tuples {
+        h.update(&(t.len() as u64).to_le_bytes());
+        for v in t {
+            h.update(&v.as_canonical_u32().to_le_bytes());
+        }
+    }
+    let key = *h.finalize().as_bytes();
+    if let Some(hit) = SEEN.lock().ok().and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return hit;
+    }
+    let got = rows_digest_of_uncached(tuples, slots, tuple_vals);
+    if let Ok(mut m) = SEEN.lock() {
+        if m.len() >= MEMO {
+            m.pop_front();
+        }
+        m.push_back((key, got.clone()));
+    }
+    got
+}
+
+fn rows_digest_of_uncached(tuples: &[Vec<Fa4>], slots: usize, tuple_vals: usize) -> Option<Vec<Fa4>> {
     // ⛔ DB-213b — `slots` arrives off the block (`note_transition::shape_from_wire`) and this pads the
     // tuple list to it BEFORE any proof is checked: a block naming 2^31 slots made every peer allocate
     // 2^31 tuples. No layout this protocol defines has more slots than the committed `DELTA_FIXED_SLOTS`,
@@ -1124,10 +1172,13 @@ pub fn bond_delta_factory(
                 out0_cm: d(layout.tuple_at(0, 0)),
                 out1_cm: d(layout.tuple_at(1, 0)),
                 nullifier: d(layout.tuple_at(2, 0)),
+                // ⭐ B4: the stated epoch's words, right after the leaf commitment in the bond's tuple
+                epoch: core::array::from_fn(|j| row[bond_lc_at(&layout, DIGEST_LANES + j)]),
                 // DB-340: the weld reads W's LIMBS from the row — four cells, exact u64 equality in the gate.
                 bond_amount: Some(core::array::from_fn(|i| row[bond_w_at(&layout) + i])),
                 // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
                 fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+                payment: None,
                 leaf_commit: core::array::from_fn(|j| row[bond_lc_at(&layout, j)]),
                 tag1: None, vault: None, // the bond class publishes no claim (DB-329 §7e) and lays no vault region (spec §9.1)
             },
@@ -1147,9 +1198,11 @@ pub fn bond_class_shape(n: usize) -> Option<DeltaShape> {
             out0_cm: zero,
             out1_cm: zero,
             nullifier: zero,
+            epoch: zero,
             bond_amount: Some(crate::whir_rec_block::bond_limbs(0)),
             // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
             fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+            payment: None,
             leaf_commit: zero,
             tag1: None, vault: None, // the bond class publishes no claim (DB-329 §7e) and lays no vault region (spec §9.1)
         },
@@ -2151,8 +2204,21 @@ pub fn ledger_list_is_canonical(published: &[LedgerPublished]) -> bool {
 
 /// The ledger class's layout, from its constants alone — the spend carrier's committed shape at `LEDGER_ROWS` rows.
 /// A verifier builds it; the producer's carriers must lay exactly it.
+///
+/// ⭐ ONE LAYOUT A PROCESS (lane speed5-tests, 2026-12-11): it reads no input, so it is computed once ([`ledger_class_layout_built`])
+/// and every reader is answered from that one value. MEASURED (`sample` of the eclipse quick proof, ecosystem run of c308c3c12):
+/// every block template ran `produce_template_with → ledger_lay_of → ledger_shape_wire → ledger_class_shape →
+/// class_residual_count`, which evaluates the whole spend-validity AIR on a zero row to COUNT its residuals — 11 of a producer
+/// thread's 65 samples, on every node and every template, to rederive one constant. A real node paid the same. SOUND: the value is
+/// the same function of the same constants; nothing a verifier reads changes.
 #[must_use]
 pub fn ledger_class_layout() -> Option<DeltaLayout> {
+    static LAYOUT: std::sync::OnceLock<Option<DeltaLayout>> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(ledger_class_layout_built)
+}
+
+/// [`ledger_class_layout`] computed from its constants (the one build the memo keeps).
+fn ledger_class_layout_built() -> Option<DeltaLayout> {
     let nvars = (2 * crate::whir_rec_block::LIGHT_CARRIER_ROWS).trailing_zeros() as usize;
     // the ledger replicates the note-class step, which lays the vault region (spec §9.1)
     let width = crate::whir_rec_block::note_spend_row_width();
@@ -2163,9 +2229,11 @@ pub fn ledger_class_layout() -> Option<DeltaLayout> {
             out0_cm: zero,
             out1_cm: zero,
             nullifier: zero,
+            epoch: zero,
             bond_amount: None,
-            // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
-            fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+            // ⭐⭐ SC9-FEE-COMMIT: the note class's hidden fee (gate J) counts in the shape, no public weld
+            fee_amount: None,
+            payment: Some(crate::whir_rec_block::PaymentClass::new(zero, crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
             leaf_commit: zero,
             tag1: Some(zero), // the ledger replicates the note-class step, claim included (DB-329 §7e)
             vault: Some(crate::whir_rec_block::clock_const(0)), // and its vault region (spec §9.1)
@@ -2201,6 +2269,15 @@ pub(crate) fn ledger_bind(
 pub const LEDGER_ABS_CLOCK: usize = 6;
 const _: () = assert!(LEDGER_ABS_CLOCK < DIGESTS_PER_TUPLE);
 
+/// ⭐ PERFECT-CHAIN B4 — index of the EPOCH digest in a row's absorbed tuple: the eighth digest every spend's transcript
+/// absorbs (`note_spend_public_bind`: the epoch the gate proved its public tag `τ_e = P(P(nf, H(e)), L(e))` for), never
+/// published. THE EPOCH JOIN (audit E1/E2): every SPEND row's absorbed epoch is the block's stated one (`LedgerDeltaAir`),
+/// and the fold joins that one epoch to every spend's absence wrapper (`Node::canon_absence_refusal`), so a tag lands only
+/// in the epoch it was proven for. A cover row is not read (it absorbs a replica or the null carrier), so one value a
+/// block tells no real row from a cover.
+pub const LEDGER_ABS_EPOCH: usize = 7;
+const _: () = assert!(LEDGER_ABS_EPOCH < DIGESTS_PER_TUPLE);
+
 /// ⭐ THE NOTE LEDGER's statement (spec §9.1): [`ledger_bind`], then THE BLOCK'S CLOCK. Every row of the ledger proves
 /// its carrier's clock is at or before this value (`LedgerDeltaAir`), and the door checks this value against the
 /// chain's own clock, so no spend is stated under a clock the chain has not reached and no per-spend time is published.
@@ -2211,9 +2288,13 @@ pub(crate) fn note_ledger_bind(
     rows_digest: &[Fa4],
     seed_commit: &crate::poseidon2_compress::Digest,
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> Vec<Fa4> {
     let mut b = ledger_bind(domain, output_notes_root, del_set_root, rows_digest, seed_commit);
     b.extend(crate::whir_rec_block::clock_lanes(block_clock_h).iter().map(|v| Fa4::from_u64(*v)));
+    // ⭐ PERFECT-CHAIN B4: and the block's stated tag epoch, its four words (`whir_rec_block::epoch_words`)
+    b.extend(crate::whir_rec_block::epoch_words(block_epoch)[..4].iter().map(|v| Fa4::from_u64(*v)));
     b
 }
 
@@ -2296,6 +2377,8 @@ where
     seed_commit: [Ea4; DIGEST_LANES],
     /// The block's clock in chain hours (spec §9.1): the verifier's value, on every row.
     block_clock: Ea4,
+    /// ⭐ B4 — the block's stated tag epoch's words (`epoch_words`), the verifier's value, on every SPEND row.
+    block_epoch: [Ea4; DIGEST_LANES],
     offset: u64,
     gamma: Ea4,
 }
@@ -2325,8 +2408,16 @@ where
         // ⭐ THE CLOCK LAW (spec §9.1), on EVERY row, spend or cover (a cover row replicates a real step, clock included):
         // the row's absorbed clock is at or before the block's, and its digest is the canonical four limbs.
         crate::whir_rec_block::push_clock_le(&mut rs, local, self.ext + crate::slot_ledger::SL_EXT_COLS, abs(LEDGER_ABS_CLOCK, 0), self.block_clock);
-        for c in 1..DIGEST_LANES {
+        // ⭐⭐ SC9-FEE-COMMIT: lanes 1..=FEE_CM_LANES of the clock digest are the spend's fee commitment, welded by the replayed
+        // gate J on every row (`spend_delta_factory`); only the lanes past it stay pinned to zero
+        for c in 1 + crate::whir_rec_block::FEE_CM_LANES..DIGEST_LANES {
             rs.push(abs(LEDGER_ABS_CLOCK, c));
+        }
+        // ⭐ PERFECT-CHAIN B4 — THE EPOCH LAW, on every SPEND row: the epoch its carrier proved its tag for is the block's
+        // (degree 2: the spend selector times a linear difference)
+        let s_spend = local[self.ext + crate::slot_ledger::SL_IS_SPEND];
+        for c in 0..DIGEST_LANES {
+            rs.push(s_spend * (abs(LEDGER_ABS_EPOCH, c) - self.block_epoch[c]));
         }
         let mut acc = Ea4::ZERO;
         let mut gp = self.gamma.exp_u64(self.offset);
@@ -2362,6 +2453,8 @@ pub fn make_ledger_delta_constraint<C, F>(
     inner: F,
     seed_commit: [Ea4; DIGEST_LANES],
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> impl Fn(usize, Ea4) -> LedgerDeltaAir<C, F> + Clone
 where
     C: AirConstraint + Clone + Sync,
@@ -2370,6 +2463,8 @@ where
     let base = make_settlement_delta_constraint(layout, inner);
     let offset = (2 * layout.bound.nvars + layout.bound.powers + 16) as u64;
     let block_clock = crate::whir_rec_block::clock_const(block_clock_h);
+    let ew = crate::whir_rec_block::epoch_words(block_epoch);
+    let block_epoch: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| Ea4::from(Fa4::from_u64(ew[c])));
     move |table: usize, gamma: Ea4| LedgerDeltaAir {
         base: base(table, gamma),
         step: table == layout.step_table(),
@@ -2377,6 +2472,7 @@ where
         tuple_off: layout.tuple_off(),
         seed_commit,
         block_clock,
+        block_epoch,
         offset,
         gamma,
     }
@@ -2413,7 +2509,7 @@ pub fn null_spend_carrier() -> Option<(Vec<u8>, Vec<Fa4>)> {
     let (bytes, cms, nf, lc) = crate::whir_rec_block::prove_spend_validity_carrier_with_commit_bytes(&w, d)?;
     let tag1 = crate::whir_rec_block::spend_tag1(&w);
     let f = |x: crate::poseidon2_compress::Digest| -> [Fa4; DIGEST_LANES] { core::array::from_fn(|c| Fa4::from_u64(x[c])) };
-    let pb = crate::whir_rec_block::validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(d), &f(tag1));
+    let pb = crate::whir_rec_block::validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(d), &f(tag1), &f(crate::whir_rec_block::epoch_words(0)));
     Some((bytes, pb))
 }
 
@@ -2432,7 +2528,7 @@ pub fn prove_block_ledger_transition(
     del_set_root: &[Fa4],
     seed: crate::poseidon2_compress::Digest,
 ) -> Option<(Vec<u8>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    prove_block_ledger_transition_at(carriers, rows, domain, output_notes_root, del_set_root, seed, 0)
+    prove_block_ledger_transition_at(carriers, rows, domain, output_notes_root, del_set_root, seed, 0, 0)
 }
 
 /// [`prove_block_ledger_transition`] under THE BLOCK'S CLOCK `block_clock_h` (spec §9.1): every carrier's clock must be
@@ -2448,8 +2544,10 @@ pub fn prove_block_ledger_transition_at(
     del_set_root: &[Fa4],
     seed: crate::poseidon2_compress::Digest,
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> Option<(Vec<u8>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    prove_block_ledger_transition_with(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h, false)
+    prove_block_ledger_transition_with(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h, block_epoch, false)
 }
 
 /// ⛔ TEST BUILDS ONLY — [`prove_block_ledger_transition`] with the BOUND template double ([`delta_bound`]): the same
@@ -2465,7 +2563,7 @@ pub fn prove_block_ledger_transition_bound(
     del_set_root: &[Fa4],
     seed: crate::poseidon2_compress::Digest,
 ) -> Option<(Vec<u8>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    prove_block_ledger_transition_bound_at(carriers, rows, domain, output_notes_root, del_set_root, seed, 0)
+    prove_block_ledger_transition_bound_at(carriers, rows, domain, output_notes_root, del_set_root, seed, 0, 0)
 }
 
 /// ⛔ TEST BUILDS ONLY — [`prove_block_ledger_transition_bound`] under the block's clock.
@@ -2480,8 +2578,10 @@ pub fn prove_block_ledger_transition_bound_at(
     del_set_root: &[Fa4],
     seed: crate::poseidon2_compress::Digest,
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> Option<(Vec<u8>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    prove_block_ledger_transition_with(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h, true)
+    prove_block_ledger_transition_with(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h, block_epoch, true)
 }
 
 /// THE ONE LEDGER PROVE SITE — real, or (only from a test build's `_bound` entry) the bound double. Both forms lay from
@@ -2496,107 +2596,24 @@ fn prove_block_ledger_transition_with(
     del_set_root: &[Fa4],
     seed: crate::poseidon2_compress::Digest,
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
     bound: bool,
 ) -> Option<(Vec<u8>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    let l = lay_block_ledger(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h)?;
+    let l = lay_block_ledger(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h, block_epoch)?;
     if bound {
         ledger_table_shapes(l.layout)?;
         return Some((delta_bound::ledger(&l.layout, &l.bind)?, l.published, l.rows_digest));
     }
     let bytes = crate::whir_rec_block::prove_air_batch_light_decider_selfcontained_bytes_with_bus(
         l.tables,
-        make_ledger_delta_constraint(l.layout, spend_delta_factory(l.layout), ledger_e8(&l.seed_commit), block_clock_h),
+        make_ledger_delta_constraint(l.layout, spend_delta_factory(l.layout), ledger_e8(&l.seed_commit), block_clock_h, block_epoch),
         Vec::new(),
         l.cross,
         l.cols,
         &l.bind,
     )?;
     Some((bytes, l.published, l.rows_digest))
-}
-
-/// ⭐ R4 lever 4 — the note ledger as ONE STATEMENT of a joined light-decider batch (`light_batch_merge`): the same lay,
-/// constraint, ties and bind [`prove_block_ledger_transition`] hands the engine, handed to the merge instead; the published
-/// list and rows digest exactly as that prove returns them.
-#[allow(clippy::type_complexity)]
-pub fn lay_block_ledger_statement(
-    carriers: &[(Vec<u8>, Vec<Fa4>)],
-    rows: &[LedgerRow],
-    domain: Fa4,
-    output_notes_root: &[Fa4],
-    del_set_root: &[Fa4],
-    seed: crate::poseidon2_compress::Digest,
-) -> Option<(crate::light_batch_merge::LaidStatement<'static>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    lay_block_ledger_statement_at(carriers, rows, domain, output_notes_root, del_set_root, seed, 0)
-}
-
-/// [`lay_block_ledger_statement`] under THE BLOCK'S CLOCK (spec §9.1) — the form a producer lays.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub fn lay_block_ledger_statement_at(
-    carriers: &[(Vec<u8>, Vec<Fa4>)],
-    rows: &[LedgerRow],
-    domain: Fa4,
-    output_notes_root: &[Fa4],
-    del_set_root: &[Fa4],
-    seed: crate::poseidon2_compress::Digest,
-    block_clock_h: u64,
-) -> Option<(crate::light_batch_merge::LaidStatement<'static>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    let l = lay_block_ledger(carriers, rows, domain, output_notes_root, del_set_root, seed, block_clock_h)?;
-    let mk = make_ledger_delta_constraint(l.layout, spend_delta_factory(l.layout), ledger_e8(&l.seed_commit), block_clock_h);
-    let statement = crate::light_batch_merge::LaidStatement {
-        tables: l.tables,
-        make: Box::new(move |t, e| -> crate::light_batch_merge::BoxedConstraint<'static> { Box::new(mk(t, e)) }),
-        buses: Vec::new(),
-        cross: l.cross,
-        cols: l.cols,
-        joint: Vec::new(),
-        bind: l.bind,
-    };
-    Some((statement, l.published, l.rows_digest))
-}
-
-/// ⭐ R4 lever 4 — the note ledger's statement for a joined VERIFY, derived from the peer's own inputs exactly as
-/// [`verify_block_ledger_transition`] derives them (the canonical-list check included).
-#[must_use]
-pub fn block_ledger_stated_statement(
-    domain: Fa4,
-    output_notes_root: &[Fa4],
-    del_set_root: &[Fa4],
-    seed_commit: crate::poseidon2_compress::Digest,
-    published: &[LedgerPublished],
-) -> Option<crate::light_batch_merge::StatedStatement<'static>> {
-    block_ledger_stated_statement_at(domain, output_notes_root, del_set_root, seed_commit, published, 0)
-}
-
-/// [`block_ledger_stated_statement`] under THE BLOCK'S CLOCK (spec §9.1) — the form a door derives; the door checks
-/// `block_clock_h` against the chain's clock before it calls this.
-#[must_use]
-pub fn block_ledger_stated_statement_at(
-    domain: Fa4,
-    output_notes_root: &[Fa4],
-    del_set_root: &[Fa4],
-    seed_commit: crate::poseidon2_compress::Digest,
-    published: &[LedgerPublished],
-    block_clock_h: u64,
-) -> Option<crate::light_batch_merge::StatedStatement<'static>> {
-    if !ledger_list_is_canonical(published) {
-        return None;
-    }
-    let layout = ledger_class_layout()?;
-    let pvals: Vec<Vec<Fa4>> = published.iter().map(ledger_published_vals).collect();
-    let rows_digest = rows_digest_of(&pvals, LEDGER_ROWS, DELTA_TUPLE_VALS)?;
-    let (cross, cols) = ledger_delta_ties(layout, output_notes_root.len(), del_set_root.len())?;
-    let constraint_shapes = ledger_table_shapes(layout)?;
-    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h);
-    let mk = make_ledger_delta_constraint(layout, spend_delta_factory(layout), ledger_e8(&seed_commit), block_clock_h);
-    Some(crate::light_batch_merge::StatedStatement {
-        make: Box::new(move |t, e| -> crate::light_batch_merge::BoxedConstraint<'static> { Box::new(mk(t, e)) }),
-        cross,
-        cols,
-        joint: Vec::new(),
-        bind,
-        constraint_shapes,
-        bus_shapes: Vec::new(),
-    })
 }
 
 /// One laid note ledger: everything a prove (real, bound or joined) needs.
@@ -2621,6 +2638,8 @@ fn lay_block_ledger(
     del_set_root: &[Fa4],
     seed: crate::poseidon2_compress::Digest,
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> Option<LedgerLay> {
     use crate::slot_ledger as sl;
     use p3_field::PrimeField64;
@@ -2661,6 +2680,13 @@ fn lay_block_ledger(
             core::array::from_fn(|c| pb[1 + LEDGER_ABS_CLOCK * DIGEST_LANES + c].as_canonical_u64());
         crate::whir_rec_block::clock_of_lanes(&d)
     };
+    // the epoch words a carrier's transcript absorbed (its eighth digest)
+    let epoch_of = |pb: &[Fa4]| -> Option<crate::poseidon2_compress::Digest> {
+        if pb.len() != 1 + DELTA_TUPLE_VALS {
+            return None;
+        }
+        Some(core::array::from_fn(|c| pb[1 + LEDGER_ABS_EPOCH * DIGEST_LANES + c].as_canonical_u64()))
+    };
     let ext_cols = sl::SL_EXT_COLS + crate::whir_rec_block::CLOCK_LE_WIDTH;
     // each row: its SOURCE carrier (the spend's own, or the replica source), its extension and what it publishes
     let mut laid: Vec<(usize, Vec<Fa4>, LedgerPublished)> = Vec::with_capacity(LEDGER_ROWS);
@@ -2670,6 +2696,10 @@ fn lay_block_ledger(
             None => 0,
         };
         let abs = abs_of(&carriers[src].1)?;
+        // ⭐ B4: a spend whose carrier proved its tag for another epoch than the block's is unstateable here
+        if r.spend_of.is_some() && epoch_of(&carriers[src].1)? != crate::whir_rec_block::epoch_words(block_epoch) {
+            return None;
+        }
         let mut ext = vec![Fa4::ZERO; ext_cols];
         let p = sl::lay_slot_ledger_row(&mut ext, 0, &abs, &r.witness);
         // spec §9.1: the row's clock block. A carrier proven against a clock past the block's is unstateable here.
@@ -2700,7 +2730,7 @@ fn lay_block_ledger(
     tables[layout.chain_table()] = chain_table_of(&pvals)?;
     let rows_digest = rows_digest_of(&pvals, LEDGER_ROWS, DELTA_TUPLE_VALS)?;
     let seed_commit = sl::seed_commit_native(seed);
-    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h);
+    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h, block_epoch);
     let (cross, cols) = ledger_delta_ties(layout, output_notes_root.len(), del_set_root.len())?;
     Some(LedgerLay { tables, layout, cross, cols, bind, seed_commit, published, rows_digest })
 }
@@ -2717,7 +2747,7 @@ pub fn verify_block_ledger_transition(
     seed_commit: crate::poseidon2_compress::Digest,
     published: &[LedgerPublished],
 ) -> bool {
-    verify_block_ledger_transition_at(bytes, domain, output_notes_root, del_set_root, seed_commit, published, 0)
+    verify_block_ledger_transition_at(bytes, domain, output_notes_root, del_set_root, seed_commit, published, 0, 0)
 }
 
 /// [`verify_block_ledger_transition`] under THE BLOCK'S CLOCK (spec §9.1). A ledger proven under one clock verifies under
@@ -2732,8 +2762,43 @@ pub fn verify_block_ledger_transition_at(
     seed_commit: crate::poseidon2_compress::Digest,
     published: &[LedgerPublished],
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> bool {
-    verify_block_ledger_transition_with(bytes, domain, output_notes_root, del_set_root, seed_commit, published, block_clock_h, false)
+    verify_block_ledger_transition_with(bytes, domain, output_notes_root, del_set_root, seed_commit, published, block_clock_h, block_epoch, false)
+}
+
+/// ⛔ LEDGER-DOUBLE-ONE-LAY (lane eco, 2026-12-08) — THE LEDGER DOUBLE'S ONE SEAL, over a PUBLISHED list: what an armed door
+/// accepts ([`verify_block_ledger_transition_with`]'s bound arm calls it) and what an armed producer lays after it has laid
+/// its rows with the PRODUCTION lay (`tree_ledger::lay_tree_ledger`, the node's `build_ledger_sets_at`). It reads the class
+/// layout, the canonical list and the bind, never a carrier's blob: the production ledger (the V2 tree ledger) reads only
+/// the carriers' public binds, so a double that re-laid every blob (`lay_block_ledger`'s `delta_base_layout` and tables)
+/// refused what production lays. MEASURED why (fd30 bare-node pins, `pin_af161_af276.out:1820-1836`): every test node's
+/// slot-5 template stated 31 SC9 pads (no spend proof, no wrapper: a pad is hashing cost) and its double answered "the
+/// bound double's note ledger (31 stated spend(s)): the lay answers none", so no test node produced a block past it.
+/// `None` outside test builds (`delta_bound::ledger`): nothing is sealed, nothing admitted.
+/// AI RESISTANT (c): a test seam only; a node binary has no double (`Node::ledger_double` is `false` there).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn seal_block_ledger_bound(
+    published: &[LedgerPublished],
+    domain: Fa4,
+    output_notes_root: &[Fa4],
+    del_set_root: &[Fa4],
+    seed_commit: crate::poseidon2_compress::Digest,
+    block_clock_h: u64,
+    block_epoch: u64,
+) -> Option<Vec<u8>> {
+    if !ledger_list_is_canonical(published) {
+        return None;
+    }
+    let layout = ledger_class_layout()?;
+    ledger_delta_ties(layout, output_notes_root.len(), del_set_root.len())?;
+    ledger_table_shapes(layout)?;
+    let pvals: Vec<Vec<Fa4>> = published.iter().map(ledger_published_vals).collect();
+    let rows_digest = rows_digest_of(&pvals, LEDGER_ROWS, DELTA_TUPLE_VALS)?;
+    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h, block_epoch);
+    delta_bound::ledger(&layout, &bind)
 }
 
 /// ⛔ TEST BUILDS ONLY — [`verify_block_ledger_transition`] on an ARMED door: it accepts the bound double's bytes and
@@ -2748,7 +2813,7 @@ pub fn verify_block_ledger_transition_bound(
     seed_commit: crate::poseidon2_compress::Digest,
     published: &[LedgerPublished],
 ) -> bool {
-    verify_block_ledger_transition_bound_at(bytes, domain, output_notes_root, del_set_root, seed_commit, published, 0)
+    verify_block_ledger_transition_bound_at(bytes, domain, output_notes_root, del_set_root, seed_commit, published, 0, 0)
 }
 
 /// ⛔ TEST BUILDS ONLY — [`verify_block_ledger_transition_bound`] under the block's clock.
@@ -2763,8 +2828,10 @@ pub fn verify_block_ledger_transition_bound_at(
     seed_commit: crate::poseidon2_compress::Digest,
     published: &[LedgerPublished],
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
 ) -> bool {
-    verify_block_ledger_transition_with(bytes, domain, output_notes_root, del_set_root, seed_commit, published, block_clock_h, true)
+    verify_block_ledger_transition_with(bytes, domain, output_notes_root, del_set_root, seed_commit, published, block_clock_h, block_epoch, true)
 }
 
 /// THE ONE LEDGER VERIFY SITE — [`prove_block_ledger_transition_with`]'s twin: every structural check runs before the
@@ -2779,6 +2846,8 @@ fn verify_block_ledger_transition_with(
     seed_commit: crate::poseidon2_compress::Digest,
     published: &[LedgerPublished],
     block_clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the ONE tag epoch the block states (every spend row's carrier proved its tag for it)
+    block_epoch: u64,
     bound: bool,
 ) -> bool {
     if bytes.is_empty() || !ledger_list_is_canonical(published) {
@@ -2791,13 +2860,15 @@ fn verify_block_ledger_transition_with(
         return false;
     };
     let Some(shapes) = ledger_table_shapes(layout) else { return false };
-    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h);
+    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h, block_epoch);
     if bound {
-        return delta_bound::ledger(&layout, &bind).is_some_and(|s| s.as_slice() == bytes);
+        // LEDGER-DOUBLE-ONE-LAY: the one seal an armed producer lays (no second copy of the double's bind)
+        return seal_block_ledger_bound(published, domain, output_notes_root, del_set_root, seed_commit, block_clock_h, block_epoch)
+            .is_some_and(|s| s.as_slice() == bytes);
     }
     crate::whir_rec_block::verify_air_batch_light_decider_selfcontained_bytes_with_bus(
         bytes,
-        make_ledger_delta_constraint(layout, spend_delta_factory(layout), ledger_e8(&seed_commit), block_clock_h),
+        make_ledger_delta_constraint(layout, spend_delta_factory(layout), ledger_e8(&seed_commit), block_clock_h, block_epoch),
         cross,
         cols,
         &bind,
@@ -2865,6 +2936,36 @@ mod ledger_tests {
     /// and its door refuses every statement change today's door refuses — a swapped list, another seed commitment, a moved
     /// root, a later block clock, one flipped byte — and it never crosses with today's proof (each door refuses the other's).
     #[test]
+    fn ledger_cover_clock_a_spend_with_a_fee_commitment_leaves_every_cover_row_lawful() {
+        // ⛔ LEDGER-COVER-CLOCK pin (lane speed5-b4, 2026-11-27). A spend carrier's clock digest carries its fee commitment in lanes
+        // 1..=FEE_CM_LANES (SC9-FEE-COMMIT), as every live carrier's does. The tree ledger over such a spend must lay a witness that
+        // breaks no law (`light_batch_merge::violations`), prove, and verify. RED before the fix: the cover rows copied spend 0's
+        // clock digest, so they broke the cover row's fee-lane law (the m23 rig's law 1178 of 1193) and the proof failed its own
+        // verifier.
+        let (onr, dsr) = roots();
+        let dom = Fa4::from_u64(SPEND_VALIDITY_DOMAIN);
+        let s = seed();
+        let sc = seed_commit_native(s);
+        let mut carriers: Vec<(Vec<u8>, Vec<Fa4>)> = (0..2u64).map(super::tests::spend).collect();
+        for (i, c) in carriers.iter_mut().enumerate() {
+            for lane in 1..=crate::whir_rec_block::FEE_CM_LANES {
+                c.1[1 + crate::settlement_delta::LEDGER_ABS_CLOCK * DIGEST_LANES + lane] = Fa4::from_u64(1_000 + 10 * i as u64 + lane as u64);
+            }
+        }
+        let rows = plan_ledger_rows(s, carriers.len(), &[], &[], &test_filing_d).expect("the block is stateable");
+        let pbs: Vec<Vec<Fa4>> = carriers.iter().map(|c| c.1.clone()).collect();
+        let (laid, published, _) = crate::tree_ledger::lay_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0, 0).expect("the tree ledger lays");
+        let bad = crate::light_batch_merge::violations(&laid);
+        let step_bad: Vec<_> = bad.iter().filter(|v| v.0 == 0).collect();
+        assert!(step_bad.is_empty(), "⛔ the laid witness breaks a step law: {:?}", step_bad.iter().take(4).collect::<Vec<_>>());
+        let bytes = crate::light_batch_merge::prove_joined(vec![laid]).expect("the tree ledger proves");
+        assert!(
+            crate::tree_ledger::verify_tree_ledger(&bytes, dom, &onr, &dsr, sc, &published, 0, 0),
+            "⛔ the tree ledger over spends with fee commitments is refused by its own door"
+        );
+    }
+
+    #[test]
     fn tree_ledger_states_the_same_list_in_fewer_bytes_and_refuses_every_tamper() {
         let (onr, dsr) = roots();
         let dom = Fa4::from_u64(SPEND_VALIDITY_DOMAIN);
@@ -2877,7 +2978,7 @@ mod ledger_tests {
         let today_ms = t.elapsed().as_millis();
         let pbs: Vec<Vec<Fa4>> = carriers.iter().map(|c| c.1.clone()).collect();
         let t = std::time::Instant::now();
-        let (tb, tp, td) = crate::tree_ledger::prove_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0).expect("the tree ledger proves");
+        let (tb, tp, td) = crate::tree_ledger::prove_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0, 0).expect("the tree ledger proves");
         let tree_ms = t.elapsed().as_millis();
         eprintln!(
             "[tree-ledger] today's note ledger {} B in {today_ms} ms; the tree ledger {} B in {tree_ms} ms ({:.1} % of today's bytes)",
@@ -2887,7 +2988,7 @@ mod ledger_tests {
         );
         assert_eq!((&tp, &td), (&rp, &rd), "the tree ledger lays today's published list and rows digest, byte for byte");
         let v = |b: &[u8], onr: &[Fa4], sc: Digest, p: &[LedgerPublished], clock: u64| {
-            crate::tree_ledger::verify_tree_ledger(b, dom, onr, &dsr, sc, p, clock)
+            crate::tree_ledger::verify_tree_ledger(b, dom, onr, &dsr, sc, p, clock, 0)
         };
         assert!(v(&tb, &onr, sc, &tp, 0), "CALIBRATION: the tree ledger's door takes the honest proof");
         let mut swapped = tp.clone();
@@ -3096,6 +3197,11 @@ mod ledger_tests {
 
     /// A spend proven against the chain clock `clock_h` (chain hours), with the bind its transcript absorbed (spec §9.1).
     fn clocked_spend(i: u64, clock_h: u64) -> (Vec<u8>, Vec<Fa4>) {
+        epoch_spend(i, clock_h, 0)
+    }
+
+    /// A note spend proven at clock `clock_h` and ⭐ B4 tag epoch `epoch` (its public tag is the note's for that epoch).
+    fn epoch_spend(i: u64, clock_h: u64, epoch: u64) -> (Vec<u8>, Vec<Fa4>) {
         use crate::whir_rec_block::{note_spend_public_bind, prove_note_spend_bytes, test_clue_digest, NoteSpendExtras, PROTOCOL_FEE_ATOMIC};
         let sk = lanes_of(&[0xC10C + i, 12, 13, 14]);
         let w = crate::whir_rec_block::SpendValidityWitness {
@@ -3111,9 +3217,52 @@ mod ledger_tests {
         };
         let d = test_clue_digest(i);
         let (bytes, cms, nf, lc, tag1) =
-            prove_note_spend_bytes(&w, &NoteSpendExtras::plain(clock_h), d, w.lc_blind, 0).expect("the clocked spend proves");
+            prove_note_spend_bytes(&w, &NoteSpendExtras::plain(clock_h).at_epoch(epoch), d, w.lc_blind, 0).expect("the clocked spend proves");
         let f = |d: Digest| -> [Fa4; DIGEST_LANES] { core::array::from_fn(|j| Fa4::from_u64(d[j])) };
-        (bytes, note_spend_public_bind(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(d), &f(tag1), clock_h))
+        let fc = crate::whir_rec_block::fee_commitment(w.fee, &w.lc_blind);
+        (bytes, note_spend_public_bind(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(d), &f(tag1), clock_h, &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(epoch)), &f(fc)))
+    }
+
+    /// ⭐ PERFECT-CHAIN B4 — THE EPOCH JOIN (audit E2, docs/PERFECT-CHAIN-B4-EVOLVING-TAGS-DEEP-AUDIT-20261122.md): a ledger
+    /// states a spend only under the ONE block epoch its carrier proved its tag for, verifies under that epoch and no other,
+    /// and a producer cannot restate the carrier under an epoch its transcript never absorbed. Before the law, the ledger read
+    /// no epoch at all, so the fold could not know which epoch a published tag is a tag of.
+    #[test]
+    fn b4_a_ledger_states_a_spend_only_at_the_epoch_its_carrier_proved_its_tag_for() {
+        let (onr, dsr) = roots();
+        let dom = Fa4::from_u64(SPEND_VALIDITY_DOMAIN);
+        let s = seed();
+        let sc = seed_commit_native(s);
+        let (clock, e) = (500_000u64, 3u64);
+        let carriers = vec![epoch_spend(1, clock, e)];
+        let rows = plan_ledger_rows(s, 1, &[], &[], &test_filing_d).expect("stateable");
+        for other in [0, e - 1, e + 1] {
+            assert!(
+                prove_block_ledger_transition_at(&carriers, &rows, dom, &onr, &dsr, s, clock, other).is_none(),
+                "⛔ a ledger at block epoch {other} stated a spend whose tag is for epoch {e}"
+            );
+        }
+        let (bytes, published, _) =
+            prove_block_ledger_transition_at(&carriers, &rows, dom, &onr, &dsr, s, clock, e).expect("the ledger proves at its spend's epoch");
+        assert!(verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, clock, e), "CALIBRATION: it verifies at its epoch");
+        for other in [0, e - 1, e + 1] {
+            assert!(
+                !verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, clock, other),
+                "⛔ the ledger verified under block epoch {other}, not its spend's {e}"
+            );
+        }
+        // a LYING PRODUCER: the carrier's proof stated under another epoch's bind (its transcript absorbed epoch e's words)
+        let (blob, _) = &carriers[0];
+        let (_, bind_other) = epoch_spend(1, clock, e + 1);
+        let lied = vec![(blob.clone(), bind_other)];
+        let forged = prove_block_ledger_transition_at(&lied, &rows, dom, &onr, &dsr, s, clock, e + 1);
+        assert!(
+            forged.is_none_or(|(b, p, _)| !verify_block_ledger_transition_at(&b, dom, &onr, &dsr, sc, &p, clock, e + 1)),
+            "⛔ a carrier was stated under an epoch its transcript never absorbed"
+        );
+        // and the epoch is never published: no row of the list carries the epoch's words
+        let ew = crate::whir_rec_block::epoch_words(e);
+        assert!(published.iter().all(|row| row.iter().all(|d| *d != ew)), "⛔ a published row carries the spend's epoch");
     }
 
     /// ⭐ spec §9.1 — THE BLOCK'S CLOCK. A ledger states a spend only under a block clock at or past the clock the spend
@@ -3130,17 +3279,17 @@ mod ledger_tests {
         let rows = plan_ledger_rows(s, 1, &[], &[], &test_filing_d).expect("stateable");
         // a block clock BEFORE the spend's clock: no ledger states the spend
         assert!(
-            prove_block_ledger_transition_at(&carriers, &rows, dom, &onr, &dsr, s, spend_clock - 1).is_none(),
+            prove_block_ledger_transition_at(&carriers, &rows, dom, &onr, &dsr, s, spend_clock - 1, 0).is_none(),
             "⛔ a ledger stated a spend proven against a clock the block has not reached"
         );
         assert!(prove_block_ledger_transition(&carriers, &rows, dom, &onr, &dsr, s).is_none(), "the unclocked ledger is the ledger at clock 0");
         // the block one hour later states it
         let block = spend_clock + hour;
         let (bytes, published, _) =
-            prove_block_ledger_transition_at(&carriers, &rows, dom, &onr, &dsr, s, block).expect("the ledger proves at a later block clock");
-        assert!(verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, block), "CALIBRATION: it verifies at its block clock");
-        assert!(!verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, block + 1), "⛔ it verified under a later block clock");
-        assert!(!verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, spend_clock - 1), "⛔ it verified under an earlier block clock");
+            prove_block_ledger_transition_at(&carriers, &rows, dom, &onr, &dsr, s, block, 0).expect("the ledger proves at a later block clock");
+        assert!(verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, block, 0), "CALIBRATION: it verifies at its block clock");
+        assert!(!verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, block + 1, 0), "⛔ it verified under a later block clock");
+        assert!(!verify_block_ledger_transition_at(&bytes, dom, &onr, &dsr, sc, &published, spend_clock - 1, 0), "⛔ it verified under an earlier block clock");
         assert!(!verify_block_ledger_transition(&bytes, dom, &onr, &dsr, sc, &published), "⛔ it verified with no block clock");
         // nothing published is the spend's clock: no lane of the list holds its hour count
         assert!(
@@ -3151,9 +3300,9 @@ mod ledger_tests {
         let (blob, _) = &carriers[0];
         let (_, honest_zero_bind) = clocked_spend(1, 0);
         let lied = vec![(blob.clone(), honest_zero_bind)];
-        let forged = prove_block_ledger_transition_at(&lied, &rows, dom, &onr, &dsr, s, 0);
+        let forged = prove_block_ledger_transition_at(&lied, &rows, dom, &onr, &dsr, s, 0, 0);
         assert!(
-            forged.is_none_or(|(b, p, _)| !verify_block_ledger_transition_at(&b, dom, &onr, &dsr, sc, &p, 0)),
+            forged.is_none_or(|(b, p, _)| !verify_block_ledger_transition_at(&b, dom, &onr, &dsr, sc, &p, 0, 0)),
             "⛔ a carrier was stated under a clock its transcript never absorbed"
         );
     }
@@ -3236,6 +3385,10 @@ mod cover_transition_tests {
                 tags.push(cover_tag_native(bound, slots[j]));
                 wit.push(TagWitness::Decoy);
             }
+        }
+        // ⭐ V3 piece 1b: every row from 2 on publishes the payment's bucket (row 0's lane 0)
+        for j in 2..tags.len() {
+            tags[j][0] = tags[0][0];
         }
         let p = prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("the carrier proves");
         (p, crate::nf_sparse_air::cover_tag_statement_bind(&tags))
@@ -3501,12 +3654,10 @@ mod cover_transition_tests {
         let nw = 16usize; // a provable width (nvars >= COMMITTED_FOLDING) that is NOT the protocol's
         let sl: Vec<u64> = (0..nw as u64).collect();
         let bound = crate::poseidon2_compress::lanes_of(&[9u64, 9, 9, 9]);
-        let mut tags = Vec::new();
-        let mut wit = Vec::new();
-        for j in 0..nw {
-            tags.push(cover_tag_native(bound, sl[j]));
-            wit.push(TagWitness::Decoy);
-        }
+        let _ = &sl;
+        // ⭐ V3 piece 1b: the one list spelling (every row in the payment's bucket)
+        let tags = crate::nf_sparse_air::cover_tags_in_bucket(&[], bound, nw);
+        let wit = vec![TagWitness::Decoy; nw];
         let p = prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("a narrow carrier proves");
         let cs = vec![(p, crate::nf_sparse_air::cover_tag_statement_bind(&tags))];
         let (onr, dsr) = (vec![Fa4::from_u64(7); DIGEST_LANES], vec![Fa4::from_u64(11); DIGEST_LANES]);
@@ -3524,6 +3675,47 @@ mod cover_transition_tests {
 
 #[cfg(test)]
 mod tests {
+    /// ⭐ ROWS-DIGEST-MEMO PIN — `rows_digest_of` answers exactly what its uncached function answers: on a first ask, on a repeat
+    /// (the memo), for a list with one value changed and for the same list under another slot count (each a miss: every argument
+    /// is in the key), for a refused list (more tuples than slots: `None` both ways), and again for the first list after more
+    /// distinct asks than the memo holds (an evicted entry is computed again, never answered stale). RED before: the memo did not
+    /// exist (every reader replayed the sponge).
+    /// TWO-PARTY-REVIEWED: one pure function and its memo in one process; the ledger door's two-node pins read it through the node.
+    #[test]
+    fn rows_digest_memo_answers_the_function_and_a_changed_input_misses() {
+        let list = |seed: u32| -> Vec<Vec<Fa4>> { (0..3u32).map(|t| (0..8u32).map(|i| Fa4::from_u32(seed * 1000 + t * 10 + i)).collect()).collect() };
+        let a = list(7);
+        let direct = super::rows_digest_of_uncached(&a, 4, 8);
+        assert!(direct.is_some(), "PRECONDITION: the list digests");
+        assert_eq!(super::rows_digest_of(&a, 4, 8), direct, "⛔ the first ask is not the function");
+        assert_eq!(super::rows_digest_of(&a, 4, 8), direct, "⛔ the remembered answer is not the function");
+        let mut b = a.clone();
+        b[1][3] = Fa4::from_u32(99_999);
+        let b_direct = super::rows_digest_of_uncached(&b, 4, 8);
+        assert_ne!(b_direct, direct, "PRECONDITION: one value moves the digest");
+        assert_eq!(super::rows_digest_of(&b, 4, 8), b_direct, "⛔ a list with one value changed read the first's answer");
+        assert_eq!(super::rows_digest_of(&a, 8, 8), super::rows_digest_of_uncached(&a, 8, 8), "⛔ another slot count read the first's answer");
+        let five = list(9).into_iter().chain(list(10)).take(5).collect::<Vec<_>>();
+        assert_eq!(super::rows_digest_of(&five, 4, 8), None, "⛔ a list longer than its slots was answered");
+        for s in 0..80u32 {
+            let x = list(100 + s);
+            assert_eq!(super::rows_digest_of(&x, 4, 8), super::rows_digest_of_uncached(&x, 4, 8));
+        }
+        assert_eq!(super::rows_digest_of(&a, 4, 8), direct, "⛔ the first list, evicted, is not the function");
+    }
+
+    /// ⭐ ONE LAYOUT A PROCESS — the kept layout is the one its constants build, field for field, on every ask, and the shape
+    /// every verifier reads (`ledger_class_shape`) is that layout's.
+    #[test]
+    fn the_ledger_class_layout_is_kept_once_and_equals_a_fresh_build() {
+        let fresh = super::ledger_class_layout_built().expect("the ledger class lays out");
+        for _ in 0..3 {
+            let kept = super::ledger_class_layout().expect("the kept layout");
+            assert_eq!(format!("{kept:?}"), format!("{fresh:?}"), "the kept layout is the fresh one");
+        }
+        assert_eq!(super::ledger_class_shape(), Some(super::shape_of_layout(fresh)), "the shape readers see is the fresh layout's");
+    }
+
     use super::*;
     use crate::whir_rec_block::{
         asset_note_cm, prove_spend_validity_carrier_with_commit_bytes,
@@ -3560,7 +3752,7 @@ mod tests {
             &f(nf),
             &f(lc),
             &f(crate::whir_rec_block::test_clue_digest(i)),
-            &f(crate::whir_rec_block::spend_tag1(&w)),
+            &f(crate::whir_rec_block::spend_tag1(&w)), &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)),
         );
         (bytes, pb)
     }
@@ -3586,9 +3778,11 @@ mod tests {
                     out0_cm: d(lay.tuple_at(0, 0)),
                     out1_cm: d(lay.tuple_at(1, 0)),
                     nullifier: d(lay.tuple_at(2, 0)),
+                    epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
                     bond_amount: None,
                     // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
                     fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+                    payment: None,
                     leaf_commit: d(lay.tuple_at(3, 0)),
                     tag1: Some(d(lay.tuple_at(5, 0))), // DB-329 §7e, as `spend_delta_factory`
                     vault: Some(d(lay.tuple_at(6, 0))[0]), // spec §9.1, likewise
@@ -3605,9 +3799,11 @@ mod tests {
                 out0_cm: [Ea4::ZERO; DIGEST_LANES],
                 out1_cm: [Ea4::ZERO; DIGEST_LANES],
                 nullifier: [Ea4::ZERO; DIGEST_LANES],
+                epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
                 bond_amount: None,
                 // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
                 fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+                payment: None,
                 leaf_commit: [Ea4::ZERO; DIGEST_LANES],
                 tag1: Some([Ea4::ZERO; DIGEST_LANES]),
                 vault: Some(crate::whir_rec_block::clock_const(0)),
@@ -4194,9 +4390,11 @@ mod tests {
                 out0_cm: zero,
                 out1_cm: zero,
                 nullifier: zero,
+            epoch: zero,
                 bond_amount: Some(crate::whir_rec_block::bond_limbs(0)),
                 // §BR-14: every block-level spend row pays the protocol's flat fee — the aggregate welds it as the carriers do
                 fee_amount: Some(crate::whir_rec_block::fee_limbs(crate::whir_rec_block::PROTOCOL_FEE_ATOMIC)),
+                payment: None,
                 leaf_commit: zero,
                 tag1: None,
                 vault: None,
@@ -4255,14 +4453,14 @@ mod tests {
             out1_opening: sk,
         };
         let (bytes, cms, nf, lc) =
-            crate::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, weight).expect("the production bond proves");
+            crate::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, weight, 0).expect("the production bond proves");
         let f = |d: Digest| -> [Fa4; DIGEST_LANES] { core::array::from_fn(|j| Fa4::from_u64(d[j])) };
         // The carrier's OWN bind through the decider's one bind function (DB-340: W as four limbs, padded to the width).
         let pb = crate::whir_rec_block::bond_validity_public_bind_with_commit(
             &[f(cms[0]), f(cms[1])],
             &f(nf),
             weight,
-            &f(lc),
+            &f(lc), &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)),
         );
         (bytes, pb)
     }
@@ -4571,25 +4769,30 @@ mod producer_forgery_tests {
         let f = |x: &Digest| -> [Fa4; DIGEST_LANES] { core::array::from_fn(|i| Fa4::from_u64(x[i])) };
         let e = |x: &Digest| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| Fa4::from_u64(x[i]).into()) };
         let (o0e, o1e, nfe, lce, t1e) = (e(&o0), e(&o1), e(&nf), e(&lc), e(&tag1));
+        // ⭐⭐ SC9-FEE-COMMIT: the forger states a fee commitment of its liking too, welded as the production gate welds it
+        let fc = d(7);
+        let fce = crate::whir_rec_block::PaymentClass::new(e(&fc), PROTOCOL_FEE_ATOMIC);
         let make = move |g: Ea4| SpendValidityGate {
             leaf_commit: lce,
             gamma: g,
             out0_cm: o0e,
             out1_cm: o1e,
             nullifier: nfe,
+            epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
             bond_amount: None,
-            fee_amount: Some(fee_limbs(PROTOCOL_FEE_ATOMIC)),
+            fee_amount: None,
+            payment: Some(fce),
             tag1: Some(t1e),
             vault: Some(clock_const(0)),
         };
-        let bind = validity_public_bind_with_commit(&[f(&o0), f(&o1)], &f(&nf), &f(&lc), &f(&clue), &f(&tag1));
+        let bind = crate::whir_rec_block::note_spend_public_bind(&[f(&o0), f(&o1)], &f(&nf), &f(&lc), &f(&clue), &f(&tag1), 0, &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)), &f(&fc));
         let cols: Vec<Vec<Fa4>> = (0..note_spend_row_width())
             .map(|c| (0..LIGHT_CARRIER_ROWS).map(|r| Fa4::from_u64((c as u64) * 131 + (r as u64) * 7 + 1)).collect())
             .collect();
         let forged = crate::committed_air::forge_blinded_opened_row_for_tests(cols, make, &bind)
             .expect("CALIBRATION: the spend gate reads some opened cell affinely, so one cell solves it");
         assert!(
-            !verify_spend_validity_carrier_bytes(&forged, o0, o1, nf, lc, clue, tag1, PROTOCOL_FEE_ATOMIC),
+            !verify_spend_validity_carrier_bytes(&forged, o0, o1, nf, lc, clue, tag1, PROTOCOL_FEE_ATOMIC, fc, 0),
             "CALIBRATION 1: the per-transaction door must refuse a carrier whose opened row is not its commitment's"
         );
         (forged, bind, [o0, o1, nf, lc, clue, tag1])

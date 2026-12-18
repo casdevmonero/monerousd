@@ -1,0 +1,52 @@
+[package]
+name = "p3-monolith-air-v76"
+description = "An AIR implementation of the Monolith permutation family for use in zero-knowledge proof systems."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+parallel = ["p3-maybe-rayon/parallel"]
+
+[dependencies]
+p3-air.workspace = true
+p3-field.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon.workspace = true
+p3-mds.workspace = true
+p3-monolith.workspace = true
+p3-symmetric.workspace = true
+
+rand.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+
+criterion = { workspace = true, features = ["html_reports"] }
+p3-challenger = { path = "../challenger", package = "p3-challenger-v76" }
+p3-circle = { path = "../circle", package = "p3-circle-v76" }
+p3-commit = { path = "../commit", package = "p3-commit-v76" }
+p3-dft = { path = "../dft", package = "p3-dft-v76" }
+p3-fri = { path = "../fri", package = "p3-fri-v76" }
+p3-goldilocks = { path = "../goldilocks", package = "p3-goldilocks-v76" }
+p3-keccak = { path = "../keccak", package = "p3-keccak-v76" }
+p3-koala-bear = { path = "../koala-bear", package = "p3-koala-bear-v76" }
+p3-merkle-tree = { path = "../merkle-tree", package = "p3-merkle-tree-v76" }
+p3-mersenne-31 = { path = "../mersenne-31", package = "p3-mersenne-31-v76" }
+p3-sha256 = { path = "../sha256", package = "p3-sha256-v76" }
+p3-uni-stark = { path = "../uni-stark", package = "p3-uni-stark-v76" }
+
+proptest.workspace = true
+tracing-forest = { workspace = true, features = ["ansi", "smallvec"] }
+tracing-subscriber = { workspace = true, features = ["std", "env-filter"] }
+
+[[bench]]
+name = "monolith-air"
+harness = false
+
+[lints]
+workspace = true

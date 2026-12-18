@@ -645,3 +645,54 @@ mod tests {
         assert_eq!(p.list_decoding_bits, 65);
     }
 }
+
+/// ⭐ SOLSTICE V8-c (MoneroUSD, docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.6) — the batch verifier's FRI parameters, chosen
+/// by this crate's own PROVEN-security calculation (never conjectured): a grid of candidate settings at the batch trace's sizes, the
+/// proven bits of each printed for the reach model, and the best asserted to clear 100 proven bits (the test can fail: it fails
+/// when no candidate does, and then the field or the parameters change before anything is built on them).
+#[cfg(test)]
+mod solstice_v8_params {
+    extern crate std;
+    use std::{eprintln, format, string::String};
+
+    use super::*;
+
+    #[test]
+    fn v8c_a_fri_setting_reaches_100_proven_bits_at_the_batch_trace_sizes() {
+        let mut best = (0usize, String::new());
+        // the KoalaBear extensions this stack can use: degree 4 (124 bits) and degree 8 (248 bits)
+        for &(ext, modulus_bits) in &[(4usize, 124usize), (8, 248)] {
+            for log_blowup in 1..=4usize {
+                for &queries in &[64usize, 100, 128, 200, 256] {
+                    for &pow in &[0usize, 16, 20] {
+                        let p = StarkSecurityParams {
+                            fri_log_blowup: log_blowup,
+                            fri_log_final_poly_len: 0,
+                            fri_max_log_arity: 3,
+                            fri_num_queries: queries,
+                            fri_commit_proof_of_work_bits: 0,
+                            fri_query_proof_of_work_bits: pow,
+                            num_modulus_bits: modulus_bits,
+                            // Poseidon2-16 compression truncated to 8 KoalaBear lanes: 248-bit digest, 124-bit collision resistance
+                            collision_resistance: 124,
+                            // a packed Poseidon2 row's constraints (≈ 150 a permutation × 8) plus the wiring
+                            num_constraints: 1_300,
+                            // KoalaBear's Poseidon2 S-box is x^3
+                            air_max_constraint_degree: 3,
+                            max_combo: 2,
+                        };
+                        for &log_n in &[16usize, 20, 24] {
+                            let s = ProvenSecurity::compute(&p, 1 << log_n).security_bits();
+                            eprintln!("[v8c-fri] ext {ext} blowup 2^{log_blowup} queries {queries} grind {pow} trace 2^{log_n}: proven {s} bits");
+                            if log_n == 24 && s > best.0 {
+                                best = (s, format!("ext {ext} blowup 2^{log_blowup} queries {queries} grind {pow}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("[v8c-fri] BEST at trace 2^24: {} proven bits with {}", best.0, best.1);
+        assert!(best.0 >= 100, "no candidate FRI setting reaches 100 proven bits at 2^24 rows (best {} with {})", best.0, best.1);
+    }
+}

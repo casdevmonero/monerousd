@@ -60,6 +60,9 @@ pub struct PotFillTx {
     pub retire_leg: Vec<u8>,
     /// O1-FOOTPRINT-REVIEWED: bounded by `MAX_POT_FILL_ATTESTORS` — the bonded custodians' signatures (empty on a request).
     pub attestors: Vec<(Vec<u8>, Vec<u8>)>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
 }
 
 pub const MAX_POT_FILL_ATTESTORS: usize = crate::params::DAG_WIDTH_CEILING;
@@ -91,7 +94,10 @@ impl PotFillTx {
         let note_ok = |n: &Vec<u8>| !n.is_empty() && n.len() <= crate::cover::PQ_NOTE_BYTES;
         let ok = t.burn_usdm > 0
             && t.sat_out > 0
-            && [&t.burn_carrier, &t.membership_carrier, &t.sat_mint_carrier].iter().all(|c| !c.is_empty() && c.len() <= max)
+            && [&t.burn_carrier, &t.sat_mint_carrier].iter().all(|c| !c.is_empty() && c.len() <= max)
+            // NAMES-CANON-REST (2026-11-29): under the constant chain the member leg is empty by construction (the wrapper is the proof)
+            && (crate::params::canon_live() || !t.membership_carrier.is_empty())
+            && t.membership_carrier.len() <= max
             && t.membership_tip.len() <= max
             && t.retire_leg.len() <= max
             && note_ok(&t.change_note)
@@ -141,7 +147,7 @@ impl PotFillTx {
             nf,
             self.burn_usdm,
             lc,
-            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC,
+            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, self.tag_epoch
         ) && usdm_decider::whir_rec_block::verify_asset_mint_validity_bytes(&self.sat_mint_carrier, sat, self.sat_out, crate::satoshi::asset_tag())
     }
     #[must_use]

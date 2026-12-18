@@ -17,6 +17,7 @@ pub mod fiat_shamir;
 pub mod hvzk;
 pub mod parameters;
 pub mod pcs;
+pub mod real_work;
 pub(crate) mod utils;
 
 pub use p3_sumcheck::{self as sumcheck, constraints};

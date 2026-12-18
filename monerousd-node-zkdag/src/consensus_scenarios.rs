@@ -221,6 +221,9 @@ fn scenario_node_built_at_depth(dir: &ScenarioDataDir, depth: u64) -> (Node, boo
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
         header: crate::block::genesis_header_for_network(&p.genesis_parity_commit),
         tx_ids: vec![],
@@ -238,6 +241,12 @@ fn scenario_node_built_at_depth(dir: &ScenarioDataDir, depth: u64) -> (Node, boo
         nullifier_proof: crate::block::NfBlockProof::default(),
         cover_transition: None,
         member_transition: None,
+        da_bundle: Vec::new(),
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
+        solstice_ledgers: Vec::new(),
     };
     let mut n = Node::with_params(g, p).expect("a testnet node builds");
     n.set_decider_verifier(Box::new(AcceptAll));

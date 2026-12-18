@@ -757,7 +757,7 @@ fn a_second_mint_of_one_asset_carried_by_a_rogue_producer_credits_no_peer() {
     }
     let mut rogue = b.produce(7_000, crate::hash::Hash32::hash(b"twice-rogue"), crate::hash::Hash32::hash(b"twice-rogue-m")).expect("B lays a block");
     rogue.output_notes = second.note.clone();
-    rogue.header.output_notes_root = crate::block::da_notes_root_of(&rogue.output_notes);
+    rogue.seal_output_notes();
     rogue.note_commitments = b.note_commitment_carrier_for_test(&rogue.output_notes);
     rogue.header.note_commitments_root = crate::hash::Hash32::hash(&rogue.note_commitments);
     (rogue.credit_set, rogue.wide_objects) = crate::block::seal_carriages(&[crate::chain_object::carriage_of(&second.wire()).expect("carriage")], &crate::block::credit_seal_key(&rogue.header, rogue.cover_key.as_ref()).expect("the fixture block carries its cover key")).expect("the fixture's objects fit the sealed width");
@@ -922,7 +922,7 @@ fn a_published_asset_transfer_travels_to_a_second_node_and_a_second_spend_is_ref
         out0_opening: usdm_decider::poseidon2_compress::lanes_of_const(&[31, 41, 59, 26]),
         out1_value: AMOUNT - out0,
         out1_opening: usdm_decider::poseidon2_compress::lanes_of_const(&[27, 18, 28, 18]),
-        asset: c.asset_tag(),
+        asset: c.asset_tag(), epoch: 0,
     };
     // §19: the member leg (carrier + tuple) with ZERO outputs, built ONCE for the input note — the validity carrier
     // binds each build's outputs; hoisted so the builds below do not hold `a` while `a` executes them
@@ -962,7 +962,7 @@ fn a_published_asset_transfer_travels_to_a_second_node_and_a_second_spend_is_ref
             tip_root: Default::default(),
             tip_acc: Default::default(),
             owner_clues: vec![vec![0x5a; crate::peg_in_tx::OWNER_CLUE_MAX]; crate::asset_tx::ASSET_SPEND_OUTPUTS],
-            slot_tag: None,
+            slot_tag: None, tag_epoch: 0,
         }
     };
     let t = build(1_500);
@@ -1211,7 +1211,7 @@ fn a_transfer() -> AssetSpendTx {
         out0_opening: usdm_decider::poseidon2_compress::lanes_of(&[55, 66, 77, 88]),
         out1_value: 600,
         out1_opening: usdm_decider::poseidon2_compress::lanes_of(&[99, 111, 122, 133]),
-        asset: usdm_decider::whir_rec_block::wrapped_asset_tag(&[7u8; 32]),
+        asset: usdm_decider::whir_rec_block::wrapped_asset_tag(&[7u8; 32]), epoch: 0,
     };
     let (carrier, cms, nf, lc) =
         usdm_decider::whir_rec_block::prove_asset_spend_validity_carrier_bytes(&w)
@@ -1237,7 +1237,7 @@ fn a_transfer() -> AssetSpendTx {
         tip_root: usdm_decider::poseidon2_compress::zero_digest(),
         tip_acc: usdm_decider::poseidon2_compress::zero_digest(),
         owner_clues: vec![vec![0x5a; crate::peg_in_tx::OWNER_CLUE_MAX]; ASSET_SPEND_OUTPUTS],
-        slot_tag: None,
+        slot_tag: None, tag_epoch: 0,
     }
 }
 
@@ -1262,7 +1262,7 @@ fn a_peer_does_not_credit_an_asset_transfer_whose_input_never_existed() {
     for n in t.notes.iter() {
         out_notes.extend_from_slice(n);
     }
-    let mut tx = crate::mempool::PqTx {
+    let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         id: tx_id,
         blob: blob.clone(),
@@ -1283,6 +1283,7 @@ fn a_peer_does_not_credit_an_asset_transfer_whose_input_never_existed() {
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     let need = a.mempool().required_stamp_bits();
     let mut ground = false;
@@ -1491,7 +1492,7 @@ fn br14_a_creation_whose_burn_is_short_or_lifted_is_refused_on_every_node() {
         w.out0_value -= 1;
         w.out1_value += 1;
         let (carrier, cms, _nf, _lc) =
-            usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, w.out0_value).expect("the short burn proves");
+            usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, w.out0_value, 0).expect("the short burn proves");
         short.fee.carrier = carrier;
         short.fee.change_note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cms[1]));
     }

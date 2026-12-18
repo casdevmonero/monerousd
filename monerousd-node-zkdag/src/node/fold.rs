@@ -5,6 +5,15 @@
 #![allow(clippy::all)]
 use super::*;
 
+/// One ordered walk determines every carry. The writer and public
+/// checkpoint take the same blocks. A served bundle pages bodies separately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CarryTarget {
+    Unfolded,
+    Served,
+    Checkpoint,
+}
+
 /// ⛔ FOLD OVERHAUL — one fold step's undo data for the spine (BORROWED: Bitcoin Core's per-block undo record): the note spine,
 /// the membership accumulator, the anchor spine and the published tip transition as they stood at the cursor when the step
 /// began. Held in a local of the step for its lifetime only; never stored, never served.
@@ -80,6 +89,45 @@ impl Node {
             == Some(seq)
         {
             return Some(0);
+        }
+        // ⭐ SOLSTICE (the pre-switch membership spine retired, docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md): under the
+        // switch a spend proves membership by the canonical chain's carriers (the absence wrapper over `canon_c`), never by this
+        // spine, and the spine's append rule cannot take a record whose payload is not held (it fixes each record's leaves
+        // after its predecessor's), so it is built for NO record alike: the record step is the ordinal mapping in DAG order
+        // (and its watermark and the bounded cold prune), with or without the payload — the fold never waits on a payload.
+        if crate::canon_chain::canon_live() {
+            let addr = seq;
+            match self.da_ord_mem.get(&addr).copied() {
+                Some(existing) if existing == dag_ordinal => {}
+                Some(existing) => {
+                    self.da_ord_rev_mem.remove(&existing);
+                    self.da_ord_mem.remove(&addr);
+                    self.da_leafstart_mem.remove(&addr);
+                    self.note_row_hint_mismatch(existing, addr);
+                    if let Some(other) = self.da_ord_rev_mem.get(&dag_ordinal).copied().filter(|o| *o != addr) {
+                        self.da_ord_rev_mem.remove(&dag_ordinal);
+                        self.da_ord_mem.remove(&other);
+                        self.da_leafstart_mem.remove(&other);
+                    }
+                    self.da_store_ordinal(addr, dag_ordinal);
+                }
+                None => {
+                    if let Some(other) = self.da_ord_rev_mem.get(&dag_ordinal).copied().filter(|o| *o != addr) {
+                        self.da_ord_rev_mem.remove(&dag_ordinal);
+                        self.da_ord_mem.remove(&other);
+                        self.da_leafstart_mem.remove(&other);
+                        self.note_row_hint_mismatch(dag_ordinal, other);
+                    }
+                    self.da_store_ordinal(addr, dag_ordinal);
+                }
+            }
+            self.served_seq = self.served_seq.max(dag_ordinal.saturating_add(1));
+            if let Some(cold) = dag_ordinal.checked_sub(Self::DA_LADDER_SPAN) {
+                self.prune_cold_ordinal_rows(cold);
+            }
+            // ⛔ CANON-STEP-UNDER-SWITCH: the spine is retired here, the canonical chain is not (`fold_record_tail`)
+            self.fold_record_tail(seq, dag_ordinal);
+            return Some(dag_ordinal);
         }
         let reals = self.da_load(seq)?;
         let addr = seq;
@@ -531,6 +579,22 @@ impl Node {
                 }
             }
         }
+        self.fold_record_tail(seq, append_ordinal);
+        Some(append_ordinal)
+    }
+
+    /// ⛔⛔ CANON-STEP-UNDER-SWITCH (lane speed5-b4, 2026-11-27) — THE PART OF A RECORD'S FOLD EVERY RECORD RUNS, under the switch or
+    /// not: the provenance binding of provisional rows (J19 / A-F118, whose second arm is the switch's own) and THE CANONICAL TAG
+    /// CHAIN'S STEP (A-F114 phase 2, SOLSTICE V2-f). It was the tail of [`Self::fold_record_into_spine`], and 71b322e5 (2026-11-23)
+    /// made that function return before it under the switch, to retire the membership spine. So under the switch the canonical
+    /// chain never stepped: MEASURED (the m23 rig at 793684a9, 2026-11-27): `/canon/records` answered `next 512` (the genesis span)
+    /// at blue score 151, zero `[record-fold]` lines, and every wallet's received note read `Standing::Pending` ("0 slot(s) held,
+    /// 1 pending") for 900 s, so pay, change and double-spend were red. One step, in two parts: the spine part (pre-switch only)
+    /// and this one (always), each called from its one site, so neither can be left behind by the other again.
+    /// LONG-TERM: nothing accumulates here that the step did not already hold (the canonical window is bounded by
+    /// `canon_chain::CANON_RECENT_RECORDS`, the provisional rows by the record retention); a reorg rewinds the window by the
+    /// canonical ring's own rewind (`canon_rewind_from`) and re-steps it here, in order.
+    fn fold_record_tail(&mut self, seq: u64, append_ordinal: u64) {
         // ⛔⛔ J19 (lane speed5, 2026-11-18, docs/JOIN-FINALITY-DEEP-AUDIT-20261117.md J19) — A ROW'S PROVENANCE IS A FUNCTION OF THE CHAIN.
         // A provisional row (bytes a peer paged in) whose block header this node holds is bound here by the fetch door's own
         // header-root check (`accept_fetched_record_judged`'s held-header arm: the header, authenticated at graft, binds
@@ -587,34 +651,269 @@ impl Node {
         // record k. A record whose admitted tags or leaves are not held is counted and named (`canon_missing`, must stay 0).
         // SCALE: ~8 chain steps (33 permutations each) for a 256-tag block; one digest and a bounded ring of ends.
         // Off until the network upgrade (`CANON_LIVE`): no window entry, no chain step, no sidecar on today's chain.
+        // ⛔ CANON-JOIN-SKIP diagnosis (lane speed5-b4, 2026-11-27): a record this node folds but cannot map to its block steps NO
+        // canonical record, and said nothing. MEASURED (the m23 rig at 04f3df94): the joiner's chain matched records 512-518 (blue
+        // scores 1-7) and then held score 13 at record 519 where its peer held score 8, with zero `[canon] ⛔` lines: five records
+        // skipped silently, the two nodes' canonical chains split for good. This names the skip (DIGITAL-CASH-PRIVACY-REVIEWED: a
+        // record address and the chain's index).
+        if crate::canon_chain::canon_live() && self.block_for_record_addr(seq).is_none() {
+            eprintln!("[canon] ⛔ CANON-JOIN-SKIP: record {seq} folds with no block mapped to it — no canonical record is stepped for it (chain index {})", self.canon_index);
+        }
         if let Some(b) = self.block_for_record_addr(seq).filter(|_| crate::canon_chain::canon_live()) {
             // the ADMITTED tags the fold step recorded (never the raw lane: a loser's tag must not enter the chain), absorbed at
             // the block's FIRST record only: a block whose notes overflow into further sub-records carries its tags once, and
             // each later sub-record carries its own leaves with no tags (absorbing the same tags again was wasted carrier work)
-            let first = self.record_addr_for_block(&b) == Some(seq);
+            // ⛔⛔ CANON-JOIN-SKIP (lane speed5-b4, 2026-11-27): the block's FIRST record is its sub-record 0, a function of its id
+            // (`da_record_id_for_block`), never "the first of its records whose PAYLOAD this node holds" (`record_addr_for_block`
+            // reads `da_mem`). Under the switch the step below reads the block's own fold (`full_block_by_id`, its chain tags), not
+            // the payload, so a block that grafted without its record (a joiner's `[ledger-hole]` / `[payload-gap]` blocks) was
+            // judged "not first" and stepped NO canonical record, silently. MEASURED (the m23 rig at 04f3df94): the joiner matched
+            // records 512-518 and split at 519 (blue score 13 against its peer's 8: the five blocks of scores 8-12 had grafted
+            // with "carried 0 byte(s)"), so a payment proven on one node could not verify on the other. One rule on every node.
+            let first = Self::da_record_id_for_block(&b, 0) == seq;
+            if !first {
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a record address and the chain's index.
+                eprintln!(
+                    "[canon] CANON-JOIN-SKIP: record {seq} is a later sub-record of its block — it steps no canonical record (chain index {})",
+                    self.canon_index
+                );
+            }
             let tags = if first {
                 self.relay.dag().get(&b).and_then(|n| n.chain_tags.clone())
             } else {
                 Some(std::sync::Arc::new(Vec::new()))
             };
             // the record's output leaves (the spend tree's, regenerated from the record: one definition, `da_block_leaves`)
-            match (tags, self.da_block_leaves(seq)) {
-                (Some(t), Some(leaves)) => {
-                    // ⭐ A-F114 — ONE RECORD SHAPE: the block's tags and this DA record's leaves laid as records of the
-                    // chain's one shape (`canon_chain::record_units`), each stepped and held in the window in order, so a
-                    // carrier proves every record with one family.
+            // ⭐ SOLSTICE V2-f — ONE BLOCK, ONE RECORD, THE SPAN PROOF'S OWN RULE: the record is the block's fold
+            // (`span_fold_ssa::fold_block_native` over its payments in its root's order, with the open epoch's tag tree): its
+            // admitted tags and its winners' outputs, in item order — exactly what a span proof states, so a node that folds
+            // bodies and a node that adopts proofs hold one chain. A block's later DA records step nothing (the block is one
+            // record). The epoch tree resets at each epoch's first record.
+            let solstice = {
+                if self.canon_index % crate::canon_carrier_core::EPOCH as u64 == 0 {
+                    self.canon_imt = usdm_agg::epoch_imt::EpochImt::new();
+                }
+                self.advance_k_ring(); // ⭐ SC2: k(e + 2) fixed where epoch e's first record steps
+                let idx = self.canon_index;
+                // ⭐ SC6 (a′): the combined epoch chain learns each epoch's shard count where its records step (the chain's k)
+                let ep_now = idx / crate::canon_carrier_core::EPOCH as u64;
+                let ep_k = self.k_of_epoch(ep_now);
+                self.combined.note_k(ep_now, ep_k);
+                if first {
+                    let blk = self.full_block_by_id(&b);
+                    // ⛔ A-F125: the fold's refused objects lose in the record (recorded beside the admitted tags at the fold step);
+                    // a block whose objects' verdicts are not recorded here is not stepped on a guess (counted like missing tags)
+                    let refused = self.relay.dag().get(&b).and_then(|n| n.object_refused.clone());
+                    // ⛔⛔ A-F173-ONE-VERDICT: and the payments whose own door the fold step refused (their tags), recorded beside them.
+                    // Not recorded (the step held no body: it judged and stripped nothing) reads as none refused, the step's own view.
+                    let pay_refused: std::collections::HashSet<[u8; 32]> =
+                        self.relay.dag().get(&b).and_then(|n| n.pay_refused.clone()).map(|v| v.iter().copied().collect()).unwrap_or_default();
+                    // ⭐⭐ FIN-FOLD-WINDOW-FILL: the payment tags a carried certificate binds to ANOTHER payment — every part folds by
+                    // the same set, the prover proves it, the head states it (`certified_elsewhere_of`, one site)
+                    if let Some(x) = blk.as_ref() {
+                        let sc = self.relay.dag().get(&b).map_or(0, |n| n.blue_score);
+                        self.note_carried_statements(x, sc); // FIN-PROMISE-FOLD: this block's payments are carried from here
+                    }
+                    // ⭐⭐ FIN-CERT-LIST: each part's list, by its shard and this block's score (the same on every node)
+                    let sc_b = self.relay.dag().get(&b).map_or(0, |n| n.blue_score);
+                    let lists: Vec<(usize, Vec<([usdm_decider::hiding_decider::Fa4; 8], [usdm_decider::hiding_decider::Fa4; 8])>)> = (0..self
+                        .k_of_epoch(self.canon_index / crate::canon_carrier_core::EPOCH as u64)
+                        .max(1) as usize)
+                        .map(|j| (j, self.certified_list_for(j, sc_b)))
+                        .collect();
+                    // ⭐ V3 WIDTH D5 (b2): the block's fold RECORDS (`solstice_block_parts`: k = 1 is today's one record), the
+                    // objects and their verdicts on the last
+                    // ⭐ U1h-B7: at k > 1 the records of shard 0 and the shards this node folds only (O(held)); the whole form while a
+                    // header's lists stand, and at one part
+                    let k_now = self.k_of_epoch(idx / crate::canon_carrier_core::EPOCH as u64);
+                    let want: Vec<usize> = std::iter::once(0)
+                        .chain(self.canon_shards.iter().filter(|(_, s)| s.recent.is_some() && s.imt.is_some() && s.c.is_some()).map(|(j, _)| j).collect::<Vec<_>>())
+                        .collect();
+                    let parts = blk
+                        .as_ref()
+                        .and_then(|blk| {
+                            let held = if k_now > 1 { Self::solstice_block_parts_held(blk, idx, &want) } else { None };
+                            held.or_else(|| Self::solstice_block_parts(blk, idx).map(|v| v.into_iter().enumerate().collect::<Vec<_>>()))
+                        })
+                        .and_then(|mut ps| {
+                            // ⛔ A-F125: the refused verdicts ride the record that holds the objects (shard 0's in lockstep, D5's last)
+                            if let Some((_, at)) = ps.iter_mut().find(|x| !x.1.objects.is_empty()) {
+                                at.refused = refused.as_ref()?.iter().map(|&i| usize::from(i)).collect();
+                            }
+                            for (j, p) in ps.iter_mut() {
+                                p.cert_list = lists.iter().find(|x| x.0 == *j).map(|x| x.1.clone()).unwrap_or_default();
+                                // ⛔⛔ A-F173-ONE-VERDICT: each part's payments whose own door the fold step refused, by tag (a part's
+                                // items are its payments in root order, pads after: a pad carries no real tag and never matches)
+                                p.refused_pay = Self::refused_pay_of(p, &pay_refused);
+                            }
+                            Some(ps)
+                        });
+                    // ⭐ SOLSTICE SC2 — A MISFIT FOLDS IDLE: a block whose part count is not the chain's k for this epoch lays an idle
+                    // record on every shard this node folds (its items lost at the fold step and its objects applied nothing — the same
+                    // predicate, `parts_fit`)
+                    let parts = match (parts, blk.as_ref()) {
+                        (Some(ps), Some(blk)) if !self.parts_fit(blk) => {
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a record index and two counts — chain-public shape only.
+                            eprintln!("[canon] SC2: record {idx} — a block of {} part(s) where the chain lays {k_now}: folded idle", crate::block::parts_of(blk));
+                            let shards: Vec<usize> = if k_now > 1 { want.clone() } else { vec![0] };
+                            shards.into_iter().map(|j| usdm_agg::span_fold_ssa::BlockItems::from_payments(idx + j as u64, Vec::new()).map(|b| (j, b))).collect::<Option<Vec<_>>>()
+                        }
+                        (ps, _) => ps,
+                    };
+                    // ⭐ V2-h: the prover gathers the span from the same items, each part before it folds (below)
+                    let root = blk.as_ref().and_then(crate::node::span_prover::root_of_block);
+                    if parts.is_none() {
+                        let (c_before, imt) = (self.canon_c, &self.canon_imt);
+                        let (own, adopted) = (self.record_is_own(seq), self.succinct.next_span);
+                        self.span_prover.note_assigned(idx, &c_before, imt, None, root.clone(), own, adopted);
+                    }
+                    // ⭐ SC8 g3: which parts this node's body CARRIES (a custodied part not carried — its fetch expired — is followed by
+                    // its shard's span proof, never stepped as an empty record)
+                    // ⭐ U1h-B7: the carried parts as a set (a stripped body's held list: O(held))
+                    let carried: std::collections::BTreeSet<usize> = blk.as_ref().map(|x| crate::block::held_part_list(x).into_iter().collect()).unwrap_or_default();
+                    parts.map(|ps| (ps, root, carried))
+                } else {
+                    None
+                }
+            };
+            // the block's later DA records step nothing (its records were stepped at its first)
+            let _ = tags;
+            if first {
+            match solstice {
+                Some((parts, root, carried)) => {
+                    // ⭐ A-F114 — ONE RECORD SHAPE: each part's admitted tags and winners' outputs laid as records of the chain's one
+                    // shape (`canon_chain::record_units`), each stepped and held in the window in order, so a carrier proves every
+                    // record with one family. ⭐ V3 WIDTH D5 (b2): a block of k parts steps k records; each part is noted to the
+                    // span prover with the chain as it stands before it (a part may open a span) and folds just before its record
+                    // (a part may open an epoch: the tree resets there)
                     let score = self.relay.dag().get(&b).map_or(0, |n| n.blue_score);
-                    for (ut, ul) in crate::canon_chain::record_units(&t, &leaves) {
-                        self.canon_c = crate::canon_chain::record_step(&self.canon_c, &ut, &ul, self.canon_index);
-                        self.canon_recent.push(self.canon_index, self.canon_c, std::sync::Arc::new(ut), std::sync::Arc::new(ul), score);
-                        self.canon_index += 1;
+                    // ⭐ V3 WIDTH D5 (c3) — ALIGNMENT BY CONSTRUCTION: a block of k parts (k = n / 32, n a power of two: the producer
+                    // pads its payments, so k ∈ {1, 2, 4, 8}, a divisor of the span's 16) starts at a record index divisible by k, so its
+                    // parts never straddle a span (`span_fold_ssa::span_leaves` reads them in one span); the records before it are IDLE
+                    // (no payments, shape (0, 1), the empty objects digest, a zero root io) — the chain's own idle record
+                    // ⭐ SOLSTICE SC3 — LOCKSTEP at k > 1: part j steps shard j's chain at the one record index, once a block
+                    let lockstep = self.k_of_epoch(self.canon_index / crate::canon_carrier_core::EPOCH as u64) > 1;
+                    let parts = if lockstep {
+                        let header = self.relay.dag().get(&b).map(|n| n.header.clone());
+                        self.fold_block_lockstep(seq, score, parts, header, root.clone(), &carried);
+                        Vec::new()
+                    } else {
+                        parts.into_iter().map(|x| x.1).collect()
+                    };
+                    let k = parts.len() as u64;
+                    let mut steps: Vec<(usdm_agg::span_fold_ssa::BlockItems, bool)> = Vec::new();
+                    while k > 1 && (self.canon_index + steps.len() as u64) % k != 0 {
+                        match usdm_agg::span_fold_ssa::BlockItems::from_payments(self.canon_index + steps.len() as u64, Vec::new()) {
+                            Some(idle) => steps.push((idle, false)),
+                            None => break,
+                        }
+                    }
+                    let n_parts = parts.len();
+                    steps.extend(parts.into_iter().enumerate().map(|(pj, p)| (p, pj + 1 == n_parts)));
+                    'parts: for (pj, (mut part, part_last)) in steps.into_iter().enumerate() {
+                        part.index = self.canon_index; // the record this part steps (idle records first shift the block's parts)
+                        let (part_shape, part_count) = (part.part, part.payments.len() as u32);
+                        if pj > 0 && self.canon_index % crate::canon_carrier_core::EPOCH as u64 == 0 {
+                            self.canon_imt = usdm_agg::epoch_imt::EpochImt::new();
+                        }
+                        if pj > 0 {
+                            self.advance_k_ring(); // ⭐ SC2: a later record of the block may open an epoch
+                        }
+                        let (c_before, imt) = (self.canon_c, &self.canon_imt);
+                        let (own, adopted) = (self.record_is_own(seq), self.succinct.next_span);
+                        self.span_prover.note_assigned(self.canon_index, &c_before, imt, Some(part.clone()), root.clone(), own, adopted);
+                        let Some((t, o, lost)) = usdm_agg::span_fold_ssa::fold_block_native(&mut self.canon_imt, &part) else {
+                            self.canon_missing = self.canon_missing.saturating_add(1);
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a record address and a count only.
+                            eprintln!("[canon] ⛔ V3: record {seq}'s part {pj} is past the fold's shape ({} so far)", self.canon_missing);
+                            break;
+                        };
+                        self.strip_record_losers(&b, seq, &part, &lost); // ⛔⛔ A-F173-ONE-VERDICT: the row follows the record
+                        // the tag's canonical byte form (`leaf_to_cm_bytes`, the packed 31-bit lanes `tag_lanes` reads back exactly),
+                        // never the record-end wire form `digest_bytes`
+                        let t: Vec<[u8; 32]> = t.iter().map(|l| crate::spend_frontier::leaf_to_cm_bytes(crate::canon_chain::of_lanes(l))).collect();
+                        let leaves: Vec<crate::spend_frontier::Digest4> = o.iter().map(crate::canon_chain::of_lanes).collect();
+                        for (ut, ul) in crate::canon_chain::record_units(&t, &leaves) {
+                                // ⭐ B1 — the record step, and at a span's close the span step over the span's tags: its earlier
+                                // records' are the window's own (`CanonRecent::span_tags`, at most 15 records back), this one's
+                                // are `ut`. A close whose earlier records are not held cannot be stepped: it is counted and named
+                                // like a missing record, and the chain does not move past it on a guess.
+                                let i = self.canon_index;
+                                let earlier = if crate::canon_chain::closes(i) { self.canon_recent.span_tags(crate::canon_chain::span_start(i)) } else { None };
+                                // ⭐ B4b — at an epoch's last record its CLOSE: the epoch's start and earlier records, from the window
+                                let ectx = if crate::canon_chain::closes_epoch(i) { self.canon_recent.epoch_ctx(i) } else { None };
+                                // ⛔⛔ COMBINED-STUCK (lane speed5-b4, 2026-11-28; docs/SOLSTICE-RECEIVE-DEEP-AUDIT-20261127.md): a ONE-PART epoch's
+                                // close feeds the combined epoch chain too, as shard 0's, exactly as the lockstep path's parts do
+                                // (`fold_block_lockstep`, SC6e). MEASURED (own-network rig on 1f80ac89, `/canon/combined` epochs 0..5 all 404
+                                // with the records at 626): only the lockstep path offered closes, so a k = 1 epoch never stepped the combined
+                                // chain; `CombinedEpoch::advance` steps epochs strictly in order, so it stopped at the first k = 1 epoch and every
+                                // later epoch's combined close (and its start) stayed unserved. A fresh wallet's carrier, starting at a k > 1
+                                // epoch, then waited for a close that never came ("next record 512, 0 absorbed"; the bridge proof's custody bond
+                                // "span did not close within 300 s"). One chain of closes over every epoch, whatever its width.
+                                // SCALE: one close a 512-record epoch. AI RESISTANT (a): the combined close is the fold's own, the one every node
+                                // derives; a span proof's adopted close (`note_merged_close`) is the same value.
+                                if crate::canon_chain::closes_epoch(i) {
+                                    if let Some((ie, w, cp)) = crate::canon_chain::close_parts(&self.canon_c, &ut, &ul, i, earlier.as_deref(), ectx.as_ref()) {
+                                        let u = |l: &[usdm_decider::hiding_decider::Fa4; 8]| -> [u32; 8] { core::array::from_fn(|x| p3_field::PrimeField32::as_canonical_u32(&l[x])) };
+                                        self.combined.offer(i / crate::canon_carrier_core::EPOCH as u64, 0, (u(&ie), u(&w), u(&cp)));
+                                        self.combined.advance();
+                                    }
+                                }
+                                let Some(end) = crate::canon_chain::step_record_at(&self.canon_c, &ut, &ul, i, earlier.as_deref(), ectx.as_ref()) else {
+                                    self.canon_missing = self.canon_missing.saturating_add(1);
+                                    // DIGITAL-CASH-PRIVACY-REVIEWED: the chain's record index and a count only.
+                                    eprintln!("[canon] ⛔ B1: record {i} closes a span whose earlier records are not held here ({} so far)", self.canon_missing);
+                                    break 'parts;
+                                };
+                                self.canon_c = end;
+                                // ⭐ SOLSTICE V2: the record's header (its block root's io and payment count) for the span proof's check
+                                if let Some(h) = self.relay.dag().get(&b).map(|n| n.header.clone()) {
+                                    // ⭐ V3 WIDTH D5 (c4): as a part of its block (its shape, its own count, the last carries the
+                                    // block's objects and root io)
+                                    self.succinct.note_record_part_head(i, &h, part_shape, part_count, part_last);
+                                    self.succinct.note_record_cert(i, &usdm_agg::span_fold_ssa::cert_digest_of_items(&part));
+                                }
+                                self.canon_recent.push(i, end, std::sync::Arc::new(ut), std::sync::Arc::new(ul), score);
+                                // ⭐ SOLSTICE V2-j (3): blocks travel without their payload, so the node asks for the record's bytes (or, on a
+                                // mesh where custody replaces the payload, its own custody rows — V5) once its record is stepped: a wallet
+                                // scanning this node finds its notes, and nothing of the fold waits on them
+                                if !self.da_record_held(seq) {
+                                    self.want_held_block_record(seq);
+                                }
+                                // ⭐ V2-h: publish the span proofs that now stand past the rewind depth
+                                for blob in self.span_prover.take_publishable(self.canon_index + 1, Self::REWIND_RETAIN as u64) {
+                                    let mut tx = crate::node::span_prover::span_proof_pq_tx(blob, self.mempool.required_stamp_bits());
+                                    if self.lay_object_lane(&mut tx) {
+                                        let _ = self.pool_own_publication(tx);
+                                    }
+                                }
+                                self.canon_index += 1;
+                                // ⭐ B4b — a closed epoch goes to this node's keeper (built and proven off this thread; nothing when
+                                // no note is kept). ⛔ SOLSTICE M6 (lane speed5-b4, 2026-11-23): only once the chain stands
+                                // `REWIND_RETAIN` records PAST its close — the deepest this node's canonical ring ever rewinds
+                                // (`canon_rewind_from`; deeper is the stale-spine re-anchor) — so no reorg can rewrite an epoch a kept
+                                // note was proven over (MEASURED on the 2-node rig: six fold reorgs, up to 26 records, rewound the
+                                // ring; a keeper proven at the close would hand a rejoining wallet a dead branch). BORROWED: Bitcoin's
+                                // confirmation depth. cons: a kept note's proof trails the chain by 128 records more (the keeper
+                                // serves wallets AWAY past the window, 1,024 records; never on a spend's path).
+                                let settled = i.checked_sub(Self::REWIND_RETAIN as u64);
+                                if let Some(c) = settled.filter(|&c| crate::canon_chain::closes_epoch(c)) {
+                                    if crate::keeper::active() {
+                                        // ⭐ SC7: one record a shard at k > 1, the combined start (one shard: today's one record)
+                                        if let Some((start, eps)) = self.keeper_epochs_at(c) {
+                                            crate::keeper::submit_epochs(start, eps);
+                                        }
+                                    }
+                                }
+                        }
                     }
                 }
-                _ => {
+                None => {
                     self.canon_missing = self.canon_missing.saturating_add(1);
                     // DIGITAL-CASH-PRIVACY-REVIEWED: a record address and a count only.
                     eprintln!("[canon] ⛔ A-F114: record {seq}'s tags or output leaves are not held here ({} so far)", self.canon_missing);
                 }
+            }
             }
         }
         // ⛔ A PER-FOLD BYTE DROP WAS TRIED HERE AND IS REMOVED — MEASURED BREAKING THE SEAL, not
@@ -627,7 +926,6 @@ impl Node {
         // comment records: in-OPEN-SPAN rows are design-load-bearing. The correct release point is the
         // SEAL itself (`seal_ladder_span_if_completed`), where the span's roots enter the sealed blob
         // and the bytes provably stop being the root's only source — the release now lives there.
-        Some(append_ordinal)
     }
 
     /// Is `anchor` on this node's own selected chain at or below its fold cursor? (A walk of at most
@@ -660,13 +958,40 @@ impl Node {
     }
 
     pub fn fold_canonical_records(&mut self) -> usize {
+        // ⭐ A-F213G FOLD SPLIT (lane eco, 2026-12-07): the steps (each split by `[fold-step-slow]`) and the three passes after them,
+        // timed, printed as `[fold-slow]` past 300 ms. MEASURED why: see `[fold-step-slow]` (an apply's 6.5 s after its last fold line
+        // stood in no named stage).
+        let t0 = std::time::Instant::now();
         let folded = self.fold_canonical_records_inner();
+        // ⛔ A-F288 (lane speed5-tests, 2026-12-09): a bundle is frozen after EVERY pass that folded, whichever wait ended it. The
+        // freeze sat on the inner fold's fall-through exit only, and at the tip every pass ends at a wait (FIN-FOLD-WINDOW with canon
+        // live, or a stopped step), so no node ever froze a bundle: a joiner, or a peer re-anchoring after a deep reorg, asked for
+        // ever (netsim seat 95b6e5008: "nothing to serve: 0 bundle(s) frozen" x260). The freezer judges its own preconditions (not
+        // mid-batch, due every FREEZE_EVERY positions, the state its step committed), so the place it is called from decides nothing.
+        if folded > 0 {
+            self.maybe_freeze_join_bundle();
+        }
+        let t_steps = t0.elapsed().as_millis();
         // ⭐ G2b: the landing context is a fact about a step IN PROGRESS, never about this node between steps (the inner
         // fold returns from many wait points); and the votes deferred below the cursor are judged now that it moved.
         self.fold_landing_blue = None;
         self.judge_deferred_votes();
+        let t_votes = t0.elapsed().as_millis();
         self.rebuild_adopted_stream_windows(); // DB-471: an adopted node's stream reaches as far back as a replayer's
+        let t_windows = t0.elapsed().as_millis();
         self.complete_adopted_prefix(); // DB-471: and its index rows below the base, once the record lane delivered them
+        let t_all = t0.elapsed().as_millis();
+        if t_all > 300 {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: millisecond durations of this node's own fold pass and a count of records folded; no
+            // note, amount, key, owner or tag.
+            eprintln!(
+                "[fold-slow] the fold held {t_all} ms ({folded} record(s) folded): steps {t_steps} ms, deferred votes {} ms, adopted \
+                 stream windows {} ms, adopted prefix {} ms",
+                t_votes - t_steps,
+                t_windows - t_votes,
+                t_all - t_windows,
+            );
+        }
         folded
     }
 
@@ -679,7 +1004,7 @@ impl Node {
         if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
             eprintln!(
                 "[fold-final] the fold root stands {depth} level(s) below the tip, set by {}",
-                if by_finality { "the block this node has seen final" } else { "the depth rule (nothing final within the seat-activation delay)" }
+                if by_finality { "the block this node has seen final" } else { "the depth rule with concurrent work and shared ancestry" }
             );
         }
     }
@@ -696,11 +1021,18 @@ impl Node {
             self.note_fold_wait_on(None, "A-F114 U2: the canonical window is being pulled (a fresh adopt)");
             return 0;
         }
+        // ⭐ SC3b: and every shard chain's window (lockstep: a shard folded past its pulled anchor would leave a gap it cannot step)
+        if !self.canon_shard_fills.is_empty() {
+            self.note_fold_wait_on(None, "SC3b: a shard chain's canonical window is being pulled (a fresh adopt)");
+            return 0;
+        }
+        // ⭐ A-F139 (main): a resume that found the ring standing before its checkpoint re-folds from this node's own blocks
         if let Some(step) = self.canon_resume_rewind.take() {
             self.resume_refold_from(step);
         }
         self.retire_pruned_anchor();
         let Some(tip) = self.selected_tip() else {
+            self.fold_wait_why = "FOLD-SPEAKS: no selected tip"; // RESTART-SETTLED: a silent return names itself (get_info)
             return 0;
         };
         // ⭐ A BLOCK SETTLES WHEN IT IS FINAL (`Dag::fold_root_by_finality`, spec §11.13; lane goodshalt 2026-11-15): the root
@@ -717,10 +1049,11 @@ impl Node {
         // replaying nodes stood with 52 blocks unfolded, the mesh never quiet, 213 fields NOT-QUIET. The fold settles by its own depth
         // rule alone; finality follows it. This also closes census_wait's "fold root chosen by finality" site (A-F95's class).
         let final_seen: Option<BlockId> = None;
-        let depth_rule = self.relay.dag().fold_depth_at(&tip);
+        let depth_rule = self.relay.dag().application_depth_at(&tip, UNFOLDED_BODY_REACH_LEVELS, FINAL_BLUE_DEPTH);
         let Some((root, by_finality)) =
             self.relay.dag().fold_root_by_finality(&tip, final_seen, crate::params::FINALITY_SEAT_ACTIVATION_DELAY, depth_rule)
         else {
+            self.fold_wait_why = "FOLD-SPEAKS: no fold root under the depth rule";
             return 0;
         };
         let depth = {
@@ -743,6 +1076,7 @@ impl Node {
         // fold yet and NOTHING TO UNFOLD: a record never leaves the spine because the depth changed. (A reorg is a tip
         // whose selected chain does not pass through the cursor; the walk above does not meet it and the arms below run.)
         if cursor_above_root {
+            self.fold_wait_why = "FOLD-SPEAKS: the cursor stands above the fold root on the selected chain";
             return 0;
         }
         // ⛔⛔⛔ THE FOLD ONLY EVER WALKS UP, SO A BLOCK THAT ARRIVES LATE IS SKIPPED FOREVER.
@@ -1053,6 +1387,9 @@ impl Node {
                     return 0;
                 }
                 self.rewind_fold_to_common(f);
+                if self.spine_needs_reanchor() {
+                    return 0;
+                }
             }
         }
         seg.reverse();
@@ -1177,7 +1514,14 @@ impl Node {
         // BORROWED: Bitcoin Core's ConnectBlock/DisconnectBlock (the chain state is always at a block boundary).
         // The prints carry leaf/position counts only — figures /get_info already serves; never a note, amount, key or owner.
         // cons: none — two u64 reads and two compares per pass; a legacy half step costs one rewind, once.
-        {
+        // ⛔ M22-FOLD-LEAF-LAW (lane speed5-b4, 2026-11-26) — THE LEAF LAW IS THE SPINE'S, AND UNDER THE SWITCH THE SPINE IS RETIRED.
+        // Since 71b322e5 (11-23) the record step under `canon_live` is the ordinal mapping alone and appends NO leaves
+        // (`fold_record_into_spine`: "it is built for NO record alike"), so `spend_frontier.count()` never reaches
+        // `(next_ord − 1) · width` and this gate staled every fold at ordinal 1. MEASURED (m22 rig, 91aeca7f, both nodes): "[fold-place]
+        // … ordinal=1", then "[fold-leaf-law] ⛔ the spine holds 0 leaves but the fold base at position 1 requires 256", folds [2, 2]
+        // against tips 489, pay/change/double-spend red. Under the switch the step's atomicity is the StepBase rollback and the
+        // chain's own consistency is the canonical chain (`canon_c`); a gate over a spine nothing writes judges nothing.
+        if !crate::canon_chain::canon_live() {
             let width = crate::cover::BLOCK_FIXED_NOTE_COUNT as u64;
             let base_leaves = next_ord.saturating_sub(1).saturating_mul(width);
             let have = self.spend_frontier.count();
@@ -1206,9 +1550,44 @@ impl Node {
                 return folded;
             }
         }
-        for c in seg {
+        let fin_ahead = crate::canon_chain::canon_live();
+        for (ci, c) in seg.iter().copied().enumerate() {
+            // ⭐ A-F213G FOLD-STEP SPLIT (lane eco, 2026-12-07): one chain block's step, timed in four parts — [0] its look-ahead and
+            // ready check, [1] its members' work before each takes its place (objects, bond, band, carried sets), [2] the spine fold
+            // of each member's record, [3] the work after (directory, credits, rings, frontiers) — printed as `[fold-step-slow]`
+            // past 300 ms. MEASURED why (lap 16f's plain rig, fd16, node 1): a peer block's apply held the runtime lock 7,662 ms
+            // with 211 ms of it named (hydrate+owed) and about 6.5 s after ordinal 1's `[record-fold]` line with no line at all; a
+            // second held 5,319 ms over ordinals 12-14 of which only a tie program's 557 ms layout was named.
+            let st_t0 = std::time::Instant::now();
+            let mut st_ms = [0u128; 4];
+            let mut st_ords = (u64::MAX, 0u64);
+            // ⭐⭐ FIN-FOLD-WINDOW LOOK-AHEAD (design §9.25 FIN-FOLD REFINED): under the switch a chain block folds only once
+            // `FIN_WINDOW_LEVELS` chain blocks stand above it below the root, and its step reads the window they carry (their
+            // certificates, verified by the one door, and their payments' statements). Every node folding this step reads the same
+            // window: it is below the root, in the chain's own order. S-WAIT: the wait is bounded by block production (each new
+            // block lets the next step fold), its expiry DOES the work, and nothing is dropped.
+            if fin_ahead {
+                let Some(top) = seg.get(ci + crate::node::locks::FIN_WINDOW_LEVELS).copied() else {
+                    self.drain_folded_unfolded_blocks();
+                    // FOLD-SPEAKS (lane eco, 2026-12-06): this return was the one fold wait that named nothing, so a node (or a
+                    // fixture) whose next chain block had fewer than FIN_WINDOW_LEVELS chain blocks above it read an empty reason
+                    // (MEASURED: 15 of 16 dd_seat pins red at "fold tip None" with no wait named, DD-SEAT-FOLD).
+                    self.fold_wait_why = "FIN-FOLD-WINDOW: the next chain block folds once FIN_WINDOW_LEVELS chain blocks stand above it below the root";
+                    return folded;
+                };
+                let window: Vec<crate::block::BlockId> = self.chain_block_mergeset(&top, next_ord).unwrap_or_default();
+                self.load_fin_lookahead(&window);
+            }
             // ⭐ G2b: every seat and exit this step applies lands at THIS chain block's height (see `fold_landing_blue`)
             self.fold_landing_blue = self.relay.dag().get(&c).map(|n| n.blue_score);
+            // ⭐ SAT E1: this chain block's red members (a one-parent block merges none)
+            self.fold_step_reds = match self.relay.dag().get(&c) {
+                Some(n) if n.header.parents.len() > 1 => {
+                    let parents = n.header.parents.clone();
+                    self.relay.dag().ghostdag_data(&parents).mergeset_reds.into_iter().collect()
+                }
+                _ => std::collections::HashSet::new(),
+            };
             let batch = match self.chain_block_mergeset(&c, next_ord) {
                 Ok(batch) => batch,
                 Err(missing) => {
@@ -1255,9 +1634,11 @@ impl Node {
             if !self.fold_step_ready(&batch) {
                 return self.stop_step(folded, 0, None);
             }
+            st_ms[0] = st_t0.elapsed().as_millis(); // A-F213G: the look-ahead and the ready check
             let mut step_folded = 0usize;
             let mut step_base = Some(self.step_base_at_cursor());
             for b in &batch {
+                let m_t0 = std::time::Instant::now(); // A-F213G: this member's work before its place
                 let seq = Self::da_record_id_for_block(b, 0);
                 // ⭐ C2 — SLOT ACCOUNTING, under atomic steps. The member's derived position is `next_ord`; the spine holds
                 // exactly the leaves below it (the cursor's prefix plus this step's members already applied), so no member of
@@ -1352,7 +1733,22 @@ impl Node {
                 //   an idle block (its empty record is written just above), the db224 heal pins.
                 // cons: none — one map lookup per folded block; the state is the unwound state the old path reached.
                 let genesis_seq = self.relay.dag().genesis().map(|g| Self::da_record_id_for_block(&g, 0));
-                if !self.da_holds(seq) && genesis_seq != Some(seq) {
+                // ⭐ SOLSTICE: under the switch nothing of the step reads the payload (the spine is retired, the record is the
+                // fold's), so the record is WANTED (a wallet scanning this node finds its notes) and the fold goes on
+                // ⛔ SOLSTICE M15 (lane speed5-b4, the eclipse calibration's red on 3604143e): the record wait this replaces ALSO
+                // held the fold until the block's BODY had arrived; without it the fold stepped a block held only as a header, its
+                // body (its statements, the fold's items) landed after the cursor had passed, and the block sat stranded below it
+                // (`[fold-stranded]`, the 10-party mesh never one chain). Under the switch the fold needs the WHOLE body (its
+                // statements), never the note payload: it waits on the body, and only wants the record.
+                let whole_body = genesis_seq == Some(seq) || self.with_full_block(b, |x| !x.pow_proof.is_empty()).unwrap_or(false);
+                if crate::canon_chain::canon_live() && !whole_body {
+                    self.want_block_by_id(*b);
+                    self.note_fold_wait_on(Some(*b), "the block's body (its statements) is not held here — wanted on the by-id lane");
+                    return self.stop_step(folded, step_folded, step_base.take());
+                }
+                if crate::canon_chain::canon_live() && !self.da_holds(seq) && genesis_seq != Some(seq) {
+                    self.want_held_block_record(seq);
+                } else if !self.da_holds(seq) && genesis_seq != Some(seq) {
                     self.want_held_block_record(seq);
                     for later in batch.iter().skip_while(|x| *x != b).skip(1) {
                         let s = Self::da_record_id_for_block(later, 0);
@@ -1383,12 +1779,16 @@ impl Node {
                 if let Some((lacks_bond, lacks_credit, lacks_wide, lacks_evidence)) = self.shell_sets_lacking(b) {
                     let held = self.unfolded_blocks.iter().find(|x| x.id() == *b);
                     if lacks_bond || lacks_credit || lacks_wide || lacks_evidence {
-                        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string and three booleans — no id, tag, cm, amount, key or owner.
+                        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string, booleans and the block's chain-public id and blue score (SOLSTICE
+                        // M12: the rig's halt could not be attributed without them) — no tag, cm, amount, key or owner.
                         eprintln!(
                             "[fold-wait] ⏸ DB-274 P5: a block held only as a shell commits a bond or credit set this node \
                              does not hold — the fold waits for its body (held body {} · bond set missing {lacks_bond} · \
-                             credit set missing {lacks_credit} · wide bytes missing {lacks_wide} · evidence missing {lacks_evidence})",
-                            held.is_some_and(|x| !x.pow_proof.is_empty())
+                             credit set missing {lacks_credit} · wide bytes missing {lacks_wide} · evidence missing {lacks_evidence}) \
+                             · block {} at blue score {}",
+                            held.is_some_and(|x| !x.pow_proof.is_empty()),
+                            b.to_hex().chars().take(16).collect::<String>(),
+                            self.relay.dag().get(b).map_or(0, |n| n.blue_score)
                         );
                         // the DB-4 hold, not only the id: the body by id first, then the certified bundle that covers it
                         self.hold_for_unapplied_shell(*b);
@@ -1419,7 +1819,8 @@ impl Node {
                 // chain goes on with the nodes that upgraded (a node that chose not to is the only one that stops).
                 // S-WAIT-REVIEWED: an intentional stop of an un-upgraded node, not a wait on a peer — the operator's upgrade ends it.
                 let fold_h = self.relay.dag().get(b).map_or(0, |n| n.blue_score);
-                if let Some(up) = self.peg.deployments().halted_at(fold_h, self.params().reward_epoch_blocks) {
+                if let Some(up) = self.peg.deployments().halted_at(fold_h, crate::deployment::normal_window_len(self.params().reward_epoch_blocks)) {
+                    crate::deployment::note_halt(up, fold_h); // STAGED UPGRADES (deployment.rs): the watcher hands over to a staged release
                     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         // DIGITAL-CASH-PRIVACY-REVIEWED: a public deployment name and a public height.
@@ -1471,7 +1872,7 @@ impl Node {
                     j.refuse(refused_tags);
                     j
                 });
-                let Some((losers, lost_objects)) = self.respend_decide_at_fold(b, seq, dag_ordinal, just.as_ref()) else {
+                let Some((losers, lost_objects, revoked, pay_refused)) = self.respend_decide_at_fold(b, seq, dag_ordinal, just.as_ref()) else {
                     self.note_fold_wait_on(Some(*b), "the respend verdict is undecidable at this fold point (the fold-point spent set is blind)"); // the wedge counter names it, exactly as a missing record does
                     return self.stop_step(folded, step_folded, step_base.take());
                 };
@@ -1494,9 +1895,10 @@ impl Node {
                         self.note_fold_wait_on(Some(*b), "the block's sealed credit set has no key here yet — wanted on the record lane");
                         return self.stop_step(folded, step_folded, step_base.take());
                     }
-                    let (ids, lane) = (body.tx_ids.clone(), body.nullifier_proof.padded_tags.clone());
                     if let Some(objects) = self.opened_credit_objects(body) {
-                        self.apply_chain_objects_opened(&ids, objects, &lane);
+                        // Keep the same body alive across the mutable call. No copies of either lane.
+                        let held = body.clone();
+                        self.apply_chain_objects_opened(&held.tx_ids, objects, &held.nullifier_proof.padded_tags);
                     }
                 }
                 let credits_attested = self.credit_decide_at_fold(b, seq);
@@ -1505,14 +1907,20 @@ impl Node {
                 // Decided BEFORE the band note (DB-367): a refused object's own nullifiers are not admitted. No class
                 // apply reads the spent set, so this order changes nothing any apply sees.
                 // §BR-14: the ordinary spends this step applies, each of which paid the protocol's flat fee in its carrier.
-                let applied_spends = self.applied_spend_count_at_fold(b, &anchor_refused, &losers);
+                // ⭐⭐ SC9-EPOCH-FEES: under the switch no block's paying count is credited (or written anywhere): every payment's fee
+                // reaches the pools at its EPOCH's close, from the one protocol-wide count the merged proof states
+                // (`span_proof_tx::credit_epoch_payers`), so the pools' words move once an epoch, never with a block's traffic
+                let applied_spends = if crate::canon_chain::canon_live() { 0 } else { self.applied_spend_count_at_fold(b, &anchor_refused, &losers, &revoked) };
                 if applied_spends > 0 {
                     // DIGITAL-CASH-PRIVACY-REVIEWED: a node-local count in this node's own log — the node already verified
                     // every spend it relays; no tag, cm, amount, key or owner.
                     eprintln!("[fee-pools] fold step {dag_ordinal}: {applied_spends} applied spend transaction(s) pay the flat fee");
                 }
-                let (objects_stepped, refused_own, sat_seats, seat_swaps) =
+                // ⭐ SAT E1: a red block's reward and payout are refused (the Solstice upgrade's rule: today's history keeps its own)
+                self.fold_red_now = crate::canon_chain::canon_live() && self.fold_step_reds.contains(b);
+                let (objects_stepped, refused_own, sat_seats, seat_swaps, refused_blobs) =
                     self.objects_decide_at_fold(b, seq, dag_ordinal, &lost_objects, applied_spends);
+                self.fold_red_now = false;
                 // ⛔ A-F59: a spend refused for its anchor is in THIS block's fold verdict too, so the held tx returns to the
                 // pool (`held_tx_refused_by_fold`) and the next canonical block lays it — it retired nothing here, so it is
                 // still a pending payment, never one this block settled. Filed after `objects_decide_at_fold`, which writes
@@ -1580,13 +1988,67 @@ impl Node {
                     let lost: std::collections::HashSet<[u8; 32]> = losers.iter().copied().collect();
                     let admitted: Vec<[u8; 32]> =
                         body.nullifier_proof.padded_tags.iter().filter(|t| !lost.contains(*t) && !unadmitted.contains(*t)).copied().collect();
+                    // ⭐ SH5-CARRY (A-F169): every ADMITTED leg whose absence object ends at the bridge chain's final end is a carry this
+                    // step applies — its bridge nullifier joins the carried set (after the verdict, never at judging: a carry that lost or
+                    // whose object was refused is not admitted, so its note stays carriable)
+                    let carried_now: Vec<[u8; 32]> = match self.pre_solstice_end.filter(|e| *e != [0u64; 8]) {
+                        Some(e) => {
+                            let ev = crate::nf_evidence::decode_canon_list(&body.tag_evidence);
+                            body.nullifier_proof
+                                .padded_tags
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| admitted.contains(t))
+                                .filter_map(|(i, _)| ev.get(i).and_then(Option::as_ref).filter(|x| x.end == e && x.window_of != [0u8; 32]).map(|x| x.window_of))
+                                .collect()
+                        }
+                        None => Vec::new(),
+                    };
+                    // ⛔ A-F125: and the fold's verdict on each object item, so the canon step makes no leaf of a refused one's notes
+                    let refused = self.object_refused_of(body, seq, &refused_blobs);
+                    // ⭐ D6′ step 3: the pair lane's locator tags, filed at the block's PAIR record (ONE site: the fold step, where
+                    // every node holds the body under the switch, in canonical order), so its owner's sweep finds a pair note
+                    // ⭐ SC8-g2b: every lane — lane 0 at the block's pair record, lane j ≥ 1 at (pair record, j) — by the one writer
+                    let held = body.clone();
+                    let pair_notes = &held.pair_notes;
                     self.relay.dag_mut().set_chain_tags(b, std::sync::Arc::new(admitted));
+                    self.relay.dag_mut().set_object_refused(b, std::sync::Arc::new(refused));
+                    // ⛔⛔ A-F173-ONE-VERDICT: and the payments whose own door refused them, so the record's fold makes each a loser
+                    self.relay.dag_mut().set_pay_refused(b, std::sync::Arc::new(pay_refused.clone()));
+                    let fronts = Self::pair_leaf_fronts_of(&body); // ⭐⭐ SC9-LOCATED-LEAF: only a slot that is a leaf is located
+                    // REWARD-NOT-LOCATED probe 2: an EMPTY candidate set names its cause (object items held, objects hash, parts).
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: counts and a boolean of a public block; no tag, note, key or owner.
+                    if fronts.as_ref().is_some_and(|f| f.is_empty()) && !body.pair_notes.is_empty() {
+                        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+                            eprintln!(
+                                "[pair-file] empty candidate set: object items held {}, objects hash holds {}, credit-set bytes {}, parts {:?}, whole {}, padded {}",
+                                body.solstice_object_items.len(),
+                                crate::node::solstice_objects_holds(&body),
+                                body.credit_set.len(),
+                                Self::solstice_block_parts(&body, 0).map(|p| p.len()),
+                                crate::block::is_whole(&body),
+                                crate::block::is_padded(&body)
+                            );
+                        }
+                    }
+                    let parts = crate::block::held_part_list(&body);
+                    let _ = self.file_folded_pair_tags(b, pair_notes, &parts, fronts.as_ref());
+                    // ⭐ PAIR-ROWS (A-F171): and the lanes' notes themselves, as the pair lane's row beside this main record
+                    self.keep_pair_rows(seq, b, pair_notes, &parts);
+                    if !carried_now.is_empty() {
+                        // DIGITAL-CASH-PRIVACY-REVIEWED: a count only.
+                        eprintln!("[carry] SH5-CARRY: {} pre-Solstice note(s) carried at this fold step", carried_now.len());
+                        self.carried_nfs.extend(carried_now);
+                    }
                 } else if crate::canon_chain::canon_live()
                     && self.relay.dag().get(b).is_some_and(|n| n.header.nullifier_tags_root == crate::block::nullifier_tags_root_of(&[]))
                 {
                     // A-F114 U2: an idle shell (its header commits the empty lane) admits nothing, and says so; a shell with a lane
                     // never reaches here (it waits for its body above)
                     self.relay.dag_mut().set_chain_tags(b, std::sync::Arc::new(Vec::new()));
+                    self.relay.dag_mut().set_object_refused(b, std::sync::Arc::new(Vec::new()));
+                    self.relay.dag_mut().set_pay_refused(b, std::sync::Arc::new(Vec::new()));
                 }
                 // ⭐ DB-274 P2 (§8.7): the bond class moves HERE, in canonical order, before the record takes its
                 // position (a release writes into it). A refused fold below unwinds it.
@@ -1599,14 +2061,14 @@ impl Node {
                 // MEASURED: db274 pin at 81b9ad7 RED (one name → two owners across two nodes); this landing's run of the
                 // same pin, through sibling blocks and the fold, is recorded in scratchpad/pin-results.tsv.
                 // MUST-STAY-GREEN: every honest-chain fold pin (a block without sign-ups applies nothing here).
-                let dir_set: Vec<u8> = match self.unfolded_blocks.iter().find(|x| x.id() == *b) {
-                    Some(body) => body.dir_set.clone(),
-                    None => Vec::new(), // the shell case, named above: nothing to apply, nothing hidden
-                };
+                // Directory data must be the pre-placement bytes even if the fold releases its body.
+                let dir_body = self.unfolded_blocks.iter().find(|x| x.id() == *b).filter(|x| !x.dir_set.is_empty()).cloned();
                 // DB-379 instrument (2026-10-04): where every record is PLACED — the member, its chain block, the position
                 // it takes and its role — so two nodes' placements diff line by line (the quorum CONTROL's four nodes
                 // interleave unlabelled prints; this line names the block). Chain-public coordinates only.
                 // DIGITAL-CASH-PRIVACY-REVIEWED: block ids and positions are what the chain publishes; no tag, cm, amount or owner.
+                st_ms[1] += m_t0.elapsed().as_millis(); // A-F213G: before its place
+                let sp_t0 = std::time::Instant::now(); // A-F213G: the spine fold of its record
                 eprintln!(
                     "[fold-place] block={} chain={} ordinal={} role={}",
                     &b.to_hex()[..8],
@@ -1637,11 +2099,14 @@ impl Node {
                     }
                     return self.stop_step(folded, step_folded, step_base.take());
                 }
+                st_ms[2] += sp_t0.elapsed().as_millis(); // A-F213G: the spine fold
+                st_ords = (st_ords.0.min(dag_ordinal), st_ords.1.max(dag_ordinal));
+                let post_t0 = std::time::Instant::now(); // A-F213G: the work after its place
                 folded += 1;
                 step_folded += 1;
                 self.canon_note_step(dag_ordinal, canon_snap); // A-F114 U3: the state before this step, for a rewind
                 // ⭐ DB-274 (dir_set): the directory moves HERE, in canonical order, now that the step has folded.
-                self.dir_step_at_fold(&dir_set, dag_ordinal);
+                self.dir_step_at_fold(dir_body.as_ref().map_or(&[], |body| body.dir_set.as_slice()), dag_ordinal);
                 // ⭐ DB-274 P4 (§8.11 item 6): the attested credits' reconcile (the staged-copy unstage), now that the
                 // step has folded. It does NOT re-tally: the bonded set may already stand at the step's post-state.
                 for blob in &credits_attested {
@@ -1653,6 +2118,7 @@ impl Node {
                 // PROGRESS ENDS THE WAIT. Nothing else may clear it: a wait that is cleared by anything
                 // other than a fold advancing would hide exactly the state this records.
                 self.fold_wait_on = None;
+                self.fold_wait_none = 0; // SOLSTICE M8: the fold moved
                 self.fold_no_progress_passes = 0;
                 next_ord = dag_ordinal.saturating_add(1); // dense by construction
                 // Correction 7 stage 3: remember the spine root this fold just produced, keyed by the
@@ -1684,6 +2150,7 @@ impl Node {
                 let acc_here = self.da_membership_acc_at_ordinal(dag_ordinal);
                 self.spine_recent_frontiers
                     .push_back((dag_ordinal, self.spend_frontier.clone(), acc_here, self.root_history.clone()));
+                st_ms[3] += post_t0.elapsed().as_millis(); // A-F213G: after its place
             }
             // ⭐⭐⭐ CAPTURE THE ANCHOR'S PoUW WITNESS AT THE ONE INSTANT IT IS STILL AVAILABLE.
             //
@@ -1710,10 +2177,28 @@ impl Node {
             self.fold_chain_tip = Some(c);
             self.sync_prune_floor();
             self.join_batch_end();
+            let st_total = st_t0.elapsed().as_millis();
+            if st_total > 300 {
+                // DIGITAL-CASH-PRIVACY-REVIEWED: millisecond durations of this node's own fold step, a member count and the
+                // record ordinals the chain publishes; no note, amount, key, owner or tag.
+                eprintln!(
+                    "[fold-step-slow] the step of chain block {} (ordinals {}..={}, {} member(s)) held the fold {st_total} ms: \
+                     look-ahead+ready {} ms, before each place {} ms, spine {} ms, after each place {} ms, the anchor and \
+                     prune {} ms",
+                    &c.to_hex()[..8],
+                    st_ords.0,
+                    st_ords.1,
+                    batch.len(),
+                    st_ms[0],
+                    st_ms[1],
+                    st_ms[2],
+                    st_ms[3],
+                    st_total.saturating_sub(st_ms.iter().sum::<u128>()),
+                );
+            }
         }
         if folded > 0 {
             self.drain_folded_unfolded_blocks();
-            self.maybe_freeze_join_bundle();
         }
         folded
     }
@@ -1824,7 +2309,8 @@ impl Node {
         let tip_len = dag.get(&tip)?.selected_chain_len;
         let cursor_len = self.fold_chain_tip.and_then(|c| dag.get(&c)).map_or(0, |n| n.selected_chain_len);
         let lag = tip_len.saturating_sub(cursor_len);
-        let bound = dag.fold_depth_at(&tip).saturating_add(2 * crate::node::UNFOLDED_BODY_REACH_LEVELS);
+        let depth = dag.application_depth_at(&tip, UNFOLDED_BODY_REACH_LEVELS, FINAL_BLUE_DEPTH);
+        let bound = depth.saturating_add(2 * crate::node::UNFOLDED_BODY_REACH_LEVELS);
         (lag > bound).then_some(lag)
     }
 
@@ -1836,8 +2322,8 @@ impl Node {
 
     /// The SERVED bundle's carry, the one a jumper adopts. Side blocks ride as header SHELLS (DB-100b: the other
     /// branch's proofs must not ride the Tor lane that closes the fork; DB-117b: they must still reach the DAG).
-    pub(crate) fn unfolded_carry(&self) -> crate::sync::FoldCarry {
-        self.carry_for(false)
+    pub fn unfolded_carry(&self) -> crate::sync::FoldCarry {
+        self.carry_for(CarryTarget::Unfolded)
     }
 
     /// ⭐ DB-274 §8.14 step 1 — the CHECKPOINT's carry: this node's OWN resume.
@@ -1855,8 +2341,8 @@ impl Node {
     /// side entries' content differs.
     /// Con: the checkpoint grows by the non-idle side blocks' bodies — ≤ `LIVE_LANE_DEPTH` in a deep fork, typically
     /// 0–2 blocks.
-    pub(crate) fn checkpoint_carry(&self) -> crate::sync::FoldCarry {
-        self.carry_for(true)
+    pub fn checkpoint_carry(&self) -> crate::sync::FoldCarry {
+        self.carry_for(CarryTarget::Checkpoint)
     }
 
     /// The selected chain moved below the fold root: `common` is the highest chain block whose record is
@@ -1927,6 +2413,76 @@ impl Node {
         folded.saturating_sub(step_folded)
     }
 
+    /// ⛔ A-F213H — the most root-warmed block ids a node keeps (`root_warmed`), oldest dropped first. SCALE: a constant (32 KB of
+    /// ids plus the set's table); a dropped id whose block is still unfolded costs one warm job that hits the verdict cache.
+    pub const ROOT_WARMED_MAX: usize = 1024;
+    /// ⛔ A-F213H — the most cold members one tick's wanted list holds (a step has at most the DAG's K members; a later pass asks
+    /// again for any not taken).
+    pub const ROOT_WARM_WANTED_MAX: usize = 64;
+
+    /// ⛔ A-F213H — turn the fold's root-warm gate on (the runtime, each time it polls the warm jobs) or off.
+    pub fn set_root_warm_gate(&mut self, on: bool) {
+        self.root_warm_gate = on;
+    }
+
+    /// ⛔ A-F213H — whether this node saw block `id`'s root verified off the runtime lock (or its warm job end).
+    #[must_use]
+    pub fn root_warmed(&self, id: &crate::block::BlockId) -> bool {
+        self.root_warmed.0.contains(id)
+    }
+
+    /// ⛔ A-F213H — record that block `id`'s root was verified off the runtime lock, or that its warm job ended any other way
+    /// (lost, not spawned, past its expiry): the gate opens for it either way, and the fold's own verify under the lock is then a
+    /// cache read or, at worst, the same verify it always ran. Bounded by `ROOT_WARMED_MAX`.
+    pub fn note_root_warmed(&mut self, id: crate::block::BlockId) {
+        let (set, order) = &mut self.root_warmed;
+        if set.insert(id) {
+            order.push_back(id);
+            while order.len() > Self::ROOT_WARMED_MAX {
+                if let Some(old) = order.pop_front() {
+                    set.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// ⛔ A-F213H — the cold step members the fold asked to have warmed since the last call (the runtime's `root_warm_tick`).
+    pub fn take_root_warm_wanted(&mut self) -> Vec<crate::block::BlockId> {
+        std::mem::take(&mut self.root_warm_wanted)
+    }
+
+    /// ⛔ A-F213H — the whole body of unfolded block `id`, for a warm job to verify off the lock (`None` once it folded or left).
+    /// Share the immutable held body while the job runs. Pruning releases the node's
+    /// handle and repairs use copy-on-write. No proof bytes are copied under the lock.
+    #[must_use]
+    pub fn root_warm_body(&self, id: &crate::block::BlockId) -> Option<crate::block::IdBlock> {
+        self.unfolded_blocks.iter().find(|x| x.id() == *id && !x.pow_proof.is_empty()).cloned()
+    }
+
+    /// ⛔ A-F213H — ask the runtime to verify these blocks' roots off the lock (the fold's ready gate names its cold members
+    /// here). Bounded by `ROOT_WARM_WANTED_MAX`; an id already asked for is not asked twice.
+    pub fn want_root_warm(&mut self, ids: &[crate::block::BlockId]) {
+        for b in ids {
+            if self.root_warm_wanted.len() < Self::ROOT_WARM_WANTED_MAX && !self.root_warm_wanted.contains(b) {
+                self.root_warm_wanted.push(*b);
+            }
+        }
+    }
+
+    /// ⛔ A-F213H — the members of `step` whose ONE root the fold will verify under the runtime lock and that no off-lock pass
+    /// verified in this process yet: each a whole body held here with exactly one aggregate table (the only blocks
+    /// `warm_block_root` and the fold's root reads act on). Empty while the gate is off.
+    fn cold_root_members(&self, step: &[crate::block::BlockId]) -> Vec<crate::block::BlockId> {
+        if !self.root_warm_gate {
+            return Vec::new();
+        }
+        step.iter()
+            .filter(|b| !self.root_warmed(b))
+            .filter(|b| self.unfolded_blocks.iter().any(|x| x.id() == **b && !x.pow_proof.is_empty() && x.agg_tables.len() == 1))
+            .copied()
+            .collect()
+    }
+
     /// ⛔ FOLD OVERHAUL — READY, THEN APPLY (DECIDED 1). Every wait a step's members can meet that depends only on what this node
     /// HOLDS is judged for the whole step before any member moves: each member's record bytes (an idle block's empty record is a
     /// function of its header, genesis has none), a shell's committed sets (`shell_sets_lacking`), the SH5b halt, a sealed credit
@@ -1942,6 +2498,7 @@ impl Node {
         let mut first: Option<(crate::block::BlockId, &'static str)> = None;
         let mut asks: Vec<u64> = Vec::new();
         let mut bodies: Vec<crate::block::BlockId> = Vec::new();
+        let mut by_id: Vec<crate::block::BlockId> = Vec::new();
         for b in step {
             let seq = Self::da_record_id_for_block(b, 0);
             // ⛔⛔ RESTART-FOLD (2026-11-29; AGENTS.md §2 RELIABLE): ONE SOURCE FOR A BODY, ON EVERY PATH. A body beyond the A-F63 reach
@@ -1954,9 +2511,44 @@ impl Node {
                 if let Some(whole) = self.block_window.get_whole(b) {
                     let _ = self.fill_shell_body_preverified(whole);
                 }
+            } else if !self.unfolded_blocks.iter().any(|x| x.id() == *b) {
+                // ⛔ FOLD-ONE-SOURCE (lane speed5-b4, 2026-11-30): a step member held NOWHERE in the unfolded set, whose whole body the
+                // window holds, re-enters the unfolded set whole. MEASURED on the r10 rig (ccc5e076, run 11): after a restored head
+                // start both folds stood at record 19, each writing 1,200+ "the block is a SHELL here (no body)" waits, while the
+                // unfolded census read 0 shells. `whole_body` below reads the window too (`full_block_by_id`), but
+                // `shell_sets_lacking` reads only the unfolded set, so a body only in the window read as lacking every set, for
+                // good. One source: the copy every later check reads. Through the carried door (kept whole at any reach), which
+                // admits nothing new: the window's copy passed its gates when it entered. SCALE: one window read per such member.
+                // ⛔ FOLD-ONE-SOURCE-2 (2026-11-30): MEASURED on the r10 rig (68097f72, run 12 `restart`): both folds waited on block
+                // 6874f58d "NOT in the unfolded set; window whole true", and the refill above fired 3,384 / 3,480 times without effect:
+                // `remember_unfolded_block_inner` returns early for a block whose RECORD is folded, and this step is a RE-FOLD after the
+                // restart (the record folded before, the step folds it again). So the member re-enters exactly as
+                // `rebuffer_unfolded_blocks` puts a window block back ("an evicted window block re-enters as itself"): taken from the
+                // window with its A_tip generation, pushed whole. Nothing new is admitted (the window's copy passed its gates).
+                if let Some((whole, gen)) = self.block_window.take(b) {
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: a public block-id prefix.
+                    eprintln!("[fold-refill] block {} was held only in the block window: it re-enters the unfolded set whole for this step", &b.to_hex()[..8]);
+                    if gen != crate::block_window::GEN_NONMEMBER {
+                        self.nf_unfolded_gen.insert(*b, gen);
+                    }
+                    self.unfolded_blocks.push(whole.into());
+                }
             }
             let idle = self.relay.dag().get(b).is_some_and(|n| n.header.output_notes_root == Hash32::hash(&[]));
-            if !self.da_holds(seq) && !idle && genesis_seq != Some(seq) {
+            // ⭐ SOLSTICE M15 (the loop's own rule, one source of truth): under the switch a step reads each member's whole BODY
+            // (its statements) and never its note payload — the record is only WANTED (a wallet scanning this node finds its
+            // notes) and the fold goes on. So the ready check waits on the body and only asks for the record.
+            if crate::canon_chain::canon_live() {
+                let whole_body = genesis_seq == Some(seq) || self.with_full_block(b, |x| !x.pow_proof.is_empty()).unwrap_or(false);
+                if !self.da_holds(seq) && genesis_seq != Some(seq) {
+                    asks.push(seq);
+                }
+                if !whole_body {
+                    by_id.push(*b);
+                    first.get_or_insert((*b, "the block's body (its statements) is not held here — wanted on the by-id lane"));
+                    continue;
+                }
+            } else if !self.da_holds(seq) && !idle && genesis_seq != Some(seq) {
                 asks.push(seq);
                 first.get_or_insert((*b, "the block's record (its note payload) is not held here — wanted on the by-id record lane"));
                 continue;
@@ -1967,7 +2559,7 @@ impl Node {
                 continue;
             }
             let fold_h = self.relay.dag().get(b).map_or(0, |n| n.blue_score);
-            if self.peg.deployments().halted_at(fold_h, self.params().reward_epoch_blocks).is_some() {
+            if self.peg.deployments().halted_at(fold_h, crate::deployment::normal_window_len(self.params().reward_epoch_blocks)).is_some() {
                 first.get_or_insert((*b, "an upgrade this release does not implement is in force (SH5b): update the node"));
                 continue;
             }
@@ -1977,10 +2569,33 @@ impl Node {
                 }
             }
         }
+        // ⛔ A-F213H (lane eco, 2026-12-07, docs/AF213-FOLD-OFF-LOCK-DEEP-AUDIT-20261206.md §A-F213H) — A STEP WAITS FOR ITS ROOTS
+        // TO BE VERIFIED OFF THE LOCK. The step reads each member's ONE root twice under the runtime lock (its merge program,
+        // `span_prover::root_of_block`, and its verdict, `solstice_root_proves` in the respend checks), and both are cache reads
+        // only when an off-lock pass verified that root in this process first (`warm_block_root`). The pre-verifier and the
+        // producer do that for a block they handle; a block that reached the fold any other way (a restart's re-fold, the block
+        // window, a parked child, a part) was verified under the lock. MEASURED (samp17r, fd17 a8362e190, after `restart 0`):
+        // `verify_block_root_tied → verify_node_io` under `drain_inbound → fold_canonical_records_inner`; the pay guard fails a
+        // check at a 2,000 ms hold. So a cold member is ASKED for (`root_warm_wanted`), the runtime verifies it on a job of its
+        // own (`NodeRuntime::root_warm_tick`), and the step applies nothing until every member is warm — the lock is free
+        // meanwhile, and the next pass after the job ends applies the step whole, its verifies cache reads.
+        // BORROWED: Bitcoin Core's script-execution cache (verified on the way in, not again under `cs_main`) and this fold's own
+        // READY, THEN APPLY. SOUND: it decides nothing — the verifies under the lock still run and still refuse; a root that fails
+        // off the lock fails again there. S-WAIT: bounded by the job's own end (Ready, Lost, a failed spawn) and by
+        // `ROOT_WARM_EXPIRY_MS`, each of which opens the gate, so its expiry does the work (the inline verify, as before). It is
+        // never recorded as a fold wait (`note_fold_wait_on`): it is not a missing piece and never escalates to a jump.
+        // SCALE: one id lookup per step member (≤ K); one job per cold member, at most `ROOT_WARM_JOBS_MAX` at once.
+        // AI RESISTANT: (a) every root is still checked by its proof at its door; a hostile block can make the fold wait one
+        // bounded verify, which it could already make the lock wait.
+        let cold = self.cold_root_members(step);
+        self.want_root_warm(&cold);
         let Some((blocker, why)) = first else {
-            return true;
+            // under the switch a missing record never holds the step, and is still asked for
+            asks.into_iter().for_each(|s| self.want_held_block_record(s));
+            return cold.is_empty();
         };
         asks.into_iter().for_each(|s| self.want_held_block_record(s));
+        by_id.into_iter().for_each(|b| self.want_block_by_id(b));
         bodies.into_iter().for_each(|s| self.hold_for_unapplied_shell(s));
         self.note_fold_wait_on(Some(blocker), why);
         false
@@ -2058,6 +2673,41 @@ impl Node {
             .then_some((p, r, a))
     }
 
+    /// Both open spends and irreversible receipts require a live fold on the
+    /// selected branch. Reject a displaced cursor even before the next rewind.
+    fn selected_fold_cursor(&self) -> Option<crate::block::BlockId> {
+        if self.spine_needs_reanchor() {
+            return None;
+        }
+        let cursor = self.fold_chain_tip?;
+        self.relay.dag().selected_chain_through(&self.selected_tip()?, &cursor).then_some(cursor)
+    }
+
+    pub(crate) fn spend_ready_fold_step(&self) -> Option<u64> {
+        self.selected_fold_cursor()?;
+        self.final_fold_step()
+    }
+
+    /// A spending anchor may be rebuilt after a fork. A receipt must also be under the installed
+    /// fork floor and the work final, on this cursor's selected chain. Use the same applied ordinal
+    /// as rewind_fold_inner. A block score is neither a fold ordinal nor a canonical record index.
+    /// This read feeds no producer, fork choice or fold. A restart, re-anchor or tip change cannot
+    /// certify a missing prefix. The normal fold refreshes both boundaries without a vote.
+    pub(crate) fn settled_fold_step(&self) -> Option<u64> {
+        let cursor = self.selected_fold_cursor()?;
+        let dag = self.relay.dag();
+        let work = self.user_final_block()?;
+        let floor = self.floor_final_block()?;
+        if dag.finality_floor() != Some(floor)
+            || !dag.selected_chain_through(&cursor, &work)
+            || !dag.selected_chain_through(&work, &floor)
+        {
+            return None;
+        }
+        let through = self.da_record_ordinal(Self::da_record_id_for_block(&floor, 0))?;
+        Some(through.min(self.final_fold_step()?))
+    }
+
     fn rewind_fold_inner(&mut self, common: crate::block::BlockId, base: Option<StepBase>) {
         // Genesis is the floor: it may carry a record (a persisted node files one at ordinal 0) or none
         // (an in-memory node). Everything above the common block's record — or everything, when the
@@ -2071,6 +2721,18 @@ impl Node {
         // evicted — an entry below it is slack this node's own fold history left (a retreat keeps up to `REWIND_RETAIN`),
         // which a never-folded peer at the same tip does not hold, so it can decide nothing here.
         let window_floor = self.rewind_window_floor();
+        // A disconnect to a different cursor requires all undo data BEFORE
+        // the first mutation. Ordinal zero has no journal entry. A partial
+        // step rolls back to its own cursor using the existing undo path.
+        // Refusal leaves the previous state intact for certified recovery.
+        let need = first_evict.max(1);
+        let objects_floor = self.objects_journal_floor.max(window_floor);
+        let journal_floor = objects_floor.max(self.bond_journal_floor)
+            .max(self.dir_journal_floor).max(self.band_door.floor());
+        if base.is_none() && self.fold_chain_tip != Some(common) && need < journal_floor {
+            self.mark_spine_stale("the requested fork point precedes the retained undo journals");
+            return;
+        }
         // ⭐ DERIVE THE PREFIX BEFORE ANYTHING IS EVICTED — AND FAIL CLOSED (2026-09-21, one-DAG rule).
         // The frontier below the fork point and the membership accumulator AT it are both pure functions of
         // the per-ordinal roots (Kaspa's UTXO-diff replay; Bitcoin's reindex). `da_macc_fwd_mem` dies with
@@ -2098,8 +2760,15 @@ impl Node {
         // ⛔ FOLD OVERHAUL: a step rollback hands its own undo data (`StepBase`, captured when the step began at this very
         // cursor), so nothing is re-derived and no derivation can fail; a fork rewind (`base` None) derives as before.
         let given = base.as_ref().map(|b| (b.frontier.clone(), b.acc, b.rh.clone()));
+        // ⛔ M22-FOLD-LEAF-LAW: under the switch the spine, its root history, the membership accumulator and the tip transition are
+        // written by NO record step (`fold_record_into_spine` returns before them), so a fork rewind's values for them are the ones
+        // this node holds now: deriving a spine-era prefix would require `(first_evict − 1) · width` leaves a retired spine never
+        // has and stale every fork rewind. The ordinal rows, the journals and the unfolded set still rewind below, as before.
+        let retired = crate::canon_chain::canon_live();
         let (prefix, acc_at_fork, rh_prefix) = if let Some(g) = given {
             g
+        } else if retired {
+            (self.spend_frontier.clone(), self.served_membership_acc, self.root_history.clone())
         } else if first_evict == 0 {
             (
                 crate::spend_frontier::PoseidonSpendFrontier::new(),
@@ -2147,6 +2816,8 @@ impl Node {
         let zero = usdm_decider::poseidon2_compress::zero_digest();
         let tip_transition = if let Some(b) = base.as_ref() {
             b.tip
+        } else if retired {
+            (self.membership_tip_prev, self.membership_tip_root) // M22-FOLD-LEAF-LAW: no record step moves it under the switch
         } else if first_evict <= 1 {
             (zero, zero)
         } else {
@@ -2212,7 +2883,6 @@ impl Node {
         // is unchanged (NO GROWTH: REWIND_RETAIN entries, SPINE_RING_LEN effective); a reorg deeper than the ring still
         // fails closed to the certified re-anchor lane. BORROWED: a reorg re-applies from the fork point and never
         // below genesis (Bitcoin reorg; Kaspa: order by the consensus rule, never by arrival).
-        let need = first_evict.max(1);
         while self.bond_fold_journal.back().is_some_and(|s| s.ordinal >= first_evict) {
             if let Some(step) = self.bond_fold_journal.pop_back() {
                 self.restore_bond_fold_step(step);
@@ -2242,7 +2912,6 @@ impl Node {
         // ⛔ DB-274 P4b increment 2 — the peg ledger un-folds with its object steps: the OLDEST before-image at or after
         // `first_evict` is the ledger as it stood before every rewound object step (each later image is newer state).
         // §POLES spec 5: an image below the effective floor is slack — popped with its step, never restored.
-        let objects_floor = self.objects_journal_floor.max(window_floor);
         let mut restore: Option<crate::peg::PegLedger> = None;
         while self.objects_fold_journal.back().is_some_and(|(o, _, _)| *o >= first_evict) {
             if let Some((o, img, _)) = self.objects_fold_journal.pop_back() {
@@ -2426,12 +3095,12 @@ impl Node {
     /// 32 bytes, it is INJECTIVE (so two roots can never share a slot), and it REFUSES a non-canonical
     /// slot rather than laundering it into a root nothing else can reproduce. The file's own header
     /// already said this function should be the format's single interpreter; now it is.
-    pub(crate) fn ladder_slot_encode(root: &crate::spend_frontier::Digest4) -> [u8; Self::LADDER_SLOT_BYTES] {
+    pub fn ladder_slot_encode(root: &crate::spend_frontier::Digest4) -> [u8; Self::LADDER_SLOT_BYTES] {
         usdm_decider::poseidon2_compress::digest_to_bytes(root)
     }
 
     /// Decode one slot. `None` for a slot that is not a canonical digest — the fail-closed half of the pair.
-    pub(crate) fn ladder_slot_decode(b: &[u8]) -> Option<crate::spend_frontier::Digest4> {
+    pub fn ladder_slot_decode(b: &[u8]) -> Option<crate::spend_frontier::Digest4> {
         let mut sb = [0u8; Self::LADDER_SLOT_BYTES];
         if b.len() < Self::LADDER_SLOT_BYTES {
             return None;
@@ -2476,30 +3145,30 @@ impl Node {
     /// node whose fold root dropped (`served_seq` = the first evicted ordinal) alike.
     /// MEASURED before (a1.log 2026-10-30): the stored counter read 3/3/2 bytes across a joiner and two replayers, and a
     /// fold reorg left it one past a never-folded peer's.
-    pub(crate) fn served_fold_count(&self) -> u64 {
+    pub fn served_fold_count(&self) -> u64 {
         self.served_seq.saturating_sub(1)
     }
 
     #[cfg(test)] // a test accessor by name: it is not production surface
-    pub(crate) fn fold_reorgs_for_test(&self) -> u64 {
+    pub fn fold_reorgs_for_test(&self) -> u64 {
         self.fold_reorgs
     }
 
-    pub(crate) fn spine_stale_for_test(&self) -> bool {
+    pub fn spine_stale_for_test(&self) -> bool {
         self.spine_stale
     }
 
     /// TEST — this node's fold leaves every step above `common`'s, exactly as a reorg below them does before it folds the
     /// blocks again: the production rewind ([`Self::rewind_fold_to_common`]) by name, for a pin outside this module.
     #[cfg(test)]
-    pub(crate) fn rewind_fold_to_common_for_test(&mut self, common: crate::block::BlockId) {
+    pub fn rewind_fold_to_common_for_test(&mut self, common: crate::block::BlockId) {
         self.rewind_fold_to_common(common);
     }
 
     /// Stage-3 cross-party pin (c): the fold cursor's own row, read exactly as the fold base reads it
     /// — so a scenario verdict can assert the leaf law (`spend_frontier_count == cursor_row * width`)
     /// from OUTSIDE, against the same value the pass gate checks from inside.
-    pub(crate) fn fold_cursor_row_for_test(&self) -> Option<u64> {
+    pub fn fold_cursor_row_for_test(&self) -> Option<u64> {
         let c = self.fold_chain_tip?;
         self.da_ord_mem
             .get(&Self::da_record_id_for_block(&c, 0))
@@ -2511,7 +3180,7 @@ impl Node {
     /// runtime's tick must actively ASK for one rather than wait for a beacon split that a level
     /// pair never produces (a stale node on the SAME tip as its peer sees no split and would sit
     /// stale forever). One bool read.
-    pub(crate) fn spine_needs_reanchor(&self) -> bool {
+    pub fn spine_needs_reanchor(&self) -> bool {
         self.spine_stale
     }
 
@@ -2939,7 +3608,7 @@ impl Node {
     /// in the recent-fold ring, in one act, so no advance site can move the sum without the ring seeing it. A
     /// ring that missed a fold would make the gate's exact accounting refuse honest carriers until it turned
     /// over. [`Self::advance_nf_unspent_acc`] stays for the pins that model a bare fold chain with no block.
-    pub(crate) fn fold_block_into_atip(
+    pub fn fold_block_into_atip(
         &mut self,
         block_id: [u8; 32],
         a_pre: crate::spend_frontier::Digest4,
@@ -2981,7 +3650,7 @@ impl Node {
     /// ⭐ G2g-r2a step 2 — THE FOLD-SPAN MEMBERS this node serves: every block [`Self::nf_span_member`] counts (window and
     /// unfolded), `(id, blue_work, blue_score)` ascending by (score, id), one canonical order on every server. Bounded by the
     /// span itself (≤ keep_depth + span blocks); the window's entries are read from its store, the unfolded ones off the DAG.
-    pub(crate) fn nf_fold_span_members(&self) -> Vec<([u8; 32], u128, u64)> {
+    pub fn nf_fold_span_members(&self) -> Vec<([u8; 32], u128, u64)> {
         let gen = self.block_window.base_gen();
         let dag = self.relay.dag();
         // ⭐ PERF (lane stable 2026-11-01): a member's blue data is read from the DAG node the window's span mirrors (one
@@ -3012,7 +3681,7 @@ impl Node {
 
     /// G2g-r2a — the listed fold-span ids whose bodies this node still owes its pending base (empty when none is pending),
     /// lowest blue score first, so a member above the anchor is asked after the parents it grafts on.
-    pub(crate) fn nf_fold_span_owed(&self) -> Vec<[u8; 32]> {
+    pub fn nf_fold_span_owed(&self) -> Vec<[u8; 32]> {
         let Some(p) = self.nf_fold_base_pending.as_ref() else {
             return Vec::new();
         };
@@ -3081,13 +3750,13 @@ impl Node {
             return Some(e.clone());
         }
         let blk = self.block_window.get(id)?;
-        let e = (usdm_decider::nf_sparse_air::nf_to_limbs(&blk.header.nullifier_root.0), blk.nullifier_proof.padded_tags.clone());
+        let e = (usdm_decider::nf_sparse_air::nf_to_limbs(&blk.header.nullifier_root.0), crate::block::fold_lane(&blk).into_owned());
         g.0.insert(*id, e.clone());
         Some(e)
     }
 
     /// Frees the span entries once no wallet has read them for `NF_SPAN_CACHE_IDLE_MS`, so a node nobody is spending through holds none.
-    pub(crate) fn nf_span_cache_drop_if_idle(&self) {
+    pub fn nf_span_cache_drop_if_idle(&self) {
         let mut g = self.nf_span_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !g.0.is_empty() && g.1.elapsed().as_millis() as u64 >= NF_SPAN_CACHE_IDLE_MS {
             g.0 = std::collections::HashMap::new();
@@ -3147,7 +3816,7 @@ impl Node {
                 continue;
             }
             let pre = usdm_decider::nf_sparse_air::nf_to_limbs(&blk.header.nullifier_root.0);
-            held.push((id, pre, blk.nullifier_proof.padded_tags.clone()));
+            held.push((id, pre, crate::block::fold_lane(&blk).into_owned())); // ⭐ SC8 g3: the accumulators' lane
         }
         held.into_iter().skip(from).take(count).collect()
     }
@@ -3253,7 +3922,7 @@ impl Node {
                 continue;
             }
             let pre = usdm_decider::nf_sparse_air::nf_to_limbs(&blk.header.nullifier_root.0);
-            out.push((id, pre, blk.nullifier_proof.padded_tags.clone()));
+            out.push((id, pre, crate::block::fold_lane(&blk).into_owned())); // ⭐ SC8 g3: the accumulators' lane
         }
         Some(out)
     }
@@ -3835,20 +4504,41 @@ impl Node {
         true
     }
     /// The lowest ordinal of the rewind journals' effective window: tip + 1 − `SPINE_RING_LEN` (tip = `served_seq` − 1).
-    pub(crate) fn rewind_window_floor(&self) -> u64 {
+    pub fn rewind_window_floor(&self) -> u64 {
         self.served_seq.saturating_sub(Self::SPINE_RING_LEN as u64)
+    }
+
+    /// A-F377: may this custodian forget its copy of a burn another custodian paid?
+    /// CACHE-ONLY: never authorize a payout here. ReleaseConfirm removes a pending burn
+    /// from the peg at its fold, so a missing burn alone says nothing. The last journal
+    /// image that still owed it is the before-image of the removal. Rewind pops those
+    /// images, and a jump clears the journal. If evidence has aged out, keep the leg.
+    /// O1-INFINITY-REVIEWED: read at most REWIND_RETAIN images, with no new history.
+    #[must_use]
+    pub fn payout_release_final(&self, nf: &[u8; 32]) -> bool {
+        if self.spine_is_stale() || self.peg().release_pending(nf) {
+            return false;
+        }
+        if self.peg().is_burned(nf) {
+            return true; // the earlier ledger kept an explicit released marker
+        }
+        let floor = self.rewind_window_floor();
+        let newest = self.anchor_ring_newest();
+        self.objects_fold_journal.iter().rev()
+            .find(|(_, before, _)| before.release_pending(nf))
+            .is_some_and(|(at, _, _)| *at < floor && newest.saturating_sub(*at) >= Self::SPINE_RING_LEN as u64)
     }
 
     /// ⭐ DB-223 / DB-274 P3 — the ANCHOR RING's reach in fold steps: the governance merge depth (each fold step adds at
     /// least one blue score, so `merge_depth_cap` steps cover every block DB-361 lets a node merge), never below the
     /// rewind ring. One definition, read by the push, the restore and the pins.
-    pub(crate) fn anchor_ring_len(&self) -> usize {
+    pub fn anchor_ring_len(&self) -> usize {
         Self::anchor_ring_len_of(self.params())
     }
 
     /// [`Self::anchor_ring_len`] for a parameter set — the ONE definition the node's ring and stream window and the
     /// wallet's member witness book (which keeps the same reach of stream entries) all read.
-    pub(crate) fn anchor_ring_len_of(p: &crate::params::ChainParams) -> usize {
+    pub fn anchor_ring_len_of(p: &crate::params::ChainParams) -> usize {
         crate::params::anchor_ring_len_of(p)
     }
 
@@ -3856,7 +4546,7 @@ impl Node {
     /// folded ordinal): the dense ordinals `max(1, k − W + 1) ..= k`, W = [`Self::anchor_ring_len`] (ordinals start at 1;
     /// genesis holds 0 and folds nothing). Only a complete ring may be certified or served — a node holding a partial
     /// one (fresh after an adopt, a restart whose checkpoint carried none) answers "not yet" rather than vouch for it.
-    pub(crate) fn anchor_ring_is_complete(&self) -> bool {
+    pub fn anchor_ring_is_complete(&self) -> bool {
         let Some(&(k, _)) = self.spine_recent_roots.back() else {
             return false;
         };
@@ -3873,7 +4563,7 @@ impl Node {
     /// ordinals `max(1, ordinal − W) ..= ordinal − 1` (W = [`Self::anchor_ring_len`]). The fold judges a stated spend's
     /// anchor against it, so "not in the ring" is a verdict only when the ring is this one; a node folding its FIRST step
     /// holds the empty ring, which is complete (no spine root exists yet, so no anchor can be this chain's).
-    pub(crate) fn anchor_ring_is_canonical_before(&self, ordinal: u64) -> bool {
+    pub fn anchor_ring_is_canonical_before(&self, ordinal: u64) -> bool {
         let w = self.anchor_ring_len() as u64;
         let lo = ordinal.saturating_sub(w).max(1);
         let Some(hi) = ordinal.checked_sub(1).filter(|h| *h >= lo) else {
@@ -3891,7 +4581,7 @@ impl Node {
 
     /// The anchor ring, oldest first — what a certificate binds (via [`crate::sync::anchor_ring_digest`]) and a bundle
     /// ships (DB-274 P3).
-    pub(crate) fn anchor_ring(&self) -> Vec<(u64, crate::spend_frontier::Digest4)> {
+    pub fn anchor_ring(&self) -> Vec<(u64, crate::spend_frontier::Digest4)> {
         self.spine_recent_roots.iter().copied().collect()
     }
 
@@ -3939,7 +4629,7 @@ impl Node {
         }
         let lane = &body.nullifier_proof.padded_tags;
         let held = || Some((header.clone(), Vec::new()));
-        let by_objects = self.graft_admitted_notes_given(b, held(), &raw, Some(key), None, None, None, &body.credit_set, &body.wide_objects, &[], lane, &body.oli_tags);
+        let by_objects = self.graft_notes_justified_by_objects(b, held(), &raw, Some(key), &body.credit_set, &body.wide_objects, lane, &body.oli_tags);
         if by_objects.len() == raw.len() {
             return 0;
         }
@@ -4005,6 +4695,64 @@ impl Node {
         }
         g.cur.insert(key, d);
         Some(d)
+    }
+
+    /// ⛔⛔ A-F173-ONE-VERDICT — a part's payments (indexes into its items) whose own door the fold step refused, read by their
+    /// tags (`DagNode::pay_refused`: every tag of each refused payment). A pad (the dummy preimage a padded part fills to its slots
+    /// with) carries no real tag and never matches. O(the part's items).
+    pub(super) fn refused_pay_of(part: &usdm_agg::span_fold_ssa::BlockItems, refused_tags: &std::collections::HashSet<[u8; 32]>) -> Vec<usize> {
+        if refused_tags.is_empty() {
+            return Vec::new();
+        }
+        part.items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.tags.iter().any(|t| refused_tags.contains(&crate::spend_frontier::leaf_to_cm_bytes(crate::canon_chain::of_lanes(t)))))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// ⛔⛔ A-F173-ONE-VERDICT — THE ROW FOLLOWS THE RECORD. After a part's record fold (`span_fold_ssa::fold_block_native`, the one
+    /// verdict: the epoch tree, the block-local set, the certified list, the refused objects and payments), the row this node serves
+    /// wallets is stripped of exactly that fold's losing payments' outputs (`fold_strip_row`: union with the step's own-door strip,
+    /// journaled, rewound exactly), so no wallet is shown a note the record does not hold and the record holds no note the row
+    /// withholds. A pad is no payment of the row (its dummy preimage) and is skipped. A row this call shrank loses its chain-bound mark
+    /// (taken from the header's root before the fold): it is bound again by the record's own leaves (`provisional_leaves_digest`),
+    /// exactly as a row the step stripped is.
+    /// MEASURED why: Solstice runs 6-8 (A-F173): the step's verdict stripped every tree-form payment from the row while the record
+    /// credited it; a payee found its money and then the chain no longer held it. AFTER A YEAR: nothing accumulates here (the strip's
+    /// journal is the step's, drained with its block); the row and the record cannot disagree on a payment the record folded.
+    /// SCALE: one pass over a part's items; one strip a block with a losing payment (none on an honest chain).
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: the census prints a record index and counts only.
+    pub(super) fn strip_record_losers(&mut self, b: &crate::block::BlockId, seq: u64, part: &usdm_agg::span_fold_ssa::BlockItems, lost: &[usize]) {
+        let pad = usdm_agg::tree_ssa::dummy_preimage();
+        let real_lost: Vec<usize> = lost
+            .iter()
+            .copied()
+            .filter(|&i| i < part.items.len() && !(pad.is_some() && part.payments.get(i) == pad))
+            .collect();
+        if real_lost.is_empty() {
+            return;
+        }
+        let gone: std::collections::HashSet<[u8; 32]> = real_lost
+            .iter()
+            .flat_map(|&i| part.items[i].outputs.iter().map(|o| crate::spend_frontier::leaf_to_cm_bytes(crate::canon_chain::of_lanes(o))))
+            .collect();
+        let before = self.da_mem.get(&seq).map_or(0, |r| r.0.len());
+        let in_all = self.fold_strip_row(b, seq, &gone);
+        let after = self.da_mem.get(&seq).map_or(0, |r| r.0.len());
+        if after < before {
+            if let Some(row) = self.da_mem.get_mut(&seq) {
+                row.2 = false; // bound again by the record's own leaves
+            }
+        }
+        eprintln!(
+            "[one-verdict] record {}: {} payment(s) lost in the record's fold ({} refused by their own door at the step); the row is {} note(s) shorter now, {in_all} stripped beyond the step's own strip",
+            part.index,
+            real_lost.len(),
+            real_lost.iter().filter(|i| part.refused_pay.contains(i)).count(),
+            before.saturating_sub(after)
+        );
     }
 
     pub(super) fn fold_strip_row(
@@ -4158,7 +4906,7 @@ impl Node {
     /// ⭐ DB-353 §11.12 / DB-454 — a RELAYED band step arrives (a by-id pull's `BANDSTEP` answer, `solicited` when this node
     /// asked for it — every pulled copy is): the door verifies it against the pre and band it derives, or holds it within
     /// the solicited window, then the pointer drains. Logged as a fixed string, never a tag.
-    pub(crate) fn band_offer(&mut self, t: crate::nf_sparse::BandTransition, solicited: bool) -> crate::nf_sparse::BandReceipt {
+    pub fn band_offer(&mut self, t: crate::nf_sparse::BandTransition, solicited: bool) -> crate::nf_sparse::BandReceipt {
         // SPEED (speed5): a relayed copy of a benched owner's new step ends its bench here (`band_relayed_step_seen`)
         let block = t.for_block;
         self.band_relayed_step_seen(&block);
@@ -4168,13 +4916,13 @@ impl Node {
 
     /// ⭐ DB-454 — THIS NODE'S OWN proof of a step: offered to its own door and, when held ahead of its predecessor, marked
     /// servable (`BandDoor::offer_own_step`) so a peer's pull is answered from it the moment it exists.
-    pub(crate) fn band_offer_own(&mut self, t: crate::nf_sparse::BandTransition) -> crate::nf_sparse::BandReceipt {
+    pub fn band_offer_own(&mut self, t: crate::nf_sparse::BandTransition) -> crate::nf_sparse::BandReceipt {
         let receipt = self.band_door.offer_own_step(t);
         self.band_offer_settle(receipt)
     }
 
     /// DB-454 — can this node serve `block`'s band step by id (what its `BandInv` may name)?
-    pub(crate) fn band_holds_step(&self, block: &[u8; 32]) -> bool {
+    pub fn band_holds_step(&self, block: &[u8; 32]) -> bool {
         self.band_door.holds_step(block)
     }
 
@@ -4189,18 +4937,18 @@ impl Node {
     }
 
     /// [`Self::band_offer`], unsolicited — the one caller left from landing 2 part (a)'s pins.
-    pub(crate) fn band_receive(&mut self, t: crate::nf_sparse::BandTransition) -> crate::nf_sparse::BandReceipt {
+    pub fn band_receive(&mut self, t: crate::nf_sparse::BandTransition) -> crate::nf_sparse::BandReceipt {
         self.band_offer(t, false)
     }
 
     /// ⭐ DB-353 §11.10 — a VERIFIED step's wire bytes, for a peer's `BandReq` (only verified bytes are ever served).
-    pub(crate) fn band_serve_bytes(&self, block: &[u8; 32]) -> Option<Vec<u8>> {
+    pub fn band_serve_bytes(&self, block: &[u8; 32]) -> Option<Vec<u8>> {
         self.band_door.serve_step(block).and_then(|t| postcard::to_allocvec(t).ok())
     }
 
     /// ⭐ DB-353 §11.10 — the awaiting steps this node would take a copy of NOW (the door's `wants`), lowest first, at
     /// most `cap`: what the relay asks its peers for.
-    pub(crate) fn band_wanted_steps(&self, cap: usize) -> Vec<[u8; 32]> {
+    pub fn band_wanted_steps(&self, cap: usize) -> Vec<[u8; 32]> {
         self.band_door
             .awaiting_steps()
             .into_iter()
@@ -4212,12 +4960,12 @@ impl Node {
 
     /// The steps the band door's cascade verified since the last call — the ids the relay ANNOUNCES (`WireMsg::BandInv`,
     /// DB-454); each is servable by id now.
-    pub(crate) fn band_take_newly_verified(&mut self) -> Vec<[u8; 32]> {
+    pub fn band_take_newly_verified(&mut self) -> Vec<[u8; 32]> {
         let ids = self.band_door.take_newly_verified();
         ids.into_iter().filter(|b| self.band_door.holds_step(b)).collect()
     }
 
-    pub(crate) fn band_take_invalidated(&mut self) -> Vec<[u8; 32]> {
+    pub fn band_take_invalidated(&mut self) -> Vec<[u8; 32]> {
         self.band_door.take_invalidated()
     }
 
@@ -4228,7 +4976,7 @@ impl Node {
     /// window read this set, and a turn set must be a function every node computes alike: MEASURED sim-20261007-002009, a
     /// bench applied here left the benched peer out of ONE node's turn set, both nodes held the same turns, and the doubled
     /// production split the selected chain. The bench lives in step ownership only ([`Self::band_live`]).
-    pub(crate) fn band_provers(&self) -> Vec<String> {
+    pub fn band_provers(&self) -> Vec<String> {
         if let Some((_, ids)) = &self.band_mix {
             return ids.clone();
         }
@@ -4308,7 +5056,7 @@ impl Node {
     /// (a phone past the lease) still benches itself exactly as before.
     /// cons: while the holder still has it benched, both may prove one of its steps (one duplicate proof, then the bench ends);
     /// no growth axis. What protects it: (b) code — local proving policy; every step is still verified by every door.
-    pub(crate) fn band_own_proof_lost(&mut self, ordinal: u64, provers: &[String], self_slow: bool) {
+    pub fn band_own_proof_lost(&mut self, ordinal: u64, provers: &[String], self_slow: bool) {
         let Some(me) = self.public_id().map(str::to_string) else { return };
         let m = crate::nf_sparse::band_owner_count(self.params().target_spacing_ms, provers.len().max(1));
         let chain = Self::band_order(ordinal, provers, m, &|_| false);
@@ -4335,7 +5083,7 @@ impl Node {
     /// What a wrong guess costs, bounded: with three or more provers a flooded copy may be another backup's, and the owner
     /// trusted again lapses its next lease and is benched for twice as long (`band_bench`) — one lease (~12 s), never a stall.
     /// cons: one awaiting-window scan per relayed step (≤ the lag cap); no growth axis. Local policy; every door still verifies.
-    pub(crate) fn band_relayed_step_seen(&mut self, block: &[u8; 32]) {
+    pub fn band_relayed_step_seen(&mut self, block: &[u8; 32]) {
         let Some(ordinal) = self.band_door.awaiting_ordinal_of(block) else { return };
         let provers = self.band_provers();
         let m = crate::nf_sparse::band_owner_count(self.params().target_spacing_ms, provers.len().max(1));
@@ -4476,20 +5224,20 @@ impl Node {
 
     /// SPEED (lane speed5, 2026-11-18): is this node a fold step's first owner over the full prover set, ignoring any bench (the
     /// unbiased split the `[band-time]` line is compared against)? `None` without a public id. Read-only; a log field only.
-    pub(crate) fn band_step_first_owner_is_me(&self, ordinal: u64) -> Option<bool> {
+    pub fn band_step_first_owner_is_me(&self, ordinal: u64) -> Option<bool> {
         let provers = self.band_provers();
         let m = crate::nf_sparse::band_owner_count(self.params().target_spacing_ms, provers.len().max(1));
         let me = self.public_id()?;
         Some(crate::nf_sparse::band_step_owner(ordinal, &provers, m).as_deref() == Some(me))
     }
 
-    pub(crate) fn band_next_owned_step(&mut self, provers: &[String], pointer_lease_lapses: u64) -> Option<BandProveJob> {
+    pub fn band_next_owned_step(&mut self, provers: &[String], pointer_lease_lapses: u64) -> Option<BandProveJob> {
         self.band_next_owned_step_why(provers, pointer_lease_lapses).ok()
     }
 
     /// [`Self::band_next_owned_step`], naming WHY nothing was served (a fixed reason string: the worker logs it on change,
     /// so a node whose worker idles says where it stopped — public band position only).
-    pub(crate) fn band_next_owned_step_why(
+    pub fn band_next_owned_step_why(
         &mut self,
         provers: &[String],
         pointer_lease_lapses: u64,
@@ -4637,13 +5385,13 @@ impl Node {
 
     /// The prover's cursor is dropped (a proof this node built was refused or failed): the next worker round rebuilds it
     /// from the pointer.
-    pub(crate) fn band_cursor_reset(&mut self) {
+    pub fn band_cursor_reset(&mut self) {
         self.band_cursor = crate::nf_sparse::BandCursor::new();
     }
 
     /// ⭐ DB-353 §11.13 — the solicited window `W = M`, the owner count derived from the mesh target and the provers this
     /// node knows. The relay re-reads it every tick, so a changing peer set moves it.
-    pub(crate) fn band_set_solicit_window(&mut self, provers: usize) -> usize {
+    pub fn band_set_solicit_window(&mut self, provers: usize) -> usize {
         let m = crate::nf_sparse::band_owner_count(self.params().target_spacing_ms, provers);
         self.band_door.set_solicit_cap(m);
         m
@@ -4704,7 +5452,7 @@ impl Node {
     /// its answer does not move when the pointer does, because a drain carries a step's tags from the awaiting side into
     /// the view (pinned by `db353_p1_the_fold_point_set_is_pointer_free`). A tag outside the held shards and outside every
     /// known pending step reads NOT held — the same answer the view gave before P1 (§13.5's stated residual).
-    pub(crate) fn fold_point_spent_set(&self) -> FoldPointSpent<'_> {
+    pub fn fold_point_spent_set(&self) -> FoldPointSpent<'_> {
         // §13.6: blind while any noted step's admitted set is unknown here, or the door is stale past a gap.
         let blind = self.band_door.is_stale() || self.band_door.awaiting_steps().iter().any(|(_, _, a)| a.is_none());
         FoldPointSpent { view: self.sparse_work.as_ref(), pending: self.band_pending_admitted(), blind }
@@ -4785,23 +5533,23 @@ impl Node {
     }
 
     /// The fold-point nullifier band root (shape (3)). NOT-A-TAG: a root.
-    pub(crate) fn band_root(&self) -> crate::spend_frontier::Digest4 {
+    pub fn band_root(&self) -> crate::spend_frontier::Digest4 {
         self.band_door.band_root()
     }
 
     /// The newest fold step this node's band applied (`None`: none in its ring) — a PUBLIC fold ordinal, for logs.
-    pub(crate) fn band_newest_applied(&self) -> Option<u64> {
+    pub fn band_newest_applied(&self) -> Option<u64> {
         self.band_door.newest_applied()
     }
 
     /// The band door's rewind floor (its journal's reach) — a PUBLIC fold ordinal, for logs.
-    pub(crate) fn band_floor(&self) -> u64 {
+    pub fn band_floor(&self) -> u64 {
         self.band_door.floor()
     }
 
     /// The band root AFTER fold step `ordinal`; `None` while that step's transition is pending or the step left the ring
     /// (R2c: a spend anchored at a pending step waits).
-    pub(crate) fn band_root_at(&self, ordinal: u64) -> Option<crate::spend_frontier::Digest4> {
+    pub fn band_root_at(&self, ordinal: u64) -> Option<crate::spend_frontier::Digest4> {
         self.band_door.band_root_at(ordinal)
     }
 
@@ -4809,13 +5557,13 @@ impl Node {
     /// this node holds BOTH its spine root (the anchor ring) and its band root (the band ring). Both rings are written per
     /// CANONICAL fold step (the record fold's ordinal, a function of the chain — DB-223 P3, DB-353), so two nodes on one
     /// chain hold the same pair at the same ordinal whatever order their blocks arrived in.
-    pub(crate) fn fold_point_newest(&self) -> Option<u64> {
+    pub fn fold_point_newest(&self) -> Option<u64> {
         Some(self.spine_recent_roots.back()?.0.min(self.band_door.newest_applied()?))
     }
 
     /// The (spine root, band root) pair after canonical fold step `ordinal`, when both rings hold it (see
     /// [`Self::fold_point_newest`]). A different pair at one ordinal on one chain is a fork of state.
-    pub(crate) fn fold_point_roots_at(
+    pub fn fold_point_roots_at(
         &self,
         ordinal: u64,
     ) -> Option<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4)> {
@@ -4824,22 +5572,22 @@ impl Node {
     }
 
     /// Fold steps noted and not yet applied — the band's lag behind the fold (P7's input).
-    pub(crate) fn band_lag(&self) -> usize {
+    pub fn band_lag(&self) -> usize {
         self.band_door.lag()
     }
 
     /// Band steps applied since this node started (monotone) — P7's measure of progress.
-    pub(crate) fn band_steps_applied(&self) -> u64 {
+    pub fn band_steps_applied(&self) -> u64 {
         self.band_steps_applied
     }
 
     /// Is the band door past a lag-cap gap it cannot cross without a certified re-adopt?
-    pub(crate) fn band_door_is_stale(&self) -> bool {
+    pub fn band_door_is_stale(&self) -> bool {
         self.band_door.is_stale()
     }
 
     /// Fold steps the band door could not note because its lag reached the cap (a counter, never a tag).
-    pub(crate) fn band_dropped_for_lag(&self) -> u64 {
+    pub fn band_dropped_for_lag(&self) -> u64 {
         self.band_door.dropped_for_lag
     }
 
@@ -4849,7 +5597,7 @@ impl Node {
     /// ordinals: the fold notes the block after `fold_chain_tip` next). A door STALE past a lag-cap gap carries NOTHING:
     /// its awaiting list stops before the gap, so a joiner's drain would apply the steps after it over the dropped one —
     /// a wrong band — while an empty band is refused by the joiner's `adopt_certified` and it waits for a certified one.
-    pub(crate) fn band_carriage(
+    pub fn band_carriage(
         &self,
     ) -> (Vec<crate::spend_frontier::Digest4>, u64, Vec<(u64, [u8; 32], Option<Vec<[u8; 32]>>)>) {
         if self.band_door.is_stale() {
@@ -4861,7 +5609,7 @@ impl Node {
     /// The fold ordinal this node's band waits at — the `band_next_ordinal` its own bundle would carry
     /// ([`Self::band_carriage`]): the pointer, or the fold's own next ordinal when nothing awaits; 0 for a door STALE past a
     /// lag-cap gap (its band is no position at all until a certified one is adopted).
-    pub(crate) fn band_next_ordinal(&self) -> u64 {
+    pub fn band_next_ordinal(&self) -> u64 {
         if self.band_door.is_stale() {
             return 0;
         }
@@ -4879,13 +5627,13 @@ impl Node {
     /// at the first awaiting step whose admitted set is unknown, so this names why a band does not move.
     /// Diagnostic (the simulator's failure reasons): (fold cursor's blue score, the fold root's blue score at this tip, the
     /// lowest and highest blue score among the unfolded blocks, how many unfolded blocks sit at or below the cursor).
-    pub(crate) fn fold_position(&self) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, usize) {
+    pub fn fold_position(&self) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, usize) {
         let dag = self.relay.dag();
         let score = |id: &crate::block::BlockId| dag.get(id).map(|n| n.blue_score);
         let cursor = self.fold_chain_tip.as_ref().and_then(score);
         let root = self.selected_tip().map(|tip| {
             let mut r = tip;
-            for _ in 0..dag.fold_depth_at(&tip) {
+            for _ in 0..dag.application_depth_at(&tip, UNFOLDED_BODY_REACH_LEVELS, FINAL_BLUE_DEPTH) {
                 match dag.get(&r).and_then(|n| n.selected_parent) {
                     Some(p) => r = p,
                     None => break,
@@ -4900,28 +5648,28 @@ impl Node {
     }
 
     /// Diagnostic: (adopted a certified bundle, spine ring entries, completed witness windows, certified anchor's score).
-    pub(crate) fn spine_state(&self) -> (bool, usize, usize, u64) {
+    pub fn spine_state(&self) -> (bool, usize, usize, u64) {
         (self.synced.is_some(), self.spine_recent_roots.len(), self.completed_windows.len(), self.certified_anchor_score)
     }
 
-    pub(crate) fn band_unknown_admitted(&self) -> (usize, usize, Option<u64>) {
+    pub fn band_unknown_admitted(&self) -> (usize, usize, Option<u64>) {
         let steps = self.band_door.awaiting_steps();
         let unknown: Vec<u64> = steps.iter().filter(|(_, _, a)| a.is_none()).map(|(o, _, _)| *o).collect();
         (steps.len(), unknown.len(), unknown.first().copied())
     }
 
-    pub(crate) fn band_pointer(&self) -> Option<u64> {
+    pub fn band_pointer(&self) -> Option<u64> {
         self.band_door.pointer()
     }
 
     /// ⭐ DB-403 — this node's band journal measured against a bundle certified at band pointer `pointer`
     /// (`BandDoor::bundle_reach`): `(stranded, moves_since, reach)`.
-    pub(crate) fn band_bundle_reach(&self, pointer: u64) -> (bool, usize, usize) {
+    pub fn band_bundle_reach(&self, pointer: u64) -> (bool, usize, usize) {
         self.band_door.bundle_reach(pointer)
     }
 
     /// The band journal's reach (`BandDoor::journal_reach`): the band-moving steps below its pointer a door serves.
-    pub(crate) fn band_journal_reach(&self) -> usize {
+    pub fn band_journal_reach(&self) -> usize {
         self.band_door.journal_reach()
     }
 
@@ -4996,7 +5744,7 @@ impl Node {
 
     /// DB-449: the newest fold ordinal in this node's anchor ring (0 while it is empty) — the clock a waiting spend's reach
     /// is measured on.
-    pub(crate) fn anchor_ring_newest(&self) -> u64 {
+    pub fn anchor_ring_newest(&self) -> u64 {
         self.spine_recent_roots.back().map_or(0, |(o, _)| *o)
     }
 
@@ -5034,7 +5782,7 @@ impl Node {
 
     /// ⭐ G2b — the fold cursor in blue score: the selected-chain block the canonical fold last completed (`0` before any
     /// fold; a DSYNC joiner's is its certified anchor). Every seat and exit landing at or below it has been applied here.
-    pub(crate) fn fold_cursor_blue(&self) -> u64 {
+    pub fn fold_cursor_blue(&self) -> u64 {
         self.fold_chain_tip.and_then(|c| self.relay.dag().get(&c).map(|n| n.blue_score)).unwrap_or(0)
     }
 
@@ -5044,11 +5792,11 @@ impl Node {
     /// pins read, so a live process whose span a restore could not reproduce is measured before the restart, not after.
     /// `stamped_unheld` counts the in-flight stamps (`nf_unfolded_gen` at this generation) whose block neither the window
     /// nor the carry holds — a member a restore cannot read.
-    pub(crate) fn fold_span_tally(&self) -> FoldSpanTally {
+    pub fn fold_span_tally(&self) -> FoldSpanTally {
         let gen = self.block_window.base_gen();
         let leaf = |b: &Block| {
             let pre = usdm_decider::nf_sparse_air::nf_to_limbs(&b.header.nullifier_root.0);
-            let td = usdm_decider::nf_sparse_air::sparse_fold_digest_nfs(&b.nullifier_proof.padded_tags, pre);
+            let td = usdm_decider::nf_sparse_air::sparse_fold_digest_nfs(&crate::block::fold_lane(b), pre);
             usdm_decider::nf_sparse_air::block_transition_leaf(pre, td)
         };
         let mut acc = self.nf_fold_base.0;
@@ -5103,7 +5851,7 @@ impl Node {
     /// Whether this node's background checkpoint write is still running. The scenario harness waits on
     /// it before examining the datadir (the write is asynchronous by design — DB-89's cadence); a runtime
     /// never needs to, the next block's `autosave` coalesces. One atomic load; harness-only by name.
-    pub(crate) fn checkpoint_in_flight_for_test(&self) -> bool {
+    pub fn checkpoint_in_flight_for_test(&self) -> bool {
         match self.persist_path.as_ref() {
             Some(t) => t.save_in_flight.load(std::sync::atomic::Ordering::Acquire),
             None => false, // persistence is off: no save can be running
@@ -5151,12 +5899,12 @@ impl Node {
     /// ⛔ THE ONE WRITER-SIDE SYNC of the DAG's prune floor with the fold anchor (`Dag::prune_floor`): called after every
     /// write of `fold_chain_tip` (the fold step, the fold-root rewind, the certified adopt, the checkpoint resume), so
     /// the anchor the checkpoint needs is never swept out from under `export_snapshot`.
-    pub(crate) fn sync_prune_floor(&mut self) {
+    pub fn sync_prune_floor(&mut self) {
         let floor = self.fold_chain_tip.and_then(|c| self.relay.dag().get(&c).map(|n| n.blue_score));
         self.relay.dag_mut().set_prune_floor(floor);
     }
 
-    pub(crate) fn fold_anchor_block(&self) -> Option<crate::block::BlockId> {
+    pub fn fold_anchor_block(&self) -> Option<crate::block::BlockId> {
         if let Some(c) = self.fold_chain_tip {
             return Some(c);
         }
@@ -5199,7 +5947,7 @@ impl Node {
     /// MUST-STAY-GREEN: the #29 DSYNC adopt suite, the canonical_record_fold jump/adopt pins, the
     /// four certify-absence pins, and `two_mining_nodes_that_exchange_blocks_agree_on_every_record_ordinal`.
     /// cons: one map lookup and one genesis compare; nothing stored, nothing walked.
-    pub(crate) fn certified_fold_base_position(
+    pub fn certified_fold_base_position(
         &self,
         fold_root: &crate::block::BlockId,
     ) -> Option<u64> {
@@ -5224,7 +5972,7 @@ impl Node {
 /// refused class objects (36 notes) and 1 respend strip on both nodes; the developer's wallet located 373 notes whose tag
 /// matched its own locator and that did not open with its key, and its prepared sell never found its exact note. Any
 /// record a refused object or a double-spend loser shares with honest notes hid those notes from a restored wallet.
-pub(crate) fn tags_after_strip(
+pub fn tags_after_strip(
     tags: &[(u8, [u8; crate::oli::K_BYTES])],
     removed: &[usize],
 ) -> (Vec<(u8, [u8; crate::oli::K_BYTES])>, Vec<(u8, [u8; crate::oli::K_BYTES])>) {
@@ -5245,7 +5993,7 @@ pub(crate) fn tags_after_strip(
 /// The inverse of [`tags_after_strip`]: the record's tags once the notes at ORIGINAL positions `removed` return. Each
 /// compacted slot `c` goes back to the `c`-th position that was never removed, and the returned tags rejoin at their
 /// original slots, in slot order.
-pub(crate) fn tags_after_restore(
+pub fn tags_after_restore(
     tags: &[(u8, [u8; crate::oli::K_BYTES])],
     returned: &[(u8, [u8; crate::oli::K_BYTES])],
     removed: &[usize],
@@ -5257,3 +6005,220 @@ pub(crate) fn tags_after_restore(
     out.sort_by_key(|(s, _)| *s);
     out
 }
+
+impl Node {
+    /// ⭐ SOLSTICE SC3 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "SC3's SUBSYSTEMS") — ONE BLOCK IN LOCKSTEP over k shard chains:
+    /// part j (a misfit's arrives already idle, `parts_fit`) steps shard j's chain at the ONE record index `canon_index` — its epoch
+    /// tree (reset at an epoch's first record), its record step over its winners and admitted tags (exactly one record: a part is
+    /// one record's shape), its window — and `canon_index` advances ONCE. A shard this node does not custody is not stepped here: its
+    /// end comes from its span proof (SC5). A part past one record's shape is counted (`canon_missing`) and its shard not stepped,
+    /// never guessed. NOT YET PER SHARD (named rows, SC5 and after): the span prover's notes and publications, the succinct
+    /// per-part heads, the keeper's closed epochs and the record-bytes want — for j ≥ 1 none runs yet.
+    /// SCALE: k ≤ PARTS_MAX record steps a block on the custodied shards; one index for all. AI RESISTANT (a)/(b): the natives every
+    /// node runs; a non-custodian follows by proof (SC5).
+    #[allow(clippy::type_complexity)]
+    pub fn fold_block_lockstep(
+        &mut self,
+        seq: u64,
+        score: u64,
+        // ⭐ U1h-B7: the records of the parts this node folds (shard 0 and its held shards), by part index — O(held)
+        parts: Vec<(usize, usdm_agg::span_fold_ssa::BlockItems)>,
+        header: Option<crate::block::BlockHeader>,
+        root: Option<(usdm_agg::tree_ssa::Kind, [usdm_decider::hiding_decider::Fa4; 8], Vec<u8>)>,
+        // ⭐ SC8 g3: the parts this body carries (a stripped body's held parts; a whole body's every part)
+        carried: &std::collections::BTreeSet<usize>,
+    ) {
+        let i = self.canon_index;
+        let ep = crate::canon_carrier_core::EPOCH as u64;
+        let k = self.k_of_epoch(i / ep) as usize;
+        // ⭐ SC8-da: the block folded at index i, for serving its parts by their own addresses
+        self.canon_index_records.retain(|(x, _)| *x < i);
+        while self.canon_index_records.len() >= crate::node::CANON_INDEX_RING {
+            self.canon_index_records.pop_front();
+        }
+        self.canon_index_records.push_back((i, seq));
+        // ⭐⭐ SC8 R6c: every part j ≥ 1 this node does NOT custody is SAMPLED against its header's pair-lane DA root (each node's own
+        // private draw, `da_sample_plan`), so a part whose custodians withhold its payees' notes is caught by every node's samples, as
+        // a withheld record payload is. Today every node custodies every part (`PARTS_TO_CUSTODIANS` off): no part sample begins.
+        // A sample never refuses the chain (`da_record_confirmed_available` is "not confirmed", never "unavailable").
+        if let Some(h) = header.as_ref() {
+            // ⭐ SC8b 4e stage 3b: by the listed root while the list stands, else against the parts root (each answer proves the part's
+            // DA root to it)
+            let hk = crate::block::header_parts(h);
+            // ⭐ U1h-B7: a CONSTANT private sample of the parts this node does not custody, a block (BORROWED: Ethereum PeerDAS's
+            // per-node column sampling — the count a constant, the confidence a function of it and of the nodes, never of k)
+            for j in self.part_sample_plan(i, hk, k as u64) {
+                {
+                    if let Some(addr) = Self::shard_record_id(j as u64, i, 1) {
+                        let _ = match h.solstice_part_da_roots.get(j) {
+                            Some(root) => self.begin_da_sample(addr, *root, Self::part_lane_chunk_count()),
+                            None if h.solstice_part_da_roots.is_empty() && h.solstice_parts_root != crate::hash::Hash32::ZERO => {
+                                self.begin_part_da_sample(addr, h.solstice_parts_root, j, hk, Self::part_lane_chunk_count())
+                            }
+                            None => false,
+                        };
+                    }
+                }
+            }
+        }
+        // ⭐ U1e-d: the record's ONE merged head (every shard's verify of this record reads the same header), whatever the width —
+        // ⭐ U1h-B7: from the header and shard 0's record alone, O(1)
+        if let Some(h) = header.as_ref() {
+            let shape0 = parts.iter().find(|x| x.0 == 0).map_or((0, 1), |x| x.1.part);
+            let count0 = crate::block::stated_part_count(h, 0).unwrap_or_else(|| parts.iter().find(|x| x.0 == 0).map_or(0, |x| x.1.payments.len() as u32));
+            let cert0 = parts.iter().find(|x| x.0 == 0).map_or_else(|| usdm_agg::span_fold_ssa::cert_none_digest(), |x| usdm_agg::span_fold_ssa::cert_digest_of_items(&x.1));
+            self.succinct.note_merged_head(i, h, shape0, count0, k as u64, &cert0);
+        }
+        // ⭐ SC5 (d): every node notes each FOLLOWED shard's record head from the header (O(1) a shard: its shape (j, k) and its
+        // stated count), so it can verify that shard's span proof — the shards it follows by their own proofs, O(held)
+        if let Some(h) = header.as_ref() {
+            let folding: std::collections::BTreeSet<usize> = parts.iter().map(|x| x.0).collect();
+            let followed: Vec<usize> = self.succinct_shards.keys().filter(|j| !folding.contains(j)).collect();
+            for j in followed {
+                let count = crate::block::stated_part_count(h, j).unwrap_or(0);
+                let shape = if k > 1 && count > 0 { (j, k) } else { (0, 1) };
+                let root_here = count > 0 && j + 1 == k;
+                // ⭐⭐ FIN-CERT-LIST: a FOLLOWED shard's record states the same list digest its custodians prove — derived here with no body
+                let cert = usdm_agg::span_fold_ssa::cert_list_digest(&self.certified_list_for(j, score)).unwrap_or([usdm_decider::hiding_decider::Fa4::default(); 8]);
+                if let Some(s) = self.succinct_shards.get_mut(j) {
+                    s.note_record_head_with(i, h, shape, count, root_here, false);
+                    s.note_record_cert(i, &cert);
+                }
+            }
+        }
+        // ⭐⭐ SC8 g3 — A CUSTODIED PART NOT CARRIED (its fetch expired: every custodian that could answer withheld it, or none was
+        // reached) is never stepped as an empty record: this node gives up its custody of the shard (its window and tree) and
+        // follows it by its span proof from here, as a non-custodian does (SC5d) — the cash layer moves on, the shard's spends
+        // are judged by the custodians that hold it. It takes custody again at the next reshard (its parent's window). O(held).
+        let gave_up: Vec<usize> = self.canon_shards.iter().filter(|(j, s)| s.imt.is_some() && !carried.contains(j)).map(|(j, _)| j).collect();
+        for j in gave_up {
+            if let Some(s) = self.canon_shards.get_mut(j) {
+                s.imt = None;
+                s.recent = None;
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a shard index and a record index only.
+                eprintln!("[canon] SC8 g3: shard {j}'s part of record {i} was not fetched — following the shard by its span proof");
+            }
+        }
+        for (j, mut part) in parts {
+            part.index = i;
+            // ⭐ SC5 (d): the shard's record head (the header is every node's); the last part's names the block root's io, shard 0's
+            // the objects
+            if let Some(h) = header.as_ref() {
+                // ⭐ SC3p: the root is named by the last NON-EMPTY part (its role-k record), the objects ride shard 0
+                // ⭐ SC8 g3: the count is the header's (a part this body does not carry has no payments here, but has its count)
+                let count = crate::block::stated_part_count(h, j).unwrap_or(part.payments.len() as u32); // ⭐ U1h-B7: O(1)
+                let (shape, count) = (part.part, count);
+                let root_here = count > 0 && shape.0 + 1 == shape.1.max(1);
+                let cert = usdm_agg::span_fold_ssa::cert_digest_of_items(&part);
+                if j == 0 {
+                    self.succinct.note_record_head_with(i, h, shape, count, root_here, true);
+                    self.succinct.note_record_cert(i, &cert);
+                } else if let Some(s) = self.succinct_shards.get_mut(j) {
+                    s.note_record_head_with(i, h, shape, count, root_here, false);
+                    s.note_record_cert(i, &cert);
+                }
+            }
+            // ⭐ U1e-d3: a shard is folded here only where its window, its tree AND its end are held (`folds_shard_here`, the one
+            // predicate the fold step reads too, A-F173-ONE-VERDICT)
+            if !self.folds_shard_here(j, k as u64) || !carried.contains(&j) {
+                continue; // ⭐ SC5: a shard this node does not keep (or whose part it does not carry, SC8 g3) follows by its span proof
+            }
+            if i % ep == 0 {
+                if j == 0 {
+                    self.canon_imt = usdm_agg::epoch_imt::EpochImt::new();
+                } else if let Some(t) = self.canon_shards.get_mut(j).and_then(|s| s.imt.as_mut()) {
+                    *t = usdm_agg::epoch_imt::EpochImt::new();
+                }
+            }
+            // ⭐ SC5 (a): the shard's span prover takes the part with the shard's chain as it stands before it (shard 0: the
+            // one-chain prover). The part's binding to its block's root is the cross-shard merge's (SC5 (b)/(c)): no root here.
+            // (the tree is passed by reference: the prover copies it only at a span's first record, never every record)
+            // ⭐ SC5 (d): the LAST part's prover merges the block's root as its span leaf (D5's role k); the others state their part io
+            let part_root = if !part.payments.is_empty() && part.part.0 + 1 == part.part.1.max(1) { root.clone() } else { None };
+            let own_any = self.record_is_own(seq); // ⭐ SPAN-ASSIGN: read before a shard prover is borrowed
+            if j == 0 {
+                let (own, adopted) = (own_any, self.succinct.next_span);
+                self.span_prover.note_assigned(i, &self.canon_c, &self.canon_imt, Some(part.clone()), part_root, own, adopted);
+            } else if let (Some(p), Some(s)) = (self.canon_shard_provers.get_mut(j), self.canon_shards.get(j)) {
+                if let (Some(t), Some(c)) = (s.imt.as_ref(), s.c.as_ref()) {
+                    // SPAN-ASSIGN: a shard's adopted span is not read here yet, so 0 (every node that keeps it proves it two spans late)
+                    p.note_assigned(i, c, t, Some(part.clone()), part_root, own_any, 0);
+                }
+            }
+            let imt = if j == 0 {
+                &mut self.canon_imt
+            } else {
+                let Some(t) = self.canon_shards.get_mut(j).and_then(|s| s.imt.as_mut()) else { continue }; // held: checked above
+                t
+            };
+            let Some((t, o, lost)) = usdm_agg::span_fold_ssa::fold_block_native(imt, &part) else {
+                self.canon_missing = self.canon_missing.saturating_add(1);
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a record address, a shard index and a count only.
+                eprintln!("[canon] ⛔ SC3: record {seq}'s part {j} is past the fold's shape ({} so far)", self.canon_missing);
+                continue;
+            };
+            // ⛔⛔ A-F173-ONE-VERDICT: the row follows the record (the block this record addresses, the one every part steps)
+            if let Some(b) = self.block_for_record_addr(seq) {
+                self.strip_record_losers(&b, seq, &part, &lost);
+            }
+            let t: Vec<[u8; 32]> = t.iter().map(|l| crate::spend_frontier::leaf_to_cm_bytes(crate::canon_chain::of_lanes(l))).collect();
+            let leaves: Vec<crate::spend_frontier::Digest4> = o.iter().map(crate::canon_chain::of_lanes).collect();
+            let units = crate::canon_chain::record_units(&t, &leaves);
+            let [(ut, ul)] = units.as_slice() else {
+                self.canon_missing = self.canon_missing.saturating_add(1);
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a record address, a shard index and counts only.
+                eprintln!("[canon] ⛔ SC3: record {seq}'s part {j} is {} records, not one ({} so far)", units.len(), self.canon_missing);
+                continue;
+            };
+            let (c, ring) = if j == 0 {
+                (self.canon_c, &self.canon_recent)
+            } else {
+                let Some(s) = self.canon_shards.get(j) else { continue };
+                let (Some(c), Some(ring)) = (s.c, s.recent.as_ref()) else { continue }; // held: checked above
+                (c, ring)
+            };
+            let earlier = if crate::canon_chain::closes(i) { ring.span_tags(crate::canon_chain::span_start(i)) } else { None };
+            let ectx = if crate::canon_chain::closes_epoch(i) { ring.epoch_ctx(i) } else { None };
+            // ⭐ SC6e: at an epoch close, this shard's close parts feed the combined close natively (no proof's lag)
+            if let Some((ie, w, cp)) = crate::canon_chain::close_parts(&c, ut, ul, i, earlier.as_deref(), ectx.as_ref()) {
+                let u = |l: &[usdm_decider::hiding_decider::Fa4; 8]| -> [u32; 8] { core::array::from_fn(|x| p3_field::PrimeField32::as_canonical_u32(&l[x])) };
+                self.combined.offer(i / ep, j, (u(&ie), u(&w), u(&cp)));
+                self.combined.advance();
+            }
+            let Some(end) = crate::canon_chain::step_record_at(&c, ut, ul, i, earlier.as_deref(), ectx.as_ref()) else {
+                self.canon_missing = self.canon_missing.saturating_add(1);
+                // DIGITAL-CASH-PRIVACY-REVIEWED: the chain's record index, a shard index and a count only.
+                eprintln!("[canon] ⛔ SC3: record {i} of shard {j} closes a span whose earlier records are not held ({} so far)", self.canon_missing);
+                continue;
+            };
+            let (ut, ul) = (std::sync::Arc::new(ut.clone()), std::sync::Arc::new(ul.clone()));
+            if j == 0 {
+                self.canon_c = end;
+                self.canon_recent.push(i, end, ut, ul, score);
+            } else {
+                let Some(s) = self.canon_shards.get_mut(j) else { continue };
+                s.c = Some(end);
+                if let Some(r) = s.recent.as_mut() {
+                    r.push(i, end, ut, ul, score);
+                }
+            }
+        }
+        self.canon_index += 1;
+        // ⭐ SC5 (a): every shard's finished span proofs that stand past the rewind depth, published as chain objects
+        let mut blobs = Vec::new();
+        for p in std::iter::once(&mut self.span_prover).chain(self.canon_shard_provers.values_mut()) {
+            blobs.extend(p.take_publishable(self.canon_index, Self::REWIND_RETAIN as u64));
+        }
+        // ⭐ U1e-d: and the finished merged proofs (their spans already past the rewind depth)
+        blobs.extend(self.span_merger.take_publishable());
+        // ⭐⭐ U1e-h piece 3: and the roots shard 0's subnet assembled (their members were all of spans past the rewind depth)
+        blobs.extend(self.subnet_merge.take_publishable());
+        for blob in blobs {
+            let mut tx = crate::node::span_prover::span_proof_pq_tx(blob, self.mempool.required_stamp_bits());
+            if self.lay_object_lane(&mut tx) {
+                let _ = self.pool_own_publication(tx);
+            }
+        }
+    }
+}
+

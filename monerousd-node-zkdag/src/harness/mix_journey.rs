@@ -28,7 +28,9 @@ pub(crate) struct User {
 pub(crate) fn vault(tag: &str, i: usize) -> ([u8; 32], Vec<u8>, String) {
     let seed: [u8; 32] = *blake3::hash(format!("mix-journey/{tag}/{i}").as_bytes()).as_bytes();
     let (x, dq) = crate::btc_tx::vault_single_key_output(&seed).expect("a hash is a key"); // CLASSICAL-CRYPTO-EXEMPT: a test vault on Bitcoin's own curve (bridge endpoint)
-    (dq, crate::btc_tx::p2tr_script_pubkey(&x), crate::btc_tx::reserve_address("bcrt", &x))
+    // the node's OWN Bitcoin network (`bridge::btc_hrp`): a redeem to this address meets the node's DB-121 door, which refuses another
+    // network's (12-09: a regtest `bcrt` redeem on the testnet simulator was refused for ever, so ui-live-btc-exit never redeemed)
+    (dq, crate::btc_tx::p2tr_script_pubkey(&x), crate::btc_tx::reserve_address(crate::bridge::btc_hrp(), &x))
 }
 
 pub(crate) fn clock(sim: &NetSim) -> u64 {
@@ -106,7 +108,7 @@ fn step_inner(sim: &NetSim, u: &mut User, denom: u64) {
             let Some(v) = vs.iter().find(|v| v.terms.round_id == terms.round_id && v.phase == em::Phase::Outputs) else { return };
             let (leaves, root, sig) = v.record.clone().expect("an outputs view carries its record");
             assert!(em::check_record(&terms, &leaves, &root, &sig, &u.cred).is_some(), "the user's own node relays the signed record holding its credential");
-            let o = em::prove_output(&terms, &leaves, &u.cred, &u.out_spk).expect("the burn proves");
+            let o = em::prove_output(&terms, &leaves, &u.cred, &u.out_spk, 0).expect("the burn proves");
             if let Ok(h) = send(sim, u.node, &em::MixRequest::Output(o).encode(&terms.round_id)) {
                 u.hash = h;
                 u.stage = 3;

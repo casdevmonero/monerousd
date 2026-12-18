@@ -76,7 +76,7 @@ pub fn creation_fee_witness_for_test(c: &AssetCreateTx, tag: u64) -> usdm_decide
 pub fn fee_leg_carrier_only_for_test(c: &AssetCreateTx, tag: u64) -> CreationFee {
     let w = creation_fee_witness_for_test(c, tag);
     let (carrier, cms, nf, lc) =
-        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, c.creation_price()).expect("the fee burn proves");
+        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, c.creation_price(), 0).expect("the fee burn proves");
     let mut change_note = vec![0u8; crate::cover::PQ_NOTE_BYTES];
     change_note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cms[1]));
     CreationFee {
@@ -86,7 +86,7 @@ pub fn fee_leg_carrier_only_for_test(c: &AssetCreateTx, tag: u64) -> CreationFee
         membership_carrier: vec![1],
         membership_tip: vec![1],
         change_note,
-        change_clue: vec![0x5c; crate::peg_in_tx::OWNER_CLUE_MAX],
+        change_clue: vec![0x5c; crate::peg_in_tx::OWNER_CLUE_MAX], tag_epoch: 0,
     }
 }
 
@@ -279,6 +279,30 @@ pub struct CreationFee {
     /// The change note's OLI clue (non-empty, at most `peg_in_tx::OWNER_CLUE_MAX`), filed from the object.
     /// O1-FOOTPRINT-REVIEWED: bounded by protocol constant `peg_in_tx::OWNER_CLUE_MAX` — `decode` refuses anything larger.
     pub change_clue: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
+}
+
+impl CreationFee {
+    /// ⛔ NAMES-CANON (2026-11-27, docs/UX-DEEP-AUDIT-20261126.md) — the ONE shape rule of a fee's carriers, every fee object's decode:
+    /// the validity carrier always; the MEMBER LEG only before the constant chain. Under the switch a fee's membership is its
+    /// spender's absence wrapper, bound to this fee's `(nullifier, leaf_commit)` at the pool and at the fold
+    /// (`canon_chain` `canon_object_absent` / the fold's per-leg rule → `Node::canon_absence_refusal`), and the wallet sends no
+    /// member leg (`membership_bind_for` returns empty under the switch). MEASURED why: every directory entry and every token
+    /// creation on the live testnet was refused (the red real-node `names` and `asset` checks; ux_live 2026-11-27 09:06 username and
+    /// tokencreate), the member leg required where the switch had retired it.
+    /// AI RESISTANT: (a) — the wrapper is a proof every node checks against this fee's own leaf commitment.
+    #[must_use]
+    pub fn carriers_present(&self) -> bool {
+        fee_carriers_present(&self.carrier, &self.membership_carrier, &self.membership_tip)
+    }
+}
+
+/// The one rule [`CreationFee::carriers_present`] states, over a fee's three carriers (a call's `dsol_call_tx::CallFee` reads it too).
+#[must_use]
+pub fn fee_carriers_present(carrier: &[u8], membership_carrier: &[u8], membership_tip: &[u8]) -> bool {
+    !carrier.is_empty() && (crate::params::canon_live() || (!membership_carrier.is_empty() && !membership_tip.is_empty()))
 }
 
 /// The opening of a creation's destroyed fee output: a public function of the creation's derived id, so every node recomputes
@@ -390,7 +414,7 @@ impl AssetCreateTx {
         }
         // §BR-14: a creation that carries no burn is not a creation — the fee is part of the object, never optional.
         let f = &a.fee;
-        if f.carrier.is_empty() || f.membership_carrier.is_empty() || f.membership_tip.is_empty() {
+        if !f.carriers_present() {
             return None;
         }
         if f.change_clue.is_empty() || f.change_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX {
@@ -566,7 +590,7 @@ impl AssetCreateTx {
             nf,
             price,
             lc,
-            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC,
+            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, f.tag_epoch
         )
     }
 
@@ -942,6 +966,9 @@ pub struct AssetSpendTx {
     /// ⭐ §18.14 — `Some`: the carrier also proves this tag as `claim(key, d)` (DB-329's law) and the tag rides the nullifier lane, so the SET decides a device slot's claim as it does for a USDm note.
     /// Wallets send every transfer in this shape, an ordinary one claiming `(lc_blind, 0)`, so no transfer reads as a slot claim. `None`: the plain carrier the node's own objects use.
     pub slot_tag: Option<[u8; 32]>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
 }
 
 impl AssetSpendTx {
@@ -961,7 +988,9 @@ impl AssetSpendTx {
     /// depth, the sentinel nullifier, or an owner list that is not one entry per output is not a spend.
     pub fn decode(bytes: &[u8]) -> Option<AssetSpendTx> {
         let t: AssetSpendTx = crate::chain_object::decode_exact(bytes)?;
-        if t.validity_carrier.is_empty() || t.membership_carrier.is_empty() {
+        // BOND-DECODE-CANON (2026-11-29): under the constant chain the member leg is the absence wrapper the door checks
+        // (`canon_leg_holds`, e29894aa); the decode accepts the empty leg the wallet sends, as the route does
+        if t.validity_carrier.is_empty() || (t.membership_carrier.is_empty() && !crate::params::canon_live()) {
             return None; // ⛔ ONE carrier is never enough — see this type's doc
         }
         if t.validity_carrier.len() > ASSET_SPEND_CARRIER_BYTES_MAX
@@ -1040,14 +1069,14 @@ impl AssetSpendTx {
             let Some(tag1) = crate::spend_frontier::cm_bytes_to_root(&tag) else {
                 return false;
             };
-            return usdm_decider::whir_rec_block::verify_asset_slot_claim_bytes(&self.validity_carrier, cms[0], cms[1], nf, self.leaf_commit, tag1);
+            return usdm_decider::whir_rec_block::verify_asset_slot_claim_bytes(&self.validity_carrier, cms[0], cms[1], nf, self.leaf_commit, tag1, self.tag_epoch);
         }
         usdm_decider::whir_rec_block::verify_asset_spend_validity_carrier_bytes(
             &self.validity_carrier,
             cms[0],
             cms[1],
             nf,
-            self.leaf_commit,
+            self.leaf_commit, self.tag_epoch
         )
     }
 }
@@ -1122,3 +1151,31 @@ pub enum AssetApply {
 /// [`asset_spend_refusal`]'s one WAIT: the transfer is otherwise valid and its record is not folded on this node yet
 /// (`MemberVerdict::Pending`) — a race the fold resolves, answered as a retry, never as a wrong submission.
 pub const ASSET_SPEND_PENDING: &str = "the spent note's record is not folded on this node yet — retry after the fold";
+
+#[cfg(test)]
+mod fee_carrier_pins {
+    use super::*;
+
+    /// ⭐ The one rule over a fee's carriers (`fee_carriers_present`): a fee with no bond-validity carrier is never present; with the
+    /// canon live the member legs are not required (the canon carrier proves membership); before it, both member legs are.
+    // TWO-PARTY-REVIEWED: a shape rule over one fee; the second party is every node's fold door that reads it
+    // (`asset_tx::apply_chain_asset_object`), crossed by the token and asset real-node checks.
+    #[test]
+    fn a_fee_needs_its_carrier_always_and_its_member_legs_only_before_the_canon() {
+        let fee = |carrier: &[u8], mc: &[u8], tip: &[u8]| CreationFee {
+            carrier: carrier.to_vec(),
+            membership_carrier: mc.to_vec(),
+            membership_tip: tip.to_vec(),
+            ..CreationFee::default()
+        };
+        for live in [true, false] {
+            crate::params::set_canon_live_for_test(Some(live));
+            assert!(!fee_carriers_present(&[], &[1], &[1]), "live={live}: ⛔ a fee with no carrier was present");
+            assert!(fee_carriers_present(&[1], &[1], &[1]), "live={live}: a fee with every carrier is present");
+            assert_eq!(fee_carriers_present(&[1], &[], &[]), live, "live={live}: the member legs are required only before the canon");
+            assert_eq!(fee(&[1], &[], &[1]).carriers_present(), live, "live={live}: the fee's own method reads the one rule");
+            assert!(!fee(&[], &[1], &[1]).carriers_present(), "live={live}: ⛔ the fee's method passed with no carrier");
+        }
+        crate::params::set_canon_live_for_test(None);
+    }
+}

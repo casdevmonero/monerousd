@@ -248,7 +248,7 @@ fn stream_and_tag(ss: &[u8], ct: &[u8], body: &[u8]) -> (Vec<u8>, [u8; TAG_BYTES
 /// TESTS — this lane's own seal, for a pin that mounts a LYING giver from another module (a well-formed envelope, sealed to
 /// the asker's real key, holding an opening that does not open the chain's commitments).
 #[cfg(test)]
-pub(crate) fn seal_for_test(ek: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+pub fn seal_for_test(ek: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     seal(ek, body)
 }
 
@@ -299,7 +299,7 @@ impl Node {
     /// the custody ML-KEM key the chain registers for `to`. `None` unless this node is a bonded custodian and `to` is
     /// another bonded custodian seated in the same vault: a vault's custody data goes to that vault's custodians only.
     /// The envelope is this lane's own (`stream_and_tag`), so it is never read as any other envelope these keys open.
-    pub(crate) fn seal_to_vault_custodian(&self, to: &[u8; 32], body: &[u8], max: usize) -> Option<Vec<u8>> {
+    pub fn seal_to_vault_custodian(&self, to: &[u8; 32], body: &[u8], max: usize) -> Option<Vec<u8>> {
         let me = self.custodian_id()?;
         let vault = self.vault_here();
         let seats = self.vault_seats_sorted(vault);
@@ -312,7 +312,7 @@ impl Node {
 
     /// Open an envelope [`Self::seal_to_vault_custodian`] sealed to THIS custodian — `None` off a custody seat, or
     /// for an envelope that is not this custodian's.
-    pub(crate) fn open_as_vault_custodian(&self, sealed: &[u8], max: usize) -> Option<Vec<u8>> {
+    pub fn open_as_vault_custodian(&self, sealed: &[u8], max: usize) -> Option<Vec<u8>> {
         let (_, dk) = self.bonded_custodian_identity()?;
         open_max(dk, sealed, max)
     }
@@ -516,7 +516,7 @@ impl Node {
     /// pair, the stakers' paid-out total — whose opening here does not open the chain's commitments. Empty on a node that is not a
     /// custodian, and on every custodian whose openings are current.
     #[must_use]
-    pub(crate) fn opening_share_asks(&self) -> Vec<OpeningShare> {
+    pub fn opening_share_asks(&self) -> Vec<OpeningShare> {
         let Some((me, _)) = self.bonded_custodian_identity() else {
             return Vec::new();
         };
@@ -552,7 +552,7 @@ impl Node {
     /// The answer to `ask`: this node's opening sealed to the asker, only when this node is a bonded custodian, its opening opens
     /// EXACTLY the commitments the ask names (the same chain state), and the asker is a bonded custodian with a registered custody key.
     #[must_use]
-    pub(crate) fn opening_share_answer(&self, ask: &OpeningShare) -> Option<OpeningShare> {
+    pub fn opening_share_answer(&self, ask: &OpeningShare) -> Option<OpeningShare> {
         let OpeningShare::Ask { kind, key, words, from } = ask else { return None };
         let (me, _) = self.bonded_custodian_identity()?;
         if me == from || self.opening_target(*kind, *key)? != *words {
@@ -585,7 +585,7 @@ impl Node {
 
     /// Take a give addressed to this custodian: `true` when it opened under this custodian's key, reproduces the chain's CURRENT
     /// commitments for that opening exactly, and was installed (and persisted). Anything else changes nothing.
-    pub(crate) fn opening_share_take(&mut self, give: &OpeningShare) -> bool {
+    pub fn opening_share_take(&mut self, give: &OpeningShare) -> bool {
         let OpeningShare::Give { kind, key, words, to, sealed } = give else { return false };
         let Some((me, dk)) = self.bonded_custodian_identity() else { return false };
         if me != to {

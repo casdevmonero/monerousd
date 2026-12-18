@@ -61,6 +61,8 @@ pub struct PegOutHeader {
     /// 2026-09-30: a 10⁹-unit note justified on a peer fed only the block). Always the signed out1, even when no change
     /// note rides (then it is credited nowhere).
     pub change_cm: [u8; 32],
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this burn's spend states (its `usdm_nullifier` is the note's tag for it).
+    pub tag_epoch: u64,
 }
 
 /// The EXACT payload type: header, the redeem-floor solvency carrier, the COMMITMENT to the foreign redeem
@@ -241,17 +243,24 @@ impl PegOutProofs {
         postcard::to_allocvec(self).ok()
     }
     /// One canonical, bounded proof bundle.
+    /// ⛔ A-F190 (lane o1, 2026-12-01): the burned note's member leg is demanded only BEFORE the switch. Under the constant chain a
+    /// spend carries no member leg (`membership_bind_for` is empty; NAMES-CANON-PEG: every custodian verified the burned note's held
+    /// wrapper before it signed, `Node::canon_leg_holds`, and the fold's per-leg wrapper rule judges its tag); the fold's own
+    /// NAMES-CANON-REST branch (node/ingest.rs) already skips the leg under the switch, but read it only AFTER this decode, which
+    /// refused every leg-less bundle first. READ (2026-12-01, before any run reached it): every Solstice cash-out object would have
+    /// been refused BadRequest at every node's fold once its claim got through (A-F188).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let p: Self = decode_exact(bytes)?;
         let max = crate::solvency::SolvencyProof::MAX_PROOF_BYTES;
-        let ok = [&p.solvency, &p.burn, &p.membership].iter().all(|c| !c.is_empty() && c.len() <= max) && p.tip.len() <= max;
+        let leg_ok = (!p.membership.is_empty() || crate::params::canon_live()) && p.membership.len() <= max;
+        let ok = [&p.solvency, &p.burn].iter().all(|c| !c.is_empty() && c.len() <= max) && leg_ok && p.tip.len() <= max;
         ok.then_some(p)
     }
     /// ⭐ THE STATELESS HALF: the committed burn destroys, into `out0_cm`, exactly the amount `burn_commit` hides, from the note
     /// `leaf_commit` names under nullifier `nf`, with the signed change `change_cm` as out1 and the protocol's fee.
     #[must_use]
-    pub fn burn_verifies(&self, nf: &[u8; 32], leaf_commit: crate::spend_frontier::Digest4, change_cm: &[u8; 32]) -> bool {
+    pub fn burn_verifies(&self, nf: &[u8; 32], leaf_commit: crate::spend_frontier::Digest4, change_cm: &[u8; 32], tag_epoch: u64) -> bool {
         let (Some(nfd), Some(o0), Some(o1)) = (
             crate::spend_frontier::cm_bytes_to_root(nf),
             crate::spend_frontier::cm_bytes_to_root(&self.out0_cm),
@@ -259,7 +268,7 @@ impl PegOutProofs {
         ) else {
             return false;
         };
-        burn_carrier_verifies(self.coin, &self.burn, o0, o1, nfd, leaf_commit, self.burn_commit)
+        burn_carrier_verifies(self.coin, &self.burn, o0, o1, nfd, leaf_commit, self.burn_commit, tag_epoch)
     }
 }
 
@@ -273,15 +282,17 @@ pub fn burn_carrier_verifies(
     nf: crate::spend_frontier::Digest4,
     leaf_commit: crate::spend_frontier::Digest4,
     burn_commit: crate::spend_frontier::Digest4,
+    // ⭐ B4: the epoch the burn's spend states
+    tag_epoch: u64,
 ) -> bool {
     // SAFE AT SCALE: `coin` is the LEDGER the burn pays from — a vault's own ledger above vault 0 (`peg::vault_ledger`).
     // The NOTE burned is the asset's: USDm and each coin are one asset on the chain, whatever vault pays them out.
     let Some(asset) = crate::peg::ledger_asset_checked(coin) else { return false };
     if asset == 0 {
-        return usdm_decider::whir_rec_block::verify_burn_validity_committed_bytes(carrier, out0, out1, nf, leaf_commit, burn_commit, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC);
+        return usdm_decider::whir_rec_block::verify_burn_validity_committed_bytes(carrier, out0, out1, nf, leaf_commit, burn_commit, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, tag_epoch);
     }
     crate::peg::PegLedger::is_coin_ledger(asset)
-        && usdm_decider::whir_rec_block::verify_asset_burn_committed_bytes(carrier, out0, out1, nf, leaf_commit, burn_commit, usdm_decider::whir_rec_block::wrapped_asset_tag_u32(asset))
+        && usdm_decider::whir_rec_block::verify_asset_burn_committed_bytes(carrier, out0, out1, nf, leaf_commit, burn_commit, usdm_decider::whir_rec_block::wrapped_asset_tag_u32(asset), tag_epoch)
 }
 
 /// The change owner a peg-out names: the canonical digest of the change note's clue, or all-zero when the object
@@ -447,7 +458,7 @@ mod tests {
             proposal_nonce: [2u8; 32],
             leaf_commit: usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]),
             change_owner: owner,
-            change_cm: signed_cm,
+            change_cm: signed_cm, tag_epoch: 0,
         };
         let a = vec![MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
         let tp = ticket_parts_for_test();
@@ -483,5 +494,31 @@ mod tests {
             Some(vec![(cm, clue)]),
             "the staged record is the object's own change and clue"
         );
+    }
+
+    /// ⛔ A-F190 (lane o1, 2026-12-01): under the constant chain a cash-out's proof bundle with no member leg decodes (the fold's
+    /// NAMES-CANON-REST branch then judges the burned note by its wrapper); before the switch the same bundle is refused and one with
+    /// its leg decodes; the solvency and burn carriers are demanded on both sides. RED before the fix: the decode demanded the leg
+    /// whatever the switch, so the fold refused every Solstice cash-out object BadRequest before its own switch branch ran.
+    /// TWO-PARTY-REVIEWED: one decode of the object's own bytes, run alike by the publishing custodian and every folding node; the
+    /// two-node proof is the btc-bridge lap (the burn folds on both nodes and the BTC arrives).
+    #[test]
+    fn a_f190_a_cash_outs_proof_bundle_without_a_member_leg_decodes_under_the_switch_and_only_there() {
+        let zero = usdm_decider::poseidon2_compress::zero_digest();
+        let bundle = PegOutProofs { solvency: vec![1u8; 64], burn_commit: zero, coin: 0, out0_cm: [0u8; 32], burn: vec![2u8; 64], membership: Vec::new(), tip: Vec::new() };
+        let with_leg = PegOutProofs { membership: vec![3u8; 16], tip: vec![4u8; 96], ..bundle.clone() };
+        let no_burn = PegOutProofs { burn: Vec::new(), ..bundle.clone() };
+        let bytes = bundle.encode().expect("encodes");
+        crate::params::set_canon_live_for_test(Some(true));
+        let under = PegOutProofs::decode(&bytes);
+        let under_no_burn = PegOutProofs::decode(&no_burn.encode().expect("encodes"));
+        crate::params::set_canon_live_for_test(Some(false));
+        let before = PegOutProofs::decode(&bytes);
+        let before_with_leg = PegOutProofs::decode(&with_leg.encode().expect("encodes"));
+        crate::params::set_canon_live_for_test(None);
+        assert_eq!(under.as_ref(), Some(&bundle), "⛔ A-F190: under the switch a cash-out bundle with no member leg is refused at decode");
+        assert!(under_no_burn.is_none(), "a bundle with no burn carrier is no cash-out on either side of the switch");
+        assert!(before.is_none(), "before the switch a bundle with no member leg is no binding");
+        assert_eq!(before_with_leg.as_ref(), Some(&with_leg), "before the switch a bundle with its leg decodes");
     }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-forget"
+description = "Enables the wallet_forget command without any pre-configured scope."
+commands.allow = ["wallet_forget"]
+
+[[permission]]
+identifier = "deny-wallet-forget"
+description = "Denies the wallet_forget command without any pre-configured scope."
+commands.deny = ["wallet_forget"]

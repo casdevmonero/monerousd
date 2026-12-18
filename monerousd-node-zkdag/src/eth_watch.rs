@@ -28,7 +28,7 @@
 //! BORROWED: THORChain's Bifrost observers (each node reads the foreign chain itself); Ethereum's `finalized` tag.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::eth_rpc::EthRpc;
@@ -45,7 +45,8 @@ struct DepositCache {
 }
 
 fn cache() -> MutexGuard<'static, DepositCache> {
-    static CACHE: OnceLock<Mutex<DepositCache>> = OnceLock::new();
+    // ⭐ ONE CACHE PER PROCESS (lane sim-mesh, 2026-12-08): in the mesh the SIMULATED process's own (`process_ctx::PerProcess`).
+    static CACHE: crate::process_ctx::PerProcess<Mutex<DepositCache>> = crate::process_ctx::PerProcess::new();
     let m = CACHE.get_or_init(|| Mutex::new(DepositCache::default()));
     // a poisoned lock still holds this node's own last readings; take it as it stands (the twins' rule)
     match m.lock() {
@@ -76,6 +77,20 @@ pub fn watch_issued_reserve(address: &str) -> bool {
 pub fn retire_reserve_watch(address: &str) {
     if let Some(k) = key_of(address) {
         let mut c = cache();
+        c.want.remove(&k);
+        c.seen.remove(&k);
+    }
+}
+
+/// ⭐ A-F351 — retire the watch of the deposit whose replay id is `d` (`peg::deposit_id_for_reserve_address` of its EIP-55 text,
+/// the one spelling a mint takes) once the chain applied its sweep's release (`Node::apply_release_confirm`): its matured figure,
+/// never below what the address once showed, leaves with it, so a later request at that address is judged on what it holds now,
+/// never on the swept deposit. Work: one hash per watched address (the open deposits).
+pub fn retire_deposit_id(d: &[u8; 32]) {
+    let id_of = |k: &str| crate::eth_vault::parse_address(k).map(|a| crate::peg::deposit_id_for_reserve_address(&crate::eth_vault::address_text(&a)));
+    let mut c = cache();
+    let hit: Vec<String> = c.want.iter().chain(c.seen.keys()).filter(|k| id_of(k.as_str()) == Some(*d)).cloned().collect();
+    for k in hit {
         c.want.remove(&k);
         c.seen.remove(&k);
     }
@@ -122,17 +137,20 @@ pub fn sweep_now(rpc: &EthRpc) {
 /// Start the self-maintaining sweep exactly once. A node with no Ethereum source (`MONEROUSD_ETH_RPC_URL`) sweeps
 /// nothing. Idempotent.
 pub fn start_deposit_watch() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
+    // ⭐ ONE WATCHER PER PROCESS, running AS that process (lane sim-mesh, 2026-12-08; `process_ctx`).
+    static STARTED: crate::process_ctx::PerProcess<std::sync::atomic::AtomicBool> = crate::process_ctx::PerProcess::new();
+    if STARTED.get_or_init(|| std::sync::atomic::AtomicBool::new(false)).swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| loop {
+    let pctx = crate::process_ctx::ProcessCtx::capture();
+    std::thread::spawn(move || loop {
+        pctx.adopt(); // every pass runs as the process that started the watcher (idempotent; a daemon: no-op)
         if !cache().want.is_empty() {
             if let Some(rpc) = EthRpc::from_env() {
                 sweep_now(&rpc);
             }
         }
-        std::thread::sleep(SWEEP_EVERY);
+        crate::process_ctx::nap(SWEEP_EVERY);
     });
 }
 

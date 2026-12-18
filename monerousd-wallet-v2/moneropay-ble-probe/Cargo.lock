@@ -5524,6 +5524,7 @@ version = "0.1.0"
 dependencies = [
  "arti-client",
  "blake3",
+ "data-encoding",
  "futures",
  "k256",
  "p3-field",

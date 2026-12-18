@@ -73,7 +73,7 @@ impl MinerPayoutTx {
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<MinerPayoutTx> {
         let p: MinerPayoutTx = crate::chain_object::decode_exact(bytes)?;
-        let width_ok = p.note.len() == crate::cover::PQ_NOTE_BYTES || p.note.len() == crate::chain_object::NOTE_REF_BYTES;
+        let width_ok = p.note.len() == crate::cover::PQ_NOTE_BYTES || p.note.len() == crate::faucet::PAIR_NOTE_BYTES || p.note.len() == crate::chain_object::NOTE_REF_BYTES;
         if !width_ok
             || p.owner_clue.is_empty()
             || p.owner_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX
@@ -124,17 +124,11 @@ impl MinerPayoutTx {
         if amount == 0 {
             return None;
         }
-        let (note, opening) = crate::faucet::seal_asset_note(
-            &recipient.scan_ek,
-            &recipient.spk,
-            amount,
-            usdm_decider::whir_rec_block::USDM_ASSET_TAG,
-            seal_seed,
-        )?;
+        let (note, opening) = crate::satoshi::seal_reward_note(recipient, index, amount, usdm_decider::whir_rec_block::USDM_ASSET_TAG, seal_seed)?;
         let p = MinerPayoutTx {
             key,
             amount,
-            note: note.to_vec(),
+            note,
             opening: crate::spend_frontier::leaf_to_cm_bytes(opening),
             owner_clue: crate::satoshi::reward_clue(&recipient.sat_loc_sk, index),
         };

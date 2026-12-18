@@ -170,6 +170,10 @@ pub struct Record {
     pub seq: u64,
     pub pow_nonce: u64,
     pub epoch_nonce: u64,
+    /// ⭐⭐ SOLSTICE LEAF-TO-PROVER — the proving threads this node offers pushed payments (`node_runtime::offered_prove_threads`), at
+    /// most `peer_directory::PROVE_THREADS_MAX`, 0 for none and for a relay hop's record; a leafed push is aimed by it
+    /// (`View::weighted_prover`). Signed with the record. FORMAT (Solstice).
+    pub prove: u32,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -208,6 +212,7 @@ fn signed_part(r: &Record) -> Vec<u8> {
     m.extend_from_slice(&r.seq.to_le_bytes());
     m.extend_from_slice(&r.pow_nonce.to_le_bytes());
     m.extend_from_slice(&r.epoch_nonce.to_le_bytes());
+    m.extend_from_slice(&r.prove.to_le_bytes());
     m
 }
 
@@ -263,7 +268,12 @@ fn parse(c: &mut Cur) -> Option<Record> {
     let seq = c.u64()?;
     let pow_nonce = c.u64()?;
     let epoch_nonce = c.u64()?;
-    Some(Record { dsa_pk, epoch, kem_pk, carriers, seq, pow_nonce, epoch_nonce })
+    let p = c.take(4)?;
+    let prove = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    if prove > crate::peer_directory::PROVE_THREADS_MAX {
+        return None; // a claim past the cap is malformed, never clamped
+    }
+    Some(Record { dsa_pk, epoch, kem_pk, carriers, seq, pow_nonce, epoch_nonce, prove })
 }
 
 /// The record's one door. Cheapest checks first: exact shape, then work, then epoch, then the signature. `now_epoch` is
@@ -320,6 +330,7 @@ mod tests {
             seq: 1,
             pow_nonce: i.pow_nonce,
             epoch_nonce: mine_epoch_work(&i.dsa_pk, epoch),
+            prove: 0,
         }
     }
 
@@ -342,6 +353,19 @@ mod tests {
         let mut long = enc.clone();
         long.push(0);
         assert_eq!(verify_record(&long, Some(100)), Err(RecordRefused::Malformed));
+
+        // ⭐⭐ LEAF-TO-PROVER: the offered threads are signed (a changed claim is refused) and a claim past the cap does not parse
+        let mut p = r.clone();
+        p.prove = 64;
+        let penc = encode_signed(&p, &i.dsa_sk).unwrap();
+        assert_eq!(verify_record(&penc, Some(100)).map(|x| x.prove), Ok(64), "CALIBRATION: an offered claim round-trips");
+        let mut moved = penc.clone();
+        let at = penc.len() - DSA_SIG - 4;
+        moved[at] ^= 1;
+        assert!(verify_record(&moved, Some(100)).is_err(), "⛔ a changed proving claim was believed");
+        p.prove = crate::peer_directory::PROVE_THREADS_MAX + 1;
+        let over = encode_signed(&p, &i.dsa_sk).unwrap();
+        assert_eq!(verify_record(&over, Some(100)), Err(RecordRefused::Malformed), "⛔ a claim past the cap was taken");
 
         // Another key's signature over this key's record.
         let other = identity("forgery-b");

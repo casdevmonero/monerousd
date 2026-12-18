@@ -43,7 +43,12 @@ use crate::chain_object::{decode_exact, Class};
 
 /// Every class the mempool may carry. Exhaustive by construction: `Class` has no `_` arm anywhere in this
 /// file, so adding a sixth class breaks the build here until it is given a canonical value.
-pub const CLASSES: [Class; 56] = [
+pub const CLASSES: [Class; 61] = [
+    // ⭐ SOLSTICE V2 — a span's proof, listed the day the class landed.
+    Class::SpanProof,
+    // ⭐ SOLSTICE U1e-d — a span's merged proof over every shard (moves no value: a proven state transition), listed the day the
+    // class landed.
+    Class::SpanMerge,
     // ⭐ A-F114 — a payout's release, listed the day the class landed.
     Class::ReleaseConfirm,
     // ⭐ SAFE AT SCALE, stage three — part of a vault's ledgers moves to another vault, listed the day the class landed.
@@ -100,6 +105,8 @@ pub const CLASSES: [Class; 56] = [
     Class::SatoshiReward,
     // ⭐ §BR-11 — the miner pool's per-block payout (credit-set only, never pooled), listed the day the class landed.
     Class::MinerPayout,
+    // ⭐ V8 prover market piece 3 — one paid merge's payout (credit-set only, never pooled), listed the day the class landed.
+    Class::ProverPayout,
     // ⭐ §BR-3 17.3 — the delegated-SAT conversion, listed the day the class landed.
     Class::SatDelegation,
     // ⭐ §BR-3 17.6 — a validator's own-weight yield claim, listed the day the class landed.
@@ -114,6 +121,10 @@ pub const CLASSES: [Class; 56] = [
     Class::ReleaseAttestation,
     // ⭐ §BR-9a — a custodian's epoch-key deal, listed the day the class landed.
     Class::EpochKeyDeal,
+    // ⭐⭐ A-F227: an epoch-key re-deal to the custody bonded since, listed the day the class landed.
+    Class::EpochKeyRedeal,
+    // ⭐⭐ BRIDGE-COVER: a vault's cover for the open payout quarter, listed the day the class landed.
+    Class::VaultCover,
     // ⭐ §BR-9a — an epoch-key dealer's fraud proof, listed the day the class landed.
     Class::EpochKeyFraud,
     Class::SatBond,
@@ -157,7 +168,9 @@ fn defi_order_fixture() -> crate::defi_batch::DefiOrderTx {
         leaf_commit: [6; 8],
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
-        index: 0,
+        index: 0, tag_epoch: 0,
+        change_note: vec![7u8; crate::cover::PQ_NOTE_BYTES],
+        change_clue: vec![8u8; crate::peg_in_tx::OWNER_CLUE_MAX],
     }
 }
 
@@ -175,7 +188,7 @@ fn defi_claim_fixture() -> crate::defi_batch::DefiClaimTx {
         mint_carrier: Vec::new(),
         note: vec![5u8; crate::cover::PQ_NOTE_BYTES],
         // a claim's clue is exactly the fixed width (`DefiClaimTx::shaped`, since ad8bef16): see `Class::DefiClaim` below
-        owner_clue: vec![6u8; crate::peg_in_tx::OWNER_CLUE_MAX],
+        owner_clue: vec![6u8; crate::peg_in_tx::OWNER_CLUE_MAX], tag_epoch: 0,
     }
 }
 
@@ -206,7 +219,13 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 pubkey: pk,
                 sig: vec![6u8; 8],
                 owner_clue: vec![3u8; 4],
-                rebond: None,
+                rebond: None, tag_epoch: 0,
+                // A-F185: the decoder refuses an unusable header, so the canonical bond carries real-shaped keys
+                custody: crate::sat_bond_tx::BondCustody {
+                    secp33: vec![2u8; crate::membership_bond_tx::CUSTODY_POINT_BYTES],
+                    ed32: [9u8; 32],
+                    kem_ek: crate::pqkem::keypair().0,
+                },
             }
             .encode()
         }
@@ -221,6 +240,12 @@ pub fn canonical(class: Class) -> Vec<u8> {
         Class::MinerPayout => crate::miner_payout_tx::MinerPayoutTx {
             key: 0,
             amount: 1,
+            note: vec![1u8; crate::cover::PQ_NOTE_BYTES],
+            opening: [2u8; 32],
+            owner_clue: vec![3u8; 4],
+        }
+        .encode(),
+        Class::ProverPayout => crate::prover_payout_tx::ProverPayoutTx {
             note: vec![1u8; crate::cover::PQ_NOTE_BYTES],
             opening: [2u8; 32],
             owner_clue: vec![3u8; 4],
@@ -243,7 +268,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
             sig: vec![4u8; crate::theft_tx::ML_DSA_65_SIG_BYTES],
         }
         .encode(),
-        Class::EpochKeyDeal => crate::epoch_deal_tx::EpochKeyDealTx {
+        Class::EpochKeyDeal | Class::EpochKeyRedeal => crate::epoch_deal_tx::EpochKeyDealTx {
             vid: [0u8; 32],
             epoch: 0,
             b: vec![0u8; crate::epoch_key::B_BYTES],
@@ -268,7 +293,8 @@ pub fn canonical(class: Class) -> Vec<u8> {
             nullifier: [0u8; 32],
             input_opening: [0u8; 32],
             lc_blind: [0u8; 32],
-            carrier: vec![2u8; 4],
+            carrier: vec![2u8; 4], tag_epoch: 0,
+            input_nf: [0u8; 32],
         }
         .encode(),
         Class::BountyPayout => crate::bounty_payout_tx::BountyPayoutTx {
@@ -307,7 +333,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
             yield_note: vec![],
             yield_carrier: vec![],
             yield_clue: vec![],
-            uptime: (0, 0),
+            uptime: (0, 0), tag_epoch: 0,
         }
         .encode(),
         // LIQUIDATION §10.2: the smallest IN-BOUNDS pool withdrawal.
@@ -327,7 +353,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 redeem_commit: [11u8; 32],
                 new_t: lanes(&[12, 0, 0, 0]),
                 pb: lanes(&[13, 0, 0, 0]),
-                sb: lanes(&[14, 0, 0, 0]),
+                sb: lanes(&[14, 0, 0, 0]), tag_epoch: 0,
             };
             let mut out = crate::spend_frontier::leaf_to_cm_bytes(h.out_cm).to_vec();
             out.resize(48, 9);
@@ -359,7 +385,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 dv: lanes(&[6, 0, 0, 0]),
                 pd: lanes(&[7, 0, 0, 0]),
                 sd: lanes(&[8, 0, 0, 0]),
-                new_t: lanes(&[9, 0, 0, 0]),
+                new_t: lanes(&[9, 0, 0, 0]), tag_epoch: 0,
             };
             let note_of = |cm: crate::spend_frontier::Digest4, fill: u8| {
                 let mut n = crate::spend_frontier::leaf_to_cm_bytes(cm).to_vec();
@@ -413,6 +439,31 @@ pub fn canonical(class: Class) -> Vec<u8> {
             height: 7,
             sig: vec![3u8; crate::finality_vote_tx::ML_DSA_65_SIG_LEN],
         }),
+        // FIN-ROSTER-CARRIED: the smallest attestation its strict decoder accepts (exact widths, a nonzero digest)
+        Class::RosterAttest => postcard::to_allocvec(&crate::roster_attest_tx::RosterAttest {
+            pubkey: vec![1u8; crate::finality_vote_tx::ML_DSA_65_PK_LEN],
+            epoch: 3,
+            digest: [7u8; 32],
+            sig: vec![3u8; crate::finality_vote_tx::ML_DSA_65_SIG_LEN],
+        })
+        .unwrap_or_default(),
+        // FIN-CERT-CARRIED: the smallest certificate its decoder takes (one tag, one lock of exact widths)
+        Class::LockCert => crate::spend_lock::LockCertificate {
+            tags: vec![[1u8; 32]],
+            out0_cm: [2u8; 32],
+            out1_cm: [3u8; 32],
+            expiry: 9,
+            locks: vec![crate::spend_lock::SpendLock { pubkey: vec![1u8; crate::finality_vote_tx::ML_DSA_65_PK_LEN], statement: [4u8; 32], expiry: 9, sig: vec![3u8; crate::finality_vote_tx::ML_DSA_65_SIG_LEN], round: None }],
+        }
+        .to_wire(),
+        // RL1: the smallest delegation its strict decoder accepts (exact widths, a vote key that decodes)
+        Class::VoteKey => postcard::to_allocvec(&crate::vote_key_tx::VoteKeyDelegation {
+            pubkey: vec![1u8; crate::finality_vote_tx::ML_DSA_65_PK_LEN],
+            serial: 1,
+            vote_pk: postcard::to_allocvec(&usdm_decider::vote_sig::VoteKey::generate([3; 32], 2).expect("a small vote key").public()).unwrap_or_default(),
+            sig: vec![3u8; crate::finality_vote_tx::ML_DSA_65_SIG_LEN],
+        })
+        .unwrap_or_default(),
         // ⛔ DB-274 P4b (§8.15) — the evidence's REAL wire type, dull-but-well-formed: ascending offenders and one
         // attestor of the exact ML-DSA-65 widths. `decode` never checks the signatures (the fold's tally does), so the
         // property under test here is the TAIL alone.
@@ -454,7 +505,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 payout_note: vec![8u8; 4],
                 membership_carrier: Vec::new(),
                 membership_tip: Vec::new(),
-                payout_clue: vec![9u8; 4],
+                payout_clue: vec![9u8; 4], tag_epoch: 0,
             };
             postcard::to_stdvec(&v).expect("the canonical order wire encodes")
         }
@@ -469,6 +520,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 new_reserve_commit: usdm_decider::poseidon2_compress::lanes_of(&[1, 0, 0, 0]),
                 new_minted_commit: usdm_decider::poseidon2_compress::lanes_of(&[2, 0, 0, 0]),
                 delta_commit: usdm_decider::poseidon2_compress::lanes_of(&[7, 0, 0, 0]),
+                slot_tag: crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[0x51, 7, 0, 0])),
             };
             let att = vec![crate::psm::MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
             // DB-273 §19 L1: the owner clue is the payload's last element (the TAIL the family pads after).
@@ -485,6 +537,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 new_minted_commit: usdm_decider::poseidon2_compress::lanes_of(&[2, 0, 0, 0]),
                 delta_commit: usdm_decider::poseidon2_compress::lanes_of(&[7, 0, 0, 0]),
                 proposal_nonce: [3u8; 32],
+                slot_tag: crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[0x51, 7, 0, 0])),
             };
             let att = vec![crate::psm::MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
             // DB-273 §19 L1: the owner clue is the payload's last element (the TAIL the family pads after).
@@ -502,7 +555,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 // DB-273 §19.3 L2: the change owner the carried clue must open.
                 change_owner: crate::peg_out_tx::change_owner_of(&[0xC7u8; 16]),
                 // DB-365: the change note's commitment — the front of the carried note below.
-                change_cm: crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[4, 0, 0, 0])),
+                change_cm: crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[4, 0, 0, 0])), tag_epoch: 0,
             };
             let att = vec![crate::psm::MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
             let mut change = h.change_cm.to_vec();
@@ -521,7 +574,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 out1_cm: lanes(&[4, 0, 0, 0]),
                 leaf_commit: lanes(&[5, 0, 0, 0]),
                 reward_commit: lanes(&[6, 0, 0, 0]),
-                new_paid_commit: lanes(&[2, 0, 0, 0]),
+                new_paid_commit: lanes(&[2, 0, 0, 0]), tag_epoch: 0,
             };
             let note_of = |cm: crate::spend_frontier::Digest4, fill: u8| {
                 let mut n = crate::spend_frontier::leaf_to_cm_bytes(cm).to_vec();
@@ -561,6 +614,11 @@ pub fn canonical(class: Class) -> Vec<u8> {
             let att = vec![crate::psm::MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
             crate::vault_merge_tx::VaultMerge { header, legs, ride: Vec::new(), release: att.clone(), accept: att }.encode()
         }
+        Class::VaultCover => {
+            // The real encoder, on the smallest object the strict decoder accepts: a quarter and a ride with both proofs.
+            let ride = crate::peg::VaultRide { vault: 1, sum_commit: crate::spend_frontier::Digest4::default(), sum: vec![3u8; 4], bound: vec![4u8; 4] };
+            crate::vault_cover_tx::VaultCover { period: 0, ride }.encode()
+        }
         Class::VaultRebalance => {
             // The real encoder, on the smallest object the strict decoder accepts: a carve between two distinct vaults,
             // ONE leg (a custody-funded ledger kind, its part, its pair after and its two proofs), one attestation.
@@ -578,6 +636,14 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 attestors: vec![crate::psm::MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }],
             }
             .encode()
+        }
+        Class::SpanProof => {
+            // The real encoder on the smallest well-formed proof object (its proof bytes judged at the fold, not here).
+            postcard::to_allocvec(&usdm_agg::span_fold_ssa::SpanProof { span: 0, chain: Vec::new(), ts: Vec::new(), c_end: [0; 8], root: vec![1], parts: Vec::new(), shard: 0, ls: Vec::new(), s_root: [0; 8], paths: Vec::new(), i_close: [0; 8], w_close: 0, cert_proofs: Vec::new() }).expect("encodes")
+        }
+        Class::SpanMerge => {
+            // The real encoder on the smallest well-formed merged proof (its root judged at the fold, not here).
+            postcard::to_allocvec(&usdm_agg::span_merge::SpanMergeProof { span: 0, k: 1, g_end: [0; 8], e_end: [0; 8], root: vec![1], reshard: None, fees_w: 0 }).expect("encodes")
         }
         Class::ReleaseConfirm => {
             // The real encoder, on the smallest object the strict decoder accepts: one released burn.
@@ -674,7 +740,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
             sat_clue: vec![7u8; 8],
             new_minted_commit: usdm_decider::poseidon2_compress::lanes_of(&[3, 0, 0, 0]),
             retire_leg: vec![6u8; 4],
-            attestors: vec![(vec![4u8; 4], vec![5u8; 4])],
+            attestors: vec![(vec![4u8; 4], vec![5u8; 4])], tag_epoch: 0,
         }
         .encode(),
         Class::DecoyBatch => crate::decoy_tx::DecoyBatchTx {
@@ -693,13 +759,15 @@ pub fn canonical(class: Class) -> Vec<u8> {
             let base = [8u8; 32];
             let dep = crate::unit_open_tx::unit_deposit_id(&base, &terms, &[0x31u8; 32]);
             let clue = vec![0xC7u8; 16];
+            let slot_tag = crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[0x51, 7, 1, 0]));
             let h = crate::peg_in_tx::PegInHeader {
                 deposit_id: dep,
-                recipient: crate::peg::peg_in_recipient(&dep, &clue),
+                recipient: crate::peg::peg_in_recipient(&dep, &clue, &slot_tag),
                 new_reserve_commit: usdm_decider::poseidon2_compress::lanes_of(&[1, 0, 0, 0]),
                 new_minted_commit: usdm_decider::poseidon2_compress::lanes_of(&[2, 0, 0, 0]),
                 delta_commit: usdm_decider::poseidon2_compress::lanes_of(&[7, 0, 0, 0]),
                 proposal_nonce: [3u8; 32],
+                slot_tag,
             };
             let att = vec![crate::psm::MintAttestor { pubkey: vec![1u8; 4], sig: vec![2u8; 4] }];
             let peg_in = crate::peg_in_tx::encode(&h, &[3u8; 8], &[4u8; 8], &[5u8; 8], &att, &[9u8; 48], &[], &clue);
@@ -733,7 +801,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 new_reserve_commit: z,
                 retire_leg: vec![12u8; 8],
                 release_leg: vec![13u8; 8],
-                attestors: vec![(vec![4u8; 4], vec![5u8; 4])],
+                attestors: vec![(vec![4u8; 4], vec![5u8; 4])], tag_epoch: 0,
             }
             .encode()
             .expect("the sample encodes")
@@ -932,7 +1000,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 // cannot find"); the four-byte fixture here was refused at the door and stopped this family at this
                 // class (MEASURED 2026-11-11 on main 258422bf plus lane vaults' commits, none of which touch this class:
                 // the canonical-decodes pin was red here and never reached the classes after it)
-                owner_clue: vec![5u8; crate::peg_in_tx::OWNER_CLUE_MAX],
+                owner_clue: vec![5u8; crate::peg_in_tx::OWNER_CLUE_MAX], tag_epoch: 0,
             };
             postcard::to_stdvec(&v).expect("the canonical claim encodes")
         }
@@ -981,7 +1049,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 tip_root: usdm_decider::poseidon2_compress::zero_digest(),
                 tip_acc: usdm_decider::poseidon2_compress::zero_digest(),
                 owner_clues: vec![vec![3u8; 4], vec![4u8; 4]],
-                slot_tag: None,
+                slot_tag: None, tag_epoch: 0,
             };
             postcard::to_stdvec(&v).expect("the canonical asset transfer encodes")
         }
@@ -1006,7 +1074,7 @@ pub fn canonical(class: Class) -> Vec<u8> {
                 taker_membership_carrier: Vec::new(),
                 taker_membership_tip: Vec::new(),
                 notes: [vec![1u8; 4], vec![2u8; 4], vec![3u8; 4]],
-                owner_clues: [vec![4u8; 4], vec![5u8; 4], vec![6u8; 4]],
+                owner_clues: [vec![4u8; 4], vec![5u8; 4], vec![6u8; 4]], tag_epoch: 0,
             };
             postcard::to_stdvec(&v).expect("the canonical order fill encodes")
         }
@@ -1028,8 +1096,11 @@ pub fn current_door_accepts(class: Class, bytes: &[u8]) -> bool {
         Class::DefiSlots => crate::defi_batch::DefiSlotsTx::decode(bytes).is_some(),
         Class::DefiEarnEpoch => crate::defi_batch::DefiEarnEpochTx::decode(bytes).is_some(),
         Class::VaultMerge => crate::vault_merge_tx::decode(bytes).is_some(),
+        Class::VaultCover => crate::vault_cover_tx::decode(bytes).is_some(),
         Class::ReserveCost => crate::reserve_cost_tx::decode(bytes).is_some(),
         Class::ReleaseConfirm => crate::release_confirm_tx::ReleaseConfirmTx::decode(bytes).is_some(),
+        Class::SpanProof => postcard::from_bytes::<usdm_agg::span_fold_ssa::SpanProof>(bytes).is_ok(),
+        Class::SpanMerge => postcard::from_bytes::<usdm_agg::span_merge::SpanMergeProof>(bytes).is_ok(),
         Class::VaultKey => crate::vault_key_tx::decode(bytes).is_some(),
         Class::VaultRebalance => crate::vault_rebalance_tx::decode(bytes).is_some(),
         Class::PoolWithdraw => crate::pool_tx::decode_withdraw(bytes).is_some(),
@@ -1037,6 +1108,9 @@ pub fn current_door_accepts(class: Class, bytes: &[u8]) -> bool {
         Class::MembershipBond => crate::membership_bond_tx::decode(bytes).is_some(),
         Class::Equivocation => crate::equivocation_tx::decode(bytes).is_some(),
         Class::FinalityVote => crate::finality_vote_tx::decode(bytes).is_some(),
+        Class::RosterAttest => crate::roster_attest_tx::decode(bytes).is_some(),
+        Class::LockCert => crate::spend_lock::LockCertificate::from_wire(bytes).is_some(),
+        Class::VoteKey => crate::vote_key_tx::decode(bytes).is_some(),
         Class::ReserveTheft => crate::theft_tx::decode(bytes).is_some(),
         Class::BondTransition => crate::note_transition::BondTransition::decode(bytes).is_some(),
         Class::OrderPost => decode_exact::<crate::order_book::OrderWire>(bytes).is_some(),
@@ -1051,13 +1125,14 @@ pub fn current_door_accepts(class: Class, bytes: &[u8]) -> bool {
         Class::AssetMint => decode_exact::<crate::asset_tx::AssetMintTx>(bytes).is_some(),
         Class::SatoshiReward => decode_exact::<crate::satoshi::SatoshiRewardTx>(bytes).is_some(),
         Class::MinerPayout => decode_exact::<crate::miner_payout_tx::MinerPayoutTx>(bytes).is_some(),
+        Class::ProverPayout => decode_exact::<crate::prover_payout_tx::ProverPayoutTx>(bytes).is_some(),
         Class::SatDelegation => decode_exact::<crate::sat_delegation_tx::SatDelegationTx>(bytes).is_some(),
         Class::BondYieldClaim => decode_exact::<crate::bond_yield_claim_tx::BondYieldClaimTx>(bytes).is_some(),
         Class::BountyPayout => decode_exact::<crate::bounty_payout_tx::BountyPayoutTx>(bytes).is_some(),
         Class::SatSetAside => decode_exact::<crate::sat_set_aside::SatSetAsideTx>(bytes).is_some(),
         Class::DeploymentSignal => decode_exact::<crate::deployment_signal_tx::DeploymentSignalTx>(bytes).is_some(),
         Class::ReleaseAttestation => decode_exact::<crate::release_attestation_tx::ReleaseAttestationTx>(bytes).is_some(),
-        Class::EpochKeyDeal => decode_exact::<crate::epoch_deal_tx::EpochKeyDealTx>(bytes).is_some(),
+        Class::EpochKeyDeal | Class::EpochKeyRedeal => decode_exact::<crate::epoch_deal_tx::EpochKeyDealTx>(bytes).is_some(),
         Class::EpochKeyFraud => crate::epoch_fraud_tx::decode(bytes).is_some(),
         Class::SatBond => decode_exact::<crate::sat_bond_tx::SatBondTx>(bytes).is_some(),
         Class::AssetSpend => decode_exact::<crate::asset_tx::AssetSpendTx>(bytes).is_some(),
@@ -1105,8 +1180,11 @@ pub fn prefix_door_accepts(class: Class, bytes: &[u8]) -> bool {
         Class::DefiSlots => postcard::from_bytes::<crate::defi_batch::DefiSlotsTx>(bytes).is_ok(),
         Class::DefiEarnEpoch => postcard::from_bytes::<crate::defi_batch::DefiEarnEpochTx>(bytes).is_ok(),
         Class::VaultMerge => postcard::from_bytes::<crate::vault_merge_tx::VaultMergePayload>(bytes).is_ok(),
+        Class::VaultCover => postcard::from_bytes::<crate::vault_cover_tx::VaultCoverPayload>(bytes).is_ok(),
         Class::ReserveCost => postcard::from_bytes::<crate::reserve_cost_tx::ReserveCostPayload>(bytes).is_ok(),
         Class::ReleaseConfirm => postcard::from_bytes::<crate::release_confirm_tx::ReleaseConfirmTx>(bytes).is_ok(),
+        Class::SpanProof => postcard::from_bytes::<usdm_agg::span_fold_ssa::SpanProof>(bytes).is_ok(),
+        Class::SpanMerge => postcard::from_bytes::<usdm_agg::span_merge::SpanMergeProof>(bytes).is_ok(),
         Class::VaultKey => postcard::from_bytes::<crate::vault_key_tx::VaultKeyPayload>(bytes).is_ok(),
         Class::VaultRebalance => postcard::from_bytes::<crate::vault_rebalance_tx::VaultRebalancePayload>(bytes).is_ok(),
         Class::PoolWithdraw => postcard::from_bytes::<crate::pool_tx::PoolWithdrawPayload>(bytes).is_ok(),
@@ -1120,6 +1198,9 @@ pub fn prefix_door_accepts(class: Class, bytes: &[u8]) -> bool {
             postcard::from_bytes::<crate::equivocation_tx::EquivocationPayload>(bytes).is_ok()
         }
         Class::FinalityVote => postcard::from_bytes::<crate::validator::VoteCert>(bytes).is_ok(),
+        Class::RosterAttest => postcard::from_bytes::<crate::roster_attest_tx::RosterAttest>(bytes).is_ok(),
+        Class::VoteKey => postcard::from_bytes::<crate::vote_key_tx::VoteKeyDelegation>(bytes).is_ok(),
+        Class::LockCert => crate::spend_lock::LockCertificate::from_wire(bytes).is_some(),
         Class::ReserveTheft => postcard::from_bytes::<crate::theft_tx::ReserveTheftPayload>(bytes).is_ok(),
         Class::BondTransition => postcard::from_bytes::<crate::note_transition::BondTransition>(bytes).is_ok(),
         Class::OrderPost => postcard::from_bytes::<crate::order_book::OrderWire>(bytes).is_ok(),
@@ -1134,13 +1215,14 @@ pub fn prefix_door_accepts(class: Class, bytes: &[u8]) -> bool {
         Class::AssetMint => postcard::from_bytes::<crate::asset_tx::AssetMintTx>(bytes).is_ok(),
         Class::SatoshiReward => postcard::from_bytes::<crate::satoshi::SatoshiRewardTx>(bytes).is_ok(),
         Class::MinerPayout => postcard::from_bytes::<crate::miner_payout_tx::MinerPayoutTx>(bytes).is_ok(),
+        Class::ProverPayout => postcard::from_bytes::<crate::prover_payout_tx::ProverPayoutTx>(bytes).is_ok(),
         Class::SatDelegation => postcard::from_bytes::<crate::sat_delegation_tx::SatDelegationTx>(bytes).is_ok(),
         Class::BondYieldClaim => postcard::from_bytes::<crate::bond_yield_claim_tx::BondYieldClaimTx>(bytes).is_ok(),
         Class::BountyPayout => postcard::from_bytes::<crate::bounty_payout_tx::BountyPayoutTx>(bytes).is_ok(),
         Class::SatSetAside => postcard::from_bytes::<crate::sat_set_aside::SatSetAsideTx>(bytes).is_ok(),
         Class::DeploymentSignal => postcard::from_bytes::<crate::deployment_signal_tx::DeploymentSignalTx>(bytes).is_ok(),
         Class::ReleaseAttestation => postcard::from_bytes::<crate::release_attestation_tx::ReleaseAttestationTx>(bytes).is_ok(),
-        Class::EpochKeyDeal => postcard::from_bytes::<crate::epoch_deal_tx::EpochKeyDealTx>(bytes).is_ok(),
+        Class::EpochKeyDeal | Class::EpochKeyRedeal => postcard::from_bytes::<crate::epoch_deal_tx::EpochKeyDealTx>(bytes).is_ok(),
         Class::EpochKeyFraud => postcard::from_bytes::<crate::epoch_release::FraudProof>(bytes).is_ok(),
         Class::SatBond => postcard::from_bytes::<crate::sat_bond_tx::SatBondTx>(bytes).is_ok(),
         Class::AssetSpend => postcard::from_bytes::<crate::asset_tx::AssetSpendTx>(bytes).is_ok(),
@@ -1207,8 +1289,11 @@ pub fn class_name(class: Class) -> &'static str {
         Class::DefiSlots => "DefiSlots",
         Class::DefiEarnEpoch => "DefiEarnEpoch",
         Class::VaultMerge => "VaultMerge",
+        Class::VaultCover => "VaultCover",
         Class::ReserveCost => "ReserveCost",
         Class::ReleaseConfirm => "ReleaseConfirm",
+        Class::SpanProof => "SpanProof",
+        Class::SpanMerge => "SpanMerge",
         Class::VaultKey => "VaultKey",
         Class::VaultRebalance => "VaultRebalance",
         Class::PoolWithdraw => "PoolWithdraw",
@@ -1216,6 +1301,9 @@ pub fn class_name(class: Class) -> &'static str {
         Class::MembershipBond => "MembershipBond",
         Class::Equivocation => "Equivocation",
         Class::FinalityVote => "FinalityVote",
+        Class::RosterAttest => "RosterAttest",
+        Class::LockCert => "LockCert",
+        Class::VoteKey => "VoteKey",
         Class::ReserveTheft => "ReserveTheft",
         Class::BondTransition => "BondTransition",
         Class::OrderFill => "OrderFill",
@@ -1231,6 +1319,7 @@ pub fn class_name(class: Class) -> &'static str {
         Class::AssetMint => "AssetMint",
         Class::SatoshiReward => "SatoshiReward",
         Class::MinerPayout => "MinerPayout",
+        Class::ProverPayout => "ProverPayout",
         Class::SatDelegation => "SatDelegation",
         Class::BondYieldClaim => "BondYieldClaim",
         Class::BountyPayout => "BountyPayout",
@@ -1238,6 +1327,7 @@ pub fn class_name(class: Class) -> &'static str {
         Class::DeploymentSignal => "DeploymentSignal",
         Class::ReleaseAttestation => "ReleaseAttestation",
         Class::EpochKeyDeal => "EpochKeyDeal",
+        Class::EpochKeyRedeal => "EpochKeyRedeal",
         Class::EpochKeyFraud => "EpochKeyFraud",
         Class::SatBond => "SatBond",
         Class::AssetSpend => "AssetSpend",

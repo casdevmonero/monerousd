@@ -11,6 +11,9 @@ categories.workspace = true
 
 [features]
 parallel = ["p3-maybe-rayon/parallel"]
+# ⛔ SIMULATOR ONLY: the real-work tripwire (src/real_work.rs). Enabled only by usdm-decider's `sim-double`, which only the
+# node's TEST builds and the wallet's harness builds turn on; no release binary carries it.
+sim-tripwire = []
 
 [dependencies]
 hashbrown.workspace = true

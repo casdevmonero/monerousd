@@ -560,8 +560,13 @@ mod tests {
     fn duplicate_votes_are_idempotent_and_spacing_retunes() {
         let mut params = ChainParams::default();
         let mut gov = Governance::new();
+        // FIXTURE-DEFECT (lane o1, 2026-11-30): this retuned to 500 ms, the target until A-F60 derived it from the network.
+        // Since then no vote may set a pace below the derived floor (`governance_set_target_spacing_ms`), so the enact
+        // answered `Rejected(SpacingBelowNetwork(1953))` (MEASURED on main 075a941f and on the upgrade branch). The retune
+        // this pin is about is a LEGAL one; the refusal it ran into had no pin of its own and is the control at the end.
+        let retune = 2 * crate::dag::MESH_TARGET_SPACING_MS;
         let id = gov
-            .propose(ParamChange::SetTargetSpacingMs(500))
+            .propose(ParamChange::SetTargetSpacingMs(retune))
             .expect("constitutional");
         // a single miner keeps voting — weight counts ONCE (2000 of a 6000 total = 1/3, short).
         gov.vote(&id, Chamber::Miners, who(1), 2000);
@@ -578,7 +583,21 @@ mod tests {
             gov.try_enact(&id, &mut params, 6000, 6000),
             Some(EnactOutcome::Enacted)
         );
-        assert_eq!(params.target_spacing_ms, 500);
+        assert_eq!(params.target_spacing_ms, retune);
+        // CONTROL (A-F60, the pace is physical): the same two chambers at the same 2/3 cannot set a pace the network
+        // cannot carry. One millisecond under the derived floor is refused and the parameter does not move.
+        let floor = crate::dag::MESH_TARGET_SPACING_MS;
+        let low = gov.propose(ParamChange::SetTargetSpacingMs(floor - 1)).expect("constitutional");
+        for w in [who(1), who(2)] {
+            gov.vote(&low, Chamber::Miners, w, 2000);
+            gov.vote(&low, Chamber::Validators, w, 2000);
+        }
+        assert_eq!(
+            gov.try_enact(&low, &mut params, 6000, 6000),
+            Some(EnactOutcome::Rejected(crate::params::ParamError::SpacingBelowNetwork(floor))),
+            "⛔ a vote set a block pace below the one the network can carry"
+        );
+        assert_eq!(params.target_spacing_ms, retune, "⛔ a refused retune moved the parameter");
     }
 
     #[test]

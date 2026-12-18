@@ -53,6 +53,9 @@ use usdm_decider::air_zerocheck::{AirConstraint, Row};
 use usdm_decider::hiding_decider::{Ea4, Fa4};
 
 pub const SEED: u64 = usdm_decider::committed_air::COMMITTED_AIR_SEED;
+/// ⭐⭐ PS-1 — is the row's permutation the chain's production Poseidon2 (`poseidon2_compress::compress`)? Then a production hash in
+/// any program is one row (`prod_perm_ssa::production_perm`), and `comp_native` IS `compress`.
+pub const ROW_IS_PRODUCTION: bool = SEED == usdm_decider::whir_rec_block::REC_DECIDER_SEED;
 pub const WIDTH: usize = 16;
 pub const RATE: usize = 8;
 pub const P2: usize = usdm_decider::pow_pq_air::P2_COLS;
@@ -179,6 +182,10 @@ pub struct Builder {
     pub mismatch: Option<String>,
     /// What the emitters are laying now (named in a mismatch: the address of a red).
     pub phase: String,
+    /// ⭐ VALUES-ONLY (lane speed5-tests, 2026-12-11): `false` keeps every value, the statement and every read-check (`mismatch`)
+    /// and records no operation, for a caller that reads only values and never lays the program (the simulator's span double).
+    /// Set only by [`Builder::values_only`]; every prover and every program a door rebuilds uses [`Builder::new`] (`true`).
+    record: bool,
 }
 
 impl Default for Builder {
@@ -227,9 +234,19 @@ fn perm16() -> &'static usdm_decider::hiding_decider::Perm16 {
 impl Builder {
     #[must_use]
     pub fn new() -> Self {
-        let mut b = Builder { ops: Vec::new(), vals: vec![Fa4::ZERO, Fa4::ONE], public: vec![(ZERO, Fa4::ZERO), (ONE, Fa4::ONE)], statement: Vec::new(), konsts: HashMap::new(), mismatch: None, phase: String::new() };
+        let mut b = Builder { ops: Vec::new(), vals: vec![Fa4::ZERO, Fa4::ONE], public: vec![(ZERO, Fa4::ZERO), (ONE, Fa4::ONE)], statement: Vec::new(), konsts: HashMap::new(), mismatch: None, phase: String::new(), record: true };
         b.konsts.insert(0, ZERO);
         b.konsts.insert(1, ONE);
+        b
+    }
+
+    /// A builder that computes and checks every value as [`Builder::new`]'s does and records no operation: what the simulator's span
+    /// double reads (the statement's values and `mismatch`). Its `ops` stay empty, so `lay` of it is refused (no rows): it can
+    /// never stand in for a program. MEASURED why: see `span_fold_ssa::fold_builder_values`.
+    #[must_use]
+    pub fn values_only() -> Self {
+        let mut b = Self::new();
+        b.record = false;
         b
     }
 
@@ -295,7 +312,9 @@ impl Builder {
     /// Values from the proof's stream (`vals` the prover's, or zeros).
     pub fn load(&mut self, vals: &[Fa4]) -> Vec<Addr> {
         let lanes: Vec<Addr> = vals.iter().map(|&v| self.fresh(v)).collect();
-        self.ops.push(Op::Load { lanes: lanes.clone() });
+        if self.record {
+            self.ops.push(Op::Load { lanes: lanes.clone() });
+        }
         lanes
     }
 
@@ -315,7 +334,9 @@ impl Builder {
             o[i] = d;
             out[i] = ad;
         }
-        self.ops.push(Op::Alu(AluOp { a, b, c, o }));
+        if self.record {
+            self.ops.push(Op::Alu(AluOp { a, b, c, o }));
+        }
         Ext(out)
     }
 
@@ -364,7 +385,9 @@ impl Builder {
             out[i] = d;
             addrs[i] = a;
         }
-        self.ops.push(Op::Perm { inp, out });
+        if self.record {
+            self.ops.push(Op::Perm { inp, out });
+        }
         addrs
     }
 
@@ -396,7 +419,9 @@ impl Builder {
         let (i2, d2) = self.dst(Fa4::from_u64(iv >> 1), None);
         let vv = if d == 1 { self.val(var) * g } else { self.val(var) };
         let (v2, dv) = self.dst(vv, None);
-        self.ops.push(Op::Comp { cur, sib, idx, idx2: d2, out, var, var2: dv, g });
+        if self.record {
+            self.ops.push(Op::Comp { cur, sib, idx, idx2: d2, out, var, var2: dv, g });
+        }
         (addrs, i2, v2)
     }
 
@@ -404,7 +429,9 @@ impl Builder {
     pub fn halve(&mut self, idx: Addr, last: bool) -> Addr {
         let iv = self.val(idx).as_canonical_u64();
         let (a, d) = self.dst(Fa4::from_u64(iv >> 1), last.then_some(ZERO));
-        self.ops.push(Op::Halve { idx, idx2: d });
+        if self.record {
+            self.ops.push(Op::Halve { idx, idx2: d });
+        }
         a
     }
 
@@ -421,7 +448,9 @@ impl Builder {
         } else {
             (None, Dst::Drop)
         };
-        self.ops.push(Op::Bits { v, zb, k, low: d });
+        if self.record {
+            self.ops.push(Op::Bits { v, zb, k, low: d });
+        }
         low
     }
 }
@@ -555,6 +584,287 @@ impl RowPlan {
     }
 }
 
+/// ⭐ PHONE-RAM (lane speed5-b4, 2026-11-27; docs/PROOF-STACK-WASTE-DEEP-AUDIT-20261127.md PHONE-RAM re-aimed) — ONE LAID ROW's
+/// preprocessed words, compactly: everything [`lay`] writes into the `NFIXED` dense columns at row `ri` is a function of these
+/// fields (`flags` the selectors, `g` the comp constant, `zb`/`k` the bits row's zero-bit and low-word counts, `slots` its bus
+/// slots). A pad row has no entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedRow {
+    /// the row's position in the table (`place_row`)
+    pub ri: u32,
+    /// bit 0 perm, 1 comp, 2 halve, 3..3+NUNIT the ALU units, 7 bits
+    pub flags: u8,
+    pub zb: u8,
+    pub k: u8,
+    pub g: Fa4,
+    /// the row's slots in [`FixedRows::slots`]
+    pub slots: std::ops::Range<u32>,
+}
+
+/// One bus slot of a row: its slot index, the address it reads or writes and its multiplicity word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedSlot {
+    pub tt: u8,
+    pub addr: Fa4,
+    pub mult: Fa4,
+}
+
+/// ⭐ PHONE-RAM — a program's preprocessed table as its laid rows (MEASURED why, m24 rig at f6e07419: the program cache held
+/// 614 MB in 9 programs as `NFIXED x 2^nvars` dense words; most of each row is zero and every pad row is). Verifiers evaluate it
+/// ([`Program::fixed_at`]) and parent provers fold it (`fold_claims::emit_fold`) straight from the rows, the same nonzero terms
+/// the dense columns gave (field sums are exact, so the values are the dense ones); the dense columns exist only while a
+/// freshly laid program is being proven. SCALE: bytes = rows x (24 + 12 x the row's slots), never `NFIXED x 2^nvars`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FixedRows {
+    pub rows: Vec<FixedRow>,
+    /// the rows' slots in memory, or empty when [`Self::spill`] holds them
+    pub slots: Vec<FixedSlot>,
+    /// ⭐ PHONE-RAM SPILL — the slots in a file under the node's spill folder ([`spill_dir`]), streamed by every reader
+    pub spill: Option<std::sync::Arc<SlotSpill>>,
+}
+
+/// ⭐ PHONE-RAM SPILL (lane speed5-b4, 2026-11-27; docs/PROOF-STACK-WASTE-DEEP-AUDIT-20261127.md) — a cached program's slots kept in
+/// a file and streamed: the ~400 MB of slot words (the m24 run census) leave the process's memory for the operating system's file
+/// cache, which the system reclaims at no cost under pressure; every evaluation reads the same words in the same order, so every
+/// value is the in-memory one. A CACHE of the program (rebuildable by laying it), never state: its words are checked against
+/// `check` (a position-weighted sum over the field) when it is written, and again whenever a read fails, and a mismatch drops the
+/// program so its next use lays it again. SCALE: one file a cached kind, its size the kind's slots x 12 B; nothing grows with
+/// height, nodes or notes. Who spills is the device (`spill_dir` set by the node: on by default on a phone build).
+/// AI RESISTANT (b), bounded: the file is local; no peer can write it, and a corrupted file refuses (never admits) what it checks.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SlotSpill {
+    pub path: std::path::PathBuf,
+    pub len: usize,
+    pub check: Fa4,
+}
+
+const SLOT_REC: usize = 12;
+const SPILL_CHUNK: usize = SLOT_REC * 65_536;
+
+static SPILL_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// ⭐ PHONE-RAM SPILL — the node names its spill folder once, at boot (`node_runtime::arm_program_spill`). A second call is ignored.
+pub fn set_spill_dir(dir: std::path::PathBuf) {
+    let _ = SPILL_DIR.set(dir);
+}
+
+/// The folder cached programs spill their slots to: the one the node armed, else `MUSD_PROGRAM_SPILL_DIR`; `None`: slots stay in
+/// memory.
+#[must_use]
+pub fn spill_dir() -> Option<std::path::PathBuf> {
+    SPILL_DIR
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("MUSD_PROGRAM_SPILL_DIR").map(std::path::PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn enc_slot(s: &FixedSlot, out: &mut Vec<u8>) {
+    out.push(s.tt);
+    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&(s.addr.as_canonical_u64() as u32).to_le_bytes());
+    out.extend_from_slice(&(s.mult.as_canonical_u64() as u32).to_le_bytes());
+}
+
+fn dec_slot(b: &[u8]) -> FixedSlot {
+    let w = |o: usize| Fa4::from_u32(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]));
+    FixedSlot { tt: b[0], addr: w(4), mult: w(8) }
+}
+
+/// The slots' check: Horner over the field of each slot's words (index, address, multiplicity), position-weighted.
+fn slot_check<'a>(slots: impl Iterator<Item = &'a FixedSlot>) -> Fa4 {
+    let alpha = Fa4::from_u32(0x5EED_0B57);
+    slots.fold(Fa4::ZERO, |acc, s| ((acc * alpha + Fa4::from_u32(u32::from(s.tt))) * alpha + s.addr) * alpha + s.mult)
+}
+
+impl SlotSpill {
+    /// Every slot, streamed in order, chunk by chunk; an error when the file cannot be read whole.
+    fn stream(&self, mut f: impl FnMut(&FixedSlot)) -> std::io::Result<()> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&self.path)?;
+        let mut buf = vec![0u8; SPILL_CHUNK];
+        let mut left = self.len;
+        while left > 0 {
+            let n = (left * SLOT_REC).min(SPILL_CHUNK);
+            file.read_exact(&mut buf[..n])?;
+            for rec in buf[..n].chunks_exact(SLOT_REC) {
+                f(&dec_slot(rec));
+            }
+            left -= n / SLOT_REC;
+        }
+        Ok(())
+    }
+
+    /// Whether the file still holds the words it was written with.
+    #[must_use]
+    pub fn intact(&self) -> bool {
+        let mut acc = Fa4::ZERO;
+        let alpha = Fa4::from_u32(0x5EED_0B57);
+        self.stream(|s| acc = ((acc * alpha + Fa4::from_u32(u32::from(s.tt))) * alpha + s.addr) * alpha + s.mult).is_ok() && acc == self.check
+    }
+}
+
+pub const FLAG_PERM: u8 = 1;
+pub const FLAG_COMP: u8 = 1 << 1;
+pub const FLAG_HALVE: u8 = 1 << 2;
+pub const FLAG_ALU0: u8 = 1 << 3;
+pub const FLAG_BITS: u8 = 1 << 7;
+const _: () = assert!(3 + NUNIT <= 7, "the ALU flags sit below the bits flag");
+
+impl FixedRows {
+    /// Every nonzero word of the table as `(row, column, value)`, a row's words in ascending column order: the one reading
+    /// every consumer uses.
+    pub fn for_each(&self, mut f: impl FnMut(usize, usize, Fa4)) -> std::io::Result<()> {
+        let Some(sp) = &self.spill else {
+            self.rows_with(&self.slots, 0, &mut f);
+            return Ok(());
+        };
+        // ⭐ PHONE-RAM SPILL: the slots streamed; each row takes its slots as soon as they have all been read
+        let mut held: Vec<FixedSlot> = Vec::new();
+        let mut base = 0usize;
+        let mut next_row = 0usize;
+        sp.stream(|s| {
+            held.push(*s);
+            while next_row < self.rows.len() && self.rows[next_row].slots.end as usize <= base + held.len() {
+                self.row_with(&self.rows[next_row], &held, base, &mut f);
+                next_row += 1;
+            }
+            if held.len() >= SPILL_CHUNK / SLOT_REC {
+                let keep = self.rows.get(next_row).map_or(held.len(), |r| (r.slots.start as usize).saturating_sub(base).min(held.len()));
+                held.drain(..keep);
+                base += keep;
+            }
+        })?;
+        for row in &self.rows[next_row..] {
+            if row.slots.end as usize > base + held.len() {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "a row names slots past the spill"));
+            }
+            self.row_with(row, &held, base, &mut f);
+        }
+        Ok(())
+    }
+
+    /// The slots in memory (a spilled table's read back whole: for the stacked family table and a prover's dense columns).
+    pub fn load_slots(&self) -> std::io::Result<std::borrow::Cow<'_, [FixedSlot]>> {
+        match &self.spill {
+            None => Ok(std::borrow::Cow::Borrowed(&self.slots[..])),
+            Some(sp) => {
+                let mut v = Vec::with_capacity(sp.len);
+                sp.stream(|s| v.push(*s))?;
+                Ok(std::borrow::Cow::Owned(v))
+            }
+        }
+    }
+
+    /// ⭐ PHONE-RAM SPILL — this table with its slots moved to a file in `dir`, verified by reading it back. `None` when the write
+    /// or the read-back fails (the caller keeps the slots in memory).
+    /// LOCAL-STORAGE-REQUIRED: the program tables are a pure function of the protocol's kinds, and holding them is what verifying
+    /// a block root needs (`tree_ssa::verify_node_io_at` checks each carried claim against its kind's table); every shape that
+    /// moves them off the verifier costs proof bytes or root proving (docs/PROOF-STACK-WASTE-DEEP-AUDIT-20261127.md FIXED-COMMIT,
+    /// sized). This file is a CACHE of that function, never chain state and never read as authority over the chain: it is named
+    /// by its own words' check and length (never a height, record, ordinal or nullifier), checked on write and on any failed read,
+    /// and dropped and relaid on a mismatch.
+    /// bound: one file per cached program kind, the kinds' slots x 12 B (~400 MB at the m24 census), a constant of the protocol
+    /// version: no term in height, blocks or notes.
+    #[must_use]
+    pub fn spilled_to(&self, dir: &std::path::Path) -> Option<Self> {
+        if self.spill.is_some() {
+            return Some(self.clone());
+        }
+        let check = slot_check(self.slots.iter());
+        let path = dir.join(format!("slots-{:08x}-{}.bin", check.as_canonical_u64(), self.slots.len()));
+        let mut bytes = Vec::with_capacity(self.slots.len() * SLOT_REC);
+        for s in &self.slots {
+            enc_slot(s, &mut bytes);
+        }
+        std::fs::create_dir_all(dir).ok()?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &bytes).ok()?;
+        std::fs::rename(&tmp, &path).ok()?;
+        let sp = SlotSpill { path, len: self.slots.len(), check };
+        if !sp.intact() {
+            return None;
+        }
+        Some(Self { rows: self.rows.clone(), slots: Vec::new(), spill: Some(std::sync::Arc::new(sp)) })
+    }
+
+    fn rows_with(&self, slots: &[FixedSlot], base: usize, f: &mut impl FnMut(usize, usize, Fa4)) {
+        for r in &self.rows {
+            self.row_with(r, slots, base, f);
+        }
+    }
+
+    fn row_with(&self, r: &FixedRow, slots: &[FixedSlot], base: usize, f: &mut impl FnMut(usize, usize, Fa4)) {
+        {
+            let ri = r.ri as usize;
+            if r.flags & FLAG_PERM != 0 {
+                f(ri, S_PERM, Fa4::ONE);
+            }
+            if r.flags & FLAG_COMP != 0 {
+                f(ri, S_COMP, Fa4::ONE);
+            }
+            if r.flags & FLAG_HALVE != 0 {
+                f(ri, S_HALVE, Fa4::ONE);
+            }
+            for u in 0..NUNIT {
+                if r.flags & (FLAG_ALU0 << u) != 0 {
+                    f(ri, S_ALU0 + u, Fa4::ONE);
+                }
+            }
+            if r.flags & FLAG_BITS != 0 {
+                f(ri, S_BITS, Fa4::ONE);
+            }
+            for l in 0..usize::from(r.zb).min(NLOW) {
+                f(ri, F_ZB + l, Fa4::ONE);
+            }
+            for l in 0..usize::from(r.k).min(NLOW) {
+                f(ri, F_LW + l, Fa4::from_u64(1u64 << l));
+            }
+            let sl = &slots[r.slots.start as usize - base..r.slots.end as usize - base];
+            for s in sl {
+                if s.addr != Fa4::ZERO {
+                    f(ri, F_ADDR + usize::from(s.tt), s.addr);
+                }
+            }
+            for s in sl {
+                if s.mult != Fa4::ZERO {
+                    f(ri, F_MULT + usize::from(s.tt), s.mult);
+                }
+            }
+            if r.flags & FLAG_COMP != 0 && r.g != Fa4::ZERO {
+                f(ri, F_G, r.g);
+            }
+        }
+    }
+
+    /// The dense `NFIXED` columns of `2^nvars` rows (what [`lay`] wrote).
+    #[must_use]
+    pub fn dense(&self, nvars: usize) -> std::io::Result<Vec<Vec<Fa4>>> {
+        let mut fixed = vec![vec![Fa4::ZERO; 1usize << nvars]; NFIXED];
+        self.for_each(|ri, c, v| fixed[c][ri] = v)?;
+        Ok(fixed)
+    }
+
+    /// The rows of `progs` stacked: program `i`'s rows moved down `i x 2^nvars` (the absence family's combined table), its slots
+    /// in memory (spilled again by the caller's cache when it spills).
+    pub fn stacked(progs: &[&FixedRows], nvars: usize) -> std::io::Result<Self> {
+        let mut out = Self::default();
+        for (i, p) in progs.iter().enumerate() {
+            let shift = u32::try_from(i << nvars).map_err(|_| std::io::Error::other("a stacked table past u32 rows"))?;
+            let base = u32::try_from(out.slots.len()).map_err(|_| std::io::Error::other("slots past u32"))?;
+            out.slots.extend_from_slice(&p.load_slots()?);
+            out.rows.extend(p.rows.iter().map(|r| FixedRow { ri: r.ri + shift, slots: r.slots.start + base..r.slots.end + base, ..r.clone() }));
+        }
+        Ok(out)
+    }
+
+    /// The bytes this store holds in the process (a spilled table's slots are the file's, not the process's).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.rows.len() * std::mem::size_of::<FixedRow>() + self.slots.len() * std::mem::size_of::<FixedSlot>()
+    }
+}
+
 /// A laid program: the trace columns the prover commits and the preprocessed columns every verifier rebuilds.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -562,8 +872,11 @@ pub struct Program {
     pub rows: usize,
     /// `T = 2^nvars` (NOP rows pad: every selector and multiplicity zero).
     pub nvars: usize,
-    /// `fixed[c][row]`, `NFIXED` columns.
-    pub fixed: Vec<Vec<Fa4>>,
+    /// ⭐ PHONE-RAM — the preprocessed table as its laid rows ([`FixedRows`]); the one source of truth for it.
+    pub table: std::sync::Arc<FixedRows>,
+    /// The dense `fixed[c][row]` columns, held only by a freshly laid program for its own prover (a cache of `table`,
+    /// [`Program::without_dense`] drops it); [`Program::fixed`] lays them from `table` when absent.
+    pub dense: Option<std::sync::Arc<Vec<Vec<Fa4>>>>,
     /// Public addresses, values and multiplicities (how many slots read each).
     pub public: Vec<(Addr, Fa4, u64)>,
     /// The statement's addresses, in order (`Builder::statement`).
@@ -626,7 +939,7 @@ pub fn lay_at(b: &Builder, min_nvars: usize) -> Result<(Vec<RowPlan>, Program), 
 /// ⭐ A-F114 — a BLINDED program's lay: at no fewer than `2^min_nvars` rows and at least four times its laid rows, every
 /// laid row placed in the quarter [`place_row`] names. A function of the operation list alone, like `lay`.
 pub fn lay_at_quarter(b: &Builder, min_nvars: usize) -> Result<(Vec<RowPlan>, Program), String> {
-    lay_min_placed(b, min_nvars.max(MIN_NVARS), true)
+    lay_min_placed(b, min_nvars.max(MIN_NVARS), true, TableUse::Prover)
 }
 
 /// The first address a padding public entry takes (above any builder's count, below the field's modulus).
@@ -639,6 +952,11 @@ pub const PAD_ADDR_BASE: u32 = 2_000_000_000;
 /// adds a zero bus term and a zero observed value. `Err` if the program's own list is longer than `pub_len`.
 pub fn lay_uniform(b: &Builder, min_nvars: usize, pub_len: usize) -> Result<(Vec<RowPlan>, Program), String> {
     let (rows, mut prog) = lay_min(b, min_nvars.max(MIN_NVARS))?;
+    uniform_public(&mut prog, pub_len)?;
+    Ok((rows, prog))
+}
+
+fn uniform_public(prog: &mut Program, pub_len: usize) -> Result<(), String> {
     let mut out: Vec<(Addr, Fa4, u64)> = Vec::with_capacity(prog.public.len());
     for a in &prog.statement {
         let e = prog.public.iter().find(|p| p.0 == *a).ok_or("a statement address is not public")?;
@@ -654,14 +972,39 @@ pub fn lay_uniform(b: &Builder, min_nvars: usize, pub_len: usize) -> Result<(Vec
         i += 1;
     }
     prog.public = out;
-    Ok((rows, prog))
+    Ok(())
 }
 
 fn lay_min(b: &Builder, min_nvars: usize) -> Result<(Vec<RowPlan>, Program), String> {
-    lay_min_placed(b, min_nvars, false)
+    lay_min_placed(b, min_nvars, false, TableUse::Prover)
 }
 
-fn lay_min_placed(b: &Builder, min_nvars: usize, quarter: bool) -> Result<(Vec<RowPlan>, Program), String> {
+enum TableUse { Prover, Cache }
+
+pub(crate) enum FamilyLayout {
+    Uniform { nvars: usize, pub_len: usize },
+    Blinded,
+}
+
+/// A cached verifier needs the same placed rows and public list as its prover. It never
+/// consumes the prover's dense copy. Keep the debug comparison and the ordinary spill
+/// policy. A restart derives the same fixed programs without reading any chain history.
+pub(crate) fn lay_family_cache(b: &Builder, layout: FamilyLayout) -> Result<Program, String> {
+    let (min, quarter) = match layout {
+        FamilyLayout::Uniform { nvars, .. } => (nvars.max(MIN_NVARS), false),
+        FamilyLayout::Blinded => (MIN_NVARS, true),
+    };
+    let (_, mut prog) = lay_min_placed(b, min, quarter, TableUse::Cache)?;
+    if let FamilyLayout::Uniform { pub_len, .. } = layout {
+        uniform_public(&mut prog, pub_len)?;
+    }
+    Ok(prog.without_dense())
+}
+
+fn lay_min_placed(b: &Builder, min_nvars: usize, quarter: bool, use_for: TableUse) -> Result<(Vec<RowPlan>, Program), String> {
+    if !b.record {
+        return Err("a values-only builder recorded no operation: it lays no program".into());
+    }
     let mut rows: Vec<RowPlan> = Vec::new();
     // 1. permutations and Merkle levels: one a row, in order
     for (i, op) in b.ops.iter().enumerate() {
@@ -744,72 +1087,112 @@ fn lay_min_placed(b: &Builder, min_nvars: usize, quarter: bool) -> Result<(Vec<R
             }
         }
     }
-    // multiplicities: reads per address
-    let mut reads: HashMap<Addr, u64> = HashMap::new();
-    let mut written: HashMap<Addr, ()> = HashMap::new();
+    // Builder::fresh indexes vals densely. Count directly in that same address
+    // space, never allocating by a slot's contents. A read occupies one slot,
+    // so its count fits the table's checked u32 slot range. Scratch storage is
+    // local to this layout and independent of the height or prior layouts.
+    let mut reads = vec![0u32; b.vals.len()];
+    let mut written = vec![false; b.vals.len()];
     for r in &rows {
-        for (a, m) in r.slot.iter().flatten() {
-            if *m < 0 {
-                *reads.entry(*a).or_default() += 1;
-            } else if written.insert(*a, ()).is_some() {
+        for &(a, m) in r.slot.iter().flatten() {
+            let i = a as usize;
+            if i >= reads.len() { return Err("slot outside the builder address space".into()); }
+            if m < 0 {
+                reads[i] = reads[i].checked_add(1).ok_or("slots past u32")?;
+            } else if std::mem::replace(&mut written[i], true) {
                 return Err(format!("address {a} is written twice"));
             }
         }
     }
-    let public_set: HashMap<Addr, Fa4> = b.public.iter().copied().collect();
-    for a in reads.keys() {
-        if !written.contains_key(a) && !public_set.contains_key(a) {
-            return Err(format!("address {a} is read and never written"));
-        }
-    }
-    for (a, _) in &b.public {
-        if written.contains_key(a) {
+    for &(a, _) in &b.public {
+        let trace_write = written.get(a as usize).ok_or("public address outside the builder address space")?;
+        if *trace_write {
             return Err(format!("public address {a} is also written by the trace"));
         }
     }
+    for &(a, _) in &b.public { written[a as usize] = true; }
+    for (a, &count) in reads.iter().enumerate() {
+        if count != 0 && !written[a] { return Err(format!("address {a} is read and never written")); }
+    }
+    drop(written);
     let nrows = rows.len();
     let t = (if quarter { 4 * nrows } else { nrows }).max(1 << min_nvars).next_power_of_two();
     let nvars = t.trailing_zeros() as usize;
-    let mut fixed = vec![vec![Fa4::ZERO; t]; NFIXED];
+    let mut fixed = (matches!(use_for, TableUse::Prover) || cfg!(debug_assertions)).then(|| vec![vec![Fa4::ZERO; t]; NFIXED]);
+    #[cfg(test)]
+    DENSE_WORDS.with(|w| w.set(w.get() + fixed.iter().flatten().map(Vec::len).sum::<usize>()));
+    // ⭐ PHONE-RAM: the same words as rows (`FixedRows`), the table every verifier and cache keeps
+    let mut table = FixedRows::default();
     for (li, r) in rows.iter().enumerate() {
         let ri = place_row(li, nvars, quarter);
+        let mut put = |col: usize, value| {
+            if let Some(cols) = &mut fixed {
+                cols[col][ri] = value;
+            }
+        };
+        let mut fr = FixedRow { ri: u32::try_from(ri).map_err(|_| "a table past u32 rows")?, flags: 0, zb: 0, k: 0, g: Fa4::ZERO, slots: 0..0 };
         if let Some(i) = r.perm {
-            fixed[S_PERM][ri] = Fa4::ONE;
+            put(S_PERM, Fa4::ONE);
+            fr.flags |= FLAG_PERM;
             if let Op::Comp { g, .. } = b.ops[i] {
-                fixed[S_COMP][ri] = Fa4::ONE;
-                fixed[F_G][ri] = g;
+                put(S_COMP, Fa4::ONE);
+                put(F_G, g);
+                fr.flags |= FLAG_COMP;
+                fr.g = g;
             }
         }
         if r.halve.is_some() {
-            fixed[S_HALVE][ri] = Fa4::ONE;
+            put(S_HALVE, Fa4::ONE);
+            fr.flags |= FLAG_HALVE;
         }
         for u in 0..NUNIT {
             if r.alu[u].is_some() {
-                fixed[S_ALU0 + u][ri] = Fa4::ONE;
+                put(S_ALU0 + u, Fa4::ONE);
+                fr.flags |= FLAG_ALU0 << u;
             }
         }
         if let Some(i) = r.bits {
-            fixed[S_BITS][ri] = Fa4::ONE;
+            put(S_BITS, Fa4::ONE);
+            fr.flags |= FLAG_BITS;
             if let Op::Bits { zb, k, .. } = b.ops[i] {
                 for l in 0..NLOW {
                     if l < zb as usize {
-                        fixed[F_ZB + l][ri] = Fa4::ONE;
+                        put(F_ZB + l, Fa4::ONE);
                     }
                     if l < k as usize {
-                        fixed[F_LW + l][ri] = Fa4::from_u64(1u64 << l);
+                        put(F_LW + l, Fa4::from_u64(1u64 << l));
                     }
                 }
+                fr.zb = u8::try_from((zb as usize).min(NLOW)).map_err(|_| "a zero-bit count past u8")?;
+                fr.k = u8::try_from((k as usize).min(NLOW)).map_err(|_| "a low-word count past u8")?;
             }
         }
+        let start = u32::try_from(table.slots.len()).map_err(|_| "slots past u32")?;
         for tt in 0..NSLOT {
             if let Some((a, m)) = r.slot[tt] {
-                fixed[F_ADDR + tt][ri] = Fa4::from_u64(u64::from(a));
-                fixed[F_MULT + tt][ri] = if m < 0 { Fa4::NEG_ONE } else { Fa4::from_u64(reads.get(&a).copied().unwrap_or(0)) };
+                let addr = Fa4::from_u32(a);
+                let mult = if m < 0 { Fa4::NEG_ONE } else { Fa4::from_u32(reads[a as usize]) };
+                put(F_ADDR + tt, addr);
+                put(F_MULT + tt, mult);
+                table.slots.push(FixedSlot { tt: u8::try_from(tt).map_err(|_| "a slot index past u8")?, addr, mult });
             }
         }
+        fr.slots = start..u32::try_from(table.slots.len()).map_err(|_| "slots past u32")?;
+        table.rows.push(fr);
     }
-    let public = b.public.iter().map(|&(a, v)| (a, v, reads.get(&a).copied().unwrap_or(0))).collect();
-    Ok((rows, Program { rows: nrows, nvars, fixed, public, statement: b.statement.clone(), quarter }))
+    let public = b.public.iter().map(|&(a, v)| (a, v, u64::from(reads[a as usize]))).collect();
+    let program = Program {
+        rows: nrows,
+        nvars,
+        table: std::sync::Arc::new(table),
+        dense: fixed.map(std::sync::Arc::new),
+        public,
+        statement: b.statement.clone(),
+        quarter,
+    };
+    #[cfg(debug_assertions)]
+    debug_assert!(program.table.dense(nvars).ok().as_ref() == program.dense.as_deref(), "⛔ PHONE-RAM: the rows do not lay the dense table");
+    Ok((rows, program))
 }
 
 /// The committed columns of a laid program from the builder's values: `committed[c][row]`.
@@ -1106,26 +1489,88 @@ impl Program {
     /// verifier's own evaluation of the program. `O(T · NFIXED)`.
     #[must_use]
     pub fn fixed_at(&self, x: &[Ea4]) -> Vec<Ea4> {
+        // At the origin eq(x, row) selects exactly the physical row zero. This also
+        // holds for quarter placement. A spill still has to pass the whole read below.
+        if x.len() == self.nvars && x.iter().all(|&v| v == Ea4::ZERO) && self.table.spill.is_none() {
+            let mut out = vec![Ea4::ZERO; NFIXED];
+            for r in self.table.rows.iter().filter(|r| r.ri == 0) {
+                self.table.row_with(r, &self.table.slots, 0, &mut |_, c, v| out[c] += Ea4::from(v));
+            }
+            return out;
+        }
+        // ⭐ PHONE-RAM: from the rows, the same nonzero terms the dense columns summed (exact field sums: the same values)
+        #[cfg(test)]
+        FULL_EVALS.with(|n| n.set(n.get() + 1));
         let eq = crate::gkr::eq_table(x);
-        self.fixed
-            .iter()
-            .map(|col| col.iter().zip(&eq).filter(|(v, _)| **v != Fa4::ZERO).map(|(v, e)| *e * *v).sum())
-            .collect()
+        let mut out = vec![Ea4::ZERO; NFIXED];
+        if self.table.for_each(|ri, c, v| out[c] += eq[ri] * v).is_err() {
+            // ⭐ PHONE-RAM SPILL: an unreadable spill evaluates to NO table (every check against it refuses), and is dropped
+            // (`tree_ssa::forget_unreadable`) so the kind is laid again on its next use
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string; the file is a program table, no witness, key or value.
+            eprintln!("[program-spill] ⛔ a spilled program table could not be read whole: it checks nothing until it is laid again");
+            return Vec::new();
+        }
+        out
+    }
+
+    /// ⭐ PHONE-RAM SPILL — whether this program's table is spilled and its file no longer holds the words it was written with.
+    #[must_use]
+    pub fn spill_broken(&self) -> bool {
+        self.table.spill.as_ref().is_some_and(|sp| !sp.intact())
+    }
+
+    /// ⭐ PHONE-RAM — the dense preprocessed columns: the freshly laid program's own, or laid from [`Self::table`] (a cached
+    /// program asked by a prover).
+    #[must_use]
+    pub fn fixed(&self) -> std::borrow::Cow<'_, [Vec<Fa4>]> {
+        match &self.dense {
+            Some(d) => std::borrow::Cow::Borrowed(&d[..]),
+            // an unreadable spill gives no columns: the prover's shape checks refuse it (`ssa_door::prove_at`)
+            None => std::borrow::Cow::Owned(self.table.dense(self.nvars).unwrap_or_default()),
+        }
+    }
+
+    /// ⭐ PHONE-RAM — this program as a cache keeps it: the rows, no dense columns, and its slots in the node's spill folder when it
+    /// named one ([`spill_dir`]; a failed spill keeps them in memory).
+    #[must_use]
+    pub fn without_dense(&self) -> Self {
+        let table = match spill_dir() {
+            Some(dir) if self.table.spill.is_none() && !self.table.slots.is_empty() => {
+                self.table.spilled_to(&dir).map_or_else(|| self.table.clone(), std::sync::Arc::new)
+            }
+            _ => self.table.clone(),
+        };
+        Self { dense: None, table, ..self.clone() }
+    }
+
+    /// ⭐ PHONE-RAM — the bytes the program holds (its rows, any dense columns, its public part and statement).
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.table.bytes()
+            + self.dense.as_ref().map_or(0, |d| d.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<Fa4>())
+            + self.public.len() * std::mem::size_of::<(Addr, Fa4, u64)>()
+            + self.statement.len() * std::mem::size_of::<Addr>()
     }
 
     /// The public part of the bus: `Σ_public m / (ρ − (addr + β·v))`.
     #[must_use]
     pub fn public_sum(&self, rho: Ea4, beta: Ea4) -> Option<Ea4> {
-        let mut s = Ea4::ZERO;
-        for &(a, v, m) in &self.public {
-            if m == 0 {
-                continue;
-            }
-            let q = rho - Ea4::from(Fa4::from_u64(u64::from(a))) - beta * Ea4::from(v);
-            s += Ea4::from(Fa4::from_u64(m)) * p3_field::Field::try_inverse(&q)?;
-        }
-        Some(s)
+        public_sum_of(&self.public, rho, beta)
     }
+}
+
+/// [`Program::public_sum`] over a public list (the program's own, or a stated view's): `Σ_public m / (ρ − (addr + β·v))`.
+#[must_use]
+pub fn public_sum_of(public: &[(Addr, Fa4, u64)], rho: Ea4, beta: Ea4) -> Option<Ea4> {
+    let mut s = Ea4::ZERO;
+    for &(a, v, m) in public {
+        if m == 0 {
+            continue;
+        }
+        let q = rho - Ea4::from(Fa4::from_u32(a)) - beta * Ea4::from(v);
+        s += Ea4::from(Fa4::from_u64(m)) * p3_field::Field::try_inverse(&q)?;
+    }
+    Some(s)
 }
 
 /// The bus's leaves for a laid program: leaf `slot·T + row` is `(m, ρ − (addr + β·v))` with `v` the slot column's value,
@@ -1135,11 +1580,25 @@ pub fn bus_leaves(prog: &Program, committed: &[Vec<Fa4>], rho: Ea4, beta: Ea4) -
     let t = 1usize << prog.nvars;
     let mut p = Vec::with_capacity(BUS_SLOTS * t);
     let mut q = Vec::with_capacity(BUS_SLOTS * t);
+    // ⭐ PHONE-RAM: every slot's empty word first (address and multiplicity 0), then each laid row's slots from the rows — the
+    // values the dense columns gave, with no dense column read
     for s in 0..NSLOT {
-        let (ac, mc, vc) = (&prog.fixed[F_ADDR + s], &prog.fixed[F_MULT + s], &committed[slot_col(s)]);
+        let vc = &committed[slot_col(s)];
         for r in 0..t {
-            p.push(Ea4::from(mc[r]));
-            q.push(rho - Ea4::from(ac[r]) - beta * Ea4::from(vc[r]));
+            p.push(Ea4::from(Fa4::ZERO));
+            q.push(rho - Ea4::from(Fa4::ZERO) - beta * Ea4::from(vc[r]));
+        }
+    }
+    // a spilled table's slots read back (an unreadable one leaves every slot empty: the proof it feeds is refused)
+    let all_slots = prog.table.load_slots().unwrap_or(std::borrow::Cow::Borrowed(&[]));
+    for row in &prog.table.rows {
+        let ri = row.ri as usize;
+        let Some(row_slots) = all_slots.get(row.slots.start as usize..row.slots.end as usize) else { continue };
+        for sl in row_slots {
+            let s = usize::from(sl.tt);
+            let at = s * t + ri;
+            p[at] = Ea4::from(sl.mult);
+            q[at] = rho - Ea4::from(sl.addr) - beta * Ea4::from(committed[slot_col(s)][ri]);
         }
     }
     // the pad slots: the fraction 0 / 1, a constant every verifier adds itself
@@ -1152,4 +1611,171 @@ pub fn bus_leaves(prog: &Program, committed: &[Vec<Fa4>], rho: Ea4, beta: Ea4) -
 #[must_use]
 pub fn ext_lanes(e: Ea4) -> [Fa4; 4] {
     lanes_of(e)
+}
+
+/// ⭐ SOLSTICE V8-c 6c's DESIGN INPUT — THE PROGRAM'S CHAIN CENSUS (design §9.6): for every op kind, where each of its inputs (and
+/// each read-check output, `Dst::R`) comes from — a `Load` (the proof's values: a plain trace column in a fixed-wiring block), a
+/// public or constant, an op of the SAME kind (it can ride a chain inside that kind's block), or an op of ANOTHER kind (it must
+/// cross between blocks by a lookup). The cross-kind count is the FLOOR of the lookups a fixed-wiring compile of this program
+/// needs, and it decides whether the block design beats the SSA bus. A pure analysis of the op stream: nothing is proven.
+#[must_use]
+pub fn chain_census(b: &Builder) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum K {
+        Perm,
+        Comp,
+        Halve,
+        Alu,
+        Bits,
+        Load,
+        Public,
+    }
+    let name = |k: K| match k {
+        K::Perm => "perm",
+        K::Comp => "comp",
+        K::Halve => "halve",
+        K::Alu => "alu",
+        K::Bits => "bits",
+        K::Load => "load",
+        K::Public => "public",
+    };
+    let mut by: HashMap<Addr, K> = HashMap::new();
+    for &(a, _) in &b.public {
+        by.insert(a, K::Public);
+    }
+    let w = |d: &Dst| if let Dst::W(a) = d { Some(*a) } else { None };
+    let r = |d: &Dst| if let Dst::R(a) = d { Some(*a) } else { None };
+    // [kind][source] counts; sources indexed as K
+    let kinds = [K::Perm, K::Comp, K::Halve, K::Alu, K::Bits];
+    let srcs = [K::Perm, K::Comp, K::Halve, K::Alu, K::Bits, K::Load, K::Public];
+    let mut cnt = vec![[0u64; 8]; kinds.len()];
+    let mut ops = [0u64; 5];
+    let ki = |k: K| kinds.iter().position(|x| *x == k).unwrap_or(0);
+    let si = |k: Option<K>| k.and_then(|k| srcs.iter().position(|x| *x == k)).unwrap_or(7);
+    for op in &b.ops {
+        let (kind, ins, outs): (Option<K>, Vec<Addr>, Vec<Dst>) = match op {
+            Op::Perm { inp, out } => (Some(K::Perm), inp.to_vec(), out.to_vec()),
+            Op::Comp { cur, sib, idx, idx2, out, var, var2, .. } => {
+                let mut i = cur.to_vec();
+                i.extend_from_slice(sib);
+                i.push(*idx);
+                i.push(*var);
+                let mut o = out.to_vec();
+                o.push(*idx2);
+                o.push(*var2);
+                (Some(K::Comp), i, o)
+            }
+            Op::Halve { idx, idx2 } => (Some(K::Halve), vec![*idx], vec![*idx2]),
+            Op::Alu(a) => {
+                let mut i = a.a.0.to_vec();
+                i.extend_from_slice(&a.b.0);
+                i.extend_from_slice(&a.c.0);
+                (Some(K::Alu), i, a.o.to_vec())
+            }
+            Op::Bits { v, low, .. } => (Some(K::Bits), vec![*v], vec![*low]),
+            Op::Load { lanes } => {
+                for &l in lanes {
+                    by.insert(l, K::Load);
+                }
+                (None, Vec::new(), Vec::new())
+            }
+        };
+        let Some(kind) = kind else { continue };
+        ops[ki(kind)] += 1;
+        let reads = ins.into_iter().chain(outs.iter().filter_map(r));
+        for a in reads {
+            if a == ZERO || a == ONE {
+                cnt[ki(kind)][6] += 1;
+                continue;
+            }
+            cnt[ki(kind)][si(by.get(&a).copied())] += 1;
+        }
+        for a in outs.iter().filter_map(w) {
+            by.insert(a, kind);
+        }
+    }
+    let mut s = String::from("[chain-census]");
+    let mut cross = 0u64;
+    for (i, &k) in kinds.iter().enumerate() {
+        let same = cnt[i][si(Some(k))];
+        let other: u64 = (0..5).filter(|&j| j != si(Some(k))).map(|j| cnt[i][j]).sum();
+        cross += other;
+        s.push_str(&format!(
+            " {}: {} ops, inputs from same kind {same}, other kinds {other}, loads {}, public {}, unknown {};",
+            name(k),
+            ops[i],
+            cnt[i][5],
+            cnt[i][6],
+            cnt[i][7]
+        ));
+    }
+    s.push_str(&format!(" CROSS-KIND (the lookup floor) {cross}"));
+    s
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static DENSE_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FULL_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bus's PUBLIC part, pinned (pillar 11: `public_sum_of` is read by every door through `Program::public_sum` and tree_ssa's
+/// stated view): it is `Σ_public m / (ρ − (addr + β·v))` term by term; an entry of multiplicity 0 adds nothing, even at a pole;
+/// a live entry at a pole (`ρ = addr + β·v`) answers `None`, so a door that reads it refuses rather than divides by zero; the
+/// address and the value are both bound (moving either moves the sum).
+#[cfg(test)]
+mod public_sum_pins {
+    use super::*;
+
+    #[test]
+    fn layout_counts_only_builder_addresses_and_preserves_sources() {
+        let mut b = Builder::new();
+        let x = b.load_ext(Ea4::ONE);
+        b.mul_add(x, x, Ext::ONE);
+        let (rows, prog) = lay(&b).unwrap();
+        let fixed = prog.fixed();
+        for (i, row) in rows.iter().enumerate() {
+            let ri = place_row(i, prog.nvars, false);
+            for (t, slot) in row.slot.iter().enumerate() {
+                if let Some((a, m)) = *slot {
+                    let reads = rows.iter().flat_map(|r| r.slot.iter().flatten()).filter(|&&(v, sign)| v == a && sign < 0).count();
+                    assert_eq!(fixed[F_ADDR + t][ri], Fa4::from_u64(u64::from(a)));
+                    assert_eq!(fixed[F_MULT + t][ri], if m < 0 { Fa4::NEG_ONE } else { Fa4::from_u64(reads as u64) });
+                }
+            }
+        }
+        assert_eq!(prog.public.iter().find(|p| p.0 == ONE).map(|p| p.2), Some(1));
+        let mut missing = b.clone();
+        missing.ops.remove(0);
+        assert!(lay(&missing).is_err());
+        for bad in [ZERO, x.0[0], Addr::MAX] {
+            let mut other = b.clone();
+            other.ops.push(Op::Load { lanes: vec![bad] });
+            assert!(lay(&other).is_err(), "invalid output address accepted");
+        }
+    }
+
+    #[test]
+    fn the_public_sum_is_the_bus_formula_term_by_term_and_a_live_pole_is_refused() {
+        let e = |v: u64| Ea4::from(Fa4::from_u64(v));
+        let x = |c: [u64; 4]| Ea4::from_basis_coefficients_slice(&c.map(Fa4::from_u64)).expect("four coefficients");
+        let (rho, beta) = (x([1_000_003, 2, 3, 4]), x([77, 0, 5, 1]));
+        let public: Vec<(Addr, Fa4, u64)> = vec![(3, Fa4::from_u64(5), 2), (7, Fa4::from_u64(11), 0), (9, Fa4::from_u64(13), 1)];
+        let term = |a: u64, v: u64, m: u64| e(m) * p3_field::Field::inverse(&(rho - e(a) - beta * e(v)));
+        let want = term(3, 5, 2) + term(9, 13, 1);
+        assert_eq!(public_sum_of(&public, rho, beta), Some(want), "the sum is the bus formula, the m = 0 entry adding nothing");
+        assert_eq!(public_sum_of(&[], rho, beta), Some(Ea4::ZERO), "no public entry: zero");
+        let moved_addr = vec![(4, Fa4::from_u64(5), 2), (7, Fa4::from_u64(11), 0), (9, Fa4::from_u64(13), 1)];
+        assert_ne!(public_sum_of(&moved_addr, rho, beta), Some(want), "⛔ the address is not bound");
+        let moved_val = vec![(3, Fa4::from_u64(6), 2), (7, Fa4::from_u64(11), 0), (9, Fa4::from_u64(13), 1)];
+        assert_ne!(public_sum_of(&moved_val, rho, beta), Some(want), "⛔ the value is not bound");
+        let pole = e(3) + beta * e(5);
+        assert_eq!(public_sum_of(&public, pole, beta), None, "⛔ a live entry at a pole must refuse, never divide");
+        let dead_at_pole = vec![(3, Fa4::from_u64(5), 0), (9, Fa4::from_u64(13), 1)];
+        assert_eq!(
+            public_sum_of(&dead_at_pole, pole, beta),
+            Some(e(1) * p3_field::Field::inverse(&(pole - e(9) - beta * e(13)))),
+            "an m = 0 entry is skipped even where it would be a pole"
+        );
+    }
 }

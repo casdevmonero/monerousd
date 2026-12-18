@@ -219,8 +219,8 @@ fn db404_an_absent_owner_costs_one_lease_and_never_moves_p7s_turn() {
     ghost_view.sort();
     for p in 0..2 * steps {
         let holders = [
-            crate::node_runtime::NodeRuntime::<crate::transport::MultiTransport>::p7_turn_is_mine(Some(p), &after, Some(holder.as_str())),
-            crate::node_runtime::NodeRuntime::<crate::transport::MultiTransport>::p7_turn_is_mine(Some(p), &ghost_view, Some(ghost.as_str())),
+            crate::node_runtime::p7_turn_is_mine(Some(p), &after, Some(holder.as_str())),
+            crate::node_runtime::p7_turn_is_mine(Some(p), &ghost_view, Some(ghost.as_str())),
         ];
         assert_eq!(holders.iter().filter(|h| **h).count(), 1, "⛔ P7 turn at pointer {p}: holder/ghost hold {holders:?}");
     }

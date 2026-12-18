@@ -575,18 +575,18 @@ fn safe_at_scale_a_due_merge_is_signed_by_both_vaults_coins_first_and_framed_fro
         let give = a.opening_share_answer(&ask).expect("a custodian of the retiring vault answers the vault that takes its ledgers");
         assert!(w.opening_share_take(&give));
     }
-    let (header, posts, need_btc, need_xmr) = w.vault_merge_posts().expect("W derives the acceptance from its two openings");
+    let (header, posts, needs) = w.vault_merge_posts().expect("W derives the acceptance from its two openings");
     assert_eq!((header.from, header.into), (1, 0));
-    assert_eq!((need_btc, need_xmr), (Some(3_000), Some(0)), "the merged ledgers will count vault 1's 3,000 sats, and no Monero");
+    assert_eq!(needs, vec![(crate::peg::COIN_BTC_ASSET_ID, 3_000), (crate::peg::COIN_XMR_ASSET_ID, 0)], "the merged ledgers will count vault 1's 3,000 sats, and no Monero");
     let wire = |s: &VaultMergeSig| VaultMergeSig::decode(&s.wire()).expect("a lane signature decodes");
     let before = (pair(&c, 0, btc), pair(&c, 0, xmr));
 
     // THE RELEASE: every custodian of the retiring vault, from its own chain
-    let mut release: Vec<VaultMergeSig> = a.own_vault_merge_sigs(&v1[0].pk, &v1[0].sk, None, None);
+    let mut release: Vec<VaultMergeSig> = a.own_vault_merge_sigs(&v1[0].pk, &v1[0].sk, &|_| None);
     assert!(release.len() == 1 && release[0].posts.is_none(), "a custodian of the retiring vault signs the release and no acceptance");
     for m in &v1[1..6] {
         b.set_custodian_identity(m.id, m.dk.clone());
-        release.extend(b.own_vault_merge_sigs(&m.pk, &m.sk, None, None));
+        release.extend(b.own_vault_merge_sigs(&m.pk, &m.sk, &|_| None));
     }
     assert_eq!(release.len(), 6);
     for s in &release {
@@ -595,7 +595,7 @@ fn safe_at_scale_a_due_merge_is_signed_by_both_vaults_coins_first_and_framed_fro
     }
 
     // COINS FIRST: no acceptance while this custodian's own Bitcoin source shows less than the merged ledgers count
-    let accepts = |n: &Node, s: &Seat, btc_seen: Option<u128>| -> Vec<VaultMergeSig> { n.own_vault_merge_sigs(&s.pk, &s.sk, btc_seen, None).into_iter().filter(|x| x.posts.is_some()).collect() };
+    let accepts = |n: &Node, s: &Seat, btc_seen: Option<u128>| -> Vec<VaultMergeSig> { n.own_vault_merge_sigs(&s.pk, &s.sk, &|c| btc_seen.filter(|_| c == crate::peg::COIN_BTC_ASSET_ID)).into_iter().filter(|x| x.posts.is_some()).collect() };
     assert!(accepts(&w, v0[0], None).is_empty(), "⛔ COINS FIRST: an acceptance was signed with no reading of this custodian's own Bitcoin source");
     assert!(accepts(&w, v0[0], Some(2_999)).is_empty(), "⛔ COINS FIRST: the receiving vault accepted ledgers whose coins its own source does not show (2,999 of 3,000)");
     let first = accepts(&w, v0[0], Some(3_000));
@@ -646,7 +646,7 @@ fn safe_at_scale_a_due_merge_is_signed_by_both_vaults_coins_first_and_framed_fro
     assert!(!c.peg().vault_ledgers_moved(1), "⛔ the PEER still holds vault 1's ledgers moved");
     for (n, name) in [(&mut a, "A"), (&mut w, "W"), (&mut c, "the peer")] {
         assert_eq!(n.vault_merge_due(), None, "{name}: nothing is due any more");
-        assert!(n.vault_merge_ready_to_frame(&verifier).is_none() && n.own_vault_merge_sigs(&v0[0].pk, &v0[0].sk, Some(3_000), None).is_empty(), "{name}: the lane holds and signs nothing for a merge that is done");
+        assert!(n.vault_merge_ready_to_frame(&verifier).is_none() && n.own_vault_merge_sigs(&v0[0].pk, &v0[0].sk, &|_| Some(3_000)).is_empty(), "{name}: the lane holds and signs nothing for a merge that is done");
     }
 }
 
@@ -1145,6 +1145,51 @@ fn safe_at_scale_a_monero_deposit_address_is_served_only_of_the_wallet_the_vault
         assert_eq!(n.xmr_reserve_address_for_nonce(&nonce), Some(second.clone()), "{name} serves the new key's wallet once the chain records it");
         assert!(n.xmr_reserve_address_is_vaults_own(0, &first, &blind), "{name}: the replaced key's address stays the vault's own inside its window");
     }
+}
+
+/// ⛔ A-F252 — A NODE WHOSE OWN CUSTODY WALLET IS NOT THE SET'S RECORDED WALLET SERVES NO MONERO DEPOSIT ADDRESS FOR THAT SET.
+/// The key of three custodians is recorded with wallet W; custodian A's Monero lane reports that its open wallet for that set
+/// is not W (`set_xmr_custody_wallet_lost`): A serves nothing — a deposit there would reach a wallet no custodian on A's
+/// machine can see — while the peer C, which holds no such reading, still serves W's address. Lifted, A serves W again; a
+/// reading for ANOTHER set leaves A serving W.
+/// TWO-PARTY-REVIEWED: A and C apply the same key bytes; only A's own reading differs.
+#[test]
+fn af252_a_custodian_whose_wallet_is_not_the_recorded_one_serves_no_monero_deposit_address() {
+    use crate::node::objects::vault_key_tx::apply_chain_vault_key;
+    use crate::vault_key_tx::{KeyApply, VaultKey, VaultKeyHeader};
+    let (mut a, mut c) = (dd_node(), dd_node());
+    let seats: Vec<Seat> = (0..3).map(seat).collect();
+    for n in [&mut a, &mut c] {
+        for s in &seats {
+            bond(n, s);
+        }
+    }
+    let verifier = crate::pqauth::MlDsaVerifier;
+    let w = crate::bridge::encode_monero_address(crate::bridge::xmr_net_byte(), &[0x11; 32], &[0x44; 32]);
+    let mut ids: Vec<[u8; 32]> = seats.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    let msg = a.peg().vault_key_take_msg(0, &a.vault_btc_key(0), &ids, w.as_bytes());
+    let key = VaultKey { header: VaultKeyHeader::Take { vault: 0, members: ids.clone(), xmr_address: w.as_bytes().to_vec() }, attestors: sign(&[&seats[0], &seats[1], &seats[2]], &msg) };
+    for n in [&mut a, &mut c] {
+        assert!(matches!(apply_chain_vault_key(n, &key.wire(), Some(0), &verifier), KeyApply::Taken), "the vault's members take the key of their set");
+    }
+    let sid = crate::xmr_custody::set_id(&ids);
+    let nonce = crate::spend_frontier::digest_to_lane_bytes(&lanes(&[0xaf, 0x25, 2, 7]));
+    let served = crate::bridge::xmr_integrated_address(&w, &crate::xmr_custody::payment_id(&sid, &nonce)).expect("an integrated address");
+    assert_eq!(a.xmr_reserve_address_for_nonce(&nonce), Some(served.clone()), "PRECONDITION: A serves the recorded key's wallet");
+    // what the custody lane compares its open wallet with (`recorded_address`): the CHAIN's row for the set, on every node alike
+    assert_eq!(crate::xmr_custody::recorded_address(&a, &sid).as_deref(), Some(w.as_str()), "⛔ A-F252: the lane reads another address than the chain's key row for its set");
+    assert_eq!(crate::xmr_custody::recorded_address(&c, &sid).as_deref(), Some(w.as_str()), "the peer reads the same row");
+    assert_eq!(crate::xmr_custody::recorded_address(&a, &[0xee; 32]), None, "a set no row and no announcement names has no recorded address");
+
+    a.set_xmr_custody_wallet_lost(Some(sid));
+    assert_eq!(a.xmr_reserve_address_for_nonce(&nonce), None, "⛔ A-F252: A served the deposit address of a wallet its own custody lane says is not on its machine");
+    assert_eq!(c.xmr_reserve_address_for_nonce(&nonce), Some(served.clone()), "the peer's serving is its own: A's reading changes nothing there");
+
+    a.set_xmr_custody_wallet_lost(Some([0xee; 32]));
+    assert_eq!(a.xmr_reserve_address_for_nonce(&nonce), Some(served.clone()), "a reading for another set leaves this set's address served");
+    a.set_xmr_custody_wallet_lost(None);
+    assert_eq!(a.xmr_reserve_address_for_nonce(&nonce), Some(served), "lifted, A serves the recorded key's wallet again");
 }
 
 /// The Bitcoin custody secret of fixture seat `i` (`seat`): what its lane signs with.
@@ -2339,7 +2384,8 @@ fn safe_at_scale_part_of_a_vaults_ledger_moves_to_another_vault_on_both_nodes_an
     let into_open = w.fresh_bridge_openings().expect("W opens its vault's ledgers");
     let (tleg, into_after) = c.peg().prove_vault_part_added_leg(1, 0, btc, into_open[0], handed).expect("the take proves against the peer's own pair and slot");
     let (_, forfeit0) = c.validators().vault(0).expect("vault 0 exists");
-    let ride = c.peg().prove_vault_ride(0, forfeit0, &[into_after, into_open[1]]).expect("after the take vault 0 stands inside its authority").encode();
+    // USDM-ANY-COIN: every slot as W opens it, the Bitcoin slot after the take
+    let ride = c.peg().prove_vault_ride(0, forfeit0, &{ let mut s = into_open; s[0] = into_after; s }).expect("after the take vault 0 stands inside its authority").encode();
     let tlegs = vec![tleg];
     let take_msg = c.peg().vault_take_msg(1, &PegLedger::rebalance_posts(&tlegs));
     assert_eq!(take_msg, w.peg().vault_take_msg(1, &PegLedger::rebalance_posts(&tlegs)), "every node derives the same take from its own chain's slot and pairs");
@@ -2403,6 +2449,14 @@ fn safe_at_scale_a_vault_past_its_bound_carves_its_owed_part_and_the_receiver_ta
     w.set_custodian_identity(v0[0].id, v0[0].dk.clone());
     let verifier = crate::pqauth::MlDsaVerifier;
     let btc = crate::peg::NATIVE_PEG_ASSET_ID;
+    // ⭐ BRIDGE-COVER (lane o1, 2026-12-02): a vault signs alone only its repayment value ÷ M, and M is 2 here (marks only: SAT's
+    // 7-day average and 30-day low are the one mark, no drawdown). The chain starts at SAT 4, not 2, so every figure below is what it
+    // was at 2 under the old 1× rule: the same deposit, the same staging, the same eighth. Restated, never loosened.
+    let p0 = 4 * crate::liquidation::PRICE_SCALE;
+    for n in [&mut a, &mut b, &mut w, &mut c] {
+        n.peg.set_price_mark_for_test(crate::peg::SAT_PRICE_ASSET_ID, p0, 1);
+    }
+    assert_eq!(c.peg().cover_multiple_bps_now(), Some(20_000), "CALIBRATION: with no drawdown the cover multiple is 2");
     let _dep = vault_deposit(&mut a, &mut b, &mut [&mut w, &mut c], &v1, 1, 3_000, 2_000, 1_000, 1);
     assert!(a.rebalance_carve_due().is_none(), "CALIBRATION: a vault inside its bound owes no part");
     let none = |_: u32, _: u32| false;
@@ -2411,8 +2465,8 @@ fn safe_at_scale_a_vault_past_its_bound_carves_its_owed_part_and_the_receiver_ta
     // SAT falls: vault 1's bonds now repay 1,800 USDm atomic (the price that does it read from its own authority)
     let (_, forfeit1) = c.validators().vault(1).expect("vault 1");
     let (_, forfeit0) = c.validators().vault(0).expect("vault 0");
-    let at_two = c.peg().vault_authority_usdm(forfeit1).expect("SAT is priced");
-    let price = 2 * crate::liquidation::PRICE_SCALE * 1_800 / at_two;
+    let at_start = c.peg().vault_authority_usdm(forfeit1).expect("SAT is priced");
+    let price = p0 * 1_800 / at_start;
     for n in [&mut a, &mut b, &mut w, &mut c] {
         n.peg.set_price_mark_for_test(crate::peg::SAT_PRICE_ASSET_ID, price, 2);
     }
@@ -2537,4 +2591,441 @@ fn safe_at_scale_a_vault_past_its_bound_carves_its_owed_part_and_the_receiver_ta
     a.set_custodian_identity(v1[0].id, v1[0].dk.clone());
     let moved = |_: u32| true;
     assert!(a.own_rebalance_sigs(&v1[0].pk, &v1[0].sk, &none, &moved).iter().chain(a.own_rebalance_sigs(&v1[0].pk, &v1[0].sk, &none, &not_moved).iter()).all(|x| !matches!(x.stmt, RebalanceStatement::Cancel { .. })), "⛔ a cancel was signed with no part at rest or inside the day");
+}
+
+/// ⭐⭐ BRIDGE-COVER COVER-SYSTEM AT THE NODE (docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md, "the built shape"): a vault's custodian
+/// proves its vault's cover for the open payout quarter from its own openings, the cover rides a block, and every PEER marks the
+/// vault covered; the quarter it proved closes HELD; a quarter in which the vault proves nothing closes SHORT on every node.
+/// Twenty-five custodians are two vaults (16 + 9); vault 1 takes one deposit on its own word (3,000 reserve, 2,000 minted).
+/// Nodes: A (a custodian of vault 1), B (signs the deposit as more of vault 1), W (a custodian of vault 0) and C (no seat: it
+/// takes everything from blocks). The payout quarter is 40 chain ticks and every block one tick, so the fold's lag (about nine
+/// blocks) stays inside the first half of a quarter.
+///   • WHO: in the first half of a quarter only the member at `quarter mod members` is due; another member of vault 1 is not,
+///     and a custodian of vault 0 (which stands behind nothing) never is.
+///   • THE COVER rides A's block; B, W and C mark vault 1 covered for the quarter. The same cover again is refused on C as a
+///     Replay and moves nothing. A rewind of C's fold below the carrying block takes the mark back; folded again, it returns.
+///   • THE ROLL: the quarter vault 1 proved closes HELD on every node (`cover_short` 0); the next, in which nobody proves,
+///     closes SHORT (1) on every node.
+/// TWO-PARTY-REVIEWED: the cover reaches B, W and C only in a block; every mark and word is asserted on the peers.
+#[test]
+fn bridge_cover_a_custodian_proves_its_vaults_cover_every_peer_marks_it_and_a_quarter_nobody_proves_closes_short() {
+    use crate::node::objects::vault_cover_tx::apply_chain_vault_cover;
+    use crate::vault_cover_tx::CoverApply;
+    /// One block a chain tick, produced by `a` and grafted on every peer (each folds as it grafts; `a` folds after).
+    fn tick(a: &mut Node, peers: &mut [&mut Node], ts: &mut u64) {
+        *ts += crate::dag::MESH_TARGET_SPACING_MS;
+        let blk = a.produce(*ts, Hash32::hash(&ts.to_le_bytes()), Hash32::hash(b"cover-mc")).expect("A produces");
+        for p in peers.iter_mut() {
+            let got = p.ingest_block(blk.clone(), *ts + 400);
+            assert!(matches!(got, crate::relay::RelayOutcome::Added(_)), "a peer grafts A's block: {got:?}");
+        }
+        let _ = a.fold_canonical_records();
+    }
+    /// One-tick blocks until the last peer opens the quarter after `from`.
+    fn until_roll(a: &mut Node, peers: &mut [&mut Node], ts: &mut u64, from: u64) {
+        let mut blocks = 0;
+        while peers.last().and_then(|p| p.peg().cover_period_open()) == Some(from) {
+            tick(a, peers, ts);
+            blocks += 1;
+            assert!(blocks <= 120, "PRECONDITION: a 40-tick quarter rolls within 120 one-tick blocks");
+        }
+    }
+    const Q: u64 = 40;
+    let (mut a, mut b, mut w, mut c) = (testnet_node(), testnet_node(), testnet_node(), testnet_node());
+    for n in [&mut a, &mut b, &mut w, &mut c] {
+        let mut gp = n.params().clone();
+        gp.governance_set_miner_quarter_keys(Q);
+        n.set_params(gp);
+        // THE SHIPPED LEDGER on every node, never the bound double: the double lays the pre-V2 block ledger, which refuses the 31
+        // stated spends of a padded block the tree ledger lays (MEASURED 2026-12-06, LEDGER-LAY-REASON: "[ledger-lay] ⛔ the bound
+        // double's note ledger (31 stated spend(s))", red on the binary from before the cover too). A stand-in is not repaired here.
+        n.arm_real_ledger_for_test();
+    }
+    let seats = seat_all(&mut [&mut a, &mut b, &mut w, &mut c], 25);
+    let vaults = c.custody_vaults();
+    assert_eq!(vaults.iter().map(Vec::len).collect::<Vec<_>>(), vec![16, 9]);
+    let of = |v: usize| -> Vec<&Seat> { seats.iter().filter(|s| vaults[v].contains(&s.id)).collect() };
+    let (v0, v1) = (of(0), of(1));
+    let seat_of = |id: &[u8; 32]| seats.iter().find(|s| s.id == *id).expect("a fixture seat");
+    a.set_custodian_identity(v1[0].id, v1[0].dk.clone());
+    w.set_custodian_identity(v0[0].id, v0[0].dk.clone());
+    // SAT at 4 with no drawdown (M = 2): vault 1's authority stands above the 2,000 it mints (the carve pin's start)
+    for n in [&mut a, &mut b, &mut w, &mut c] {
+        n.peg.set_price_mark_for_test(crate::peg::SAT_PRICE_ASSET_ID, 4 * crate::liquidation::PRICE_SCALE, 1);
+    }
+    let _dep = vault_deposit(&mut a, &mut b, &mut [&mut w, &mut c], &v1, 1, 3_000, 2_000, 1_000, 1);
+    let q0 = c.peg().cover_period_open().expect("PRECONDITION: the deposit's fold opened a payout quarter");
+    assert_eq!(c.peg().vaults_holding().into_iter().collect::<Vec<_>>(), vec![1], "PRECONDITION: vault 1 stands behind USDm, vault 0 behind nothing");
+    assert_eq!(c.peg().vault_covered(1), Some(q0), "⛔ the PEER did not mark vault 1 covered by its own deposit's ride");
+
+    // QUARTER q0 closes HELD on every node (vault 1 proved it by its deposit's ride), and the marks are cleared
+    let mut ts = 20_000u64;
+    until_roll(&mut a, &mut [&mut b, &mut w, &mut c], &mut ts, q0);
+    let q1 = q0 + 1;
+    for (name, n) in [("A", &a), ("B", &b), ("W", &w), ("C", &c)] {
+        assert_eq!(n.peg().cover_period_open(), Some(q1), "{name} folded the roll to the next quarter");
+        assert_eq!(n.peg().cover_short(), 0, "⛔ {name}: the quarter vault 1 proved closed short");
+        assert_eq!(n.peg().vault_covered(1), None, "⛔ {name}: a mark outlived its quarter");
+    }
+
+    // WHO: in the first half of the quarter only the member at `quarter mod members` is due
+    assert!(!a.cover_half_quarter_past(), "PRECONDITION: the roll folded inside the first half of the quarter");
+    let members = a.my_custody_vault().expect("A sits in vault 1");
+    let elected = members[usize::try_from(q1).expect("a quarter") % members.len()];
+    let other = *members.iter().find(|m| **m != elected).expect("vault 1 has nine members");
+    a.set_custodian_identity(other, seat_of(&other).dk.clone());
+    assert!(a.cover_due().is_none(), "⛔ a member that is not this quarter's prover was due before half the quarter");
+    assert!(w.cover_due().is_none(), "⛔ a custodian of a vault that stands behind nothing was due a cover");
+    a.set_custodian_identity(elected, seat_of(&elected).dk.clone());
+    let inputs = a.cover_due().expect("⛔ this quarter's elected member of a vault that stands behind USDm was not due its cover");
+    assert_eq!((inputs.vault, inputs.period), (1, q1), "the cover is vault 1's, for the open quarter");
+    let cover = inputs.prove().expect("⛔ a vault inside its authority could not prove its cover");
+    assert!(
+        matches!(a.cover_door_takes(&cover), crate::peg::PegOutcome::ConfidentialPublished),
+        "⛔ the prover's own door refuses the cover it proved: {:?}",
+        a.cover_door_takes(&cover)
+    );
+
+    // THE COVER rides A's block; every PEER marks vault 1 covered for the quarter
+    assert!(a.publish_vault_cover(&cover).is_ok(), "the cover is pooled");
+    let before_cover = c.selected_tip().expect("C's tip");
+    tick(&mut a, &mut [&mut b, &mut w, &mut c], &mut ts);
+    ts = a.fold_past_stepped_for_test(&mut [&mut b, &mut w, &mut c], ts, crate::dag::MESH_TARGET_SPACING_MS, b"cover-fold");
+    for (name, n) in [("A", &a), ("B", &b), ("W", &w), ("C", &c)] {
+        assert_eq!(n.peg().cover_period_open(), Some(q1), "PRECONDITION: {name} still holds the quarter the cover proved");
+        assert_eq!(n.peg().vault_covered(1), Some(q1), "⛔ {name}: the cover the block carried did not mark vault 1 covered");
+    }
+    assert!(a.cover_due().is_none(), "⛔ a vault already covered this quarter was due a second cover");
+    // REPLAY: the same cover again moves nothing on the peer
+    let state = |n: &Node| (n.peg().vault_covered(1), n.peg().cover_short());
+    let held = state(&c);
+    assert_eq!(apply_chain_vault_cover(&mut c, &cover.wire()), CoverApply::Refused(crate::peg::PegOutcome::Replay), "⛔ a second cover in one quarter was taken");
+    assert_eq!(state(&c), held, "⛔ a refused cover moved the peer's cover state");
+    // REWIND: C's fold taken back below the carrying block drops the mark; folded again, C holds what its peers hold
+    c.rewind_fold_to_common(before_cover);
+    assert_eq!(c.peg().vault_covered(1), None, "⛔ a rewind below the carrying block left the cover's mark");
+    let _ = c.fold_canonical_records();
+    assert_eq!(state(&c), state(&b), "⛔ folded again, the peer does not hold the cover state its peers hold");
+
+    // THE ROLL: the quarter vault 1 proved closes HELD; the next, in which nobody proves, closes SHORT, on every node
+    until_roll(&mut a, &mut [&mut b, &mut w, &mut c], &mut ts, q1);
+    for (name, n) in [("A", &a), ("B", &b), ("W", &w), ("C", &c)] {
+        assert_eq!((n.peg().cover_period_open(), n.peg().cover_short()), (Some(q1 + 1), 0), "⛔ {name}: the quarter vault 1 proved by its cover did not close held");
+    }
+    until_roll(&mut a, &mut [&mut b, &mut w, &mut c], &mut ts, q1 + 1);
+    for (name, n) in [("A", &a), ("B", &b), ("W", &w), ("C", &c)] {
+        assert_eq!(
+            (n.peg().cover_period_open(), n.peg().cover_short()),
+            (Some(q1 + 2), 1),
+            "⛔ {name}: a quarter in which a vault that stands behind USDm proved nothing did not close short"
+        );
+    }
+    eprintln!("[bridge-cover] quarters {q0}..{}: held, held (by the cover object), short; every node alike", q1 + 1);
+}
+
+/// ⭐ A-F224 — ONE BOND AT LAUNCH, ORIGIN DARK, AT THE NODE. Three custodians, the founding bond heavy (100,000 beside 5,000 and
+/// 5,000): one seated vault of three, its live twin the two others. Two nodes: `n` (a twin member) and `f` (the founder).
+/// (1) A twin member serves the twin; the founder serves none. (2) ENTER/LEAVE: the twin's private context is exchanged in and
+/// out whole — what the seated vault held is back after, what the twin held is there on the next entry, a second vault while one
+/// acts and a vault this node does not serve are refused, and `acting_as` follows an object only to the twin this node serves.
+/// (3) ROUTING: with the founder active, deposits split by cover between the vault and its twin; once the founder is BENCHED on
+/// the chain's own activity record, every deposit goes to the twin on BOTH nodes — except a coin the twin holds no key for
+/// (Monero, and ether before its key row), which stays with the vault. (4) a twin pays no Monero; its openings persist to its
+/// own `-v<vault>` file. (5) A-F236: every node, the founder's included, serves the leaf behind a twin's Bitcoin deposit address.
+/// TWO-PARTY-REVIEWED: two Nodes, the member's and the founder's; the routing both derive from the same chain state is asserted
+/// equal on both, and the founder's node is asserted NOT to act as the twin. The cross-node door (the twin's deposit carried on
+/// its own word on a peer) is the ledger pin `twin_a_live_founder_free_twin_carries_a_deposit_on_its_own_word…`.
+#[test]
+fn twin_a_member_acts_as_its_founder_free_twin_and_deposits_reach_it_once_the_founder_is_benched() {
+    let mut n = testnet_node();
+    let mut f = testnet_node();
+    crate::custody_vaults::TEST_CUT_LIVE.with(|c| c.set(true));
+    let seats: Vec<Seat> = (0..3u8).map(seat).collect();
+    for node in [&mut n, &mut f] {
+        for (i, s) in seats.iter().enumerate() {
+            node.validators.admit(s.id, if i == 0 { 100_000 } else { 5_000 }, 0).expect("a fixture seat");
+            node.register_validator_custody(s.id, s.point.clone(), [9u8; 32]);
+            node.register_custody_kem(s.id, s.ek.clone());
+        }
+        node.validators.import_custody_seats(seats.iter().enumerate().map(|(i, s)| (s.id, i as u64)).collect());
+        node.peg.set_price_mark_for_test(crate::peg::SAT_PRICE_ASSET_ID, 2 * crate::liquidation::PRICE_SCALE, 1);
+    }
+    let twin = crate::custody_vaults::twin_index(0).expect("vault 0's twin");
+    n.set_custodian_identity(seats[1].id, seats[1].dk.clone());
+    f.set_custodian_identity(seats[0].id, seats[0].dk.clone());
+    // (1)
+    assert_eq!(n.twin_here(), Some(twin), "⛔ a member of the live twin does not serve it");
+    assert_eq!(f.twin_here(), None, "⛔ the heavy founder serves the twin it is not a member of");
+    assert_eq!(n.vaults_here(), vec![0, twin]);
+    // (2)
+    n.wrapped_opening_seals.insert(0x77, vec![7u8; 3]);
+    let entry = n.enter_vault(twin);
+    assert_eq!(entry, crate::node::vault_ctx::VaultEntry::Entered);
+    assert_eq!((n.vault_here(), n.acting_vault()), (twin, Some(twin)), "acting as the twin, the node answers the twin");
+    assert!(!n.wrapped_opening_seals.contains_key(&0x77), "⛔ the seated vault's private openings were read as the twin's");
+    assert_eq!(n.enter_vault(twin), crate::node::vault_ctx::VaultEntry::Already, "a nested entry of the same vault changes nothing");
+    assert_eq!(n.enter_vault(0), crate::node::vault_ctx::VaultEntry::Refused, "⛔ a second vault entered while one acts");
+    n.wrapped_opening_seals.insert(0x88, vec![8u8; 3]);
+    n.leave_vault(entry);
+    assert_eq!((n.vault_here(), n.acting_vault()), (0, None), "after the twin, the seated vault again");
+    assert!(n.wrapped_opening_seals.contains_key(&0x77) && !n.wrapped_opening_seals.contains_key(&0x88), "⛔ the seated context did not come back whole");
+    assert_eq!(n.with_vault(twin, |m| m.wrapped_opening_seals.contains_key(&0x88)), Some(true), "⛔ the twin's own context was lost between entries");
+    assert_eq!(n.with_vault(twin + 1, |m| m.vault_here()), None, "⛔ a vault this node does not serve ran");
+    assert_eq!(f.enter_vault(twin), crate::node::vault_ctx::VaultEntry::Refused, "⛔ the founder entered the twin");
+    assert_eq!(n.acting_as(twin, |m| m.vault_here()), twin, "an object of the twin is applied as the twin");
+    assert_eq!(n.acting_as(0, |m| m.vault_here()), 0, "an object of the seated vault is applied as it");
+    assert_eq!(f.acting_as(twin, |m| m.vault_here()), 0, "a node that does not serve the twin applies its objects as itself");
+    // (3)
+    let nonce = |i: u64| crate::spend_frontier::digest_to_lane_bytes(&lanes(&[0x7417, i, 0, 0]));
+    let routed: Vec<u32> = (0..256).map(|i| n.deposit_vault_for(&nonce(i))).collect();
+    assert!(routed.contains(&twin) && routed.contains(&0), "CALIBRATION: with the founder active the deposits split between the vault and its twin by cover");
+    let mut ids: Vec<[u8; 32]> = seats.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    for node in [&mut n, &mut f] {
+        let act = &mut node.peg.epoch_keys_mut().activity;
+        act.tick(0, &ids);
+        act.tick(10, &ids);
+        act.observe(&seats[1].id, 10);
+        act.observe(&seats[2].id, 10);
+    }
+    for i in 0..256 {
+        assert_eq!(n.deposit_vault_for(&nonce(i)), twin, "⛔ the founder is benched and a deposit was still routed to the vault that needs it");
+        assert_eq!(f.deposit_vault_for(&nonce(i)), twin, "⛔ two nodes route one deposit differently");
+        assert_eq!(n.deposit_vault_for_kind(&nonce(i), crate::bridge_assets::AddressKind::Monero), 0, "⛔ a Monero deposit was routed to a twin that holds no Monero key");
+        assert_eq!(n.deposit_vault_for_kind(&nonce(i), crate::bridge_assets::AddressKind::Ethereum), 0, "⛔ an ether deposit was routed to a twin with no ether key row");
+        assert_eq!(n.deposit_vault_for_kind(&nonce(i), crate::bridge_assets::AddressKind::NativeRest), twin, "⛔ a Bitcoin deposit was kept from a twin whose members form a leaf");
+    }
+    // (5) ⛔ A-F236: EVERY node serves the leaf behind a twin's Bitcoin deposit address, the founder's included (the wallet asks its
+    // own node, `/btc_deposit_leaf` -> `deposit_leaf_routed`). The old route's own-vault read (`deposit_leaf_for`) is shown to
+    // miss it — the defect lap 5b measured. Another depositor's key gets no leaf.
+    let d_blind = lanes(&[0x7417, 3, 0, 0]);
+    let dx = test_depositor_x(&d_blind);
+    let addr = n.reserve_addresses_for_blind(&d_blind, Some(&dx)).0.expect("the twin cuts a Bitcoin deposit address");
+    assert_eq!(f.reserve_addresses_for_blind(&d_blind, Some(&dx)).0.as_deref(), Some(addr.as_str()), "⛔ two nodes cut one deposit's address differently");
+    assert_eq!(f.vault_of_reserve_address(&addr, &d_blind, Some(&dx)), Some(twin), "the address is the twin's on the founder's node");
+    assert!(f.deposit_leaf_for(&addr, &d_blind, &dx).is_none(), "CALIBRATION (A-F236's defect): the founder's own vault holds no leaf for the twin's address");
+    for (who, node) in [("member", &n), ("founder", &f)] {
+        let leaf = node.deposit_leaf_routed(&addr, &d_blind, &dx).unwrap_or_else(|| panic!("⛔ A-F236: the {who}'s node serves no leaf for the twin's deposit"));
+        let out = crate::btc_tx::deposit_output(&leaf, &dx, &crate::spend_frontier::digest_to_lane_bytes(&d_blind)).expect("a deposit output");
+        assert_eq!(crate::btc_tx::reserve_address(crate::bridge::btc_hrp(), &out.output_x), addr, "⛔ the {who}'s served leaf derives another address");
+    }
+    let other = test_depositor_x(&lanes(&[0x7417, 4, 0, 0]));
+    assert!(f.deposit_leaf_routed(&addr, &d_blind, &other).is_none(), "⛔ a leaf was served for another depositor's key");
+    // (4)
+    assert!(n.vault_pays_monero(0) && !n.vault_pays_monero(twin), "⛔ a twin was let pay a Monero cash-out");
+    assert_eq!(
+        crate::node::vault_ctx::vault_file(std::path::Path::new("/d/custody-opening-27780.bin"), twin),
+        std::path::PathBuf::from(format!("/d/custody-opening-27780-v{twin}.bin")),
+        "the twin's openings persist beside the seated file under their own name"
+    );
+}
+
+/// ⭐ A-F224 (lap 12a, 2026-12-07): THE BITCOIN LANE JUDGES A PROPOSER BY THE VAULT IN HAND. Inside the twin pass a twin
+/// member's proposal is the twin's own and is judged (the defect: it was refused because the member is SEATED in the founder's
+/// vault, so the twin's sweep was never signed with the founder dark); the founder's proposal is another vault's and is not;
+/// a proposer the chain seats nowhere is judged as before. In the seated pass every seated member is judged.
+/// RED BEFORE: with `custody_vault_of(p).is_some_and(|v| v != custody_set_here())` the first twin assertion fails.
+#[test]
+fn twin_a_twin_members_proposal_is_judged_inside_the_twin_and_the_founders_is_not() {
+    let mut n = testnet_node();
+    crate::custody_vaults::TEST_CUT_LIVE.with(|c| c.set(true));
+    let seats: Vec<Seat> = (0..3u8).map(seat).collect();
+    for (i, s) in seats.iter().enumerate() {
+        n.validators.admit(s.id, if i == 0 { 100_000 } else { 5_000 }, 0).expect("a fixture seat");
+        n.register_validator_custody(s.id, s.point.clone(), [9u8; 32]);
+        n.register_custody_kem(s.id, s.ek.clone());
+    }
+    n.validators.import_custody_seats(seats.iter().enumerate().map(|(i, s)| (s.id, i as u64)).collect());
+    n.peg.set_price_mark_for_test(crate::peg::SAT_PRICE_ASSET_ID, 2 * crate::liquidation::PRICE_SCALE, 1);
+    let twin = crate::custody_vaults::twin_index(0).expect("vault 0's twin");
+    n.set_custodian_identity(seats[1].id, seats[1].dk.clone());
+    let nowhere = [0xA5u8; 32];
+    assert!(n.custody_vault_of(&nowhere).is_none(), "CALIBRATION: the stranger holds no custody seat");
+    // seated pass: vault 0 holds all three
+    for s in &seats {
+        assert!(crate::btc_payout::proposer_in_hand(&n, &s.id), "⛔ a member of the seated vault was refused in the seated pass");
+    }
+    let entry = n.enter_vault(twin);
+    assert_eq!(entry, crate::node::vault_ctx::VaultEntry::Entered);
+    let members = n.custody_set_here();
+    assert!(members.contains(&seats[1].id) && members.contains(&seats[2].id) && !members.contains(&seats[0].id), "CALIBRATION: the twin is vault 0 without its founder");
+    assert!(n.custody_vault_of(&seats[2].id).is_some_and(|v| v != members), "CALIBRATION: the twin member is SEATED in the founder's vault");
+    assert!(crate::btc_payout::proposer_in_hand(&n, &seats[2].id), "⛔ A-F224: inside the twin, a twin member's proposal was refused as another vault's");
+    assert!(crate::btc_payout::proposer_in_hand(&n, &seats[1].id), "⛔ A-F224: inside the twin, this node's own proposal was refused");
+    assert!(!crate::btc_payout::proposer_in_hand(&n, &seats[0].id), "⛔ inside the twin, the founder's proposal (vault 0's coins) was judged as the twin's");
+    assert!(crate::btc_payout::proposer_in_hand(&n, &nowhere), "a proposer seated nowhere is judged as before");
+    n.leave_vault(entry);
+    assert!(crate::btc_payout::proposer_in_hand(&n, &seats[0].id), "⛔ after the twin, the founder is not judged in the seated vault");
+}
+
+/// ⭐ B3-OWN — DB-123 FOR ETHER, judged on a node AND its peer (lane eco, 2026-12-06: the Solstice landing's S-UNTESTED census named
+/// `eth_reserve_address_is_vaults_own` as a door no test reached). An ether deposit is the reserve's ONLY at the one-time forwarder,
+/// under that deposit's own tag, of the vault contract the chain's RECORDED key derives; every node re-derives it from the record and
+/// refuses any other address, so a depositor cannot mint USDm against ether at an address the custody set does not control.
+///   • BEFORE ANY KEY: no ether address is the vault's — not even the one its live members would derive (the chain names no key).
+///   • THE THREE TAKE THEIR KEY (one object, applied on both nodes): the forwarder the node's own route serves (rpc `ETH`:
+///     `key_vault` → `deposit_address` → `deposit_tag`) is the vault's on both, through the ether door and the coin dispatcher.
+///   • REFUSED on both: the vault's forwarder for ANOTHER deposit's tag, another vault's forwarder, an address one byte away, a
+///     malformed address (the dispatcher too), and ⛔ A-F350 the served forwarder's all-lower and all-upper texts (each its own
+///     deposit id over the same ether).
+/// TWO-PARTY-REVIEWED: the key is applied on both nodes from the object's bytes, and the peer judges every address from its record.
+#[test]
+fn b3_own_an_ether_deposit_is_the_reserves_only_at_its_recorded_keys_one_time_forwarder_on_both_nodes() {
+    use crate::node::objects::vault_key_tx::apply_chain_vault_key;
+    use crate::vault_key_tx::{KeyApply, VaultKey, VaultKeyHeader};
+    let (mut a, mut c) = (dd_node(), dd_node());
+    let seats: Vec<Seat> = (0..3).map(seat).collect();
+    for n in [&mut a, &mut c] {
+        let mut gp = n.params().clone();
+        gp.governance_set_stake_lock_blocks(0);
+        gp.merge_depth_cap = 4;
+        gp.governance_set_unbonding_blocks(0);
+        n.set_params(gp);
+        for s in &seats {
+            bond(n, s);
+        }
+    }
+    let verifier = crate::pqauth::MlDsaVerifier;
+    let (blind, other) = (lanes(&[0xe7, 0x4e, 3, 3]), lanes(&[0xe7, 0x4e, 3, 4]));
+    let forwarder = |members: &[([u8; 32], u128)], vault: u32, b: &crate::spend_frontier::Digest4| -> String {
+        let (_, v) = crate::eth_vault::key_vault(vault, members).expect("an ether vault of these members");
+        let tag = crate::eth_vault::deposit_tag(&crate::spend_frontier::digest_to_lane_bytes(b));
+        crate::eth_vault::address_text(&crate::eth_vault::deposit_address(&v, &tag))
+    };
+    let would_be = forwarder(&a.vault_btc_key(0).members, 0, &blind);
+    // BEFORE ANY KEY
+    for (n, name) in [(&a, "A"), (&c, "C")] {
+        assert!(n.vault_keys_mintable(0).is_none(), "PRECONDITION: {name}'s chain records no key for vault 0");
+        assert!(!n.eth_reserve_address_is_vaults_own(0, &would_be, &blind), "⛔ {name} reads an ether address as the vault's before the chain recorded any key");
+        assert!(!n.reserve_address_is_vaults(0, &would_be, &blind, None), "⛔ {name}'s coin dispatcher accepts an ether address with no recorded key");
+    }
+    // THE THREE TAKE THEIR KEY, the same object applied on both nodes
+    let mut ids: Vec<[u8; 32]> = seats.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    let msg = a.peg().vault_key_take_msg(0, &a.vault_btc_key(0), &ids, b"");
+    let key = VaultKey { header: VaultKeyHeader::Take { vault: 0, members: ids, xmr_address: Vec::new() }, attestors: sign(&[&seats[0], &seats[1], &seats[2]], &msg) };
+    for n in [&mut a, &mut c] {
+        assert!(matches!(apply_chain_vault_key(n, &key.wire(), Some(0), &verifier), KeyApply::Taken), "the vault's members take the key of their set");
+    }
+    let recorded = a.peg().vault_key_current(0).map(|k| k.btc.members.clone()).expect("the record holds the key");
+    let served = forwarder(&recorded, 0, &blind);
+    let other_tag = forwarder(&recorded, 0, &other);
+    let other_vault = forwarder(&recorded, 1, &blind);
+    let mut near = crate::eth_vault::parse_address(&served).expect("the served address parses");
+    near[19] ^= 1;
+    let near = crate::eth_vault::address_text(&near);
+    let distinct: std::collections::BTreeSet<&String> = [&served, &other_tag, &other_vault, &near].into_iter().collect();
+    assert_eq!(distinct.len(), 4, "PRECONDITION: four distinct addresses");
+    // ⛔ A-F350: the all-lower and all-upper texts of the served forwarder (whichever differ from it) parse to the same address
+    // and hash to other deposit ids, so a door that took them gave one minted deposit a fresh replay id
+    let respelled: Vec<String> = [served.to_lowercase(), format!("0x{}", served[2..].to_uppercase())].into_iter().filter(|s| *s != served).collect();
+    assert!(!respelled.is_empty(), "PRECONDITION: the served text has another spelling");
+    for s in &respelled {
+        assert_eq!(crate::eth_vault::parse_address(s), crate::eth_vault::parse_address(&served), "PRECONDITION: {s} parses to the served forwarder");
+        assert_ne!(crate::peg::deposit_id_for_reserve_address(s), crate::peg::deposit_id_for_reserve_address(&served), "PRECONDITION: {s} has its own deposit id");
+    }
+    for (n, name) in [(&a, "A"), (&c, "C")] {
+        assert!(n.eth_reserve_address_is_vaults_own(0, &served, &blind), "{name}: the recorded key's forwarder for this deposit is the vault's");
+        assert!(n.reserve_address_is_vaults(0, &served, &blind, None), "{name}: the coin dispatcher routes an ether address to the ether door, which accepts it");
+        assert!(n.eth_reserve_address_is_vaults_own(0, &format!(" {served}\n"), &blind), "{name}: the served text with spaces around it is the same text (the deposit id trims too)");
+        for s in &respelled {
+            assert!(!n.eth_reserve_address_is_vaults_own(0, s, &blind), "⛔ {name} accepts a re-spelled ether address ({s}): a minted deposit would mint again under a fresh id");
+            assert!(!n.reserve_address_is_vaults(0, s, &blind, None), "⛔ {name}'s coin dispatcher accepts a re-spelled ether address ({s})");
+        }
+        assert!(!n.eth_reserve_address_is_vaults_own(0, &other_tag, &blind), "⛔ {name} accepts the vault's forwarder for ANOTHER deposit's tag: one deposit would mint against another's coins");
+        assert!(!n.eth_reserve_address_is_vaults_own(0, &other_vault, &blind), "⛔ {name} accepts another vault's forwarder as vault 0's");
+        assert!(!n.eth_reserve_address_is_vaults_own(0, &near, &blind), "⛔ {name} accepts an address one byte from the vault's");
+        assert!(!n.eth_reserve_address_is_vaults_own(0, "0xnot-an-address", &blind), "⛔ {name} accepts a malformed address");
+        assert!(!n.reserve_address_is_vaults(0, &near, &blind, None), "⛔ {name}'s coin dispatcher accepts a forged ether address");
+    }
+}
+
+/// ⭐ B4-ROW — DB-123 FOR SOL, judged on a node AND its peer (lane eco, 2026-12-06: the Solstice landing's S-UNTESTED census named
+/// `sol_reserve_address_is_vaults_own`). A SOL deposit is the reserve's ONLY at the one-time account, under that deposit's tag, of the
+/// FROST key the chain RECORDED for the vault's key row (`frost_sol::deposit_account`); a row with no recorded SOL key holds no
+/// account, and a key two thirds of the vault's bond did not sign is never recorded.
+///   • THE THREE TAKE THEIR KEY, no SOL key yet: no SOL account is the vault's, not even the one the coming key derives.
+///   • A MINORITY'S KEY (one signer of three) is REFUSED on both nodes: still no account.
+///   • THE VAULT'S KEY (all three sign): this deposit's account is the vault's on both nodes, through the SOL door and the dispatcher;
+///     a second key for the same row and coin is a REPLAY on both.
+///   • REFUSED on both: the account for ANOTHER deposit's tag, the group key's own untweaked account, a key no row recorded, and a
+///     malformed address.
+/// TWO-PARTY-REVIEWED: every key object is applied on both nodes from its bytes, and the peer judges every address from its record.
+#[test]
+fn b4_row_a_sol_deposit_is_the_reserves_only_at_its_recorded_frost_keys_one_time_account_on_both_nodes() {
+    use crate::node::objects::vault_key_tx::apply_chain_vault_key;
+    use crate::vault_key_tx::{KeyApply, VaultKey, VaultKeyHeader};
+    let (mut a, mut c) = (dd_node(), dd_node());
+    let seats: Vec<Seat> = (0..3).map(seat).collect();
+    for n in [&mut a, &mut c] {
+        let mut gp = n.params().clone();
+        gp.governance_set_stake_lock_blocks(0);
+        gp.merge_depth_cap = 4;
+        gp.governance_set_unbonding_blocks(0);
+        n.set_params(gp);
+        for s in &seats {
+            bond(n, s);
+        }
+    }
+    let verifier = crate::pqauth::MlDsaVerifier;
+    let coin = crate::peg::COIN_SOL_ASSET_ID;
+    let (blind, other) = (lanes(&[0x50, 0x1a, 9, 9]), lanes(&[0x50, 0x1a, 9, 10]));
+    // a SOL vault key: a valid Ed25519 point (the dealerless generation's output is one; the door judges only who signed it)
+    let group = crate::sol::public_key(&[0x5au8; 32]);
+    let stray = crate::sol::public_key(&[0x5bu8; 32]);
+    let account = |g: &[u8; 32], b: &crate::spend_frontier::Digest4| -> String {
+        let vk = crate::frost_sol::VerifyingKey::deserialize(g).expect("a valid group key");
+        let tag = crate::eth_vault::deposit_tag(&crate::spend_frontier::digest_to_lane_bytes(b));
+        crate::sol::address(&crate::frost_sol::deposit_account(&vk, &tag).expect("a deposit account"))
+    };
+    let mut ids: Vec<[u8; 32]> = seats.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    let msg = a.peg().vault_key_take_msg(0, &a.vault_btc_key(0), &ids, b"");
+    let take = VaultKey { header: VaultKeyHeader::Take { vault: 0, members: ids, xmr_address: Vec::new() }, attestors: sign(&[&seats[0], &seats[1], &seats[2]], &msg) };
+    for n in [&mut a, &mut c] {
+        assert!(matches!(apply_chain_vault_key(n, &take.wire(), Some(0), &verifier), KeyApply::Taken), "the vault's members take the key of their set");
+    }
+    let since = a.peg().vault_key_current(0).map(|k| k.since_tick).expect("a current key row");
+    let served = account(&group, &blind);
+    // NO SOL KEY YET
+    for (n, name) in [(&a, "A"), (&c, "C")] {
+        assert!(!n.sol_reserve_address_is_vaults_own(0, &served, &blind), "⛔ {name} reads a SOL account as the vault's before the chain recorded its SOL key");
+    }
+    // the statement is signed over the record's state as the signers' node holds it (read before any node is changed)
+    let coin_key = |p: &crate::peg::PegLedger, who: &[&Seat], k: &[u8; 32]| -> VaultKey {
+        let m = p.vault_coin_key_msg(0, since, coin, k);
+        VaultKey { header: VaultKeyHeader::CoinKey { vault: 0, since_tick: since, coin, key: *k }, attestors: sign(who, &m) }
+    };
+    // A MINORITY'S KEY: one signer of three
+    let minority = coin_key(a.peg(), &[&seats[0]], &group);
+    for (n, name) in [(&mut a, "A"), (&mut c, "C")] {
+        assert!(matches!(apply_chain_vault_key(n, &minority.wire(), Some(1), &verifier), KeyApply::Refused(_)), "⛔ {name} recorded a SOL key one signer of three generated");
+        assert!(!n.sol_reserve_address_is_vaults_own(0, &served, &blind), "⛔ {name}: a minority's key made an account the vault's");
+    }
+    // THE VAULT'S KEY
+    let whole = coin_key(a.peg(), &[&seats[0], &seats[1], &seats[2]], &group);
+    for n in [&mut a, &mut c] {
+        assert!(matches!(apply_chain_vault_key(n, &whole.wire(), Some(1), &verifier), KeyApply::Taken), "two thirds of the vault's bond record its SOL key");
+    }
+    let replay = coin_key(a.peg(), &[&seats[0], &seats[1], &seats[2]], &stray);
+    for (n, name) in [(&mut a, "A"), (&mut c, "C")] {
+        assert!(
+            matches!(apply_chain_vault_key(n, &replay.wire(), Some(2), &verifier), KeyApply::Refused(crate::peg::PegOutcome::Replay)),
+            "⛔ {name} recorded a SECOND SOL key for one row: an address of either could be minted to"
+        );
+    }
+    let other_tag = account(&group, &other);
+    let untweaked = crate::sol::address(&crate::frost_sol::vault_account(&crate::frost_sol::VerifyingKey::deserialize(&group).expect("the group key")).expect("its account"));
+    let stray_account = account(&stray, &blind);
+    let distinct: std::collections::BTreeSet<&String> = [&served, &other_tag, &untweaked, &stray_account].into_iter().collect();
+    assert_eq!(distinct.len(), 4, "PRECONDITION: four distinct accounts");
+    for (n, name) in [(&a, "A"), (&c, "C")] {
+        assert!(n.sol_reserve_address_is_vaults_own(0, &served, &blind), "{name}: the recorded key's account for this deposit is the vault's");
+        assert!(n.reserve_address_is_vaults(0, &served, &blind, None), "{name}: the coin dispatcher routes a SOL account to the SOL door, which accepts it");
+        assert!(!n.sol_reserve_address_is_vaults_own(0, &other_tag, &blind), "⛔ {name} accepts the account for ANOTHER deposit's tag");
+        assert!(!n.sol_reserve_address_is_vaults_own(0, &untweaked, &blind), "⛔ {name} accepts the group key's own account as a deposit account");
+        assert!(!n.sol_reserve_address_is_vaults_own(0, &stray_account, &blind), "⛔ {name} accepts an account of a key no row recorded");
+        assert!(!n.sol_reserve_address_is_vaults_own(0, "not-base58-0OIl", &blind), "⛔ {name} accepts a malformed address");
+        assert!(!n.reserve_address_is_vaults(0, &stray_account, &blind, None), "⛔ {name}'s coin dispatcher accepts a forged SOL account");
+    }
 }

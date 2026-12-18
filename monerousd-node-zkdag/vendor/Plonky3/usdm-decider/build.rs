@@ -41,8 +41,16 @@ fn digest() -> Option<String> {
     let decider = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
     let plonky3 = decider.parent()?.to_path_buf();
     let node_root = plonky3.parent()?.parent()?.to_path_buf();
-    println!("cargo:rerun-if-changed={}", node_root.join("Cargo.lock").display());
-    println!("cargo:rerun-if-changed={}", plonky3.join("Cargo.lock").display());
+    // ⛔ ONLY A FILE THAT EXISTS IS WATCHED (2026-11-29, lane last20). Cargo treats a watched path that is MISSING as changed on
+    // every run. `vendor/Plonky3/Cargo.lock` is git-ignored: it exists in the main checkout and in no fresh worktree, so in
+    // every lane worktree this script re-ran on EVERY cargo invocation, and the decider (121,935 lines), the ledger, the core
+    // and the node were rebuilt with nothing changed. MEASURED on .worktrees/last20: a type-check with nothing changed took
+    // 56 s and a test build 111 s; cargo's own log read `StaleItem(MissingFile(…/vendor/Plonky3/Cargo.lock))`.
+    for lock in [node_root.join("Cargo.lock"), plonky3.join("Cargo.lock")] {
+        if lock.exists() {
+            println!("cargo:rerun-if-changed={}", lock.display());
+        }
+    }
     println!("cargo:rerun-if-env-changed=RUSTC");
     let mut files = Vec::new();
     if !walk(&plonky3, &mut files) {

@@ -58,7 +58,7 @@ fn rogue_block_with_rewards(node_b: &mut Node, ts: u64, seed: &[u8], make: impl 
     let (key, digest) = parent_key_of(node_b.dag(), &blk.header.parents).expect("the rogue holds its own parents");
     let rewards = make(key, &digest);
     blk.output_notes = rewards.iter().flat_map(|r| r.note.clone()).collect();
-    blk.header.output_notes_root = crate::block::da_notes_root_of(&blk.output_notes);
+    blk.seal_output_notes();
     blk.note_commitments = node_b.note_commitment_carrier_for_test(&blk.output_notes);
     blk.header.note_commitments_root = Hash32::hash(&blk.note_commitments);
     let carriages: Vec<Vec<u8>> =
@@ -290,14 +290,14 @@ fn a_sat_bond_built_from_a_mining_reward_seats_custody_weight_on_the_producer_an
     // the custody bond from that reward, seating a fresh validator key
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let bond = node_a.build_sat_bond_from_reward(&reward_note, &dk_a, &pk, &sk).expect("the operator's wallet bonds its reward in-process");
+    let bond = node_a.build_sat_bond_from_reward(&reward_note, &dk_a, &pk, &sk, &crate::pqkem::keypair().0).expect("the operator's wallet bonds its reward in-process");
     assert_eq!(bond.weight, rewards[0].amount, "the whole reward is the weight");
     let stranger = crate::faucet::RecipientSecrets::for_test(&[0x99; 32]);
-    assert!(node_a.build_sat_bond_from_reward(&reward_note, &stranger, &pk, &sk).is_none(), "⛔ a stranger's key bonded the operator's reward");
+    assert!(node_a.build_sat_bond_from_reward(&reward_note, &stranger, &pk, &sk, &crate::pqkem::keypair().0).is_none(), "⛔ a stranger's key bonded the operator's reward");
     // ⛔ DB-395: the operator's decapsulation key under spend secrets that are NOT the operator's (what the sealing node could
     // assemble: it can decrypt nothing, but grant it the dk anyway) opens nothing — the commitment binds the operator's spk.
     let forger = crate::faucet::RecipientSecrets { dk: dk_a.dk.clone(), ask: stranger.ask, nk: stranger.nk };
-    assert!(node_a.build_sat_bond_from_reward(&reward_note, &forger, &pk, &sk).is_none(), "⛔ the operator's dk without its spend secrets bonded its reward");
+    assert!(node_a.build_sat_bond_from_reward(&reward_note, &forger, &pk, &sk, &crate::pqkem::keypair().0).is_none(), "⛔ the operator's dk without its spend secrets bonded its reward");
     assert!(node_a.publish_sat_bond(&bond).is_ok(), "the producer pools its bond");
     let bonding = node_a.produce(7_000, Hash32::hash(b"sat-bond-lays"), Hash32::hash(b"mc")).expect("the bond block");
     let _ = node_a.fold_canonical_records();
@@ -319,6 +319,55 @@ fn a_sat_bond_built_from_a_mining_reward_seats_custody_weight_on_the_producer_an
     assert_eq!(node_b.validators().total_bond(), u128::from(bond.weight), "custody total is SAT only");
 }
 
+/// ⛔⛔ SAT-BOND-CARRIES-CUSTODY (A-F185, lane o1 2026-12-01): a SAT bond seats its custody KEYS with its weight, on the producer and the
+/// peer, so the seat is sealed to (`bonded_custodian_eks`) and holds reserve points; a header swapped after signing is refused (the
+/// statement binds it); a header with a zero key never decodes. RED before the fix: the bond carried no keys, `bond_of` seated and
+/// `registered_kem_ek` stayed `None`, so the seat sat in every mint's denominator unable to attest (btc-bridge lap, ab512d33).
+#[test]
+fn a_f185_a_sat_bond_seats_its_custody_keys_with_its_weight_and_a_swapped_or_zero_header_is_refused() {
+    // The header rule is the same on both sides of the switch. Under it the fixture's blocks lay no reward (SAT E2's time share over a
+    // fixture clock that does not move: SATOSHI-PINS-RED, 18 pins red on a76ee151d itself), so this pin runs the pre-switch reward to
+    // have a SAT note to bond.
+    crate::params::set_canon_live_for_test(Some(false));
+    let mut node_a = crate::node::tests::testnet_party_folding_at_tip();
+    let mut node_b = crate::node::tests::testnet_party_folding_at_tip();
+    let (_rc_a, dk_a) = wallet_of(&node_a);
+    let blk = node_a.produce(5_000, Hash32::hash(b"af185-reward"), Hash32::hash(b"mc")).expect("node_a lays a block");
+    let rewards = rewards_in(&blk);
+    let reward_note = reward_note_bytes(&blk, &rewards[0].note_cm().expect("cm"));
+    let _ = node_a.fold_canonical_records();
+    assert!(matches!(node_b.ingest_block(blk, 5_500), RelayOutcome::Added(_)));
+    let _ = node_b.fold_canonical_records();
+    let (pk, sk) = crate::pqauth::ml_dsa_keypair();
+    let vid = crate::pqauth::pubkey_id(&pk);
+    let (kem_ek, _kem_dk) = crate::pqkem::keypair();
+    let bond = node_a.build_sat_bond_from_reward(&reward_note, &dk_a, &pk, &sk, &kem_ek).expect("the bond builds");
+    // a relay swaps the encapsulation key after signing: the statement binds it, so the signature no longer verifies
+    let mut swapped = bond.clone();
+    swapped.custody.kem_ek = crate::pqkem::keypair().0;
+    let swapped_refused = crate::node::objects::sat_bond_tx::sat_bond_refusal(&node_a, &swapped, crate::respend::MemberDoor::Fold).is_some();
+    // a zero encapsulation key is a placeholder, never keys: the decoder refuses the whole bond
+    let mut zeroed = bond.clone();
+    zeroed.custody.kem_ek = vec![0u8; crate::membership_bond_tx::CUSTODY_KEM_EK_BYTES];
+    let zero_decodes = crate::sat_bond_tx::SatBondTx::decode(&zeroed.encode()).is_some();
+    assert!(node_a.publish_sat_bond(&bond).is_ok(), "the producer pools its bond");
+    let bonding = node_a.produce(7_000, Hash32::hash(b"af185-bond"), Hash32::hash(b"mc")).expect("the bond block");
+    let _ = node_a.fold_canonical_records();
+    assert!(matches!(node_b.ingest_block(bonding, 7_500), RelayOutcome::Added(_)), "the peer grafts the bond block");
+    let _ = node_b.fold_canonical_records();
+    assert!(swapped_refused, "⛔ A-F185: a custody header swapped after signing was admitted");
+    assert!(!zero_decodes, "⛔ A-F185: a bond with a zero encapsulation key decoded");
+    for (who, n) in [("producer", &node_a), ("peer", &node_b)] {
+        assert_eq!(n.validators().bond_of(&vid), u128::from(bond.weight), "PRECONDITION: the custody weight seated on the {who}");
+        assert_eq!(n.validators().registered_kem_ek(&vid), Some(kem_ek.clone()), "⛔ A-F185: the {who} seated custody weight with no encapsulation key");
+        assert!(
+            n.validators().bonded_custodian_eks().iter().any(|(id, ek)| *id == vid && *ek == kem_ek),
+            "⛔ A-F185: the {who} would seal no mint request to the new custodian"
+        );
+    }
+    crate::params::set_canon_live_for_test(None);
+}
+
 /// ⛔ ROGUE: a bond whose stated weight is not what its carrier locks, a bond over a USDm-tagged carrier, a bond signed by a
 /// key other than the one it seats, and a second seat for the same validator — none seats weight on the peer.
 #[test]
@@ -333,7 +382,7 @@ fn a_sat_bond_with_a_moved_weight_a_usdm_carrier_a_strangers_signature_or_a_seco
     let _ = node_b.fold_canonical_records();
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let honest = node_a.build_sat_bond_from_reward(&reward_note, &dk_a, &pk, &sk).expect("builds");
+    let honest = node_a.build_sat_bond_from_reward(&reward_note, &dk_a, &pk, &sk, &crate::pqkem::keypair().0).expect("builds");
     let v = &crate::pqauth::MlDsaVerifier;
     // ⭐ the weld behind the verified-transition cache: the honest weld verifies, a second ask for the SAME statement is a hit
     // (no verifier run), and every tamper below is a miss — verified in full — and refused
@@ -384,7 +433,7 @@ fn a_sat_bond_with_a_moved_weight_a_usdm_carrier_a_strangers_signature_or_a_seco
     // (iii) a carrier proved over a USDm-tagged witness, presented as a SAT bond
     let (amount_in, in_owner, _) = dk_a.open_asset(&reward_note).expect("the wallet opens its reward");
     let lanes = usdm_decider::poseidon2_compress::lanes_of;
-    let mut w = crate::sat_bond_tx::bond_witness(amount_in, in_owner, amount_in, lanes(&[1, 2, 3, 4]), lanes(&[5, 6, 7, 8]), lanes(&[9, 9, 9, 9]), crate::satoshi::asset_tag()).expect("witness");
+    let mut w = crate::sat_bond_tx::bond_witness(amount_in, in_owner, amount_in, lanes(&[1, 2, 3, 4]), lanes(&[5, 6, 7, 8]), lanes(&[9, 9, 9, 9]), crate::satoshi::asset_tag(), 0).expect("witness");
     w.asset = usdm_decider::whir_rec_block::USDM_ASSET_TAG;
     let (c_usdm, cms, nf, lc) = usdm_decider::whir_rec_block::prove_asset_bond_validity_carrier_bytes(&w, w.out0_value).expect("proves");
     let b32 = crate::spend_frontier::leaf_to_cm_bytes;
@@ -406,7 +455,7 @@ fn a_sat_bond_with_a_moved_weight_a_usdm_carrier_a_strangers_signature_or_a_seco
     let w1 = node_a.validators().bond_of(&vid);
     assert!(w1 > 0, "CONTROL: the honest bond seated");
     assert_eq!(node_b.validators().bond_of(&vid), w1);
-    let second = node_a.build_sat_bond_from_reward(&reward_note2, &dk_a, &pk, &sk).expect("the next reward bonds too");
+    let second = node_a.build_sat_bond_from_reward(&reward_note2, &dk_a, &pk, &sk, &crate::pqkem::keypair().0).expect("the next reward bonds too");
     // the pool door asks the set's seat rule (2026-10-07: an applied bond never re-enters the pool); a ROGUE producer pools it
     // anyway, and the FOLD refuses it on both nodes
     assert!(node_a.publish_sat_bond(&second).is_err(), "⛔ the pool door admitted a second seat for a seated validator");
@@ -546,7 +595,7 @@ fn a_sat_bond_folded_before_its_membership_seat_still_lets_the_seat_register_the
     let vid = crate::pqauth::pubkey_id(&pk);
     // the SAT bond first: custody weight, no point
     let reward = mine_and_share(&mut node_a, &mut node_b, 5_000, b"order-reward");
-    let bond = node_a.build_sat_bond_from_reward(&reward, &dk_a, &pk, &sk).expect("the operator's wallet bonds its reward");
+    let bond = node_a.build_sat_bond_from_reward(&reward, &dk_a, &pk, &sk, &crate::pqkem::keypair().0).expect("the operator's wallet bonds its reward");
     bond_and_share(&mut node_a, &mut node_b, &bond, 7_000, b"order-bond");
     for n in [&node_a, &node_b] {
         assert_eq!(n.validators().bond_of(&vid), u128::from(bond.weight), "PRECONDITION: the SAT seat holds custody weight");
@@ -600,7 +649,7 @@ fn a_sat_bonds_locked_note_is_held_whole_on_the_producer_and_the_peer_so_an_unbo
     let reward = mine_and_share(&mut node_a, &mut node_b, 5_000, b"sat-whole-1");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let bond = node_a.build_sat_bond_from_reward(&reward, &dk, &pk, &sk).expect("builds");
+    let bond = node_a.build_sat_bond_from_reward(&reward, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("builds");
     bond_and_share(&mut node_a, &mut node_b, &bond, 7_000, b"sat-whole-bond");
     for (who, n) in [("producer", &node_a), ("peer", &node_b)] {
         let held = n.bond_locked_note(&vid).expect("the locked note is held").to_vec();
@@ -627,7 +676,7 @@ fn a_sat_bond_folded_by_a_retried_step_at_a_later_tip_seats_once_with_the_produc
     let reward = mine_and_share(&mut node_a, &mut node_b, 5_000, b"sat-retry-1");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let bond = node_a.build_sat_bond_from_reward(&reward, &dk, &pk, &sk).expect("builds");
+    let bond = node_a.build_sat_bond_from_reward(&reward, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("builds");
     assert!(node_a.publish_sat_bond(&bond).is_ok(), "the producer pools the bond");
     let blk = node_a.produce(7_000, Hash32::hash(b"sat-retry-bond"), Hash32::hash(b"mc")).expect("the bond block");
     let bid = blk.id();
@@ -677,12 +726,12 @@ fn a_rebond_grows_custody_weight_to_the_sum_on_the_producer_and_the_peer_and_ret
     let r2 = mine_and_share(&mut node_a, &mut node_b, 6_000, b"sat-rb-2");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk).expect("first seat");
+    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("first seat");
     bond_and_share(&mut node_a, &mut node_b, &first, 8_000, b"sat-rb-seat");
     let w1 = node_a.validators().bond_of(&vid);
     assert_eq!((w1, node_b.validators().bond_of(&vid)), (u128::from(first.weight), u128::from(first.weight)), "CONTROL: the first seat on both nodes");
     let locked = node_a.bond_locked_note(&vid).expect("locked").to_vec();
-    let rebond = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk).expect("the re-bond builds");
+    let rebond = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("the re-bond builds");
     let leg = rebond.rebond.clone().expect("a re-bond names its locked input");
     let (v2, _, _) = dk.open_asset(&r2).expect("r2 opens");
     assert_eq!(rebond.weight, first.weight + v2, "the new weight is the sum");
@@ -715,7 +764,7 @@ fn a_rebond_that_lowers_custody_weight_is_refused_at_every_door_and_the_old_weig
     let r2 = mine_and_share(&mut node_a, &mut node_b, 6_000, b"sat-r1-2");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk).expect("first seat");
+    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("first seat");
     bond_and_share(&mut node_a, &mut node_b, &first, 8_000, b"sat-r1-seat");
     let w1 = node_b.validators().bond_of(&vid);
     let locked = node_a.bond_locked_note(&vid).expect("locked").to_vec();
@@ -742,10 +791,10 @@ fn a_slashed_validator_cannot_rebond_by_either_door_and_its_unbond_returns_nothi
     let r2 = mine_and_share(&mut node_a, &mut node_b, 6_000, b"sat-r2-2");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk).expect("first seat");
+    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("first seat");
     bond_and_share(&mut node_a, &mut node_b, &first, 8_000, b"sat-r2-seat");
     let locked = node_a.bond_locked_note(&vid).expect("locked").to_vec();
-    let rebond = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk).expect("builds");
+    let rebond = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("builds");
     assert_eq!(crate::node::objects::sat_bond_tx::sat_bond_refusal(&node_a, &rebond, crate::respend::MemberDoor::Admit), None, "CONTROL: before the slash the re-bond is admissible");
     assert!(node_a.apply_slash(vid).is_some(), "the slash burns the seat");
     assert_eq!(crate::node::objects::sat_bond_tx::sat_bond_refusal(&node_a, &rebond, crate::respend::MemberDoor::Admit), Some("a re-bond names a validator with no custody seat"), "⛔ a slashed validator's re-bond passed the door");
@@ -765,10 +814,10 @@ fn a_stranger_signed_rebond_owns_no_nullifier_and_vs_own_owns_both() {
     let r1 = mine_and_share(&mut node_a, &mut node_b, 5_000, b"sat-r3-1");
     let r2 = mine_and_share(&mut node_a, &mut node_b, 6_000, b"sat-r3-2");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
-    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk).expect("first seat");
+    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("first seat");
     bond_and_share(&mut node_a, &mut node_b, &first, 8_000, b"sat-r3-seat");
     let locked = node_a.bond_locked_note(&crate::pqauth::pubkey_id(&pk)).expect("locked").to_vec();
-    let honest = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk).expect("builds");
+    let honest = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("builds");
     let leg = honest.rebond.clone().expect("leg");
     assert_eq!(crate::chain_object::object_own_nullifiers(&honest.to_object()), Some(vec![honest.nullifier, leg.nullifier_locked]), "V's re-bond owns both inputs");
     let (_s_pk, s_sk) = crate::pqauth::ml_dsa_keypair();
@@ -794,17 +843,17 @@ fn a_rebond_with_a_phantom_locked_input_an_unseated_key_a_strangers_signature_a_
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
     let v = &crate::pqauth::MlDsaVerifier;
-    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk).expect("first seat");
+    let first = node_a.build_sat_bond_from_reward(&r1, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("first seat");
     // an UNSEATED key cannot re-bond: build a re-bond with r1 as the "locked" note before any seat exists
     let (u_pk, u_sk) = crate::pqauth::ml_dsa_keypair();
-    let unseated = node_a.build_sat_rebond_in_process(&r2, &r1, &dk, &u_pk, &u_sk).expect("builds (the carrier is honest)");
+    let unseated = node_a.build_sat_rebond_in_process(&r2, &r1, &dk, &u_pk, &u_sk, &crate::pqkem::keypair().0).expect("builds (the carrier is honest)");
     assert_eq!(crate::node::objects::sat_bond_tx::sat_bond_refusal(&node_a, &unseated, crate::respend::MemberDoor::Admit), Some("a re-bond names a validator with no custody seat"));
     bond_and_share(&mut node_a, &mut node_b, &first, 9_000, b"sat-rbt-seat");
     let w1 = node_b.validators().bond_of(&vid);
     assert!(w1 > 0, "CONTROL: seated");
     let locked = node_a.bond_locked_note(&vid).expect("locked").to_vec();
     // PHANTOM: the carrier consumes r3 as its "locked" input (a real SAT note the wallet owns, but NOT the locked one)
-    let phantom = node_a.build_sat_rebond_in_process(&r2, &r3, &dk, &pk, &sk).expect("builds (the carrier is honest about r3)");
+    let phantom = node_a.build_sat_rebond_in_process(&r2, &r3, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("builds (the carrier is honest about r3)");
     assert!(phantom.weld_is_authorised() && phantom.is_authorised(v), "CALIBRATION: the phantom's carrier and signature are honest");
     assert_eq!(crate::node::objects::sat_bond_tx::sat_bond_refusal(&node_a, &phantom, crate::respend::MemberDoor::Admit), Some("the re-bond's locked input is not this validator's locked note"), "⛔ a phantom locked input passed the set check");
     // a STATED locked cm the carrier did not open: the leg names the real locked note, the carrier opened r3
@@ -812,7 +861,7 @@ fn a_rebond_with_a_phantom_locked_input_an_unseated_key_a_strangers_signature_a_
     lied.rebond = Some(crate::sat_bond_tx::RebondLeg { nullifier_locked: phantom.rebond.clone().expect("leg").nullifier_locked, locked_cm: <[u8; 32]>::try_from(&locked[..32]).expect("cm") });
     assert!(!lied.weld_is_authorised(), "⛔ the carrier verified against a locked note it did not open");
     // the honest re-bond, then the tampers on it
-    let honest = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk).expect("the honest re-bond");
+    let honest = node_a.build_sat_rebond_in_process(&r2, &locked, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("the honest re-bond");
     let (s_pk, s_sk) = crate::pqauth::ml_dsa_keypair();
     let mut stranger = honest.clone();
     stranger.sig = crate::pqauth::ml_dsa_sign(&honest.statement().expect("stmt"), &s_sk).expect("signs");
@@ -896,7 +945,7 @@ fn a_mining_reward_sent_through_the_asset_transfer_door_credits_the_recipient_in
         out0_opening: to_opening,
         out1_value: value_in - amount,
         out1_opening: ch_opening,
-        asset: tag,
+        asset: tag, epoch: 0,
     };
     let (carrier, cms, nf, lc) = prove_asset_spend_validity_carrier_bytes(&w).expect("the transfer proves");
     let b32 = crate::spend_frontier::leaf_to_cm_bytes;
@@ -918,7 +967,7 @@ fn a_mining_reward_sent_through_the_asset_transfer_door_credits_the_recipient_in
         tip_root,
         tip_acc,
         owner_clues: vec![clue(0), clue(1)],
-        slot_tag: None,
+        slot_tag: None, tag_epoch: 0,
     };
     let mut broken = t.clone();
     let mid = broken.validity_carrier.len() / 2;
@@ -1044,10 +1093,13 @@ fn db393_b4_the_deferred_template_lays_the_reward_whole_and_a_peer_credits_it() 
         cover_ids,
         tmpl_tx_ids: tx_ids,
         now_ms: 6_000,
+        pool_only: false,
+        winner_ready_ms: 0,
         pending_transition: transition,
         pending_cover,
         pending_bond,
         pending_tree: None,
+        tie_lane: None,
         template_double: node_a.template_double(),
         ledger_double: node_a.ledger_double(),
         da_cover_key: node_a.da_secret_value(),
@@ -1189,7 +1241,7 @@ fn db393_b4_c4_a_rewards_owner_tag_is_public_once_at_its_mint_and_never_again_by
         out0_opening: to_opening,
         out1_value: value_in - amount,
         out1_opening: ch_opening,
-        asset: tag,
+        asset: tag, epoch: 0,
     };
     let (carrier, _cms, nf, lc) = prove_asset_spend_validity_carrier_bytes(&w).expect("the transfer proves");
     let reward_leaf = asset_note_cm(value_in, tag, o);
@@ -1207,7 +1259,7 @@ fn db393_b4_c4_a_rewards_owner_tag_is_public_once_at_its_mint_and_never_again_by
         tip_root,
         tip_acc,
         owner_clues: vec![crate::satoshi::reward_clue(&[0x78; 32], 0), crate::satoshi::reward_clue(&[0x78; 32], 1)],
-        slot_tag: None,
+        slot_tag: None, tag_epoch: 0,
     };
     let spend_bytes = t.encode();
     assert_eq!(node_a.execute_asset_spend(&t), crate::node::AssetSpendOutcome::Published, "the transfer pools");
@@ -1222,7 +1274,7 @@ fn db393_b4_c4_a_rewards_owner_tag_is_public_once_at_its_mint_and_never_again_by
     let (_, owner2, _) = dk.open_asset(&reward2).expect("the operator's wallet opens its second reward");
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let vid = crate::pqauth::pubkey_id(&pk);
-    let bond = node_a.build_sat_bond_from_reward(&reward2, &dk, &pk, &sk).expect("the operator's wallet bonds its reward");
+    let bond = node_a.build_sat_bond_from_reward(&reward2, &dk, &pk, &sk, &crate::pqkem::keypair().0).expect("the operator's wallet bonds its reward");
     let bond_bytes = bond.to_object();
     assert!(node_a.publish_sat_bond(&bond).is_ok(), "the producer pools the bond");
     let bond_blk = node_a.produce(11_000, Hash32::hash(b"b4-c4-bond"), Hash32::hash(b"mc")).expect("the bond block");

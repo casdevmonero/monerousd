@@ -131,7 +131,7 @@ async function positionsCard(box) {
   for (const a of held) {
     const e = pools.get(a.pool) || { pool: a.pool, symbol: '', plain: 0n, locked: 0n, first: 0 };
     e.symbol = e.symbol || String(a.symbol || '').replace(/ \(locked\)$/, '');
-    if (Number(a.lock_week) > 0) { e.locked += pl.big(a.atomic); e.first = e.first ? Math.min(e.first, Number(a.lock_week)) : Number(a.lock_week); } else e.plain += pl.big(a.atomic);
+    if (Number(a.lock_unit) > 0) { e.locked += pl.big(a.atomic); e.first = e.first ? Math.min(e.first, Number(a.lock_unit)) : Number(a.lock_unit); } else e.plain += pl.big(a.atomic);
     pools.set(a.pool, e);
   }
   const rows = Array.from(pools.values());
@@ -151,7 +151,7 @@ async function positionsCard(box) {
       el.querySelector('[data-v]').textContent = money(pl.positionUsdm(r.pool, shares));
       el.querySelector('[data-s]').innerHTML = esc(part.toFixed(part < 1 ? 4 : 2) + ' % of the pool') +
         (e.plain > 0n ? esc(' · about ' + units(out.token) + ' ' + pl.label(r.pool) + ' and ' + money(out.usdm) + ' if you took out your unlocked part now') : '') +
-        (e.locked > 0n ? ' <span class="lockchip locked">' + esc(money(pl.positionUsdm(r.pool, e.locked)) + ' locked · first unlock ' + pl.weekDate(e.first)) + '</span>' : '');
+        (e.locked > 0n ? ' <span class="lockchip locked">' + esc(money(pl.positionUsdm(r.pool, e.locked)) + ' locked · first unlock ' + pl.unitDate(e.first)) + '</span>' : '');
     } catch (_) { /* this row keeps its placeholder; the pool's own page still reads */ }
   }
 }
@@ -242,7 +242,34 @@ const partsLine = ' <b>It spans more than one note in your wallet, so your walle
 const fitsAll = (mine, u) => u + pl.NETWORK_FEE <= pl.big(mine.usdm);
 
 function said(box, kind, text) { box.innerHTML = '<div class="note ' + kind + '">' + text + '</div>'; }
-const ACCEPTED = 'Order accepted. A block carries it and the next one pays it: what you receive arrives in your wallet on its own, usually within a minute.';
+// Submission receipts never establish that a payout reached the wallet.
+export async function reportOrder(box, run) {
+  if (box) said(box,'','Waiting for the wallet to report the order status…');
+  const uncertain = 'Order status uncertain. Check Activity and balances before trying again.';
+  try {
+    const r = await run();
+    if (!box) return;
+    if (r?.status === 'PARTIAL' || r?.complete === false) {
+      said(box,'warn','Partial submission. Check Activity and balances before submitting any remainder.');
+      return;
+    }
+    const id = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
+    const clean = v => v && typeof v === 'object' && !('error' in v) && !('reason' in v) && (!('ok' in v) || v.ok === true) &&
+      (!('status' in v) || v.status === 'OK') && !v.queued;
+    const single = v => clean(v) && v.accepted === true && id(v.order_id) && !('orders' in v) && !('complete' in v);
+    let ids = [];
+    if (single(r)) ids = [r.order_id];
+    else if (clean(r) && Array.isArray(r.orders)) {
+      if (r.complete === true && r.accepted === true && r.left_shares === '0') ids = r.orders;
+      else if (r.status === 'OK' && r.parts_sent === r.orders.length && r.orders.every(single)) ids = r.orders.map(o=>o.order_id);
+    }
+    if (ids.length && ids.every(id) && new Set(ids).size === ids.length)
+      said(box,'','Submitted. Confirmation pending. Check Activity for delivery or a refund.');
+    else said(box,'warn',uncertain);
+  } catch (e) {
+    if (box) said(box,'warn',String(e?.message || e).startsWith('USER_DECLINED:') ? 'Cancelled in the wallet.' : uncertain);
+  }
+}
 
 /** One form of the pool view. `build()` reads the fields and returns `{ line, go }` or a string saying what is missing. */
 function form(box, html, build, label) {
@@ -256,13 +283,7 @@ function form(box, html, build, label) {
     if (typeof b === 'string') { said(say, 'warn', esc(b || 'Enter an amount.')); return; }
     if (!armed) { armed = b; go.textContent = 'Confirm: ' + b.confirm; return; } // the cost in dollars, then one more tap
     go.disabled = true;
-    said(say, '', 'Your wallet is proving the order. This takes a few seconds; nothing has been sent yet.');
-    try {
-      const r = await b.go();
-      // a removal over several share notes can be accepted in part (the wallet says which part, in its own words)
-      if (r && r.complete === false && r.detail) said(say, 'warn', esc(r.detail));
-      else said(say, 'ok', esc(ACCEPTED));
-    } catch (e) { said(say, 'bad', esc(dex.errText(e))); }
+    await reportOrder(say, b.go);
     go.disabled = false; armed = null; go.textContent = label;
   });
   refresh();
@@ -339,7 +360,7 @@ function creatorCard(box, p) {
     if (!armed) { armed = true; go.textContent = 'Confirm: collect ' + units(owedT) + ' ' + pl.label(p) + ' and ' + money(owedU); return; }
     go.disabled = true;
     said(say, '', 'Your wallet is proving the claim. This takes a few seconds; nothing has been sent yet.');
-    try { await pl.claim(p.token); said(say, 'ok', esc(ACCEPTED)); } catch (e) { said(say, 'bad', esc(dex.errText(e))); }
+    await reportOrder(say, () => pl.claim(p.token));
     go.disabled = false; armed = false; go.textContent = 'Collect fees';
   });
 }
@@ -386,12 +407,12 @@ function removeForm(box, p, mine) {
   }
   // YOUR LOCKED LIQUIDITY, one card a date: before the date it says so and offers nothing (the chain would hand it back);
   // from the date on, take it out, or unlock it and stay in the pool
-  const now = pl.lockState(p).nowWeek;
+  const now = pl.lockState(p).nowUnit;
   const lbox = box.querySelector('#plRemLocked');
   lbox.innerHTML = locked.map((l, i) => {
-    const s = pl.big(l.shares), w = Number(l.week), out = pl.removeEstimate(p, s), open = now != null && now >= w;
+    const s = pl.big(l.shares), w = Number(l.unit), out = pl.removeEstimate(p, s), open = now != null && now >= w;
     return '<div class="item" style="grid-template-columns:auto 1fr"><span class="lockchip ' + (open ? 'unlocked' : 'locked') + '">' + (open ? 'unlocked' : 'locked') + '</span>' +
-      '<div class="t" style="white-space:normal">' + esc(money(pl.positionUsdm(p, s))) + ' of your liquidity, locked until ' + esc(pl.weekDate(w)) + '</div>' +
+      '<div class="t" style="white-space:normal">' + esc(money(pl.positionUsdm(p, s))) + ' of your liquidity, locked until ' + esc(pl.unitDate(w)) + '</div>' +
       '<div class="s">' + (open
         ? 'Its date has come. Take it out (about ' + esc(units(out.token)) + ' ' + sym + ' and ' + esc(money(out.usdm)) + '), or unlock it and keep it in the pool.' +
           '<div class="row" style="gap:8px;margin-top:8px"><button type="button" class="ghost" data-rl="' + i + '">Take it out</button><button type="button" class="ghost" data-ul="' + i + '">Unlock, stay in</button></div><div data-say="' + i + '"></div>'
@@ -405,41 +426,43 @@ function removeForm(box, p, mine) {
       if (!armed) { armed = true; btn.textContent = 'Confirm: ' + label; return; }
       btn.disabled = true;
       if (say) said(say, '', 'Your wallet is proving the order. This takes a few seconds; nothing has been sent yet.');
-      try { const r = await run(); if (say) said(say, r && r.complete === false && r.detail ? 'warn' : 'ok', esc(r && r.complete === false && r.detail ? r.detail : ACCEPTED)); } catch (e) { if (say) said(say, 'bad', esc(dex.errText(e))); }
+      await reportOrder(say, run);
       btn.disabled = false; armed = false; btn.textContent = btn.dataset.rl != null ? 'Take it out' : 'Unlock, stay in';
     });
   };
-  lbox.querySelectorAll('[data-rl]').forEach((b) => { const l = locked[Number(b.dataset.rl)]; act(b, 'take it out', () => pl.removeLocked(p.token, pl.big(l.shares), Number(l.week))); });
-  lbox.querySelectorAll('[data-ul]').forEach((b) => { const l = locked[Number(b.dataset.ul)]; act(b, 'unlock', () => pl.unlock(p.token, pl.big(l.shares), Number(l.week))); });
+  lbox.querySelectorAll('[data-rl]').forEach((b) => { const l = locked[Number(b.dataset.rl)]; act(b, 'take it out', () => pl.removeLocked(p.token, pl.big(l.shares), Number(l.unit))); });
+  lbox.querySelectorAll('[data-ul]').forEach((b) => { const l = locked[Number(b.dataset.ul)]; act(b, 'unlock', () => pl.unlock(p.token, pl.big(l.shares), Number(l.unit))); });
 }
 
 // ⭐ LOCK LIQUIDITY (spec §14; user 2026-11-12: "the optional ability to lock their liquidity on ionswap with the ability
 // to select the amount of time/unlock date"). The person picks which of their shares (their unlocked ones, or a lock to
 // make longer), how much, and when it unlocks: a length, or any date in a calendar. The chain's unlock dates are Mondays
 // 00:00 UTC, so a date is moved to the Monday on or after it, and the page says that Monday before anything is sent.
-const LENGTHS = [['1 month', 1], ['3 months', 3], ['6 months', 6], ['1 year', 12], ['2 years', 24], ['4 years', 48]];
+// lock lengths in minutes (the chain's lock unit; user 2026-11-29: "a custom amount of time locked that can be any time")
+const LENGTHS = [['10 minutes', 10], ['1 hour', 60], ['1 day', 1440], ['1 week', 10080], ['1 month', 43200], ['6 months', 262800], ['1 year', 525600], ['4 years', 2102400]];
 function lockForm(box, p, mine) {
-  const sym = esc(pl.label(p)), st = pl.lockState(p), now = st.nowWeek;
+  const sym = esc(pl.label(p)), st = pl.lockState(p), now = st.nowUnit;
   const plainHave = pl.big(mine.shares);
   const locked = (Array.isArray(mine.locked) ? mine.locked : []).filter((l) => pl.big(l.shares) > 0n);
-  const sources = (plainHave > 0n ? [{ week: 0, shares: plainHave, label: 'Your unlocked shares (' + money(pl.positionUsdm(p, plainHave)) + ')' }] : [])
-    .concat(locked.map((l) => ({ week: Number(l.week), shares: pl.big(l.shares), label: (Number(l.week) > now ? 'your shares locked until ' : 'your shares whose lock ended ') + pl.weekDate(Number(l.week)) + ' (' + money(pl.positionUsdm(p, pl.big(l.shares))) + ')' })));
-  if (now == null) { box.innerHTML = '<div class="note warn">Your node did not say the chain\'s date yet. Ask again in a moment.</div>'; return; }
+  const sources = (plainHave > 0n ? [{ unit: 0, shares: plainHave, label: 'Your unlocked shares (' + money(pl.positionUsdm(p, plainHave)) + ')' }] : [])
+    .concat(locked.map((l) => ({ unit: Number(l.unit), shares: pl.big(l.shares), label: (Number(l.unit) > now ? 'your shares locked until ' : 'your shares whose lock ended ') + pl.unitDate(Number(l.unit)) + ' (' + money(pl.positionUsdm(p, pl.big(l.shares))) + ')' })));
+  if (now == null) { box.innerHTML = '<div class="note warn">Your node did not say the chain\'s time yet. Ask again in a moment.</div>'; return; }
   if (!sources.length) { box.innerHTML = '<div class="note">You hold no part of this pool to lock. Add liquidity first; locking it is your choice, never required.</div>'; return; }
-  const st2 = { src: 0, months: 6, date: '' };
-  const max = now + pl.LOCK_WEEKS_MAX;
-  const minDate = new Date(pl.weekStartMs(now + 1)).toISOString().slice(0, 10), maxDate = new Date(pl.weekStartMs(max)).toISOString().slice(0, 10);
+  const st2 = { src: 0, minutes: 262800, date: '' };
+  const max = now + pl.LOCK_UNITS_MAX;
+  const minDate = new Date(pl.unitStartMs(now + 1)).toISOString().slice(0, 16), maxDate = new Date(pl.unitStartMs(max)).toISOString().slice(0, 16);
   const html = '<p class="muted">Locking shows anyone looking at this pool that this much of its liquidity cannot leave before a date: the pool shows a green lock while more than half of it is locked. Your shares stay in your wallet and keep earning their part of every fee. It is your choice and never required.</p>' +
-    (sources.length > 1 ? '<div class="seg" role="group" aria-label="Which shares to lock">' + sources.map((x, i) => '<button type="button" data-src="' + i + '" class="' + (i === 0 ? 'on' : '') + '">' + esc(!x.week ? 'Unlocked shares' : x.week > now ? 'Extend ' + pl.weekDate(x.week) : 'Lock again (was ' + pl.weekDate(x.week) + ')') + '</button>').join('') + '</div>' : '') +
+    (sources.length > 1 ? '<div class="seg" role="group" aria-label="Which shares to lock">' + sources.map((x, i) => '<button type="button" data-src="' + i + '" class="' + (i === 0 ? 'on' : '') + '">' + esc(!x.unit ? 'Unlocked shares' : x.unit > now ? 'Extend ' + pl.unitDate(x.unit) : 'Lock again (was ' + pl.unitDate(x.unit) + ')') + '</button>').join('') + '</div>' : '') +
     '<div class="leg"><label>How much: <b id="plLkPct">100</b> % of <span id="plLkSrc"></span></label><input id="plLk" type="range" min="1" max="100" value="100" style="font-size:inherit"></div>' +
-    '<div class="stack" style="gap:6px"><span class="muted" id="plLkLenLabel">Lock it for</span><div class="seg" role="group" aria-labelledby="plLkLenLabel">' + LENGTHS.map(([w, m]) => '<button type="button" data-months="' + m + '" class="' + (m === 6 ? 'on' : '') + '">' + esc(w) + '</button>').join('') + '</div></div>' +
-    '<div class="leg"><label>or pick the unlock date</label><input id="plLkDate" type="date" min="' + minDate + '" max="' + maxDate + '" style="font-size:inherit"></div>';
-  const untilWeek = () => {
+    '<div class="stack" style="gap:6px"><span class="muted" id="plLkLenLabel">Lock it for</span><div class="seg" role="group" aria-labelledby="plLkLenLabel">' + LENGTHS.map(([w, m]) => '<button type="button" data-minutes="' + m + '" class="' + (m === 262800 ? 'on' : '') + '">' + esc(w) + '</button>').join('') + '</div></div>' +
+    '<div class="leg"><label>or any length in minutes</label><input id="plLkMins" type="number" min="1" max="' + pl.LOCK_UNITS_MAX + '" step="1" placeholder="minutes" style="font-size:inherit"></div>' +
+    '<div class="leg"><label>or pick the unlock time (UTC)</label><input id="plLkDate" type="datetime-local" min="' + minDate + '" max="' + maxDate + '" step="60" style="font-size:inherit"></div>';
+  const untilUnit = () => {
     const src = sources[st2.src];
     let w;
-    if (st2.date) w = pl.weekOnOrAfter(Date.parse(st2.date + 'T00:00:00Z'));
-    else { const d = new Date(); d.setUTCMonth(d.getUTCMonth() + st2.months); w = pl.weekOnOrAfter(d.getTime()); }
-    return Math.min(max, Math.max(now + 1, src.week + 1, w));
+    if (st2.date) w = pl.unitOnOrAfter(Date.parse(st2.date + 'Z'));
+    else w = now + st2.minutes;
+    return Math.min(max, Math.max(now + 1, src.unit + 1, w));
   };
   const refresh = form(box, html, () => {
     const src = sources[st2.src];
@@ -449,19 +472,20 @@ function lockForm(box, p, mine) {
     const shares = pct === 100n ? src.shares : (src.shares * pct) / 100n;
     if (shares <= 0n) return 'That is less than one share unit.';
     if (pl.big(mine.usdm) < pl.FEE_USDM_NEEDED) return pl.needsFeeText;
-    const w = untilWeek();
-    if (src.week && w <= src.week) return 'A lock can only be made longer than ' + pl.weekDate(src.week) + '.';
-    const moved = st2.date && pl.weekStartMs(w) !== Date.parse(st2.date + 'T00:00:00Z');
+    const w = untilUnit();
+    if (src.unit && w <= src.unit) return 'A lock can only be made longer than ' + pl.unitDate(src.unit) + '.';
     return {
-      line: 'About ' + esc(money(pl.positionUsdm(p, shares))) + ' of your liquidity (' + esc(units(pl.removeEstimate(p, shares).token)) + ' ' + sym + ' and ' + esc(money(pl.removeEstimate(p, shares).usdm)) + ' today) is locked until <b>' + esc(pl.weekDate(w)) + ', 00:00 UTC</b>' + (moved ? ' (the chain\'s unlock dates are Mondays, so the Monday after the date you picked)' : '') +
-        '. <b>Nobody, you included, can take it out before that day</b>, and a lock cannot be undone or shortened; it can be made longer. It keeps earning fees and stays in your wallet as locked shares. Anyone can see that this many shares of the pool are locked until that day; nobody can see that they are yours.',
-      confirm: 'lock until ' + pl.weekDate(w),
-      go: () => pl.lock(p.token, shares, src.week, w),
+      line: 'About ' + esc(money(pl.positionUsdm(p, shares))) + ' of your liquidity (' + esc(units(pl.removeEstimate(p, shares).token)) + ' ' + sym + ' and ' + esc(money(pl.removeEstimate(p, shares).usdm)) + ' today) is locked until <b>' + esc(pl.unitDate(w)) + '</b> (the chain\'s own clock, to the minute)' +
+        '. <b>Nobody, you included, can take it out before that moment</b>, and a lock cannot be undone or shortened; it can be made longer. It keeps earning fees and stays in your wallet as locked shares. Anyone can see that this many shares of the pool are locked until then; nobody can see that they are yours.',
+      confirm: 'lock until ' + pl.unitDate(w),
+      go: () => pl.lock(p.token, shares, src.unit, w),
     };
   }, 'Lock liquidity');
   box.querySelectorAll('[data-src]').forEach((b) => b.addEventListener('click', () => { st2.src = Number(b.dataset.src); box.querySelectorAll('[data-src]').forEach((x) => x.classList.toggle('on', x === b)); refresh(); }));
-  box.querySelectorAll('[data-months]').forEach((b) => b.addEventListener('click', () => { st2.months = Number(b.dataset.months); st2.date = ''; box.querySelector('#plLkDate').value = ''; box.querySelectorAll('[data-months]').forEach((x) => x.classList.toggle('on', x === b)); refresh(); }));
-  box.querySelector('#plLkDate').addEventListener('change', (e) => { st2.date = e.target.value || ''; box.querySelectorAll('[data-months]').forEach((x) => x.classList.toggle('on', !st2.date && Number(x.dataset.months) === st2.months)); refresh(); });
+  const lengthsOn = () => box.querySelectorAll('[data-minutes]').forEach((x) => x.classList.toggle('on', !st2.date && Number(x.dataset.minutes) === st2.minutes));
+  box.querySelectorAll('[data-minutes]').forEach((b) => b.addEventListener('click', () => { st2.minutes = Number(b.dataset.minutes); st2.date = ''; box.querySelector('#plLkDate').value = ''; box.querySelector('#plLkMins').value = ''; lengthsOn(); refresh(); }));
+  box.querySelector('#plLkMins').addEventListener('input', (e) => { const m = Math.floor(Number(e.target.value)); if (m >= 1) { st2.minutes = Math.min(m, pl.LOCK_UNITS_MAX); st2.date = ''; box.querySelector('#plLkDate').value = ''; } lengthsOn(); refresh(); });
+  box.querySelector('#plLkDate').addEventListener('change', (e) => { st2.date = e.target.value || ''; if (st2.date) box.querySelector('#plLkMins').value = ''; lengthsOn(); refresh(); });
 }
 
 // ⭐ TOKENOMICS (spec §14.3; user 2026-11-12: "showing total supply, allocations, and other info that helps investors know
@@ -504,7 +528,7 @@ function tokenomicsCard(box, p) {
     const future = (Array.isArray(p.locks) ? p.locks : []).filter((l) => !l.passed);
     const share = (v) => { const x = Number((pl.big(v) * 1000000n) / total) / 10000; return (x >= 10 ? x.toFixed(1) : x.toFixed(x < 1 ? 3 : 2)) + '\u00a0%'; };
     html += kv('Liquidity lock', pl.lockBadge(p, true)) +
-      future.map((l) => kv('Unlocks ' + esc(pl.weekDate(Number(l.week))), share(l.shares) + ' of the pool')).join('') +
+      future.map((l) => kv('Unlocks ' + esc(pl.unitDate(Number(l.unit))), share(l.shares) + ' of the pool')).join('') +
       kv('Never removable', share(p.locked_shares) + ' of the pool' + (pl.big(p.locked_shares) * 2n > total ? ' (it came from a launch curve)' : ' (the first deposit\'s dust)')) +
       (future.length ? '' : '<span class="muted" style="grid-column:1/-1">No liquidity of this pool is locked: its providers can take theirs out at any time.</span>');
   }

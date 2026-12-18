@@ -24,8 +24,27 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// Agreeing answers a value needs.
-pub const AGREE: usize = 3;
+/// Agreeing answers a value needs. ⭐ PUBLIC-SOURCE (2026-11-29): with the public hosts beside the custodians a value counts when at
+/// least two independent sources give it AND they outnumber every other answer (a lying source is outvoted; a split fails closed).
+pub const AGREE: usize = 2;
+
+/// ⭐ PUBLIC-SOURCE — the public JSON-RPC hosts a chain is read from when no custodian serves it, each over its own Tor circuit
+/// (`tor::https_post_json`, the hosts in `tor::PUBLIC_RPC_HOSTS`): (host, path). MEASURED 2026-11-29 through Tor (same block, same slot).
+fn public_hosts(chain: &str) -> &'static [(&'static str, &'static str)] {
+    match chain {
+        "eth" => &[("ethereum-rpc.publicnode.com", "/"), ("1rpc.io", "/eth"), ("eth.merkle.io", "/"), ("rpc.mevblocker.io", "/")],
+        "sol" => &[("api.mainnet-beta.solana.com", "/"), ("solana-rpc.publicnode.com", "/")],
+        _ => &[],
+    }
+}
+
+/// One JSON-RPC call to a public host over Tor: its `result`, or `None`.
+fn ask_public(host: &str, path: &str, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let raw = crate::tor::https_post_json(host, path, &body, 4 << 20, 60).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    v.get("error").is_none().then(|| v.get("result").cloned()).flatten()
+}
 
 fn free_port() -> Option<u16> {
     TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok().map(|a| a.port())
@@ -40,7 +59,56 @@ fn sources() -> Vec<String> {
 /// behind its own local Tor forwarder: the gRPC URLs `zec-light` syncs from and cross-checks ([`AGREE`] identical answers).
 #[must_use]
 pub fn zec_servers() -> Vec<String> {
-    sources_listed(Some("zec"))
+    // ⭐ PUBLIC-SOURCE (2026-11-29): the public light-wallet servers beside the custodians', each behind a local TLS forwarder over Tor
+    let mut out = sources_listed(Some("zec"));
+    static FWD: OnceLock<Mutex<std::collections::BTreeMap<&'static str, u16>>> = OnceLock::new();
+    let mut fwd = FWD.get_or_init(|| Mutex::new(Default::default())).lock().unwrap_or_else(|e| e.into_inner());
+    for host in crate::tor::PUBLIC_TLS_HOSTS {
+        let port = match fwd.get(host) {
+            Some(p) => *p,
+            None => {
+                let Some(p) = free_port() else { continue };
+                if !crate::tor::ensure_tls_forward(host, p) {
+                    continue;
+                }
+                fwd.insert(host, p);
+                p
+            }
+        };
+        out.push(format!("http://127.0.0.1:{port}"));
+    }
+    out
+}
+
+/// ⭐ B5-WALLET — A ZEC DEPOSIT ADDRESS ONLY THE VAULT'S MEMBERS CAN DERIVE (it needs their view seed), asked of the custodians
+/// themselves (`/zec_deposit_address` on each one's onion RPC) and counted only where at least [`AGREE`] answers are identical: one
+/// lying custodian cannot hand the wallet an address of its own. Fail closed: fewer, or any disagreement, is no address. With the vault
+/// they cut it under ([`agreed_zec_address`]), which the wallet keeps with the deposit and names in every request.
+pub fn zec_deposit_address(d_blind_hex: &str) -> Result<(String, Option<u32>), String> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+    let mut answers: Vec<serde_json::Value> = Vec::new();
+    for s in sources() {
+        let got: Option<serde_json::Value> =
+            agent.post(&format!("{s}/zec_deposit_address")).send_json(serde_json::json!({ "d_blind_hex": d_blind_hex })).ok().and_then(|r| r.into_json().ok());
+        answers.extend(got);
+    }
+    agreed_zec_address(&answers)
+}
+
+/// ⛔ A-F353 — THE CUSTODIANS' AGREED ZEC ANSWER: the address at least [`AGREE`] answers give, all identical (any disagreement is no
+/// address); and the vault they cut it under when at least [`AGREE`] of those answers name it and none names another, else `None`
+/// (an older custodian names none, and the node then routes the request by the blind as before). A lying custodian can move neither
+/// the address nor the vault: naming another vault only takes the vault away. The members of the named vault re-derive the address
+/// before they attest, so the vault is a route, never a claim of ownership.
+pub fn agreed_zec_address(answers: &[serde_json::Value]) -> Result<(String, Option<u32>), String> {
+    let ok: Vec<&serde_json::Value> = answers.iter().filter(|v| v["status"].as_str() == Some("OK") && v["address"].is_string()).collect();
+    let first = ok.first().and_then(|v| v["address"].as_str()).ok_or("no custodian of the vault answered with a Zcash deposit address")?;
+    if ok.len() < AGREE || ok.iter().any(|v| v["address"].as_str() != Some(first)) {
+        return Err(format!("fewer than {AGREE} of the vault's custodians agree on the Zcash deposit address ({} answered): nothing was sent", ok.len()));
+    }
+    let vaults: Vec<u32> = ok.iter().filter_map(|v| v["vault"].as_u64().and_then(|n| u32::try_from(n).ok())).collect();
+    let vault = vaults.first().copied().filter(|v| vaults.len() >= AGREE && vaults.iter().all(|w| w == v));
+    Ok((first.to_string(), vault))
 }
 
 fn sources_listed(chain: Option<&str>) -> Vec<String> {
@@ -107,8 +175,11 @@ pub fn agree(method: &str, answers: &[serde_json::Value]) -> Option<serde_json::
         2 => answers.iter().find(|a| answers.iter().filter(|b| b == a).count() >= 2).cloned(),
         3 => answers.first().cloned(),
         _ => {
-            let first = answers.first()?;
-            (answers.len() >= AGREE && answers.iter().all(|a| a == first)).then(|| first.clone())
+            // at least AGREE identical answers that outnumber every other answer (a majority among those that answered)
+            answers.iter().find(|a| {
+                let n = answers.iter().filter(|b| b == a).count();
+                n >= AGREE && n * 2 > answers.len()
+            }).cloned()
         }
     }
 }
@@ -116,6 +187,14 @@ pub fn agree(method: &str, answers: &[serde_json::Value]) -> Option<serde_json::
 fn ask(chain: &str, method: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
     let mut answers = Vec::new();
+    for (host, path) in public_hosts(chain) {
+        if let Some(v) = ask_public(host, path, method, params) {
+            answers.push(v);
+            if kind(method) == 3 {
+                return agree(method, &answers).ok_or_else(|| format!("{method}: no source took it"));
+            }
+        }
+    }
     for s in sources() {
         let got: Option<serde_json::Value> = agent
             .post(&format!("{s}/chain_read"))
@@ -129,7 +208,7 @@ fn ask(chain: &str, method: &str, params: &serde_json::Value) -> Result<serde_js
             }
         }
     }
-    agree(method, &answers).ok_or_else(|| format!("fewer than {AGREE} of this vault's custodians agree on {method} ({} answered): nothing is shown or sent on one word", answers.len()))
+    agree(method, &answers).ok_or_else(|| format!("fewer than {AGREE} independent sources agree on {method} ({} answered): nothing is shown or sent on one word", answers.len()))
 }
 
 fn serve(chain: &'static str, stream: TcpStream) {
@@ -191,11 +270,13 @@ mod tests {
     /// TWO-PARTY-REVIEWED: a pure function over the custodians' answers; the cross-node claim (three custodians' nodes answering a
     /// wallet over Tor) is the holding flow run without a source of the wallet's own (rows H3-source, H4-source).
     #[test]
-    fn a_foreign_read_counts_only_what_three_custodians_agree_on() {
+    fn a_foreign_read_counts_only_what_a_majority_of_two_or_more_sources_agree_on() {
         let b = json!("0x10");
         assert_eq!(agree("eth_getBalance", &[b.clone(), b.clone(), b.clone()]), Some(b.clone()));
-        assert_eq!(agree("eth_getBalance", &[b.clone(), b.clone()]), None, "⛔ two answers are not three");
-        assert_eq!(agree("eth_getBalance", &[b.clone(), b.clone(), json!("0x11")]), None, "⛔ one disagreeing answer voids the read");
+        assert_eq!(agree("eth_getBalance", &[b.clone(), b.clone()]), Some(b.clone()), "two independent sources agreeing count");
+        assert_eq!(agree("eth_getBalance", &[b.clone(), b.clone(), json!("0x11")]), Some(b.clone()), "a lying source is outvoted two to one");
+        assert_eq!(agree("eth_getBalance", &[b.clone(), json!("0x11")]), None, "⛔ a one-to-one split is no answer");
+        assert_eq!(agree("eth_getBalance", &[b.clone()]), None, "⛔ one source alone is no answer");
         assert_eq!(agree("eth_maxPriorityFeePerGas", &[json!("0x1"), json!("0x2"), json!("0xffff")]), Some(json!("0x2")), "the median, not the liar's fee");
         assert_eq!(agree("getFeeForMessage", &[json!({"value": 5000}), json!({"value": 5000}), json!({"value": 900000})]), Some(json!({"value": 5000})));
         let h = json!({"value": {"blockhash": "A"}});

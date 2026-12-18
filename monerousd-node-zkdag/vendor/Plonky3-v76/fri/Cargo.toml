@@ -1,0 +1,45 @@
+[package]
+name = "p3-fri-v76"
+description = "An implementation of the FRI low-degree test (LDT) protocol used in zero-knowledge proof systems."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+p3-challenger.workspace = true
+p3-commit.workspace = true
+p3-dft.workspace = true
+p3-field.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon.workspace = true
+p3-util.workspace = true
+
+itertools.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["derive", "alloc"] }
+spin.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+p3-baby-bear = { path = "../baby-bear", package = "p3-baby-bear-v76" }
+p3-circle = { path = "../circle", package = "p3-circle-v76" }
+p3-dft = { path = "../dft", package = "p3-dft-v76" }
+p3-goldilocks = { path = "../goldilocks", package = "p3-goldilocks-v76" }
+p3-keccak = { path = "../keccak", package = "p3-keccak-v76" }
+p3-merkle-tree = { path = "../merkle-tree", package = "p3-merkle-tree-v76" }
+p3-mersenne-31 = { path = "../mersenne-31", package = "p3-mersenne-31-v76" }
+p3-symmetric = { path = "../symmetric", package = "p3-symmetric-v76" }
+
+criterion.workspace = true
+
+[[bench]]
+name = "fold_even_odd"
+harness = false
+
+[lints]
+workspace = true

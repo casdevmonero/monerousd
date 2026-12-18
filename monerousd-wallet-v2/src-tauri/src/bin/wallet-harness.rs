@@ -83,7 +83,13 @@ fn run_oneshot(cfg_path: &str) -> ! {
     let seed = std::fs::read_to_string(g("seed_file")).expect("seed file").trim().to_string();
     std::env::set_var("MONEROUSD_NODE_URL", g("node_url"));
     std::env::set_var("MONEROUSD_WALLET_DATA", g("data_dir"));
-    std::env::set_var("MONEROUSD_NET", "testnet");
+    // The upgrade fixture lives on the local rig. A restore must use its node's network.
+    let inherited = std::env::var("MONEROUSD_NET");
+    let Some(network) = simulation_network(inherited.as_deref().ok()) else {
+        eprintln!("The one-shot wallet requires the testnet or rig network.");
+        std::process::exit(2);
+    };
+    std::env::set_var("MONEROUSD_NET", network);
     let mut log: Vec<String> = Vec::new();
     let mut push = |op: &str, ok: bool, v: serde_json::Value| {
         log.push(serde_json::json!({"ok": ok, "op": op, "result": v}).to_string());
@@ -113,6 +119,23 @@ fn run_oneshot(cfg_path: &str) -> ! {
 /// command dispatch as the stdin loop — one code path", so the journey simulator's `ladderpost` (and every DEX, name,
 /// profile, letter, unbond and tap command it drives) came back `unsupported one-shot cmd` while the session served it.
 /// Two tables for one protocol is two protocols; there is now one, and no command exists in one mode only.
+fn simulation_network(requested: Option<&str>) -> Option<&'static str> {
+    match requested.map(str::trim) {
+        None | Some("") | Some("testnet") => Some("testnet"),
+        Some("rig") => Some("rig"),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_restored_wallet_keeps_the_rig_network_and_refuses_unrelated_networks() {
+    assert_eq!(simulation_network(None), Some("testnet"));
+    assert_eq!(simulation_network(Some("testnet")), Some("testnet"));
+    assert_eq!(simulation_network(Some("rig")), Some("rig"));
+    assert_eq!(simulation_network(Some("mainnet")), None);
+    assert_eq!(simulation_network(Some("unknown")), None);
+}
+
 fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, String>)) {
     let parts: Vec<&str> = line.split_whitespace().collect();
     // helper: parse a USDm amount arg, then run `f` — surfaces a bad amount as a loud error (no silent default).
@@ -135,7 +158,7 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
         // between a user's taps.
         ["hold", ms] => {
             let ms: u64 = ms.parse().unwrap_or(1_000);
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+            monerousd_wallet_v2_lib::sim_clock::nap(std::time::Duration::from_millis(ms));
             out(true, "hold", Ok(serde_json::json!({ "held_ms": ms })));
         }
         // ⭐ goods spec §9.1 — PROTECTED PURCHASES, the wallet's own functions (`vault_ops`), so a real-node check and
@@ -239,6 +262,7 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
             let r = sale::read(link);
             out(r.is_ok(), "sale_read", r);
         }
+        ["sale_groups"] => out(true, "sale_groups", Ok(sale::groups())),
         ["sale_buy", link] => {
             let r = sale::buy(link, None, &|_sentence| Ok(()));
             out(r.is_ok(), "sale_buy", r);
@@ -265,7 +289,10 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
             let r = sale::parcel_received(id);
             out(r.is_ok(), "relay_received", r);
         }
-        ["sale_deposits"] => out(true, "sale_deposits", Ok::<_, String>(sale::deposits())),
+        ["sale_deposits"] => {
+            let r = sale::deposits();
+            out(r.is_ok(), "sale_deposits", r);
+        }
         // ⭐ MONEROUSD VEIL — publish a folder as `<name>.mud` through this wallet's node, and read the name back.
         ["veil_publish", name, dir] => {
             fn walk(base: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
@@ -415,6 +442,11 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
             let r = atomic.parse::<u64>().map_err(|e| format!("bad atomic amount '{atomic}': {e}")).and_then(|a| harness::charge_await(nonce, a));
             out(r.is_ok(), "chargeawait", r);
         }
+        #[cfg(feature = "ui-harness")]
+        ["interfacefees"] => {
+            let r = harness::interface_fees();
+            out(r.is_ok(), "interfacefees", r);
+        }
         // REAL-RADIO BLE loopback. Exposed here so it can be run from inside the SIGNED APP BUNDLE,
         // which is the only context macOS grants Bluetooth to: a bare `cargo test` binary has no
         // NSBluetoothAlwaysUsageDescription and CoreBluetooth answers CBManagerState.unauthorized, so
@@ -445,7 +477,7 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
                 .map(|h| {
                     // Advertise for the whole window so the OTHER process can find us, then report what
                     // the radio actually did — never just "started".
-                    std::thread::sleep(std::time::Duration::from_secs(hold));
+                    monerousd_wallet_v2_lib::sim_clock::nap(std::time::Duration::from_secs(hold));
                     let st = h.status_json();
                     h.stop();
                     st
@@ -519,6 +551,16 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
         ["detect"] => out(true, "detect", harness::detect()),
         ["viewseed"] => out(true, "viewseed", harness::view_seed()),
         ["balance"] => out(true, "balance", harness::balance()),
+        #[cfg(feature = "ui-harness")]
+        ["cashview", challenge] => {
+            let r = monerousd_wallet_v2_lib::ui_drive::unspent_cash_view(challenge);
+            out(r.is_ok(), "cashview", r);
+        }
+        #[cfg(feature = "ui-harness")]
+        ["bridgeview", coin, challenge] => {
+            let r = monerousd_wallet_v2_lib::ui_drive::unspent_bridge_view(coin, challenge);
+            out(r.is_ok(), "bridgeview", r);
+        }
         // SPEED R5: payments on their way in — in the node's pool, not yet settled; never part of the balance.
         ["incoming"] => out(true, "incoming", harness::incoming()),
         // The Send screen's live confirmation verdict for one of this wallet's sends (by its nullifier).
@@ -667,6 +709,10 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
                 .and_then(|a| harness::buy(asset, a));
             out(r.is_ok(), "buy", r);
         }
+        ["bridgeprices"] => {
+            let r = harness::bridge_prices();
+            out(r.is_ok(), "bridgeprices", r);
+        }
         ["sell", usdm, asset, to] => {
             let r = usdm
                 .parse::<f64>()
@@ -684,6 +730,15 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
                 .and_then(|a| harness::sell_fast(a, asset, to));
             out(r.is_ok(), "sellfast", r);
         }
+        // ⭐ a bridge deposit of a coin that mints a coin note atom for atom (no order), and a held coin taken home to its own chain
+        ["coindeposit", coin, amount] => {
+            let r = amount.parse::<f64>().map_err(|e| e.to_string()).and_then(|a| harness::coin_deposit(coin, a));
+            out(r.is_ok(), "coindeposit", r);
+        }
+        ["coinwithdraw", coin, amount, to] => {
+            let r = amount.parse::<f64>().map_err(|e| e.to_string()).and_then(|a| harness::coin_withdraw(coin, a, to));
+            out(r.is_ok(), "coinwithdraw", r);
+        }
         ["mint", swap_id] => {
             let r = harness::try_mint(swap_id);
             out(r.is_ok(), "mint", r);
@@ -693,7 +748,7 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
             out(r.is_ok(), "swap", r);
         }
         ["bond", amt] => {
-            let r = amt_then(amt, &|a| harness::bond(a));
+            let r = harness::bond(amt);
             out(r.is_ok(), "bond", r);
         }
         ["claim"] => out(true, "claim", harness::claim_stake_reward()),
@@ -723,11 +778,11 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
         }
         // §BR-3 17.3: delegate SAT to a validator (empty id: a seated one at random), undelegate all, release matured, list
         ["delegate", amt] => {
-            let r = amt_then(amt, &|a| harness::delegate_sat(a, ""));
+            let r = harness::delegate_sat(amt, "");
             out(r.is_ok(), "delegate", r);
         }
         ["delegate", amt, vid] => {
-            let r = amt_then(amt, &|a| harness::delegate_sat(a, vid));
+            let r = harness::delegate_sat(amt, vid);
             out(r.is_ok(), "delegate", r);
         }
         ["undelegate"] => {
@@ -768,6 +823,21 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
         ["assetsend", to, asset, atomic] => {
             let r = atomic.parse::<u64>().map_err(|e| format!("bad atomic amount: {e}")).and_then(|a| harness::asset_send(to, asset, a));
             out(r.is_ok(), "assetsend", r);
+        }
+        // Pay <atomic> of an asset as a person does from the Send screen (ANY-AMOUNT: across as many of its notes as it takes)
+        ["assetpay", to, asset, atomic] => {
+            let r = atomic.parse::<u64>().map_err(|e| format!("bad atomic amount: {e}")).and_then(|a| harness::asset_pay(to, asset, a));
+            out(r.is_ok(), "assetpay", r);
+        }
+        ["assetfinal", asset, atomic, receipt] => {
+            let r = atomic.parse::<u64>().map_err(|_| "invalid payment amount".to_string())
+                .and_then(|amount| harness::asset_final(asset, amount, receipt));
+            out(r.is_ok(), "assetfinal", r);
+        }
+        // SH5-CARRY (A-F169): post every carry kit this wallet holds (the money it held before the Solstice upgrade)
+        ["carry"] => {
+            let r = harness::carry();
+            out(r.is_ok(), "carry", r);
         }
         ["tokencreate", symbol, name, supply] => {
             out(true, "tokencreate", harness::token_create(symbol, name, supply))
@@ -1021,6 +1091,13 @@ fn serve(line: &str, out: &mut dyn FnMut(bool, &str, Result<serde_json::Value, S
 }
 
 fn main() {
+    eprintln!("[build-id] wallet-harness wallet-src={}", env!("MONEROUSD_SRC_FINGERPRINT"));
+    // WRAP-DOUBLE (2026-12-09): a netsim journey whose simulated nodes verify the prover double starts this wallet with
+    // USDM_SIM_DOUBLE=1 (`real_node_journey::wallet::sim_double_env`); only a `sim-double` build reads it (without the feature the
+    // arm is a no-op), so a release wallet-harness against real nodes always proves for real.
+    if std::env::var("USDM_SIM_DOUBLE").as_deref() == Ok("1") {
+        usdm_agg::tree_ssa::arm_sim_double_process(true);
+    }
     // ⛔⛔⛔ THE HARNESS IS ATTACH-ONLY. It reads, detects and sends against nodes OTHER supervisors own
     // (launchd / the operator). MEASURED 2026-08-19: without this, the wallet lib's in-process node
     // watchdog fired during slow probes and REPLACED the machine's node service definition mid-boot —

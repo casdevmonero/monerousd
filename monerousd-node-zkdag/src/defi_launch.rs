@@ -97,8 +97,12 @@ pub const LAUNCH_PRICE: (u64, u64) = (1, 1);
 /// size, published in the launch bytes and refused at boot if they state any other.
 pub const LAUNCH_DONATION_SAT: u64 = 225_000;
 
-/// ⭐ §18.14 (user 2026-11-04: "split 225k between btc and xmr pools"): each pool's public position, half the donation.
-pub const LAUNCH_POOL_SAT: u64 = LAUNCH_DONATION_SAT / db::PAIRS as u64;
+/// ⭐ THE LAUNCH'S POOLS: SAT/BTC and SAT/XMR, the two the public donation seeded (user 2026-11-04: "split 225k between btc and
+/// xmr pools"). Its verified bytes state exactly these; every pair past them (`db::PAIRS`) opens EMPTY beside them (B3-POOL).
+pub const LAUNCH_PAIRS: u8 = 2;
+
+/// ⭐ §18.14: each launch pool's public position, half the donation.
+pub const LAUNCH_POOL_SAT: u64 = LAUNCH_DONATION_SAT / LAUNCH_PAIRS as u64;
 
 /// ⭐ THE FOUNDING BOND, in SAT, across all the founding seats: public, and checked at boot. Module note: why this size.
 pub const FOUNDING_BOND_TOTAL_SAT: u64 = 100_000;
@@ -131,6 +135,12 @@ pub struct FoundingSeat {
     pub rest_cm: [u8; 32],
     /// O1-FOOTPRINT-REVIEWED: one ML-DSA-65 signature, bounded by `asset_tx::ASSET_MINT_AUTH_BYTES_MAX` in `decode`.
     pub sig: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
+    /// ⭐ SET-ASIDE-B4 — the RAW nullifier of this seat's input (the last rest), so the verdict rebuilds the carrier's cross-bind
+    /// over it (`sat_set_aside::public_input_leaf_commit`); `nullifier` above is its epoch tag. FORMAT (a genesis object).
+    pub input_nf: [u8; 32],
 }
 
 /// The statement a founding operator signs: the bond statement a `Class::SatBond` signs, plus the custody keys a membership seat's signed header names.
@@ -164,6 +174,9 @@ pub struct LaunchPool {
     pub rest_cm: [u8; 32],
     /// ⭐ the launch price in this pair's coin: coin atoms per SAT atom as `(num, den)`, $1 per SAT at the marks the launch command read; from then on the pool's ratio is the price
     pub price: (u64, u64),
+    /// ⭐ SET-ASIDE-B4 — the RAW nullifier of this split's input (the last rest), so the verdict rebuilds the carrier's cross-bind over
+    /// it (`sat_set_aside::public_input_leaf_commit`); `split_nf` is its epoch tag. FORMAT (a genesis object).
+    pub split_input_nf: [u8; 32],
 }
 
 /// ⭐ THE LAUNCH, as the canonical bytes hold it: the custody set, its two pools and the founding seats.
@@ -172,7 +185,7 @@ pub struct DefiLaunch {
     /// O1-FOOTPRINT-REVIEWED: the founding custody set's ML-KEM-768 keys, at most `MAX_ROSTER`, checked in `decode`.
     pub eks: Vec<Vec<u8>>,
     pub t: u32,
-    /// O1-FOOTPRINT-REVIEWED: exactly [`db::PAIRS`], checked in `decode`.
+    /// O1-FOOTPRINT-REVIEWED: exactly [`LAUNCH_PAIRS`], checked in `decode`.
     pub pools: Vec<LaunchPool>,
     /// O1-FOOTPRINT-REVIEWED: one founding seat per roster key, at most `MAX_ROSTER`, checked in `decode`.
     pub founding: Vec<FoundingSeat>,
@@ -199,7 +212,7 @@ impl DefiLaunch {
         if n == 0 || n > db::MAX_ROSTER || t.t as usize != (n - 1) / 3 {
             return None;
         }
-        if t.eks.iter().any(|k| k.len() != EK_BYTES) || t.pools.len() != db::PAIRS as usize {
+        if t.eks.iter().any(|k| k.len() != EK_BYTES) || t.pools.len() != LAUNCH_PAIRS as usize {
             return None;
         }
         let pool_ok = |p: &LaunchPool| {
@@ -251,18 +264,23 @@ impl DefiLaunch {
             if !seen.insert(vid) {
                 return Err("one key holds two founding seats");
             }
-            let (Some(locked), Some(rest), Some(nf), Some(blind), Some(leaf)) = (
+            let (Some(locked), Some(rest), Some(nf), Some(blind), Some(leaf), Some(raw_nf)) = (
                 crate::spend_frontier::note_cm_of(&s.locked_note),
                 r(&s.rest_cm),
                 r(&s.nullifier),
                 r(&s.lc_blind),
                 r(&input),
+                r(&s.input_nf),
             ) else {
                 return Err("a founding seat's digest is not canonical");
             };
-            let lc = usdm_decider::note_membership_air::note_leaf_commitment(leaf, nf, blind);
+            // SET-ASIDE-B4: the cross-bind over the input's RAW nullifier, its tag checked (the class's one site)
+            // O1-INFINITY-REVIEWED: a check over one compiled-in genesis object's fields; nothing is written or stored.
+            let Some(lc) = crate::sat_set_aside::public_input_leaf_commit(leaf, &nf, raw_nf, blind, s.tag_epoch) else {
+                return Err("a founding seat's tag is not its input's");
+            };
             let tag = crate::satoshi::asset_tag();
-            if !usdm_decider::whir_rec_block::verify_asset_bond_validity_carrier_bytes(&s.carrier, locked, rest, nf, lc, weight, tag) {
+            if !usdm_decider::whir_rec_block::verify_asset_bond_validity_carrier_bytes(&s.carrier, locked, rest, nf, lc, weight, tag, s.tag_epoch) {
                 return Err("a founding seat's carrier does not lock exactly its weight in SAT out of what the last one left");
             }
             let locked_cm = crate::spend_frontier::leaf_to_cm_bytes(locked);
@@ -282,14 +300,20 @@ impl DefiLaunch {
         let mut input = set_aside.out1_cm;
         let n = self.eks.len();
         for p in &self.pools {
-            let (Some(leaf), Some(nf), Some(blind), Some(pos), Some(rest)) = (r(&input), r(&p.split_nf), r(&p.split_lc_blind), r(&p.position_cm), r(&p.rest_cm)) else {
+            let (Some(leaf), Some(nf), Some(blind), Some(pos), Some(rest), Some(raw_nf)) =
+                (r(&input), r(&p.split_nf), r(&p.split_lc_blind), r(&p.position_cm), r(&p.rest_cm), r(&p.split_input_nf))
+            else {
                 return Err("a launch digest is not canonical");
             };
-            let lc = usdm_decider::note_membership_air::note_leaf_commitment(leaf, nf, blind);
-            if !usdm_decider::whir_rec_block::verify_asset_spend_validity_carrier_bytes(&p.split, pos, rest, nf, lc) {
+            // SET-ASIDE-B4: the cross-bind over the input's RAW nullifier, its tag checked (the class's one site)
+            // O1-INFINITY-REVIEWED: a check over one compiled-in genesis object's fields; nothing is written or stored.
+            let Some(lc) = crate::sat_set_aside::public_input_leaf_commit(leaf, &nf, raw_nf, blind, set_aside.tag_epoch) else {
+                return Err("a split's tag is not its input's");
+            };
+            if !usdm_decider::whir_rec_block::verify_asset_spend_validity_carrier_bytes(&p.split, pos, rest, nf, lc, set_aside.tag_epoch) {
                 return Err("a split does not spend what the last one left into its pool's position");
             }
-            let Some(shape) = ba::pool_open_r1cs(n, self.t as usize, p.price, crate::satoshi::asset_tag()) else {
+            let Some(shape) = launch_shape(n, self.t as usize, p.price, crate::satoshi::asset_tag()) else {
                 return Err("the position circuit cannot form for this roster");
             };
             let commits: Vec<[Fa4; 4]> = p.share_commits.iter().map(|c| core::array::from_fn(|k| Fa4::from_u64(c[k]))).collect();
@@ -306,7 +330,7 @@ impl DefiLaunch {
     #[must_use]
     pub fn is_the_public_donation(&self) -> bool {
         let want = LAUNCH_POOL_SAT.checked_mul(crate::satoshi::BASE_UNITS_PER_SAT);
-        self.pools.len() == db::PAIRS as usize && self.pools.iter().all(|p| Some(p.position) == want)
+        self.pools.len() == LAUNCH_PAIRS as usize && self.pools.iter().all(|p| Some(p.position) == want)
     }
 
     /// The book a pool opens: the roster (ids of its keys), the keys, the pool commitments, batch 0 open from the first fold step, its launch price's tick as the search's first window.
@@ -354,6 +378,44 @@ impl DefiLaunch {
     }
 }
 
+#[cfg(not(test))]
+use ba::pool_open_r1cs as launch_shape;
+
+/// NetSim checks its launch files before boot checks the same public circuit.
+/// Retain at most two single-seat matrices on the calling test thread, once
+/// per price and asset tag. A hit consumes the entry. Every call still checks
+/// the supplied inputs and proof. No proof bytes or outcomes enter the cache.
+#[cfg(test)]
+fn launch_shape(
+    n: usize,
+    t: usize,
+    price: (u64, u64),
+    tag: [u64; 3],
+) -> Option<std::rc::Rc<usdm_decider::spartan_ccs::R1cs>> {
+    use std::rc::Rc;
+    type Entry = (((u64, u64), [u64; 3]), Rc<usdm_decider::spartan_ccs::R1cs>);
+    thread_local! {
+        static NEXT: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let build = || ba::pool_open_r1cs(n, t, price, tag).map(Rc::new);
+    if (n, t) != (1, 0) {
+        return build();
+    }
+    let key = (price, tag);
+    NEXT.with(|entries| {
+        let mut entries = entries.borrow_mut();
+        if let Some(i) = entries.iter().position(|(k, _)| *k == key) {
+            return Some(entries.remove(i).1);
+        }
+        let shape = build()?;
+        if entries.len() == LAUNCH_PAIRS as usize {
+            entries.remove(0);
+        }
+        entries.push((key, Rc::clone(&shape)));
+        Some(shape)
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test seam: THIS thread's stand-in launch bytes (a concurrent test's genesis never sees them).
@@ -372,6 +434,10 @@ pub fn canonical_bytes() -> Option<Vec<u8>> {
     #[cfg(test)]
     if let Some(b) = CANONICAL_FOR_TEST.with(|c| c.borrow().clone()) {
         return Some(b);
+    }
+    // a local network's own launch (`params::local_launch_files`, never on mainnet), verified by `verified_launch` like the compiled one
+    if let Some((_, defi)) = crate::params::local_launch_files() {
+        return Some(defi.clone());
     }
     (!CANONICAL.is_empty()).then(|| CANONICAL.to_vec())
 }
@@ -404,12 +470,22 @@ fn the_launch() -> Option<DefiLaunch> {
     if CANONICAL_FOR_TEST.with(|c| c.borrow().is_some()) {
         return verified_launch();
     }
-    // A-F111: the rig network has no launch (no founding seat, the DeFi layer shut), as Bitcoin's regtest has no mainnet genesis
-    if crate::params::process_network_is_rig() {
+    // A-F111: a rig network never carries the testnet's launch (its founding key is the live origin's), as Bitcoin's regtest has no
+    // mainnet genesis; a rig started with a launch of its OWN (`params::local_launch_files`, user 2026-12-06: one founding bond, the
+    // bridge live from block 1) verifies that one below, by the same checks as the compiled launch
+    if crate::params::process_network_is_rig() && crate::params::local_launch_files().is_none() {
         return None;
     }
     static LAUNCH: std::sync::OnceLock<Option<DefiLaunch>> = std::sync::OnceLock::new();
     LAUNCH.get_or_init(verified_launch).clone()
+}
+
+/// ⭐ A-F226 — each launch pool's PUBLIC position, in pair order: `(SAT atoms, launch price as coin atoms per SAT atom (num, den))`.
+/// Empty when the launch does not verify. What `sat_value::sat_quote` values a bond against: the keyless position alone (no key
+/// withdraws it), never Earn depth.
+#[must_use]
+pub fn launch_positions() -> Vec<(u64, (u64, u64))> {
+    the_launch().map(|l| l.pools.iter().map(|p| (p.position, p.price)).collect()).unwrap_or_default()
 }
 
 /// ⭐ THE FOUNDING SEATS every node starts from: `(vid, weight, seat)`, empty when the launch does not verify (no book, no seats), in roster order with the
@@ -436,7 +512,17 @@ pub fn genesis_book() -> DefiBook {
 #[must_use]
 pub fn genesis_books() -> Vec<DefiBook> {
     let l = the_launch();
-    (0..db::PAIRS).map(|pair| l.as_ref().map_or_else(|| DefiBook { pair, ..DefiBook::default() }, |l| l.book(pair))).collect()
+    let mut books: Vec<DefiBook> = (0..LAUNCH_PAIRS).map(|pair| l.as_ref().map_or_else(|| DefiBook { pair, ..DefiBook::default() }, |l| l.book(pair))).collect();
+    // B3-POOL: a pair past the launch's opens EMPTY beside the launch's first book (its roster and window counters), at the
+    // rule's middle tick (no position, no price yet: the first provider's deposit sets the ratio); a chain with no launch keeps it shut
+    for pair in LAUNCH_PAIRS..db::PAIRS {
+        let b = match &l {
+            Some(_) if books[0].is_open() => db::empty_book(pair, &books[0], crate::defi_clear::rule_tick(1, 1)),
+            _ => DefiBook { pair, ..DefiBook::default() },
+        };
+        books.push(b);
+    }
+    books
 }
 
 /// Test builds: the launch splitting a test set-aside's unrecorded output (`out1_value` SAT, owned by `out1_owner`) into a public position of `position` SAT in each pool, at the launch price,
@@ -464,11 +550,11 @@ pub fn build_for_test(
     let (mut value, mut owner) = (out1_value, out1_owner);
     let mut pools = Vec::new();
     let mut first = None;
-    for pair in 0..u64::from(db::PAIRS) {
+    for pair in 0..u64::from(LAUNCH_PAIRS) {
         let pos_owner = wr::NoteOwner::from_test_key(lanes_of(&[0xD1A, key[0].into(), 1, pair]));
         let lc_blind = lanes_of(&[0xD1A, key[0].into(), 2, pair]);
         // the last split's rest is the founding chain's first input
-        let next = if pair + 1 == u64::from(db::PAIRS) { founding_rest_owner_for_test(key, 0) } else { wr::NoteOwner::from_test_key(lanes_of(&[0xD1A, key[0].into(), 3, pair])) };
+        let next = if pair + 1 == u64::from(LAUNCH_PAIRS) { founding_rest_owner_for_test(key, 0) } else { wr::NoteOwner::from_test_key(lanes_of(&[0xD1A, key[0].into(), 3, pair])) };
         let w = wr::AssetSpendValidityWitness {
             value_in: value,
             owner,
@@ -479,7 +565,7 @@ pub fn build_for_test(
             out0_opening: pos_owner.opening(),
             out1_value: value.checked_sub(position)?,
             out1_opening: next.opening(),
-            asset: crate::satoshi::asset_tag(),
+            asset: crate::satoshi::asset_tag(), epoch: 0,
         };
         let (split, cms, nf, _lc) = wr::prove_asset_spend_validity_carrier_bytes(&w)?;
         let d = ba::PoolDealing {
@@ -507,6 +593,8 @@ pub fn build_for_test(
             position,
             rest_cm: b32(cms[1]),
             price: LAUNCH_PRICE,
+            // SET-ASIDE-B4: the split input's raw nullifier (its owner's over the input's leaf)
+            split_input_nf: b32(owner.nullifier(&wr::asset_note_cm(value, crate::satoshi::asset_tag(), owner.opening()))),
         });
         first.get_or_insert(d);
         value -= position;
@@ -552,7 +640,7 @@ fn founding_seats_for_test(rest_value: u64, eks: &[Vec<u8>], key: &[u8; 32]) -> 
             out0_opening: opening,
             out1_value: value - weight,
             out1_opening: next.opening(),
-            asset: tag,
+            asset: tag, epoch: 0,
         };
         let Some((carrier, cms, nf, _)) = wr::prove_asset_bond_validity_carrier_bytes(&w, weight) else {
             return Vec::new();
@@ -562,7 +650,9 @@ fn founding_seats_for_test(rest_value: u64, eks: &[Vec<u8>], key: &[u8; 32]) -> 
         let Some(sig) = crate::pqauth::ml_dsa_sign(&m, &sk) else {
             return Vec::new();
         };
-        out.push(FoundingSeat { pubkey: pk, secp33, ed32, locked_note: note.to_vec(), carrier, nullifier: b32(nf), lc_blind: b32(lc_blind), rest_cm: b32(cms[1]), sig });
+        // SET-ASIDE-B4: the seat input's raw nullifier (its owner's over the input's leaf)
+        let input_nf = b32(owner.nullifier(&wr::asset_note_cm(value, tag, owner.opening())));
+        out.push(FoundingSeat { pubkey: pk, secp33, ed32, locked_note: note.to_vec(), carrier, nullifier: b32(nf), lc_blind: b32(lc_blind), rest_cm: b32(cms[1]), sig, tag_epoch: 0, input_nf });
         value -= weight;
         owner = next;
     }
@@ -743,7 +833,7 @@ mod tests {
         // every pair's pool takes its own position from the split chain (`build_for_test` splits once per pair), so the rest
         // that cannot cover the founding bond is every position plus one unit — `position + unit` (written when the launch had
         // one pool) could not even build a second pool, and this refusal never ran
-        let (short, _) = build_for_test(u64::from(db::PAIRS) * position + unit, out1_owner, position, &eks, &[5; 32]).expect("builds");
+        let (short, _) = build_for_test(u64::from(LAUNCH_PAIRS) * position + unit, out1_owner, position, &eks, &[5; 32]).expect("builds");
         refused(&short, "a launch whose rest cannot cover the founding bond");
         set_canonical_for_test(Some(t.encode().expect("encodes")));
         assert!(genesis_seats().is_empty(), "⛔ tampered bytes seated someone");
@@ -755,7 +845,15 @@ mod tests {
     #[test]
     fn br15_the_launch_floor_is_the_measured_cost_to_mine_one_sat() {
         let blocks_per_sat = crate::satoshi::BASE_UNITS_PER_SAT as f64 / crate::sat_schedule::INITIAL_REWARD as f64;
-        let floor_of = |watts: f64| watts * 0.5 * blocks_per_sat / 3.6e6 * 0.1648;
+        // FIXTURE-DEFECT (lane o1, 2026-11-30): the energy of one block was `watts × 0.5 s`, the block time until A-F60
+        // derived the target from the network. The reward per block grows with the target (`sat_schedule`), so with a
+        // fixed 0.5 s this formula read the floor 3.9 times low on main and 5.1 times low on the upgrade branch (MEASURED:
+        // 0.00000747 and 0.00000572 against the recorded 0.0000292). A block's time is the schedule's own spacing; at it
+        // the recorded watts give the recorded floor on both trees. This is the cost AT THE TARGET PACE: on 2026-11-30 the
+        // live chain made a block every 5.9 s, where a SAT costs about three times this to mine (the launch price is
+        // $1.00, some 11,000 times that). No assertion is changed.
+        let block_s = crate::sat_schedule::SCHEDULE_TARGET_SPACING_MS as f64 / 1000.0;
+        let floor_of = |watts: f64| watts * block_s * blocks_per_sat / 3.6e6 * 0.1648;
         let recorded = MINING_COST_FLOOR.0 as f64 / MINING_COST_FLOOR.1 as f64;
         assert!(
             u128::from(LAUNCH_PRICE.0) * u128::from(MINING_COST_FLOOR.1) >= u128::from(MINING_COST_FLOOR.0) * u128::from(LAUNCH_PRICE.1),

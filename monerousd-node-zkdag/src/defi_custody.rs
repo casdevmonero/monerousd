@@ -91,6 +91,12 @@ impl CustodianState {
             close_salt: ba::launch_close_salt(pair, i),
         }
     }
+    /// ⭐ B3-POOL — custodian `i`'s state in a pair that opened EMPTY: zero pool lines under the public empty-pool salt, the
+    /// launch's public fee and close zeros. Every node derives its commitment (`defi_batch::empty_pool_commits`).
+    #[must_use]
+    pub fn empty_pool(pair: u8, i: usize) -> Self {
+        Self::at_launch([ba::fsmall(0); ba::POOL_LINES], ba::empty_pool_salt(pair, i), pair, i)
+    }
     /// Its state lines in the order a handover re-shares them: the pool's, then the fee state, then the closed lines.
     #[must_use]
     pub fn state_lines(&self) -> [Word; ba::STATE_LINES] {
@@ -358,8 +364,32 @@ pub fn dealing_lines(d: &ba::OrderDealing, i: usize) -> [Word; ba::ORDER_LINES] 
     core::array::from_fn(|l| v.get(l).copied().unwrap_or([0; 4]))
 }
 
-/// What an order's DeFi half is: the dealing, the share commitments, the epoch ciphertext, the sealed shares, the share proof.
-pub type OrderParts = (ba::OrderDealing, Vec<[u64; 4]>, Vec<u8>, Vec<Vec<u8>>, Vec<u8>);
+/// What an order's DeFi half is: the dealing, the share commitments, the epoch ciphertext, the sealed shares, the share proof,
+/// and (⭐⭐ NW1-SPLIT) its change note and clue (`DefiOrderTx::change_note`, `change_clue`).
+pub type OrderParts = (ba::OrderDealing, Vec<[u64; 4]>, Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// ⭐⭐ NW1-SPLIT (lane eco, 2026-12-07) — what an order's owner keeps back: `amount` of its note's value beyond what the order
+/// deals, as a note sealed to its OWN key under `seed` (`note`, its commitment first) with its clue. The order's proof states
+/// `OrderDealing::change_cm` — the owner's own spend key, the spent note's tag and kind — so [`order_parts_change`] refuses a
+/// note that is not exactly that commitment, and the circuit refuses a change at any other owner, tag or kind.
+#[derive(Clone, Debug)]
+pub struct OrderChange {
+    pub amount: u64,
+    pub seed: [u64; 8],
+    pub note: Vec<u8>,
+    pub clue: Vec<u8>,
+}
+
+/// ⭐⭐ NW1-SPLIT — the change of an order that keeps none: its commitment to 0 at the owner and the dealing's fresh seed, laid
+/// over a cover's noise note (`cover::cover_note`), and a clue of uniform noise drawn from the order's key: the same width and
+/// look as a real change's, which no wallet opens.
+pub fn noise_change(d: &ba::OrderDealing, key: &[u8; 32]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut note = crate::cover::cover_note()?.to_vec();
+    note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(d.change_cm()));
+    let mut clue = vec![0u8; crate::peg_in_tx::OWNER_CLUE_MAX];
+    Draw::new(key, b"USDMD-BR15-ORDER-CHANGE-CLUE-v1").0.fill(&mut clue);
+    Some((note, clue))
+}
 
 /// ⭐ AN ORDER'S DeFi PARTS for the owner's wallet (Buy SAT): the dealing of `amount` at maximum-price bucket `bucket` (spec
 /// §18.10; its limit commitment is `dealing.limit_commit()`) among the roster of custody keys `eks`,
@@ -384,15 +414,20 @@ pub fn order_parts(
     index: u64,
     key: &[u8; 32],
 ) -> Option<OrderParts> {
-    order_parts_kind(pair, OrderKind::Trade { sell: on_x }, eks, t, epoch, epoch_pk, amount, bucket, amount_blind, owner, lc_blind, index, key)
+    order_parts_kind(pair, OrderKind::Trade { sell: on_x, order_leaf: false }, eks, t, epoch, epoch_pk, amount, bucket, amount_blind, owner, lc_blind, index, key, 0)
 }
 
 /// ⭐ EARN STEP 2 — what an order IS (a witness: its shares and proof never say): a trade (a sell of SAT or a buy of SAT), a
-/// SAT DEPOSIT (half sold through the batch, the rest joining the pool), or a WITHDRAWAL of a position's units.
+/// SAT DEPOSIT (half sold through the batch, the rest joining the pool), ⭐ E1c a COIN DEPOSIT (the same on the pair's coin:
+/// half bought into SAT that stays in the pool, the rest joining it), or a WITHDRAWAL of a position's units.
+/// ⭐⭐ NW1-KIND-b: an order that spends the pair's COIN (a buy of SAT, `sell: false`, or a coin deposit) names whether that
+/// note is the coin's ORDER LEAF (`order_leaf`: what the coin's deposit and a coin claim lay, `peg::mint_kind_of`) or a plain
+/// coin note minted before NW1-KIND; the circuit refuses `order_leaf` on a SAT-spending order.
 #[derive(Clone, Debug)]
 pub enum OrderKind {
-    Trade { sell: bool },
+    Trade { sell: bool, order_leaf: bool },
     Deposit,
+    CoinDeposit { order_leaf: bool },
     Withdraw(ba::PositionWitness),
 }
 
@@ -416,16 +451,46 @@ pub fn order_parts_kind(
     lc_blind: [u64; 8],
     index: u64,
     key: &[u8; 32],
+    // ⭐ PERFECT-CHAIN B4: the epoch the order's spend states (its share proof publishes the note's tag for it)
+    tag_epoch: u64,
+) -> Option<OrderParts> {
+    order_parts_change(pair, kind, eks, t, epoch, epoch_pk, amount, bucket, amount_blind, owner, lc_blind, index, key, tag_epoch, None)
+}
+
+/// ⭐⭐ NW1-SPLIT — [`order_parts_kind`] whose note holds `amount + change.amount`: the order deals `amount` and lays the rest back
+/// as `change` (see [`OrderChange`]). `None` keeps no change (the order spends a note of exactly `amount`, as before). A
+/// withdrawal spends no note and keeps none.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn order_parts_change(
+    pair: u8,
+    kind: OrderKind,
+    eks: &[Vec<u8>],
+    t: u32,
+    epoch: u64,
+    epoch_pk: &crate::epoch_key::EpochPublicKey,
+    amount: u64,
+    bucket: usize,
+    amount_blind: [u64; 8],
+    owner: [[u64; 8]; 3],
+    lc_blind: [u64; 8],
+    index: u64,
+    key: &[u8; 32],
+    tag_epoch: u64,
+    change: Option<OrderChange>,
 ) -> Option<OrderParts> {
     if eks.is_empty() || eks.len() > db::MAX_ROSTER || t as usize != (eks.len() - 1) / 3 || bucket >= ba::ORDER_BUCKETS {
         return None;
     }
-    let on_x = matches!(kind, OrderKind::Trade { sell: true } | OrderKind::Deposit);
+    let on_x = matches!(kind, OrderKind::Trade { sell: true, .. } | OrderKind::Deposit);
     let mut d = deal_order_on(pair, on_x, amount, bucket, amount_blind, eks.len(), t as usize, key);
     d.index = index;
+    d.tag_epoch = tag_epoch;
+    // ⭐⭐ NW1-KIND-b: the spent coin note's kind (a SAT-spending order with it set fails to form: `order_share_circuit`)
+    d.order_leaf = matches!(kind, OrderKind::Trade { order_leaf: true, .. } | OrderKind::CoinDeposit { order_leaf: true });
     match kind {
         OrderKind::Trade { .. } => {}
-        OrderKind::Deposit => d.deposit = true,
+        OrderKind::Deposit | OrderKind::CoinDeposit { .. } => d.deposit = true,
         OrderKind::Withdraw(pos) => {
             if pos.units_max().is_none_or(|m| amount > m) {
                 return None;
@@ -435,15 +500,30 @@ pub fn order_parts_kind(
     }
     d.owner = owner;
     d.lc_blind = lc_blind;
+    // ⭐⭐ NW1-SPLIT: the change the owner keeps — its sealed note must be the commitment the proof states — or none
+    let (change_note, change_clue) = match change {
+        Some(c) => {
+            if c.amount == 0 || d.withdraw.is_some() || c.note.len() != crate::cover::PQ_NOTE_BYTES || c.clue.len() != crate::peg_in_tx::OWNER_CLUE_MAX {
+                return None;
+            }
+            d.change = c.amount;
+            d.change_seed = c.seed;
+            if c.note.get(..32)? != crate::spend_frontier::leaf_to_cm_bytes(d.change_cm()).as_slice() {
+                return None;
+            }
+            (c.note, c.clue)
+        }
+        None => noise_change(&d, key)?,
+    };
     let mut m = [0u8; 32];
     Draw::new(key, b"USDMD-BR15-ORDER-EPOCH-MSG-v1").0.fill(&mut m);
     let (k, epoch_ct) = crate::epoch_key::encapsulate(epoch_pk, &m);
     let sealed = seal_dealing(&d, eks, &k)?;
-    d.binding = db::sealed_binding(epoch, &epoch_ct, &sealed);
+    d.binding = db::sealed_binding(epoch, &epoch_ct, &sealed, &change_note, &change_clue);
     let (r1cs, io, w) = ba::order_share_circuit(&d)?;
     let proof = usdm_decider::spartan_ccs::prove_committed(&r1cs, &io, &w)?;
     let commits = d.share_commits().iter().map(u4).collect();
-    Some((d, commits, epoch_ct, sealed, proof))
+    Some((d, commits, epoch_ct, sealed, proof, change_note, change_clue))
 }
 
 /// ⭐ A CLAIM'S PROOF for the owner's wallet: the claim relation over `cw` (`br15_audit::claim_circuit`). `None` for a
@@ -546,7 +626,14 @@ pub fn deal_order_on(pair: u8, on_x: bool, amount: u64, bucket: usize, amount_bl
         owner: [[0; 8]; 3],
         lc_blind: [0; 8],
         cover: None,
+        tag_epoch: 0,
         index: 0,
+        // NW1-KIND-b: a plain note; `order_parts_kind` sets it for a coin order leaf
+        order_leaf: false,
+        // ⭐⭐ NW1-SPLIT: no change unless `order_parts_change` is handed one; the seed is fresh per order either way, so two
+        // orders of one owner never lay one commitment (a fixed seed would link them by their change of 0)
+        change: 0,
+        change_seed: core::array::from_fn(|_| d.u64() & 0x3FFF_FFFF),
     }
 }
 
@@ -722,6 +809,17 @@ pub fn run_party<C: Comm>(p: &mut Party<C>, book: &DefiBook, me: &CustodianState
     } else {
         (F255::ZERO, F255::ZERO)
     };
+    // ⭐ E1c (J2) — the COIN deposits' two halves, on the SAT deposits' own bit: the sold half is a buy with no maximum (on the
+    // tick's Y side at every candidate; the SAT it buys stays in the pool), the other half joins Y. In an EMPTY pool a SAT
+    // deposit's sold half and a coin deposit's cross each other, so the first providers' own amounts set the first price.
+    let (mut cs, mut cj) = if book.deposits {
+        (
+            orders.iter().fold(F255::ZERO, |a, s| a.add(f(&s.0[ba::COIN_SOLD_LINE]))),
+            orders.iter().fold(F255::ZERO, |a, s| a.add(f(&s.0[ba::COIN_JOIN_LINE]))),
+        )
+    } else {
+        (F255::ZERO, F255::ZERO)
+    };
     let (mut phis, mut phid) = if orders.is_empty() {
         (F255::ZERO, F255::ZERO)
     } else {
@@ -731,7 +829,7 @@ pub fn run_party<C: Comm>(p: &mut Party<C>, book: &DefiBook, me: &CustodianState
     let deposits_in = ds.sub(phid);
     // ⭐ A-F46 — the tick over the demand that fills there, and the lowest bucket that does ([`clear_tick`]); both audit rows
     // sum exactly those buckets. Earn step 2: the pool's X side carries the deposits' sold halves, less their fee.
-    let (mut tick, mut j_min) = clear_tick(p, px.add(dx).sub(phis).add(deposits_in), py, &by, base)?;
+    let (mut tick, mut j_min) = clear_tick(p, px.add(dx).sub(phis).add(deposits_in), py.add(cs), &by, base)?;
     let mut dy2 = demand(db::fills_from(j_min));
     let mut dy1 = dy2;
     // 3. the booking (an empty clearing — a public fact — books nothing); the sellers are booked over what entered the pool
@@ -744,16 +842,22 @@ pub fn run_party<C: Comm>(p: &mut Party<C>, book: &DefiBook, me: &CustodianState
     let mut phib = F255::ZERO;
     if !orders.is_empty() {
         let l = dc::K255 - 1;
-        let floor_z = py.add(dy2).sub(qy.add(fy)).add(F255::pow2(l));
+        let floor_z = py.add(cs).add(cj).add(dy2).sub(qy.add(fy)).add(F255::pow2(l));
         let both = p.trunc_many(&[(floor_z, l, dc::K255), fee_item(qx)])?;
         phib = both[1];
         let bit = p.open_many(&both[..1], t)?;
-        if bit.first() != Some(&F255::ONE) {
+        // ⭐ E1c — A TICK AT THE RANGE'S EDGE means one side of the market was empty (an empty pool that only one side's
+        // providers entered, where the other side's deposits never came): every deposit there would be a position of no
+        // units, so it is handled as the floor is — the sells and deposits off, each refunded whole. The tick is public, so
+        // this rule opens nothing more.
+        let edge = tick <= -dc::TICK_RANGE || tick >= dc::TICK_RANGE - 1;
+        if bit.first() != Some(&F255::ONE) || edge {
             sells = false;
             dx = F255::ZERO;
             phis = F255::ZERO;
             // ⭐ Earn step 2 — a deposit's sold half is a sell: with the sells off the deposits are off too (refunded whole)
             (ds, dj, phid) = (F255::ZERO, F255::ZERO, F255::ZERO);
+            (cs, cj) = (F255::ZERO, F255::ZERO);
             (tick, j_min) = clear_tick(p, px, py, &by, base)?;
             dy2 = demand(db::fills_from(j_min));
             dy1 = dy2;
@@ -769,7 +873,7 @@ pub fn run_party<C: Comm>(p: &mut Party<C>, book: &DefiBook, me: &CustodianState
     // ⭐ Earn steps 2–3: a trading batch pays no withdrawal and no income (ΣWU, ΣWUI, Ψ are 0 here)
     let z = F255::ZERO;
     let fs = fee_vals(me, alloc);
-    let vals = [px, py, dx, dy1, dy2, qx, qy, fx, fy, phis, phib, ds, dj, phid, z, z, z, fs[0], fs[1], fs[2], fs[3], fs[4], fs[5]];
+    let vals = [px, py, dx, dy1, dy2, qx, qy, fx, fy, phis, phib, ds, dj, phid, z, z, z, fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], cs, cj];
     let shared = AuditInputs { forms, select, sells, earn: false, vals, booked: [qx, qy], fees: [phis, phib, phid, z], alloc, tick, j_min };
     audit_and_prove(p, book, me, &orders, shared, excluded, prove_gate)
 }
@@ -844,7 +948,7 @@ fn run_earn_party<C: Comm>(
     let forms = db::earn_statements_for(tick, book.batch_index, book.merge_dg.unwrap_or(0));
     let z = F255::ZERO;
     let fs = fee_vals(me, alloc);
-    let vals = [px, py, z, z, z, wx, wy, fx, fy, z, z, z, z, z, wu, wui, psi, fs[0], fs[1], fs[2], fs[3], fs[4], fs[5]];
+    let vals = [px, py, z, z, z, wx, wy, fx, fy, z, z, z, z, z, wu, wui, psi, fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], z, z];
     let shared = AuditInputs {
         forms,
         select: [[false; ba::ORDER_BUCKETS]; 2],
@@ -861,7 +965,7 @@ fn run_earn_party<C: Comm>(
 }
 
 /// What a batch's audit is over, a trading batch's or an Earn batch's alike: the statements' public forms, the public
-/// selection and bits, the 23 committed values over this custodian's shares, the bookings, fee bookings and the merge's
+/// selection and bits, the 25 committed values over this custodian's shares, the bookings, fee bookings and the merge's
 /// allocation. The fee-state kind is the book's opening snapshot (`DefiBook::fee_kind`).
 pub struct AuditInputs {
     pub forms: [([Word; ba::AUDIT_VALUES], Word); ba::AUDIT_STATEMENTS],
@@ -1055,7 +1159,12 @@ pub fn run_epoch_party<C: Comm>(
         return Err("an EarnEpoch spans every pair's closed window");
     }
     for (b, (lines, salt)) in books.iter().zip(closed) {
-        if b.close_commits.get(i) != Some(&db::close_commit(lines, salt)) || b.raised != raise || b.closed != raise.saturating_add(1) {
+        // ⛔ A-F316 (lane speed5-tests, 2026-12-10): "this pair's window awaits this raise" is decided by ONE function,
+        // `db::closed_for_raise` (what `epoch_due` and the fold's EarnEpoch door read). This check spelled it a second way,
+        // `closed == raise + 1` only, so an EMPTY pair (A-F306 `zero_lines`, closed == raise) that the lane and the door count as
+        // closed made every custodian's run refuse the raise it had just begun (MEASURED netsim ui-live-coin-swaps 959deb86b:
+        // pair 0 closed its window, the EarnEpoch run began and stopped "closed lines are not the book's window").
+        if b.close_commits.get(i) != Some(&db::close_commit(lines, salt)) || !db::closed_for_raise(b, raise) {
             return Err("this custodian's closed lines are not the book's window awaiting its raise");
         }
     }
@@ -1165,6 +1274,38 @@ pub fn run_epoch(books: &[DefiBook], closed: &[Vec<([Word; ba::CLOSE_LINES], [Fa
 /// A member leg for any leaf this node holds, bound to `binder` and `blind`: `(the leaf, carrier, tuple bytes, cross-bind)`.
 pub type CoverLeg = ([u64; 8], Vec<u8>, Vec<u8>, [u64; 8]);
 
+/// ⛔ COVER-MADE-SAYS (lane eco, 2026-12-07) — the door under which a batch's cover slot that cannot be made says why, once a
+/// process per cause (`refusal_said`, fixed text: no order, amount, key or note). MEASURED why: on lap 16b (`ui-live-coin-swaps`,
+/// fd13 55fe5c762, rig eco-trade16) node 0, the pool's only custodian, said "the batch's slot build produced no slots" in both of
+/// its processes and published no batch in 40 minutes, while `build_slots` returned `None` at eleven `?` sites that said nothing,
+/// so which one held every batch could not be read from the log.
+pub const COVER_UNMADE: &str = "a batch's cover slot could not be made";
+
+fn cover_said<T>(v: Option<T>, why: &'static str) -> Option<T> {
+    if v.is_none() {
+        crate::refusal_said::once(COVER_UNMADE, why);
+    }
+    v
+}
+
+/// ⛔ COVER-ANY-OUTPUT (lane eco, 2026-12-07) — THE LEAF A CANON COVER'S NOTE IS "MADE" AT: the `i`-th output of the cover
+/// window's records taken in record order, over EVERY record of the window (`recs`: each record's tags and leaves). It was
+/// `recs[0].leaves[i % len]`, so a window whose FIRST record carries no output made no cover at all, and with no cover no batch
+/// is ever published. Sound for any record: the cover's carrier walks the whole window and a pending note joins it when ANY
+/// record of the span holds its leaf (`canon_carrier_core::CanonCarrier::absorb_span`, `out_in`), exactly as a real note made
+/// mid-epoch joins its owner's carrier. A real order's note can be made in any record, so drawing covers from every record is
+/// closer to the real slots' spread (DIGITAL CASH: a cover is told from a real slot by nothing). `None` only when the whole
+/// window carries no output. SCALE: one pass over the window's leaves (a constant: one epoch of records). Protected by (a): the
+/// cover's wrapper is checked by every node at the canonical door like any spend's.
+#[must_use]
+pub fn cover_leaf_of(recs: &[(Vec<[u8; 32]>, Vec<[u64; 8]>)], i: usize) -> Option<[u64; 8]> {
+    let n: usize = recs.iter().map(|(_, leaves)| leaves.len()).sum();
+    if n == 0 {
+        return None;
+    }
+    recs.iter().flat_map(|(_, leaves)| leaves.iter()).nth(i % n).copied()
+}
+
 /// ⭐ A COVER ORDER (spec §18.12): amount 0 in a random bucket, dealt and sealed to the roster under the epoch key exactly as
 /// a buyer's order, its proof the cover branch of the one order relation (any held leaf, the nullifier in the cover domain),
 /// its member leg real. Byte- and proof-shape-identical to a buyer's slot. `None` when no leg can be built yet.
@@ -1172,31 +1313,51 @@ pub fn cover_order(
     book: &DefiBook,
     epoch: u64,
     epoch_pk: &crate::epoch_key::EpochPublicKey,
-    leg: &dyn Fn([u64; 8], [u64; 8]) -> Option<CoverLeg>,
+    // the cover's leg for `(nullifier, lc blind, key word)`: its carrier entry is laid at that word (⛔ A-F255)
+    leg: &dyn Fn([u64; 8], [u64; 8], u64) -> Option<CoverLeg>,
     key: &[u8; 32],
+    // ⭐ PERFECT-CHAIN B4: the epoch the cover's leg states (its wrapper's open epoch); it publishes its nullifier's tag for it
+    tag_epoch: u64,
 ) -> Option<DefiOrderTx> {
     let mut draw = Draw::new(key, b"USDMD-BR15-COVER-ORDER-v1");
     let secret: [u64; 8] = core::array::from_fn(|_| draw.u64() & 0x3FFF_FFFF);
     let lc_blind: [u64; 8] = core::array::from_fn(|_| draw.u64() & 0x3FFF_FFFF);
     let a_blind: [u64; 8] = core::array::from_fn(|_| draw.u64() & 0x3FFF_FFFF);
+    // ⛔ A-F255 — THE COVER'S KEY LANE: a real order publishes its note's seed word (U1g'), so a cover publishes the word of a
+    // lane it draws here, its low 24 bits uniform as a real seed's are; a constant word beside real ones would say which slot is
+    // real (DIGITAL CASH: no count). Its own nullifier domain keeps it from any note's set key, whatever its word.
+    let key_lane = draw.u64() & 0x3FFF_FFFF;
+    let word = usdm_decider::whir_rec_block::key_word_of(key_lane);
     let nf = usdm_decider::whir_rec_block::poseidon_pair(secret, ba::ORDER_COVER_DOMAIN);
-    let (leaf, carrier, tuple, lc) = leg(nf, lc_blind)?;
+    let (leaf, carrier, tuple, lc) = cover_said(leg(nf, lc_blind, word), "a cover order's leg did not build")?;
     let bucket = (draw.u64() % ba::ORDER_BUCKETS as u64) as usize;
     let mut d = deal_order_on(book.pair, false, 0, bucket, a_blind, book.eks.len(), book.t as usize, key);
+    d.owner[2][0] = key_lane;
     d.cover = Some((leaf, secret));
     d.lc_blind = lc_blind;
     // ⭐ Earn step 3 — a cover carries its batch's opening index, as every order does (a cover is a buy of 0: its lanes are 0)
     d.index = book.batch_index;
+    d.tag_epoch = tag_epoch;
     if d.spend_publics().2 != lc {
+        crate::refusal_said::once(COVER_UNMADE, "a cover order's cross-bind is not its leg's");
         return None;
     }
+    // ⭐⭐ NW1-SPLIT: a cover lays a change of 0 like every order, at an owner drawn here (a spend key nobody holds), its note
+    // and clue noise of the one width — shape-identical to an owner's slot that keeps no change
+    let ask: [u64; 8] = core::array::from_fn(|_| draw.u64() & 0x3FFF_FFFF);
+    let nk: [u64; 8] = core::array::from_fn(|_| draw.u64() & 0x3FFF_FFFF);
+    // ⛔ A-F292 (lane speed5-tests, 2026-12-09): the change owner keeps the cover's drawn key lane (`owner[2][0]`, read by
+    // `OrderDealing::key_lane`): zeroing it published the cover's tag under key word 0 while its leg and held wrapper were laid
+    // at the drawn lane's word, so every batch's publication looked its covers up apart from their wrappers and refused them
+    d.owner = [ask, nk, d.owner[2]];
+    let (change_note, change_clue) = cover_said(noise_change(&d, key), "a cover order's change note and clue did not form")?;
     let mut m = [0u8; 32];
     draw.0.fill(&mut m);
     let (k, epoch_ct) = crate::epoch_key::encapsulate(epoch_pk, &m);
-    let sealed = seal_dealing(&d, &book.eks, &k)?;
-    d.binding = db::sealed_binding(epoch, &epoch_ct, &sealed);
-    let (r1cs, io, w) = ba::order_share_circuit(&d)?;
-    let share_proof = usdm_decider::spartan_ccs::prove_committed(&r1cs, &io, &w)?;
+    let sealed = cover_said(seal_dealing(&d, &book.eks, &k), "a cover order's shares did not seal to the roster")?;
+    d.binding = db::sealed_binding(epoch, &epoch_ct, &sealed, &change_note, &change_clue);
+    let (r1cs, io, w) = cover_said(ba::order_share_circuit(&d), "a cover order's share circuit did not form")?;
+    let share_proof = cover_said(usdm_decider::spartan_ccs::prove_committed(&r1cs, &io, &w), "a cover order's share proof did not prove")?;
     Some(DefiOrderTx {
         pair: book.pair,
         amount_commit: d.amount_commit(),
@@ -1206,22 +1367,28 @@ pub fn cover_order(
         epoch_ct,
         sealed,
         share_proof,
-        nullifier: nf,
+        // ⭐ B4: the published value is the cover nullifier's epoch tag (the proof's io, `order_share_io`); ⛔ A-F255: under its
+        // drawn lane's word
+        nullifier: d.published_tag(),
         leaf_commit: lc,
         member_carrier: carrier,
         member_tuple: tuple,
         index: book.batch_index,
+        tag_epoch,
+        change_note,
+        change_clue,
     })
 }
 
 /// ⭐ A COVER CLAIM (spec §18.12): mints 0 (SAT or USDm at random) to an unspendable note, its proof the cover branch of the
 /// one claim relation, its member leg real over any held leaf. Shape-identical to an owner's claim.
-pub fn cover_claim(pair: u8, leg: &dyn Fn([u64; 8], [u64; 8]) -> Option<CoverLeg>, key: &[u8; 32]) -> Option<db::DefiClaimTx> {
+pub fn cover_claim(pair: u8, leg: &dyn Fn([u64; 8], [u64; 8], u64) -> Option<CoverLeg>, key: &[u8; 32], tag_epoch: u64) -> Option<db::DefiClaimTx> {
     let mut draw = Draw::new(key, b"USDMD-BR15-COVER-CLAIM-v1");
     let lane = |d: &mut Draw| -> [u64; 8] { core::array::from_fn(|_| d.u64() & 0x3FFF_FFFF) };
     let (secret, lc_blind, out_blind, a_blind) = (lane(&mut draw), lane(&mut draw), lane(&mut draw), lane(&mut draw));
     let nf = usdm_decider::whir_rec_block::poseidon_pair(secret, ba::CLAIM_COVER_DOMAIN);
-    let (leaf, carrier, tuple, lc) = leg(nf, lc_blind)?;
+    // a claim's entry is word 0, every real claim's and every cover claim's alike (its nullifier is its own domain)
+    let (leaf, carrier, tuple, lc) = cover_said(leg(nf, lc_blind, 0), "a cover claim's leg did not build")?;
     let refund = draw.u64() & 1 == 1;
     let cw = ba::ClaimWitness {
         amount: 0,
@@ -1236,26 +1403,33 @@ pub fn cover_claim(pair: u8, leg: &dyn Fn([u64; 8], [u64; 8]) -> Option<CoverLeg
         out: 0,
         out_blind,
         lc_blind,
-        cover: Some((leaf, secret)),
+        cover: Some((leaf, secret)), tag_epoch
     };
+    // ⭐ B4: the claim publishes its nullifier's epoch tag (its leg's wrapper was built over the private nf)
     let (pnf, plc, oc, prefund) = cw.publics();
-    if pnf != nf || plc != lc || prefund != refund {
+    if pnf != usdm_decider::whir_rec_block::epoch_tag_b0(&nf, tag_epoch) || plc != lc || prefund != refund {
+        crate::refusal_said::once(COVER_UNMADE, "a cover claim's publics are not its leg's (tag, cross-bind or refund side)");
         return None;
     }
-    let claim_proof = claim_proof(&cw)?;
+    let claim_proof = cover_said(claim_proof(&cw), "a cover claim's proof did not prove")?;
     let asset = if refund { db::pair_y_tag(pair) } else { crate::satoshi::asset_tag() };
     let owner = lane(&mut draw);
-    let (mint, cm, dc) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(0, asset, &owner, &out_blind)?;
+    // ⭐⭐ NW1-KIND-c: a cover mints at the claim's one rule, so its kind says nothing a real claim's does not
+    let (mint, cm, dc) = cover_said(
+        usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(0, asset, db::claim_mint_kind(refund), &owner, &out_blind),
+        "a cover claim's zero mint did not prove",
+    )?;
     if dc != oc {
+        crate::refusal_said::once(COVER_UNMADE, "a cover claim's mint commits another output than its proof");
         return None;
     }
-    let mut note = crate::cover::cover_note()?.to_vec();
+    let mut note = cover_said(crate::cover::cover_note(), "a cover claim's note did not form")?.to_vec();
     note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cm));
     // a real claim's clue is this wide (`oli::tag_clue_bytes_v2`) and uniform, so a cover's must be: MEASURED 2026-11-04, a 256-byte bound here refused every real claim on real nodes, and
     // a 48-byte cover beside a real clue would have shown which slot was real
     let mut owner_clue = vec![0u8; crate::peg_in_tx::OWNER_CLUE_MAX];
     draw.0.fill(&mut owner_clue);
-    Some(db::DefiClaimTx { pair, nullifier: nf, leaf_commit: lc, out_commit: oc, pays_y: refund, claim_proof, member_carrier: carrier, member_tuple: tuple, mint_carrier: mint, note, owner_clue })
+    Some(db::DefiClaimTx { pair, nullifier: pnf, leaf_commit: lc, out_commit: oc, pays_y: refund, claim_proof, member_carrier: carrier, member_tuple: tuple, mint_carrier: mint, note, owner_clue, tag_epoch })
 }
 
 fn u4(v: &[Fa4; 4]) -> [u64; 4] {
@@ -1266,6 +1440,35 @@ fn u4(v: &[Fa4; 4]) -> [u64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⛔ COVER-ANY-OUTPUT (lane eco, 2026-12-07): a cover window whose first record carries no output still gives every cover a
+    /// leaf (the outputs of the later records, in record order, `i` wrapping over all of them), and only a window with no output
+    /// anywhere gives none. RED on the rule it replaces (`recs[0].leaves[i % len]`: `None` for every `i` when record 0 is empty).
+    #[test]
+    fn cover_any_output_a_window_whose_first_record_is_empty_still_gives_every_cover_a_leaf() {
+        let leaf = |v: u64| -> [u64; 8] { [v, 0, 0, 0, 0, 0, 0, 0] };
+        let rec = |leaves: Vec<[u64; 8]>| (vec![[7u8; 32]], leaves);
+        // record 0 carries no output (an idle record at the epoch's start), records 3 and 9 carry three between them
+        let mut recs: Vec<(Vec<[u8; 32]>, Vec<[u64; 8]>)> = (0..16).map(|_| rec(Vec::new())).collect();
+        recs[3] = rec(vec![leaf(31), leaf(32)]);
+        recs[9] = rec(vec![leaf(91)]);
+        let got: Vec<Option<[u64; 8]>> = (0..7).map(|i| cover_leaf_of(&recs, i)).collect();
+        assert_eq!(
+            got,
+            vec![Some(leaf(31)), Some(leaf(32)), Some(leaf(91)), Some(leaf(31)), Some(leaf(32)), Some(leaf(91)), Some(leaf(31))],
+            "⛔ a window whose first record is empty gave a cover no leaf, or not the window's outputs in record order"
+        );
+        // every leaf given is an output of the window (never a made-up one)
+        let outs: Vec<[u64; 8]> = recs.iter().flat_map(|(_, l)| l.iter().copied()).collect();
+        assert!(got.iter().flatten().all(|l| outs.contains(l)), "⛔ a cover was given a leaf no record of its window carries");
+        // a window with no output anywhere gives none (the batch waits; nothing is made up)
+        let empty: Vec<(Vec<[u8; 32]>, Vec<[u64; 8]>)> = (0..16).map(|_| rec(Vec::new())).collect();
+        assert_eq!(cover_leaf_of(&empty, 0), None, "⛔ a window with no output gave a cover a leaf");
+        assert_eq!(cover_leaf_of(&[], 5), None, "⛔ an empty window gave a cover a leaf");
+        // the old rule's window (first record non-empty) is unchanged for its first record's outputs
+        recs[0] = rec(vec![leaf(1)]);
+        assert_eq!(cover_leaf_of(&recs, 0), Some(leaf(1)), "⛔ a window whose first record has an output no longer starts there");
+    }
 
     fn open(shares: &[Word], t: usize) -> Word {
         // Lagrange at 0 over the first t + 1 points
@@ -1282,6 +1485,40 @@ mod tests {
     fn small(v: &Word) -> u128 {
         assert!(v[2] == 0 && v[3] == 0, "an opened value is small");
         u128::from(v[0]) | (u128::from(v[1]) << 64)
+    }
+
+    /// ⭐⭐ NW1-SPLIT (hides) — EVERY ORDER SLOT CARRIES ONE CHANGE OF ONE WIDTH, AND A CHANGE OF 0 LINKS NOTHING. The change an
+    /// order that keeps none lays (`noise_change`: exact orders, covers, withdrawals) is a note of `PQ_NOTE_BYTES` whose commitment IS
+    /// the proof's `change_cm` (so its order verifies), with a real ML-KEM ciphertext body and a clue of `OWNER_CLUE_MAX`, the
+    /// widths a real change's sealed note and clue have (`DefiOrderTx::shaped` refuses any other). Two orders of ONE owner draw two
+    /// seeds, so their changes of 0 are two different commitments, two bodies and two clues: a fixed seed would print one commitment
+    /// for every order of that owner, linking them. RED PLAN: a fixed `change_seed` in `deal_order_on` (the link), or a
+    /// commitment left as the cover's (an order whose change does not verify).
+    /// TWO-PARTY-REVIEWED: what one order lays, compared across two orders of one owner; the slot's second side (the node laying
+    /// it, the peer filing it under its clue) is `chain_object::object_owner_clue_records` on a rig (`ui-live-coin-swaps`).
+    #[test]
+    fn nw1_split_every_slot_carries_one_change_of_one_width() {
+        let owner = [[11; 8], [12; 8], [13; 8]];
+        let order = |key: &[u8; 32]| {
+            let mut d = deal_order_on(0, false, 70_000, 0, [1; 8], 4, 1, key);
+            d.owner = owner;
+            d
+        };
+        let (a, b) = (order(&[1; 32]), order(&[2; 32]));
+        let (na, ca) = noise_change(&a, &[1; 32]).expect("the change of 0 is laid");
+        let (nb, cb) = noise_change(&b, &[2; 32]).expect("the change of 0 is laid");
+        for (n, c) in [(&na, &ca), (&nb, &cb)] {
+            assert_eq!(n.len(), crate::cover::PQ_NOTE_BYTES, "⛔ a change of 0 is not a real change note's width");
+            assert_eq!(c.len(), crate::peg_in_tx::OWNER_CLUE_MAX, "⛔ a change of 0's clue is not a real clue's width");
+        }
+        assert_eq!(&na[..32], crate::spend_frontier::leaf_to_cm_bytes(a.change_cm()).as_slice(), "⛔ the change of 0 is not the commitment the proof states");
+        assert_eq!(&nb[..32], crate::spend_frontier::leaf_to_cm_bytes(b.change_cm()).as_slice(), "⛔ the change of 0 is not the commitment the proof states");
+        assert_ne!(a.change_seed, b.change_seed, "⛔ two orders drew one change seed");
+        assert_ne!(a.change_cm(), b.change_cm(), "⛔ two orders of one owner laid one change commitment: the change links them");
+        assert_ne!(na[32..], nb[32..], "⛔ two changes of 0 carry one body");
+        assert_ne!(ca, cb, "⛔ two changes of 0 carry one clue");
+        // CALIBRATION: one order dealt twice from one key draws one seed (the test can tell one order from two)
+        assert_eq!(order(&[1; 32]).change_seed, a.change_seed, "CALIBRATION: the dealing is not a function of its key");
     }
 
     /// Run `f` on every custodian of an `n`-party mesh, each on its own thread with its own engine; their results in order.
@@ -1704,6 +1941,7 @@ mod tests {
             s_num: sn,
             s_den: sd,
             extra: ba::LeafExtra { earn: false, dep: true },
+            coin: false,
         };
         assert_eq!(leaves1[0], pos.leaf(), "⛔ the deposit's leaf is not its position (the deposit lane did not ride its leaf)");
         let units = pos.units_max().expect("a counted deposit is a position");
@@ -1727,17 +1965,33 @@ mod tests {
         assert_eq!((book.closed, book.raised), (2, 1), "one window closed past the last raise");
         let closed0: Vec<([Word; ba::CLOSE_LINES], [Fa4; 4])> = states.iter().map(|c| (c.close, c.close_salt)).collect();
         assert_eq!(small(&open(&closed0.iter().map(|c| c.0[0]).collect::<Vec<_>>(), t)), fees_window, "the closed window holds the hour's fees");
-        // pair 1 idle all hour: its window closed with its launch zeros
-        let mut idle = book_of(&pool, t, base);
-        idle.pair = 1;
-        idle.close_commits = db::launch_close_commits(1, n);
-        idle.raised = 1;
-        idle.closed = 2;
-        let closed1: Vec<([Word; ba::CLOSE_LINES], [Fa4; 4])> = (0..n).map(|i| ([[0; 4]; ba::CLOSE_LINES], ba::launch_close_salt(1, i))).collect();
-        let mut books = vec![book.clone(), idle];
+        // ⭐ A-F306 ZERO-LINES: every other pair (1..PAIRS) sat idle all hour, opened EMPTY beside pair 0 (`empty_book`, its lines
+        // the public zeros): with no clearing tick it never settles, so it never closes a window, and the EarnEpoch never waits
+        // on it (`closed_for_raise`) — where this test once set the idle pair's counters by hand (and, built for two pairs,
+        // stopped at `epoch_due` once the chain held five, 85ff48be9)
+        let start = DefiBook { raised: 1, closed: 1, close_window: w0, ..book_of(&pool, t, base) };
+        let idle: Vec<DefiBook> = (1..db::PAIRS)
+            .map(|p| {
+                let mut e = db::empty_book(p, &start, base);
+                e.open_snapshot(at(w0, 1));
+                assert!(e.zero_lines && e.deposits, "PRECONDITION: an empty pair's batch is a deposit batch");
+                db::apply_expiry(&mut e, 2, at(w0, 2));
+                db::apply_expiry(&mut e, 3, at(w0 + 1, 2));
+                assert!(e.deposits && !e.close_out && (e.closed, e.raised) == (1, 1), "an idle pair's expiries move no Earn counter");
+                e
+            })
+            .collect();
+        let mut books = vec![book.clone()];
+        books.extend(idle);
         assert_eq!(db::epoch_due(&books), Some(1), "PRECONDITION: every pair closed the window past raise 1");
-        // ⭐ THE EARNEPOCH: four custodians, both pairs' closed windows, one rate
-        let closed: Vec<Vec<([Word; ba::CLOSE_LINES], [Fa4; 4])>> = (0..n).map(|i| vec![closed0[i], closed1[i]]).collect();
+        // ⭐ THE EARNEPOCH: four custodians, every pair's closed window (the idle pairs' the launch's public zeros), one rate
+        let closed: Vec<Vec<([Word; ba::CLOSE_LINES], [Fa4; 4])>> = (0..n)
+            .map(|i| {
+                let mut c = vec![closed0[i]];
+                c.extend((1..db::PAIRS).map(|p| ([[0; 4]; ba::CLOSE_LINES], ba::launch_close_salt(p, i))));
+                c
+            })
+            .collect();
         let epoch = run_epoch(&books, &closed, &key(30)).expect("the EarnEpoch runs");
         assert_eq!(epoch.verdict(&books), Ok(true), "⛔ a node refused the EarnEpoch");
         let want_dg = (u128::from(fees_window) << ba::EARN_RATE_BITS) / (2 * presence);
@@ -1788,7 +2042,7 @@ mod tests {
             out: 0,
             out_blind: [0x0B; 8],
             lc_blind: [0x1C; 8],
-            cover: None,
+            cover: None, tag_epoch: 0
         };
         let mut sat = claim(0);
         assert_eq!(sat.leaf(), leaves15[0], "⛔ the withdrawal's claim does not open the leaf the Earn batch inserted");
@@ -1807,5 +2061,102 @@ mod tests {
         let (r1cs, io, w) = ba::claim_circuit(&coin).expect("the coin claim builds");
         assert!(r1cs.is_satisfied(&r1cs.lay_z(&io, &w).expect("lays")), "⛔ the withdrawal's coin claim has no witness");
         assert!(coin.out > 0, "the coin claim pays the position's coin share");
+    }
+
+    /// ⛔ ORDER-SELF-VALID (lane eco, 2026-12-08) — AN HONEST ORDER PASSES ITS OWN CHECK. MEASURED (lap 19c, fd21 1555fbed3,
+    /// `ui-live-native-swaps` after step 10: every coin held and spendable): the wallet refused its own order 509 times, "the
+    /// order does not verify against its own proofs" (`defi_buy.rs` `order.self_valid(t)`), and no test asserted that an order
+    /// built as the wallet builds it (`order_parts_change`, the published TAG at a real epoch, the leaf commit, the change or
+    /// its noise) passes `DefiOrderTx::self_valid` — only that a tampered one fails. Every kind, on every pair a coin row names,
+    /// a real tag epoch, with and without change.
+    /// TWO-PARTY-REVIEWED: one side's object and its own verify; the cross-node claim is `ui-live-native-swaps` on real nodes.
+    #[test]
+    fn order_self_valid_an_order_built_as_the_wallet_builds_it_passes_its_own_check() {
+        let eks: Vec<Vec<u8>> = (0..4).map(|_| crate::pqkem::keypair().0).collect();
+        let t = 1u32;
+        let (pk, _sk) = crate::epoch_release::test_epoch_keypair();
+        let owner = [[0xA5, 7, 1, 1, 2, 3, 4, 5], [0xB5, 7, 1, 6, 7, 8, 9, 10], [0xC5, 7, 1, 11, 12, 13, 14, 15]];
+        let pairs: Vec<u8> = crate::bridge_assets::COINS.iter().filter_map(|c| c.pair).collect();
+        assert!(!pairs.is_empty(), "PRECONDITION: some coin row names a pair");
+        let bucket = ba::ORDER_BUCKETS - 1;
+        let kinds = [
+            ("sell SAT", OrderKind::Trade { sell: true, order_leaf: false }),
+            ("buy SAT with a coin note", OrderKind::Trade { sell: false, order_leaf: false }),
+            ("buy SAT with a coin's order leaf", OrderKind::Trade { sell: false, order_leaf: true }),
+            ("deposit SAT", OrderKind::Deposit),
+            ("deposit a coin's order leaf", OrderKind::CoinDeposit { order_leaf: true }),
+        ];
+        let mut bad = Vec::new();
+        for &pair in &pairs {
+            for (name, kind) in &kinds {
+                for with_change in [false, true] {
+                    let parts = |change: Option<OrderChange>| {
+                        order_parts_change(pair, kind.clone(), &eks, t, 3, &pk, 8_000, bucket, [6; 8], owner, [0x1C; 8], 2, &[62; 32], 11, change)
+                    };
+                    let change = if with_change {
+                        let Some((d0, ..)) = parts(None) else {
+                            bad.push(format!("pair {pair} {name}: no order deals at all"));
+                            continue;
+                        };
+                        let mut d = d0.clone();
+                        d.change = 1_500;
+                        d.change_seed = [0x33; 8];
+                        let mut note = crate::cover::cover_note().expect("a cover note").to_vec();
+                        note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(d.change_cm()));
+                        Some(OrderChange { amount: 1_500, seed: [0x33; 8], note, clue: vec![0x44; crate::peg_in_tx::OWNER_CLUE_MAX] })
+                    } else {
+                        None
+                    };
+                    let Some((dealing, share_commits, epoch_ct, sealed, share_proof, change_note, change_clue)) = parts(change) else {
+                        bad.push(format!("pair {pair} {name} change {with_change}: no order deals"));
+                        continue;
+                    };
+                    let (_cm, _nf, lc) = dealing.spend_publics();
+                    let order = db::DefiOrderTx {
+                        pair,
+                        amount_commit: dealing.amount_commit(),
+                        limit_commit: dealing.limit_commit(),
+                        share_commits,
+                        epoch: 3,
+                        epoch_ct,
+                        sealed,
+                        share_proof,
+                        nullifier: dealing.published_tag(),
+                        leaf_commit: lc,
+                        member_carrier: Vec::new(),
+                        member_tuple: Vec::new(),
+                        index: 2,
+                        tag_epoch: 11,
+                        change_note,
+                        change_clue,
+                    };
+                    if let Some(why) = order.self_valid(t) {
+                        if bad.is_empty() {
+                            let (r_p, io_p, _) = ba::order_share_circuit(&dealing).expect("the prover's circuit forms");
+                            let r_v = ba::order_share_r1cs(order.share_commits.len(), t as usize, crate::satoshi::asset_tag(), db::pair_y_tag(pair)).expect("the verifier's circuit forms");
+                            let io_v = ba::order_share_io(
+                                &order.amount_commit,
+                                &order.limit_commit,
+                                &dealing.share_commits(),
+                                &db::sealed_binding(order.epoch, &order.epoch_ct, &order.sealed, &order.change_note, &order.change_clue),
+                                &order.nullifier,
+                                &order.leaf_commit,
+                                order.index,
+                                order.tag_epoch,
+                                &order.change_cm().expect("a change note"),
+                            );
+                            let v = |r: &usdm_decider::spartan_ccs::R1cs, io: &[Fa4]| usdm_decider::spartan_ccs::verify_committed(r, io, &order.share_proof);
+                            let diff: Vec<usize> = io_p.iter().zip(io_v.iter()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+                            eprintln!(
+                                "[order-self-valid] first failure: prover circuit+prover io {} · verifier circuit+prover io {} · prover circuit+verifier io {} · io lengths {} vs {}, differing positions {:?} · circuit sizes m {} vs {}, n {} vs {}",
+                                v(&r_p, &io_p), v(&r_v, &io_p), v(&r_p, &io_v), io_p.len(), io_v.len(), diff, r_p.m_vars, r_v.m_vars, r_p.n_vars, r_v.n_vars
+                            );
+                        }
+                        bad.push(format!("pair {pair} {name} change {with_change}: {why}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "⛔ honest orders fail their own check ({} case(s)):\n{}", bad.len(), bad.join("\n"));
     }
 }

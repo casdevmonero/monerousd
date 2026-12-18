@@ -51,6 +51,17 @@ pub fn decode_list(bytes: &[u8]) -> Vec<Option<TagEvidence>> {
 pub struct CanonTagEvidence {
     pub end: Digest4,
     pub wrapper: Vec<u8>,
+    /// ⭐ B1b — the spend's newest followed record end and its stated window root (`nf_sparse::CanonAbsence`).
+    #[serde(default)]
+    pub now: Digest4,
+    #[serde(default)]
+    pub r: Digest4,
+    /// ⭐ B4 — the epoch the spend states (`nf_sparse::CanonAbsence::epoch`).
+    #[serde(default)]
+    pub epoch: u64,
+    /// ⭐ CERT-SETTLE-CARRY T3 — the spend's window anchor (`nf_sparse::CanonAbsence::window_of`).
+    #[serde(default)]
+    pub window_of: [u8; 32],
 }
 
 /// The constant chain's evidence list; a list that does not decode reads as empty, so its real spends lose, the same on

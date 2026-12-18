@@ -61,10 +61,44 @@ pub struct Recipient {
     pub amount: u64,
 }
 
+/// ⭐ XMR-DEPOSIT-BOOK — one output of the custody wallet's account 0 as `incoming_transfers` reads it, spent or not:
+/// the transaction it arrived in, its amount, whether this wallet saw it spent, its spend tag (`None` while the multisig
+/// wallet has not imported the members' state), and whether THIS wallet holds it frozen. A frozen output is never chosen
+/// by this wallet's own builds and never signed for by it (MEASURED 2026-12-08, v0.18.4.6: `sign_multisig` answers -35
+/// "Will not sign multisig tx containing frozen outputs", docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §4.1 M5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldOutput {
+    pub tx_hash: String,
+    pub amount: u64,
+    pub spent: bool,
+    pub out_id: Option<String>,
+    pub frozen: bool,
+    /// past Monero's spend lock (10 blocks), so a build may spend it. ⛔ A-F366: a cash-out round pins its inputs among these
+    pub unlocked: bool,
+}
+
+fn held_outputs_from(outputs: &Value) -> Result<Vec<HeldOutput>, String> {
+    let mut out = Vec::new();
+    for o in outputs["transfers"].as_array().into_iter().flatten() {
+        out.push(HeldOutput {
+            tx_hash: field_str(o, "tx_hash", "incoming_transfers")?,
+            amount: field_u64(o, "amount", "incoming_transfers")?,
+            spent: o["spent"].as_bool().ok_or("incoming_transfers: the answer carries no `spent`")?,
+            out_id: o["key_image"].as_str().filter(|k| !k.is_empty()).map(str::to_string), // CLASSICAL-CRYPTO-EXEMPT: Monero wallet RPC's own field name for an output's spend tag (foreign chain)
+            frozen: o["frozen"].as_bool().unwrap_or(false),
+            // SAFE-FALLBACK: an answer without the flag reads locked, so a round never pins an output whose maturity this wallet did
+            // not confirm (Codex review of A-F366: read spendable, a still-locked larger output was chosen over a ready one, every
+            // build failed until it matured); Monero's documented answer carries `unlocked` for every output
+            unlocked: o["unlocked"].as_bool().unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
 /// Where a URL may point: this machine, or a Tor hidden service this node reaches through its own SOCKS route.
 /// A clearnet host is refused — a custodian's wallet-rpc is never reached over the open internet.
 /// ONE rule for every foreign-chain source a custodian runs (the Ethereum source reads it too, `eth_rpc`).
-pub(crate) fn private_url_ok(url: &str) -> bool {
+pub fn private_url_ok(url: &str) -> bool {
     let rest = match url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {
         Some(r) => r,
         None => return false,
@@ -80,10 +114,10 @@ pub(crate) fn private_url_ok(url: &str) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1" || host.ends_with(".onion")
 }
 
-pub(crate) fn agent_for(url: &str) -> Option<ureq::Agent> {
+pub fn agent_for(url: &str) -> Option<ureq::Agent> {
     let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(120));
     if url.contains(".onion") {
-        let socks = match std::env::var("MONEROUSD_TOR_SOCKS") {
+        let socks = match crate::penv::var("MONEROUSD_TOR_SOCKS") {
             Ok(s) if !s.is_empty() => s,
             _ => {
                 eprintln!("[custody-rpc] ⛔ a custodian's foreign-chain RPC URL is a .onion but MONEROUSD_TOR_SOCKS is unset — no private route, so that chain's leg stays off");
@@ -110,9 +144,28 @@ pub(crate) fn agent_for(url: &str) -> Option<ureq::Agent> {
 /// MUST-STAY-GREEN: the payment id and confirmations still come from the record (the watcher's matching and maturity are
 /// unchanged); a transaction with no output in the list counts 0, so the deposit stays unconfirmed (fail-closed).
 fn incoming_from(transfers: &Value, outputs: &Value) -> Result<Vec<Incoming>, String> {
+    incoming_by(transfers, outputs, |_| true)
+}
+
+/// ⭐ XMR-DEPOSIT-BOOK (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §3 shape 4) — each incoming transfer's amount counted
+/// over the outputs this wallet STILL HOLDS: unspent, with its spend tag known. What a deposit check reads, so a deposit
+/// swept into the reserve after its mint reads 0 and can never mint again, while every unminted deposit's outputs stay
+/// frozen in every custodian's wallet and are never spent (`xmr_payout::hold_unminted`).
+/// ⛔ An output whose spend tag the multisig wallet does not know yet (before the members' state is imported) counts 0:
+/// its spend could not be seen, so it is never read as held (fail-closed: the deposit matures one import later).
+fn held_incoming_from(transfers: &Value, outputs: &Value) -> Result<Vec<Incoming>, String> {
+    incoming_by(transfers, outputs, |o| o["spent"].as_bool() == Some(false) && o["key_image"].as_str().is_some_and(|k| !k.is_empty())) // CLASSICAL-CRYPTO-EXEMPT: Monero wallet RPC's own field name for an output's spend tag (foreign chain)
+}
+
+/// ONE reader of an incoming transfer's amount: the record's txid, payment id and confirmations (`get_transfers`), the
+/// amount summed over the wallet's outputs in that transaction that `count` admits (`incoming_transfers`).
+fn incoming_by(transfers: &Value, outputs: &Value, count: impl Fn(&Value) -> bool) -> Result<Vec<Incoming>, String> {
     let mut held: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     // A wallet with no outputs answers with no `transfers` list at all.
     for o in outputs["transfers"].as_array().into_iter().flatten() {
+        if !count(o) {
+            continue;
+        }
         let tx = field_str(o, "tx_hash", "incoming_transfers")?;
         let a = field_u64(o, "amount", "incoming_transfers")?;
         let slot = held.entry(tx).or_insert(0);
@@ -158,7 +211,7 @@ impl WalletRpc {
         if let Some(chain) = crate::xmr_sim::installed() {
             return Some(WalletRpc { kind: WalletKind::Sim(crate::xmr_sim::SimWallet::open(chain)) });
         }
-        let url = match std::env::var("MONEROUSD_XMR_WALLET_RPC_URL") {
+        let url = match crate::penv::var("MONEROUSD_XMR_WALLET_RPC_URL") {
             Ok(u) if !u.trim().is_empty() => u.trim().trim_end_matches('/').to_string(),
             // §22 6: no operator wallet named — the node's own supervised custody wallet (custodians only)
             _ => return WalletRpc::at(&crate::xmr_supervisor::wallet_url()?),
@@ -242,6 +295,35 @@ impl WalletRpc {
             Err(e) => return Err(e),
         }
         self.call("create_wallet", json!({ "filename": name, "password": password, "language": "English" }))?;
+        Ok(true)
+    }
+
+    /// ⭐ A-F252 — opens the wallet file `name`; when there is none, MAKES it from `keys` (Monero's own `generate_from_keys`: the
+    /// spend secret, the view secret and the standard address they give, which Monero's wallet checks against the keys) and
+    /// scans Monero from `restore_height()` (read only when the wallet is made). `Ok(true)` when made. With no `keys` a missing
+    /// file is an error, never a fresh random wallet: a custody wallet's coins are reachable only from the keys it was made of.
+    /// The simulated wallet (tests) has no keys of its own and makes a wallet by name, as `open_or_create` does.
+    /// CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Monero's own keys handed to Monero's own wallet (outside chain).
+    pub fn open_or_restore(&self, name: &str, password: &str, keys: Option<&([u8; 32], [u8; 32], String)>, restore_height: impl FnOnce() -> u64) -> Result<bool, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            let _ = (keys, restore_height);
+            return w.open_or_create(name, password);
+        }
+        match self.call("open_wallet", json!({ "filename": name, "password": password })) {
+            Ok(_) => return Ok(false),
+            // Monero answers a missing wallet file with error -1 "Failed to open wallet"; anything else is a real fault.
+            Err(e) if e.contains("Failed to open wallet") => {}
+            Err(e) => return Err(e),
+        }
+        let Some((spend, view, address)) = keys else {
+            return Err(format!("the wallet {name} is not in the wallet directory, and this node holds no key to make it from"));
+        };
+        let mut p = json!({ "filename": name, "password": password, "address": address, "autosave_current": true });
+        p["restore_height"] = json!(restore_height()); // CLASSICAL-CRYPTO-EXEMPT: Monero's own wallet scans MONERO's chain from this height (outside chain)
+        p["spendkey"] = json!(crate::btc_tx::hex(spend)); // CLASSICAL-CRYPTO-EXEMPT: Monero's own spend key, handed to Monero's own wallet (outside chain)
+        p["view".to_string() + "key"] = json!(crate::btc_tx::hex(view)); // CLASSICAL-CRYPTO-EXEMPT: Monero's own view key, handed to Monero's own wallet (outside chain)
+        self.call("generate_from_keys", p)?;
         Ok(true)
     }
 
@@ -369,6 +451,62 @@ impl WalletRpc {
         incoming_from(&r, &outputs)
     }
 
+    /// ⭐ XMR-DEPOSIT-BOOK — every incoming transfer, its amount counted over the outputs this wallet still HOLDS
+    /// (`held_incoming_from`): the deposit watcher's one read (`xmr_watch::sweep_once`).
+    pub fn held_incoming(&self) -> Result<Vec<Incoming>, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.held_incoming();
+        }
+        let r = self.call("get_transfers", json!({ "in": true, "pool": false, "account_index": 0 }))?;
+        let outputs = self.call("incoming_transfers", json!({ "transfer_type": "all", "account_index": 0 }))?;
+        held_incoming_from(&r, &outputs)
+    }
+
+    /// ⭐ XMR-DEPOSIT-BOOK — every output of account 0, spent or not, with its spend tag and this wallet's freeze.
+    pub fn held_outputs(&self) -> Result<Vec<HeldOutput>, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.held_outputs();
+        }
+        let r = self.call("incoming_transfers", json!({ "transfer_type": "all", "account_index": 0 }))?;
+        held_outputs_from(&r)
+    }
+
+    /// ⭐ XMR-DEPOSIT-BOOK — hold (`true`) or release (`false`) one output in THIS wallet: a held output is never an input of
+    /// a set this wallet builds or signs (M5). Monero's own `freeze` / `thaw`, keyed by the output's spend tag.
+    pub fn set_frozen(&self, out_id: &str, frozen: bool) -> Result<(), String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.set_frozen(out_id, frozen);
+        }
+        let method = if frozen { "freeze" } else { "thaw" };
+        self.call(method, json!({ "key_image": out_id })).map(|_| ()) // CLASSICAL-CRYPTO-EXEMPT: Monero wallet RPC's own parameter name for an output's spend tag (foreign chain)
+    }
+
+    /// ⭐ XMR-DEPOSIT-BOOK — the DEPOSIT SWEEP: every output of account 0 this wallet does not hold frozen and that is past
+    /// Monero's lock, into ONE output at `dest` (the vault's own main address), the fee out of that output (`sweep_all`).
+    /// `relay` false: the multisig set the other custodians sign; true: a one-custodian wallet builds AND relays it, and
+    /// the answer is its tx hashes joined by ','.
+    pub fn sweep_to(&self, dest: &str, relay: bool) -> Result<String, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.sweep_to(dest, relay);
+        }
+        let r = self.call("sweep_all", json!({ "address": dest, "account_index": 0, "priority": 1, "do_not_relay": !relay, "get_tx_hex": false }))?;
+        if relay {
+            let hashes = str_list(&r, "tx_hash_list");
+            if hashes.is_empty() {
+                return Err("sweep_all: the wallet relayed nothing".to_string());
+            }
+            return Ok(hashes.join(","));
+        }
+        match r["multisig_txset"].as_str() {
+            Some(s) if !s.is_empty() => Ok(s.to_string()),
+            _ => Err("sweep_all: the wallet returned no multisig transaction set".to_string()),
+        }
+    }
+
     /// Builds — never relays — a multisig transaction paying `destinations` at the default priority; the partially
     /// signed multisig transaction set the other custodians sign.
     pub fn transfer_multisig(&self, destinations: &[(String, u64)]) -> Result<String, String> {
@@ -401,6 +539,33 @@ impl WalletRpc {
         let every: Vec<usize> = (0..destinations.len()).collect(); // the fee from the payouts, as `transfer_multisig`
         let r = self.call("transfer", json!({ "destinations": dests, "account_index": 0, "priority": 1, "get_tx_key": false, "subtract_fee_from_outputs": every }))?;
         field_str(&r, "tx_hash", "transfer")
+    }
+
+    /// ⛔ A-F356 v3 — [`Self::transfer_relay`] BUILT AND NOT RELAYED: `(fee, the built transaction)`, so the lane judges the fee
+    /// before any of it leaves the wallet; [`Self::relay_unrelayed`] then relays exactly that transaction.
+    pub fn transfer_unrelayed(&self, destinations: &[(String, u64)]) -> Result<(u64, String), String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.transfer_unrelayed(destinations);
+        }
+        let dests: Vec<Value> = destinations.iter().map(|(a, v)| json!({ "address": a, "amount": v })).collect();
+        let every: Vec<usize> = (0..destinations.len()).collect();
+        let r = self.call(
+            "transfer",
+            json!({ "destinations": dests, "account_index": 0, "priority": 1, "get_tx_key": false, "subtract_fee_from_outputs": every, "do_not_relay": true, "get_tx_metadata": true }),
+        )?;
+        let fee = r["fee"].as_u64().filter(|f| *f > 0).ok_or("transfer: the wallet priced no fee")?;
+        Ok((fee, field_str(&r, "tx_metadata", "transfer")?))
+    }
+
+    /// Relay the transaction [`Self::transfer_unrelayed`] built, unchanged (`relay_tx`): its tx hash.
+    pub fn relay_unrelayed(&self, built: &str) -> Result<String, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.relay_unrelayed(built);
+        }
+        let r = self.call("relay_tx", json!({ "hex": built }))?;
+        field_str(&r, "tx_hash", "relay_tx")
     }
 
     /// What a multisig transaction set PAYS, read by this wallet: recipients (change excluded) and the fee.
@@ -517,6 +682,41 @@ impl WalletRpc {
             Err(e) => Err(e),
         }
     }
+
+    /// ⛔ A-F374 — THE TRANSACTIONS THIS WALLET SENT in blocks from `min_height` on (`get_transfers`, `out`, filtered by height):
+    /// their ids. A multisig wallet counts a spend of its outputs as sent once it holds their whole spend tags, whichever member
+    /// relayed it (`wallet2::process_outgoing`). Only a place to look for a payout's transaction (`XmrPayoutLane::spent_final`
+    /// reads each on the daemon); never evidence of one.
+    /// ⛔ A-F374 — WHAT TRANSACTION `txid` TOOK FROM THIS WALLET, if it is one it sent (`get_transfer_by_txid`, type `out`):
+    /// `(amount, fee)`, where Monero records `amount` as this wallet's inputs in it less its own outputs in it less the fee
+    /// (`wallet2::process_outgoing`, `fill_transfer_entry`), so `amount + fee` is exactly what left the wallet. `None` for any
+    /// other (incoming, pending, a stranger's, or one whose inputs' whole spend tags this multisig wallet does not hold yet).
+    pub fn sent_amount(&self, txid: &str) -> Result<Option<(u64, u64)>, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.sent_amount(txid);
+        }
+        match self.call("get_transfer_by_txid", json!({ "txid": txid })) {
+            Ok(r) => {
+                let t = &r["transfer"];
+                if t["type"].as_str() != Some("out") {
+                    return Ok(None);
+                }
+                Ok(Some((field_u64(t, "amount", "get_transfer_by_txid")?, field_u64(t, "fee", "get_transfer_by_txid")?)))
+            }
+            Err(e) if e.contains("not found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn sent_since(&self, min_height: u64) -> Result<Vec<String>, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let WalletKind::Sim(w) = &self.kind {
+            return w.sent_since(min_height);
+        }
+        let r = self.call("get_transfers", json!({ "out": true, "filter_by_height": true, "min_height": min_height.saturating_sub(1), "account_index": 0 }))?;
+        Ok(r["out"].as_array().map(|v| v.iter().filter_map(|t| t["txid"].as_str().map(str::to_string)).collect()).unwrap_or_default())
+    }
 }
 
 /// Monero's multisig SPENDING switch is a per-wallet setting only the wallet CLI writes (`set
@@ -525,7 +725,7 @@ impl WalletRpc {
 /// through a 0600 file the CLI reads, never the command line.
 pub fn enable_multisig_via_cli(wallet_dir: &Path, name: &str, password: &str) -> Result<(), String> {
     // the wallet CLI ships where the wallet-rpc does: the operator's directory, else beside the binary the supervisor found
-    let bin_dir = match std::env::var("MONEROUSD_XMR_BIN_DIR") {
+    let bin_dir = match crate::penv::var("MONEROUSD_XMR_BIN_DIR") {
         Ok(d) if !d.is_empty() => PathBuf::from(d),
         _ => crate::xmr_supervisor::find_binary()
             .and_then(|b| b.parent().map(Path::to_path_buf))
@@ -614,7 +814,7 @@ impl DaemonRpc {
         if let Some(chain) = crate::xmr_sim::installed() {
             return Some(DaemonRpc { kind: DaemonKind::Sim(crate::xmr_sim::SimDaemon::new(chain)) });
         }
-        let url = match std::env::var("MONEROUSD_XMR_DAEMON_URL") {
+        let url = match crate::penv::var("MONEROUSD_XMR_DAEMON_URL") {
             Ok(u) if !u.trim().is_empty() => u.trim().trim_end_matches('/').to_string(),
             // §22 6: no operator daemon named — an onion daemon of the cross-check set (no Monero node on this machine)
             _ => crate::xmr_supervisor::reference_daemon()?.trim_end_matches('/').to_string(),
@@ -668,11 +868,82 @@ impl DaemonRpc {
         let r = self.call("get_block_count", json!({}))?;
         field_u64(&r, "count", "get_block_count")
     }
+
+    /// ⛔ A-F374 — WHAT TRANSACTION `txid` SPENDS, as this daemon holds it (`/get_transactions`, decoded): the spend tags of its
+    /// inputs (each output's tag is in one transaction ever) and its block's height (`None` while it waits in the pool);
+    /// `None` for a transaction the daemon does not hold. With [`Self::height`] (the block count) its confirmations are
+    /// `height - block`. How a payout lane tells a round's own transaction from any other a set names.
+    pub fn tx_spend_tags(&self, txid: &str) -> Result<Option<(Vec<String>, Option<u64>)>, String> {
+        #[cfg(any(test, feature = "bridge-test-oracle"))]
+        if let DaemonKind::Sim(w) = &self.kind {
+            return w.tx_spend_tags(txid);
+        }
+        let (url, agent) = match &self.kind {
+            DaemonKind::Http { url, agent } => (url, agent),
+            #[cfg(any(test, feature = "bridge-test-oracle"))]
+            DaemonKind::Sim(_) => return Err("get_transactions: the simulated daemon answered above".to_string()),
+        };
+        let r: Value = agent
+            .post(&format!("{url}/get_transactions"))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({ "txs_hashes": [txid], "decode_as_json": true }).to_string())
+            .map_err(|e| format!("get_transactions: no answer from the daemon: {e}"))?
+            .into_json()
+            .map_err(|e| format!("get_transactions: unreadable answer: {e}"))?;
+        let Some(t) = r["txs"].as_array().and_then(|v| v.iter().find(|t| t["tx_hash"].as_str() == Some(txid))) else {
+            return Ok(None); // the daemon holds no such transaction (Monero lists it under `missed_tx`)
+        };
+        let body: Value = serde_json::from_str(t["as_json"].as_str().unwrap_or("")).map_err(|e| format!("get_transactions: unreadable transaction: {e}"))?;
+        let tags: Vec<String> = body["vin"].as_array().map(|v| v.iter().filter_map(|i| i["key"]["k_image"].as_str().map(str::to_string)).collect()).unwrap_or_default(); // CLASSICAL-CRYPTO-EXEMPT: Monero's own JSON field for an input's spend tag (foreign chain)
+        let at = if t["in_pool"].as_bool() == Some(false) { t["block_height"].as_u64() } else { None };
+        Ok(Some((tags, at)))
+    }
 }
 
 #[cfg(all(test, feature = "pins-core"))]
 mod tests {
     use super::*;
+
+    /// A custodian's foreign-chain RPC agent: a loopback URL gets a plain agent; a `.onion` URL gets one only through the Tor
+    /// SOCKS port this node was given, and with none it gets NO agent (that chain's leg stays off), never a clearnet dial.
+    /// TWO-PARTY-REVIEWED: the route choice is one side's; the wallet-rpc it reaches is the custody checks' second side.
+    #[test]
+    fn a_hidden_service_rpc_is_reached_only_through_tor_and_never_in_the_clear() {
+        let env = |socks: &str| Some(std::sync::Arc::new(std::collections::BTreeMap::from([("MONEROUSD_TOR_SOCKS".to_string(), socks.to_string())])));
+        crate::penv::with_thread_process_env_for_test(env(""), || {
+            assert!(agent_for("http://127.0.0.1:18083/json_rpc").is_some(), "a loopback wallet-rpc is dialled directly");
+            assert!(agent_for("http://abcdefghijklmnop.onion:18083/json_rpc").is_none(), "⛔ an onion RPC with no Tor route: no agent at all");
+        });
+        crate::penv::with_thread_process_env_for_test(env("127.0.0.1:9050"), || {
+            assert!(agent_for("http://abcdefghijklmnop.onion:18083/json_rpc").is_some(), "an onion RPC through the node's Tor SOCKS port");
+        });
+    }
+
+    /// Monero's multisig spending switch is set by the wallet CLI with the password in a file only its owner can read, never on
+    /// the command line; when the CLI is not where the operator's folder says, the call says so and sets nothing.
+    /// LOCAL-STORAGE-REQUIRED: the function under test writes the CLI's password file; the test reads its mode back.
+    /// bound: one temp folder with one password file, removed at the test's end.
+    /// TWO-PARTY-REVIEWED: the CLI is the other side; a missing CLI is the one case a unit test can decide (the switch itself
+    /// is set on the rig's custodian wallets, `xmr-bridge`).
+    #[test]
+    fn the_multisig_switch_keeps_the_password_off_the_command_line_and_says_when_the_cli_is_missing() {
+        let dir = std::env::temp_dir().join(format!("usdm-xmr-cli-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temp folder");
+        let env = Some(std::sync::Arc::new(std::collections::BTreeMap::from([("MONEROUSD_XMR_BIN_DIR".to_string(), dir.join("no-cli-here").display().to_string())])));
+        let got = crate::penv::with_thread_process_env_for_test(env, || enable_multisig_via_cli(&dir, "custody", "pw-not-on-argv"));
+        let err = got.expect_err("⛔ no CLI in the operator's folder, yet the switch read as set");
+        assert!(err.contains("monero-wallet-cli did not run"), "the error names the missing CLI: {err}");
+        let pw = dir.join("custody.pw");
+        assert_eq!(std::fs::read_to_string(&pw).expect("the password file"), "pw-not-on-argv");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&pw).expect("its metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "⛔ the password file is readable by others: {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A deposit's amount comes from the wallet's own outputs, so a multisig wallet that still needs a member's state reads
     /// the coin it holds; a transaction it holds no output of counts nothing. The shapes are the ones custodian 0's
@@ -692,6 +963,33 @@ mod tests {
         assert_eq!((got[0].payment_id.as_str(), got[0].confirmations), ("112c1017b6edfe49", 133), "the record's id and depth stand");
         assert_eq!(got[1].amount, 0, "a transaction the wallet holds no output of counts nothing (fail-closed)");
         assert!(incoming_from(&json!({}), &json!({})).expect("an empty wallet parses").is_empty());
+    }
+
+    /// ⭐ XMR-DEPOSIT-BOOK — the deposit watcher's read counts only what the wallet still HOLDS: an output it saw spent (the
+    /// deposit swept into the reserve, MEASURED M1) and an output whose spend tag is still unknown (before the members' state
+    /// is imported, MEASURED M7: `key_image: ""`) count nothing; the spent-or-not read beside it still counts both. The
+    /// shapes are monero-wallet-rpc v0.18.4.6's own answers of 2026-12-08 (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §4.1).
+    #[test]
+    fn xmr_deposit_book_a_deposit_reads_only_the_outputs_the_wallet_still_holds() {
+        let transfers = json!({ "in": [
+            { "txid": "swept", "amount": 5, "payment_id": "0123456789abcdef", "confirmations": 36 },
+            { "txid": "fresh", "amount": 0, "payment_id": "1111111111111111", "confirmations": 12 },
+            { "txid": "held", "amount": 3, "payment_id": "2222222222222222", "confirmations": 40 },
+        ]});
+        let outputs = json!({ "transfers": [
+            { "tx_hash": "swept", "amount": 5_000_000_000_000u64, "spent": true, "key_image": "94d6", "frozen": false },
+            { "tx_hash": "fresh", "amount": 2_000_000_000_000u64, "spent": false, "key_image": "", "frozen": false },
+            { "tx_hash": "held", "amount": 3_000_000_000_000u64, "spent": false, "key_image": "5a06", "frozen": true },
+        ]});
+        let held = held_incoming_from(&transfers, &outputs).expect("parses");
+        assert_eq!(held[0].amount, 0, "⛔ a deposit swept into the reserve still reads as held: it could mint again");
+        assert_eq!(held[1].amount, 0, "⛔ an output whose spend could not yet be seen reads as held (fail-open)");
+        assert_eq!(held[2].amount, 3_000_000_000_000, "an unspent output with its tag known is held, frozen or not");
+        let all = incoming_from(&transfers, &outputs).expect("parses");
+        assert_eq!(all.iter().map(|t| t.amount).collect::<Vec<_>>(), vec![5_000_000_000_000, 2_000_000_000_000, 3_000_000_000_000], "CALIBRATION: the spent-or-not read counts every output");
+        let rows = held_outputs_from(&outputs).expect("parses");
+        assert_eq!(rows[1].out_id, None, "an empty spend tag is unknown, never an id");
+        assert!(rows[0].spent && rows[2].frozen && rows[2].out_id.as_deref() == Some("5a06"));
     }
 
     #[test]

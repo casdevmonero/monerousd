@@ -46,6 +46,37 @@ pub fn reward_at(key: u64) -> u64 {
     }
 }
 
+/// ⭐ SAT ECONOMICS E2 (docs/SAT-ECONOMICS-DEEP-AUDIT-20261123.md, the Solstice rule) — an ERA in chain time: four Julian years.
+pub const ERA_MS: u64 = 4 * 36_525 * 864_000;
+
+/// ⭐⭐ SAT E2 — WHERE THE ERA CLOCK STARTS (REWARD-TINY, lane speed5-b4, 2026-11-28): the chain time of the first era is counted from
+/// the LATER of the genesis block's own chain time and this constant, the public testnet's launch (2026-11-18 00:00 UTC). MEASURED
+/// why (own-network rig on 17ee018a, the operator wallet's `balance`): 21 reward notes of exactly 1,172 atomic each, = INITIAL_REWARD
+/// (19,206,520) >> 14. The genesis header's timestamp is 0 (`block::genesis_block`), so `Node::sat_reward_due` read ~56 years of
+/// "chain time" since 1970 and every Solstice reward was halved 14 times: 1/16,384 of the schedule, and no operator could ever hold
+/// one note large enough to bond. A network whose genesis carries a real timestamp starts its eras there; one whose genesis reads 0
+/// starts them at this launch, so era 0 is the schedule's first four years as §BR-13 states them.
+/// AI RESISTANT (b): a constant every node compiles; no producer moves it. A NEW network sets its genesis time or this constant in
+/// its own release, as it sets its genesis (TESTNET == PRODUCTION: the same rule, its own launch).
+pub const ERA_START_MS: u64 = 1_794_960_000_000;
+
+/// ⭐ SAT E2 — THE REWARD OF A BLUE BLOCK by TIME: the era's rate (`INITIAL_REWARD` a schedule-target block, halving each
+/// [`ERA_MS`] of chain time since genesis) times the block's share of time — its epoch's target `spacing_ms` over the schedule's
+/// target. So SAT issued per unit of time is the schedule's (§BR-13's year) whatever the width (a wider block comes less often,
+/// SC8) or the chain's real pace (the DAA holds the pace at the target), and an era is four years of chain time, never a block
+/// count. `elapsed_ms`: the chain time (median time past, BIP113) of the block's parent-key block since genesis. Zero after 63 eras.
+/// AI RESISTANT (b): a producer moves neither input (the spacing is the epoch's consensus value, checked by `parts_fit`; the
+/// chain time is the median of past timestamps, bounded by the timestamp rules).
+#[must_use]
+pub fn reward_for(elapsed_ms: u64, spacing_ms: u64) -> u64 {
+    let era = elapsed_ms / ERA_MS;
+    if era >= 63 {
+        return 0;
+    }
+    let per = (u128::from(INITIAL_REWARD) * u128::from(spacing_ms.max(1)) / u128::from(SCHEDULE_TARGET_SPACING_MS)) as u64;
+    per >> era
+}
+
 /// ⭐⭐⭐ SATOSHI §10.5–§10.8 — THE PUBLIC INCENTIVE PENDULUM (user ruling 2026-10-05: "Public pendulum").
 ///
 /// thornode's `getPoolShare` (gitlab.com/thorchain/thornode, develop, x/thorchain/manager_network_current.go), with MonerousD's
@@ -72,4 +103,33 @@ pub fn bonder_share_bps(custody_total: u128, sat_issued: u128) -> u32 {
 pub fn custody_rate(base: u64, share_bps: u32) -> u64 {
     let share = u128::from(share_bps.min(10_000));
     u64::try_from(u128::from(base) * share / 5_000).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod sat_e2_tests {
+    use super::*;
+
+    /// ⭐ SAT ECONOMICS E2 — THE REWARD IS A TIME SHARE: at the schedule's target spacing a block is today's `INITIAL_REWARD`; a block
+    /// of any other spacing earns its spacing's share, so SAT issued per unit of time is equal at every width (to rounding); the
+    /// reward halves each four years of chain time and only then; and the first era at the target pace still issues half the
+    /// reward cap (the §BR-13 schedule). CALIBRATION: the first block.
+    #[test]
+    fn sat_e2_the_reward_is_a_share_of_time_not_a_count_of_blocks() {
+        let t = SCHEDULE_TARGET_SPACING_MS;
+        assert_eq!(reward_for(0, t), INITIAL_REWARD, "CALIBRATION: a schedule-target block is today's reward");
+        let day = 86_400_000u64;
+        for sp in [t, 2 * t, 3 * t + 7, 4 * t] {
+            let per_day = u128::from(reward_for(0, sp)) * u128::from(day / sp);
+            let base = u128::from(INITIAL_REWARD) * u128::from(day / t);
+            let diff = per_day.abs_diff(base);
+            assert!(diff * 1_000 <= base, "⛔ a {sp} ms block issues {per_day} a day against the target's {base} (more than 0.1 % apart)");
+        }
+        assert_eq!(reward_for(ERA_MS - 1, t), INITIAL_REWARD, "⛔ the reward halved inside its era");
+        assert_eq!(reward_for(ERA_MS, t), INITIAL_REWARD >> 1, "⛔ the reward did not halve at four years of chain time");
+        assert_eq!(reward_for(63 * ERA_MS, t), 0, "⛔ issuance did not end");
+        let first_era = u128::from(INITIAL_REWARD) * u128::from(ERA_MS / t);
+        let half = u128::from(SAT_REWARD_CAP) / 2;
+        // INITIAL_REWARD is half the cap over the era's blocks, rounded down: short by less than one base unit a block
+        assert!(first_era <= half && half - first_era < u128::from(ERA_MS / t), "⛔ the first era issues {first_era}, not half the cap {half}");
+    }
 }

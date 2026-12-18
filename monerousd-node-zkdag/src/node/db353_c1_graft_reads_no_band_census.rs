@@ -44,7 +44,7 @@ fn scan(src: &str) -> (Vec<(String, String)>, std::collections::BTreeMap<String,
         let t = l.trim_start();
         let indent = l.len() - t.len();
         let Some(rest) = t
-            .strip_prefix("pub(crate) fn ")
+            .strip_prefix("pub fn ")
             .or_else(|| t.strip_prefix("pub(super) fn "))
             .or_else(|| t.strip_prefix("pub fn "))
             .or_else(|| t.strip_prefix("fn "))

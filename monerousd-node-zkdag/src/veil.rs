@@ -1304,12 +1304,12 @@ impl SiteHost {
 
     /// May a private read be served now? One read costs a pass over the whole store, so reads are metered like relay:
     /// each spends a chunk's worth of the same allowance.
-    pub(crate) fn may_serve_read(&mut self) -> bool {
+    pub fn may_serve_read(&mut self) -> bool {
         self.may_serve_bytes(CHUNK_BYTES as u64)
     }
 
     /// May an answer of `len` bytes be served now? Spends the relay allowance.
-    pub(crate) fn may_serve_bytes(&mut self, len: u64) -> bool {
+    pub fn may_serve_bytes(&mut self, len: u64) -> bool {
         let len = len.max(1);
         let now = std::time::Instant::now();
         let gained = now.duration_since(self.refilled).as_millis() as u64 * RELAY_BYTES_PER_SEC / 1000;
@@ -1505,7 +1505,7 @@ pub fn host() -> Option<std::sync::MutexGuard<'static, SiteHost>> {
     let slot = HOST.get_or_init(|| {
         let path = HOST_PATH.get()?;
         // PRODUCTION-SCALE-REVIEWED: the spec's default per-node budget for site bytes; the operator's own choice.
-        let mb = std::env::var("MONEROUSD_SITE_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
+        let mb = crate::penv::var("MONEROUSD_SITE_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
         SiteHost::open(path, mb << 20).ok().map(std::sync::Mutex::new)
     });
     slot.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))

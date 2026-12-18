@@ -58,7 +58,7 @@ fn is_reachable(host_port: &str) -> bool {
 /// Locate a `tor` executable: `$MONEROUSD_TOR_BIN` first (explicit override), then `PATH`, then the
 /// common Homebrew / system install locations. Returns `None` if no runnable `tor` is found.
 pub fn find_tor_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("MONEROUSD_TOR_BIN") {
+    if let Ok(explicit) = crate::penv::var("MONEROUSD_TOR_BIN") {
         let p = PathBuf::from(&explicit);
         if p.is_file() {
             return Some(p);
@@ -109,7 +109,7 @@ pub const ZEC_LWD_ONION_PORT: u16 = 9067;
 /// DIGITAL-CASH-PRIVACY-REVIEWED: a local port of this machine; nothing of any person.
 #[must_use]
 pub fn zec_lwd_local_addr() -> Option<std::net::SocketAddr> {
-    zec_lwd_addr_of(&std::env::var("MONEROUSD_ZEC_LWD_ADDR").ok()?)
+    zec_lwd_addr_of(&crate::penv::var("MONEROUSD_ZEC_LWD_ADDR").ok()?)
 }
 
 /// [`zec_lwd_local_addr`]'s rule on a given value: a loopback `ip:port`, nothing else.
@@ -260,7 +260,7 @@ fn start_monitor(socks: String, tor_bin: PathBuf, torrc: PathBuf, tor_dir: PathB
 /// onion-only fail-closed (never a clearnet path).
 pub fn ensure_tor_socks(rpc_port: u16, data_dir: &Path) -> Option<String> {
     // The endpoint the node will advertise + drive. Honor an operator-set port; else derive a node-owned one.
-    let socks = match std::env::var("MONEROUSD_TOR_SOCKS") {
+    let socks = match crate::penv::var("MONEROUSD_TOR_SOCKS") {
         Ok(s) if !s.trim().is_empty() => {
             let s = s.trim().to_string();
             // A bare port ("9050") is accepted as 127.0.0.1:<port>.

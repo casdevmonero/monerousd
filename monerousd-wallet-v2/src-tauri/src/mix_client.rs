@@ -193,7 +193,7 @@ fn coin_confs(address: &str, txid: &str) -> Option<u64> {
     v["coins"].as_array()?.iter().find(|c| c["txid"].as_str() == Some(txid)).map(|c| c["confirmations"].as_u64().unwrap_or(0))
 }
 
-fn mint_ratio_bps() -> Result<u64, String> {
+pub(crate) fn mint_ratio_bps() -> Result<u64, String> {
     agent()
         .post(&format!("{}/get_governance", node_url()))
         .send_json(serde_json::json!({}))
@@ -364,7 +364,7 @@ fn step_mixing(plan: &mut MixPlan) {
                             return;
                         }
                         let Ok(spk) = hex::decode(&c.out_spk_hex) else { continue };
-                        let Some(o) = em::prove_output(&terms, &leaves, &cred, &spk) else { continue };
+                        let Some(o) = em::prove_output(&terms, &leaves, &cred, &spk, 0) else { continue }; // ⭐ B4: a round-local credential states epoch 0 (the round refuses it twice by its nullifier)
                         c.out_req_hex = hex::encode(em::MixRequest::Output(o).encode(&terms.round_id));
                         let jitter = usdmd_node::cashout_ticket::fresh_entropy(8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0);
                         c.send_at_ms = now + if window == 0 { 0 } else { jitter % window };
@@ -609,18 +609,18 @@ pub(crate) fn coin_swap_mix_tick() {
             continue; // the deposits are still minting
         }
         let Some((asset, payout)) = p.then_pay.clone() else { continue };
-        let total: f64 = mine.iter().map(|s| s.usdm_out).sum();
-        let amount = total * (1.0 - FEE_BPS_CASH as f64 / 10_000.0) - P2P_FEE_ATOMIC as f64 / 1e8;
-        let amount = if asset == "XMR" { amount.floor() } else { amount };
+        let minted = mine.iter().try_fold(0_u64, |sum, s| sum.checked_add(usdm_to_atomic(s.usdm_out).ok()?));
+        let amount = minted.filter(|_| mine.len() == p.swaps.len())
+            .and_then(|n| coin_payout_budget(n, &asset).ok()).map(atomic_to_usdm);
         p.cashed = true; // claimed before it runs: an overlapping tick never cashes out twice
-        let sent = if mine.is_empty() || amount <= 0.0 {
-            Err("nothing minted to swap".to_string())
-        } else {
+        let sent = if let Some(amount) = amount {
             crate::wallet_cash_out_blocking(amount, asset.clone(), payout.clone(), !auto_opsec_on())
+        } else {
+            Err("No confirmed payout budget for these deposits.".to_string())
         };
         p.note = match sent {
-            Ok(_) => format!("Swapped: the private deposit's USDm is cashing out to {asset}"),
-            Err(e) => format!("The private deposit minted, but the {asset} cash-out did not start ({e}) — your USDm is safe in this wallet; cash it out from Sell"),
+            Ok(_) => format!("The {asset} cash-out was requested. Payout unverified. Follow it under Sell."),
+            Err(e) => format!("The {asset} cash-out is unverified ({e}). Check the order and any saved plan before retrying."),
         };
     }
     write_mixes(&all);
@@ -741,7 +741,7 @@ mod mix_client_pins {
 // per-round claim would tell the coordinator which inputs and outputs are a remixer's). Off by default.
 
 pub(crate) fn remix_on() -> bool {
-    std::fs::read_to_string(node_data_dir().join("remix")).is_ok_and(|s| s.trim() == "on")
+    read_wallet_switch("remix").unwrap_or(false)
 }
 
 /// The vault addresses a coin may sit at outside any open plan: the vault indexes cash-out pieces paid to.
@@ -809,12 +809,10 @@ pub(crate) fn remix_tick() {
 
 pub(crate) fn remix_status() -> Result<serde_json::Value, String> {
     let open = read_mixes().iter().filter(|p| p.remix && p.status != "done").count();
-    Ok(serde_json::json!({ "on": remix_on(), "open_rounds": open }))
+    Ok(serde_json::json!({ "on": read_wallet_switch("remix")?, "open_rounds": open }))
 }
 
 pub(crate) fn wallet_set_remix_blocking(on: bool) -> Result<serde_json::Value, String> {
-    let dir = node_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    std::fs::write(dir.join("remix"), if on { "on" } else { "off" }).map_err(|e| format!("could not save the setting: {e}"))?;
-    Ok(serde_json::json!({ "on": remix_on() }))
+    write_wallet_setting("remix", if on { "on" } else { "off" })?;
+    Ok(serde_json::json!({ "on": read_wallet_switch("remix")? }))
 }

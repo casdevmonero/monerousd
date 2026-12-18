@@ -121,6 +121,9 @@ pub struct R1csBuilder {
     io_len: usize,
     next_var: usize,
     z: Vec<Fa4>,
+    // A BR-15 sizing pass only reads public cells and constant wires. Preserve
+    // its logical column indices, but retain just the assigned witness prefix.
+    sizing_trace: Option<Vec<Fa4>>,
     /// §M6-E (2026-09-28): `true` for a VALUES-ONLY run. The cells are allocated and the assignment written exactly
     /// as in a recording run (same `next_var` order, so `z`'s layout is the builder's by construction), but `mul` and
     /// `witness` hand back a CONSTANT wire holding the value instead of a variable, so every downstream `Lc` is
@@ -129,6 +132,11 @@ pub struct R1csBuilder {
     /// 79.9 s for the 2^14-row emulation — the cost was the term algebra, which this removes. `finish` refuses a
     /// values-only builder (no instance to hand out); `constraints()` still counts, so the per-row count check holds.
     values_only: bool,
+    /// ⭐ AUDIT-ONE-PASS (lane speed5-tests, 2026-12-10): in a values-only run, the constraints whose values do not hold
+    /// (`x·y ≠ z` for [`R1csBuilder::constrain`], `x ≠ y` for [`R1csBuilder::enforce_eq`]; a `mul` holds by construction). Every
+    /// wire of such a run is a constant, so the count is exactly the rows a streamed build finds with `(A·z)·(B·z) ≠ C·z`
+    /// (pinned: `br15_audit` `audit_one_pass_*`). 0 in a recording or streaming run, which decides satisfaction elsewhere.
+    unsat: usize,
     /// where the entries go ([`Sink`]): laid in `a`, `b`, `c`, or folded as they are made
     sink: Sink,
 }
@@ -137,26 +145,32 @@ impl R1csBuilder {
     /// `n_vars` is log2 of `z`'s length; the caller sizes it so `1 + io` fits the public half and every
     /// multiplication fits the witness half (`finish` refuses otherwise).
     pub fn new(n_vars: usize, io: &[Fa4]) -> Option<Self> {
-        Self::with_mode(n_vars, io, false)
+        Self::with_mode(n_vars, io, false, false)
     }
     /// The VALUES-ONLY builder (§M6-E, see `values_only`): the trace, not the instance.
     pub fn new_values_only(n_vars: usize, io: &[Fa4]) -> Option<Self> {
-        Self::with_mode(n_vars, io, true)
+        Self::with_mode(n_vars, io, true, false)
     }
-    fn with_mode(n_vars: usize, io: &[Fa4], values_only: bool) -> Option<Self> {
+    /// For builders that consume only the witness prefix and the unsatisfied
+    /// row count. A full assignment reader still uses new_values_only.
+    pub(crate) fn new_sizing(n_vars: usize, io: &[Fa4]) -> Option<Self> {
+        Self::with_mode(n_vars, io, true, true)
+    }
+    fn with_mode(n_vars: usize, io: &[Fa4], values_only: bool, compact: bool) -> Option<Self> {
         let cols = 1usize << n_vars;
         if 1 + io.len() > cols / 2 {
             return None;
         }
-        let mut z = vec![Fa4::ZERO; cols];
+        let mut z = vec![Fa4::ZERO; if compact { 1 + io.len() } else { cols }];
         z[0] = Fa4::ONE;
         z[1..=io.len()].copy_from_slice(io);
-        Some(R1csBuilder { a: Vec::new(), b: Vec::new(), c: Vec::new(), rows: 0, n_vars, io_len: io.len(), next_var: cols / 2, z, values_only, sink: Sink::Store })
+        Some(R1csBuilder { a: Vec::new(), b: Vec::new(), c: Vec::new(), rows: 0, n_vars, io_len: io.len(), next_var: cols / 2, z,
+            sizing_trace: compact.then(Vec::new), values_only, unsat: 0, sink: Sink::Store })
     }
     /// ⭐ A STREAMING builder ([`Sink`]): the same constraints and assignment as [`R1csBuilder::new`], its entries folded into
     /// `sink` as they are made instead of laid. Read the result with [`R1csBuilder::finish_stream`].
     pub fn new_streaming(n_vars: usize, io: &[Fa4], sink: Sink) -> Option<Self> {
-        let mut b = Self::with_mode(n_vars, io, false)?;
+        let mut b = Self::new(n_vars, io)?;
         b.sink = sink;
         Some(b)
     }
@@ -228,15 +242,36 @@ impl R1csBuilder {
     pub fn last_var(&self) -> usize {
         self.next_var - 1
     }
+    /// The first `len` cells of the witness half as assigned so far (a values-only run's trace included): what `finish`
+    /// hands out as `w`, cut to the cells a layout allocated. ⭐ ORDER-SHAPE MEMO reads it to lay a dealing's witness under
+    /// a shape built once; the shape's own `is_satisfied` decides whether it fits.
+    #[must_use]
+    pub fn witness_values(&self, len: usize) -> Vec<Fa4> {
+        let half = 1usize << (self.n_vars - 1);
+        let len = len.min(half);
+        if let Some(trace) = &self.sizing_trace {
+            let mut prefix = trace[..len.min(trace.len())].to_vec();
+            prefix.resize(len, Fa4::ZERO);
+            return prefix;
+        }
+        self.z[half..half + len].to_vec()
+    }
+    fn put_value(&mut self, col: usize, value: Fa4) {
+        if let Some(trace) = &mut self.sizing_trace {
+            if col < (1usize << self.n_vars) {
+                trace.push(value);
+            }
+        } else if let Some(cell) = self.z.get_mut(col) {
+            *cell = value;
+        }
+    }
     /// `out = x · y`: one constraint, one new witness variable holding the product. Past the witness half the
     /// variable is still allocated (so `finish` can refuse the overflow) but no value is written.
     pub fn mul(&mut self, x: &Lc, y: &Lc) -> Lc {
         let out = self.next_var;
         self.next_var += 1;
         let v = x.eval(&self.z) * y.eval(&self.z);
-        if out < self.z.len() {
-            self.z[out] = v;
-        }
+        self.put_value(out, v);
         self.rows += 1;
         if self.values_only {
             return Lc::constant(v); // §M6-E: a term-free wire carrying the value
@@ -252,9 +287,7 @@ impl R1csBuilder {
     pub fn witness(&mut self, v: Fa4) -> Lc {
         let out = self.next_var;
         self.next_var += 1;
-        if out < self.z.len() {
-            self.z[out] = v;
-        }
+        self.put_value(out, v);
         if self.values_only {
             return Lc::constant(v); // §M6-E
         }
@@ -266,7 +299,9 @@ impl R1csBuilder {
     }
     /// `x · y == z` for wires that already exist: one constraint, no allocation.
     pub fn constrain(&mut self, x: &Lc, y: &Lc, z: &Lc) {
-        if !self.values_only {
+        if self.values_only {
+            self.unsat += usize::from(x.eval(&self.z) * y.eval(&self.z) != z.eval(&self.z));
+        } else {
             let row = self.rows;
             self.put(0, row, x);
             self.put(1, row, y);
@@ -276,7 +311,9 @@ impl R1csBuilder {
     }
     /// `x == y`: one constraint `(x)·(1) = (y)`.
     pub fn enforce_eq(&mut self, x: &Lc, y: &Lc) {
-        if !self.values_only {
+        if self.values_only {
+            self.unsat += usize::from(x.eval(&self.z) != y.eval(&self.z));
+        } else {
             let row = self.rows;
             self.put(0, row, x);
             self.put1(1, row, 0, Fa4::ONE);
@@ -286,6 +323,11 @@ impl R1csBuilder {
     }
     pub fn constraints(&self) -> usize {
         self.rows
+    }
+    /// A values-only run's count of constraints that do not hold (see the `unsat` field); 0 for every other run.
+    #[must_use]
+    pub fn unsatisfied(&self) -> usize {
+        self.unsat
     }
     /// The assignment built so far (`z`), for pins that compare wire values with a native computation.
     pub fn assignment(&self) -> &[Fa4] {
@@ -325,7 +367,69 @@ fn internal_matrix() -> [[Fa4; WIDTH]; WIDTH] {
     layer_matrix(|s| GenericPoseidon2LinearLayersKoalaBear::internal_linear_layer(s))
 }
 fn apply_linear(m: &[[Fa4; WIDTH]; WIDTH], s: &[Lc; WIDTH]) -> [Lc; WIDTH] {
-    core::array::from_fn(|i| (0..WIDTH).fold(Lc::default(), |acc, j| acc.add(&s[j].scale(m[i][j]))))
+    // Partial rounds reuse most columns on every wire. Index the common
+    // case in fixed scratch space for this row only. A slot is a hint,
+    // never a column identity. Collisions use the full sparse search.
+    const SLOTS: usize = 128;
+    let capacity = s.iter().map(|wire| wire.terms.len()).max().unwrap_or(0).max(WIDTH);
+    core::array::from_fn(|i| {
+        let mut out = Lc { constant: Fa4::ZERO, terms: Vec::with_capacity(capacity) };
+        let mut slots = [usize::MAX; SLOTS];
+        for (wire, &k) in s.iter().zip(&m[i]) {
+            if k == Fa4::ZERO { continue; }
+            out.constant += wire.constant * k;
+            let mut cancelled = false;
+            for &(col, value) in &wire.terms {
+                let slot = &mut slots[col % SLOTS];
+                let pos = if *slot == usize::MAX {
+                    None
+                } else if out.terms[*slot].0 == col {
+                    Some(*slot)
+                } else {
+                    out.terms.iter().position(|(j, _)| *j == col)
+                };
+                let term = value * k;
+                if let Some(j) = pos {
+                    out.terms[j].1 += term;
+                    cancelled |= out.terms[j].1 == Fa4::ZERO;
+                } else {
+                    *slot = out.terms.len();
+                    out.terms.push((col, term));
+                    cancelled |= term == Fa4::ZERO;
+                }
+            }
+            // Only compact between wires, as a later term of this wire
+            // can restore a zero. Rebuild all indices after compaction.
+            if cancelled {
+                out.terms.retain(|(_, v)| *v != Fa4::ZERO);
+                slots.fill(usize::MAX);
+                for (j, &(col, _)) in out.terms.iter().enumerate() {
+                    slots[col % SLOTS] = j;
+                }
+            }
+        }
+        out
+    })
+}
+
+// The two matrices are immutable columns of the native layers. Constant
+// wires can run that same linear map directly. The round schedule and
+// each constraint, including all cube witnesses, stay in the builder.
+fn linear_layer<const EXTERNAL: bool>(s: &[Lc; WIDTH]) -> [Lc; WIDTH] {
+    if s.iter().all(|x| x.terms.is_empty()) {
+        let mut words: [Fa4; WIDTH] = core::array::from_fn(|i| s[i].constant);
+        if EXTERNAL {
+            GenericPoseidon2LinearLayersKoalaBear::external_linear_layer(&mut words);
+        } else {
+            GenericPoseidon2LinearLayersKoalaBear::internal_linear_layer(&mut words);
+        }
+        return words.map(Lc::constant);
+    }
+    type Matrix = [[Fa4; WIDTH]; WIDTH];
+    static EXT: std::sync::OnceLock<Matrix> = std::sync::OnceLock::new();
+    static INT: std::sync::OnceLock<Matrix> = std::sync::OnceLock::new();
+    let m = if EXTERNAL { EXT.get_or_init(external_matrix) } else { INT.get_or_init(internal_matrix) };
+    apply_linear(m, s)
 }
 fn cube(b: &mut R1csBuilder, x: &Lc) -> Lc {
     let sq = b.mul(x, x);
@@ -355,23 +459,22 @@ impl P2Consts {
 /// Poseidon2-16 on wires, `p3_poseidon2_air::generation`'s schedule exactly, with `p2`'s constants.
 pub fn poseidon2_permutation(b: &mut R1csBuilder, p2: &P2Consts, state: &[Lc; WIDTH]) -> [Lc; WIDTH] {
     let (initial, terminal, internal) = (&p2.initial, &p2.terminal, &p2.internal);
-    let (m_ext, m_int) = (external_matrix(), internal_matrix());
-    let mut s = apply_linear(&m_ext, state);
+    let mut s = linear_layer::<true>(state);
     for round in initial.iter() {
         for i in 0..WIDTH {
             s[i] = cube(b, &s[i].add_const(round[i]));
         }
-        s = apply_linear(&m_ext, &s);
+        s = linear_layer::<true>(&s);
     }
     for &c in internal.iter() {
         s[0] = cube(b, &s[0].add_const(c));
-        s = apply_linear(&m_int, &s);
+        s = linear_layer::<false>(&s);
     }
     for round in terminal.iter() {
         for i in 0..WIDTH {
             s[i] = cube(b, &s[i].add_const(round[i]));
         }
-        s = apply_linear(&m_ext, &s);
+        s = linear_layer::<true>(&s);
     }
     s
 }
@@ -382,7 +485,6 @@ pub fn poseidon2_permutation(b: &mut R1csBuilder, p2: &P2Consts, state: &[Lc; WI
 /// [`poseidon2_permutation`]; the blend is linear, so it adds no constraint.
 pub fn poseidon2_permutation_blend(b: &mut R1csBuilder, blend: &[(&P2Consts, Lc)], state: &[Lc; WIDTH]) -> [Lc; WIDTH] {
     assert!(!blend.is_empty(), "a blend names at least one instance");
-    let (m_ext, m_int) = (external_matrix(), internal_matrix());
     let half = blend[0].0.initial.len();
     let partial = blend[0].0.internal.len();
     let full_const = |round: usize, i: usize, terminal: bool| -> Lc {
@@ -394,22 +496,22 @@ pub fn poseidon2_permutation_blend(b: &mut R1csBuilder, blend: &[(&P2Consts, Lc)
     let partial_const = |round: usize| -> Lc {
         blend.iter().fold(Lc::default(), |acc, (p2, w)| acc.add(&w.scale(p2.internal[round])))
     };
-    let mut s = apply_linear(&m_ext, state);
+    let mut s = linear_layer::<true>(state);
     for round in 0..half {
         for i in 0..WIDTH {
             s[i] = cube(b, &s[i].add(&full_const(round, i, false)));
         }
-        s = apply_linear(&m_ext, &s);
+        s = linear_layer::<true>(&s);
     }
     for round in 0..partial {
         s[0] = cube(b, &s[0].add(&partial_const(round)));
-        s = apply_linear(&m_int, &s);
+        s = linear_layer::<false>(&s);
     }
     for round in 0..half {
         for i in 0..WIDTH {
             s[i] = cube(b, &s[i].add(&full_const(round, i, true)));
         }
-        s = apply_linear(&m_ext, &s);
+        s = linear_layer::<true>(&s);
     }
     s
 }
@@ -924,6 +1026,66 @@ mod tests {
         }
         let (r1cs, w) = b.finish().expect("296 witness cells fit a 512-wide witness half");
         (r1cs, w, out)
+    }
+
+    #[test]
+    fn sizing_tracks_only_used_cells_and_matches_every_permutation_wire() {
+        let io = input(0x51de);
+        let p2 = P2Consts::for_seed(crate::whir_rec_block::REC_DECIDER_SEED);
+        let mut sparse = R1csBuilder::new_sizing(24, &io).expect("publics fit");
+        let mut dense = R1csBuilder::new(10, &io).expect("reference");
+        for b in [&mut sparse, &mut dense] {
+            let state = core::array::from_fn(|i| b.io(i));
+            let out = poseidon2_permutation(b, &p2, &state);
+            b.enforce_eq(&out[0], &out[0].add_const(Fa4::ONE));
+        }
+        let used = dense.last_var() + 1 - (1 << 9);
+        assert_eq!(sparse.last_var() + 1 - (1 << 23), used);
+        assert_eq!(sparse.constraints(), dense.constraints());
+        assert_eq!(sparse.unsatisfied(), 1);
+        assert_eq!(sparse.witness_values(used), dense.witness_values(used));
+        eprintln!("sizing public allocation {} words, used witness {}", sparse.z.capacity(), used);
+        assert!(sparse.z.capacity() <= 1 + io.len());
+        assert_eq!(sparse.sizing_trace.as_ref().unwrap().len(), used);
+        assert!(sparse.finish().is_none());
+        for count in [0, 1, 3, 4, 5] {
+            let mut compact = R1csBuilder::new_sizing(3, &[]).unwrap();
+            let mut full = R1csBuilder::new_values_only(3, &[]).unwrap();
+            for i in 0..count {
+                compact.witness(Fa4::from_u32(i + 5));
+                full.witness(Fa4::from_u32(i + 5));
+            }
+            assert_eq!(compact.last_var(), full.last_var());
+            assert_eq!(compact.witness_values(7), full.witness_values(7));
+        }
+    }
+
+    #[test]
+    fn linear_layers_keep_sparse_order_even_after_cancellation() {
+        let mut mix = internal_matrix();
+        mix[0] = [Fa4::ONE; WIDTH];
+        let mut wires = core::array::from_fn(|i| Lc::var(i % 5).add_const(Fa4::from_usize(i)));
+        wires[3] = Lc::var(0).scale(-Fa4::ONE);
+        for m in [mix, internal_matrix(), external_matrix()] {
+            for (i, got) in apply_linear(&m, &wires).iter().enumerate() {
+                let old = (0..WIDTH).fold(Lc::default(), |acc, j| acc.add(&wires[j].scale(m[i][j])));
+                assert_eq!((got.constant, &got.terms), (old.constant, &old.terms));
+            }
+        }
+    }
+
+    #[test]
+    fn colliding_columns_keep_order_through_deletion_and_reinsertion() {
+        let mut wires: [Lc; WIDTH] = core::array::from_fn(|_| Lc::default());
+        wires[0].terms = vec![(7, Fa4::ONE), (135, Fa4::TWO), (8, Fa4::ONE), (263, Fa4::ONE)];
+        wires[1].terms = vec![(7, -Fa4::ONE), (135, -Fa4::TWO), (135, Fa4::ONE)];
+        wires[2].terms = vec![(7, Fa4::TWO), (263, -Fa4::ONE), (8, Fa4::ONE)];
+        for m in [[[Fa4::ONE; WIDTH]; WIDTH], internal_matrix(), external_matrix()] {
+            for (row, got) in m.iter().zip(apply_linear(&m, &wires)) {
+                let want = wires.iter().zip(row).fold(Lc::default(), |out, (wire, &k)| out.add(&wire.scale(k)));
+                assert_eq!((got.constant, got.terms), (want.constant, want.terms));
+            }
+        }
     }
 
     /// ⭐⭐⭐ THE DIFFERENTIAL PIN: the gadget IS the production permutation, wire for wire.

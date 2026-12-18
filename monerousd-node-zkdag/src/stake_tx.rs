@@ -47,6 +47,9 @@ pub struct StakeHeader {
     /// The bound `paid ≤ inflow` is read by every node against its own epoch-`e_now` pool snapshot
     /// (`PegLedger::stakers_pool_snapshot`): no field here states the pool (the pools are served to nobody).
     pub new_paid_commit: Digest4,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this spend states (its `nullifier` is the input note's tag for it; the leg's wrapper
+    /// evidence must state the same epoch, `Node::canon_absence_refusal`). Named apart from the stake's own `e_now`.
+    pub tag_epoch: u64,
 }
 
 /// The EXACT payload type: header, the stake carrier, the supply carrier, the membership carrier, the membership tip, the
@@ -118,7 +121,8 @@ pub fn decode(payload: &[u8]) -> Option<StakeDecoded> {
     {
         return None;
     }
-    if stake_carrier.is_empty() || supply_carrier.is_empty() || membership_carrier.is_empty() {
+    // NAMES-CANON-REST (2026-11-29): under the constant chain the member leg is empty by construction (the wrapper is the proof)
+    if stake_carrier.is_empty() || supply_carrier.is_empty() || (membership_carrier.is_empty() && !crate::params::canon_live()) {
         return None;
     }
     if h.leaf_commit == usdm_decider::poseidon2_compress::zero_digest()
@@ -140,6 +144,7 @@ pub fn statement(h: &StakeHeader) -> Option<usdm_decider::whir_rec_block::StakeO
         nullifier: crate::spend_frontier::cm_bytes_to_root(&h.nullifier)?,
         leaf_commit: h.leaf_commit,
         reward_commit: h.reward_commit,
+        tag_epoch: h.tag_epoch,
         reward: 0,
         out1_value: 0,
     })
@@ -192,7 +197,9 @@ pub fn request_parts(req: &crate::peg_attest::PegRequest) -> Option<(StakeHeader
     if recs.len() != 2 || recs[0].0[..] != out0[..32] || recs[1].0[..] != out1[..32] {
         return None;
     }
-    if req.recipient[12..].iter().any(|b| *b != 0) {
+    // ⭐ B4: bytes 12..20 state the spend's epoch; the rest stay zero
+    let tag_epoch = u64::from_le_bytes(req.recipient[12..20].try_into().ok()?);
+    if req.recipient[20..].iter().any(|b| *b != 0) {
         return None;
     }
     let e_now = u64::from_le_bytes(req.recipient[..8].try_into().ok()?);
@@ -206,6 +213,7 @@ pub fn request_parts(req: &crate::peg_attest::PegRequest) -> Option<(StakeHeader
         leaf_commit: req.leaf_commit,
         reward_commit: req.delta_commit,
         new_paid_commit: usdm_decider::poseidon2_compress::zero_digest(),
+        tag_epoch,
     };
     Some((h, out0.to_vec(), out1.to_vec(), recs.into_iter().map(|(_, c)| c).collect()))
 }

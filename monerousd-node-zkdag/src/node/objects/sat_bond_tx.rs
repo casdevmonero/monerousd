@@ -47,6 +47,10 @@ pub fn decide_chain_sat_bond(
     if decided_in_step.contains(&t.vid) {
         return SatBondApply::Refused("a second bond for one validator in one block");
     }
+    // ⛔ A-F185: the bonds this step already decided seat first, so their new keys take their slots before this one's
+    if !node.validators().custody_kem_has_room_with(&t.vid, decided_in_step) {
+        return SatBondApply::Refused("the custody key table is full: a new custodian's key could not be registered, so its weight cannot seat");
+    }
     if let Some(why) = sat_bond_refusal(node, &t, crate::respend::MemberDoor::Fold) {
         eprintln!("[sat-bond] refused at the fold: {why}"); // DIGITAL-CASH-PRIVACY-REVIEWED: a static reason
         return SatBondApply::Refused(why);
@@ -56,6 +60,7 @@ pub fn decide_chain_sat_bond(
         weight: u128::from(t.weight),
         locked_note: t.notes[0].clone(),
         rebond: t.rebond.is_some(),
+        custody: t.custody.clone(),
     })
 }
 
@@ -68,6 +73,9 @@ pub fn decide_chain_sat_bond(
 /// custodian's custody seat is drawn under (`custody_vaults::draw_seat`), which the bonder does not choose.
 /// `at_tick` is the carrying block's chain tick (`Node::chain_tick_at`): the anchor the stake lock, a time, is read from
 /// (A-F60 — never a blue score read as if blocks came at the target pace).
+/// CHAIN-OBJECT: the SAT bond object a folded block carries, as the fold's objects step decided it; its one caller is the fold's
+/// bond step (`Node::bond_step_at_fold`), so every validator-set write here (the seat, its custody keys, its KEM key, its lock)
+/// happens at the fold, journalled by that step.
 pub fn seat_sat_bond(node: &mut crate::node::Node, s: &SatSeat, at_tick: u64, seat_entropy: &[u8; 32]) -> bool {
     let seated = if s.rebond {
         // §9: the locked note was consumed into the new one — the seat's custody weight becomes the new total
@@ -79,15 +87,26 @@ pub fn seat_sat_bond(node: &mut crate::node::Node, s: &SatSeat, at_tick: u64, se
         eprintln!("[sat-bond] ⛔ a bond the objects step decided was refused by the set — {e:?}"); // a static reason
         return false;
     }
+    // ⛔⛔ SAT-BOND-CARRIES-CUSTODY (A-F185): the seat registers the keys its bond signed, in the same bond step (the step's journal saves
+    // the vid's whole state, custody and encapsulation key included, so a refused fold or a reorg takes them back with the seat). The
+    // door refused a bond whose key the table could not keep (`custody_kem_has_room`), so no custody weight seats keyless.
+    node.register_validator_custody(s.vid, s.custody.secp33.clone(), s.custody.ed32);
+    node.register_custody_kem(s.vid, s.custody.kem_ek.clone());
     node.lock_bond_note(s.vid, s.locked_note.clone(), at_tick);
     eprintln!("[sat-bond] a SAT custody bond SEATED from the block"); // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string
     true
 }
 
 /// Every reason a bond is refused, at either door; `None` = admissible here.
-pub(crate) fn sat_bond_refusal(node: &crate::node::Node, t: &SatBondTx, door: crate::respend::MemberDoor) -> Option<&'static str> {
+pub fn sat_bond_refusal(node: &crate::node::Node, t: &SatBondTx, door: crate::respend::MemberDoor) -> Option<&'static str> {
     if !t.is_authorised(&crate::pqauth::MlDsaVerifier) {
-        return Some("the bond is not signed by the key it seats");
+        // ⛔ A-F185: the statement binds the custody header, so a bond with unusable keys has no statement and lands here too
+        return Some("the bond is not signed by the key it seats, over the custody keys it registers");
+    }
+    // ⛔⛔ A-F185: custody weight seats only with keys the table keeps: past PEG_ATTEST_SEALED_MAX custodians a new id's key would be
+    // dropped (`register_custody_kem`), and its weight would sit in every mint's and redeem's denominator unable to attest
+    if !node.validators().custody_kem_has_room(&t.vid) {
+        return Some("the custody key table is full: a new custodian's key could not be registered, so its weight cannot seat");
     }
     if !t.weld_is_authorised() {
         return Some("the carrier does not lock exactly the stated weight in SAT");
@@ -97,7 +116,18 @@ pub(crate) fn sat_bond_refusal(node: &crate::node::Node, t: &SatBondTx, door: cr
     };
     // §19: a tuple-bearing bond carries the member leg — judged by the ONE dispatcher (`bond_membership_verdict`, the
     // asset door's `asset_member_leg_verdict`); a tuple-less one is the one-step form (a fixture's) until batch 16.
-    let member_ok = if t.member_tuple.is_empty() {
+    // BOND-LEG-RETIRED (lane speed5-b4, 2026-11-28; the class of memory "MEMBER LEG RETIRED UNDER CANON"): under the constant
+    // chain a spend carries NO member leg: its membership and its absence are the spender's absence wrapper. MEASURED (the bridge
+    // proof on c482bff0): a wallet bond reached the node with an empty leg and was refused MALFORMED_SAT_BOND at the route, and
+    // this door would then refuse it ("membership does not verify"). Under the switch: at ADMIT the call's wrapper must hold
+    // (`Node::canon_leg_holds`, as the cash-out and relayed-stake doors check since 572f3971); at the FOLD the fold's per-leg
+    // wrapper rule judges this tag (`chain_object` TagRole::Leg). AI RESISTANT (a): the wrapper is a proof every node checks.
+    let member_ok = if crate::params::canon_live() {
+        match door {
+            crate::respend::MemberDoor::Admit => node.canon_leg_holds(&t.nullifier, &t.leaf_commit, t.tag_epoch),
+            crate::respend::MemberDoor::Fold => true,
+        }
+    } else if t.member_tuple.is_empty() {
         node.verify_membership_carrier_one_step(
             &t.membership_carrier,
             t.leaf_commit,
@@ -117,7 +147,11 @@ pub(crate) fn sat_bond_refusal(node: &crate::node::Node, t: &SatBondTx, door: cr
         }
     };
     if !member_ok {
-        return Some("the bonded note's membership does not verify against this node's own record roots");
+        return Some(if crate::params::canon_live() {
+            "the bond carries no absence wrapper this node accepts for its note (canon_absence_hex: send a fresh one at a recent record end)"
+        } else {
+            "the bonded note's membership does not verify against this node's own record roots"
+        });
     }
     let already_spent = match door {
         crate::respend::MemberDoor::Admit => node.sparse_spent_verdict(&t.nullifier) == crate::nf_sparse::SpentVerdict::Spent,

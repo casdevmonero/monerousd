@@ -254,13 +254,31 @@
       $('statReady').textContent = onTestnet ? 'yes' : 'no';
       if (!onTestnet) setStatus('This node is not on testnet — the faucet is hard-disabled (TESTNET_ONLY). It never exists on mainnet.', 'err');
     }
+    // ⭐ THE PAGE ASKS AGAIN UNTIL ITS NODE ANSWERS (lane eco, 2026-12-07; app-faucet on real nodes: "#statNet never showed
+    // testnet"). The status was read once, at load: one late or missing answer (a node busy in a fold step, a node still
+    // starting) left the page with no network until a person pressed Refresh, and a reply that named no network (the site
+    // host's 503 "UNAVAILABLE") went through the gate as "This node is not on testnet", which was false. Now a reply that names
+    // no network is no answer: the page says it is reaching the node and asks again, sooner first (2 s, doubling to 30 s), for
+    // as long as it is open; the first answer that names a network ends the asking. Refresh asks at once.
+    let statusRetry = null, statusRetryMs = 2000, reachingShown = false;
     async function loadStatus(){
-      try {
-        const s = await api('/api/faucet/status');
-        applyNetGate(s.network);
-        $('statReady').textContent = s.ready ? 'yes' : 'no';
-        $('statDemo').textContent = usdm(s.demo_balance) + ' USDm';
-      } catch (e) { setStatus('Node unreachable.', 'err'); }
+      if (statusRetry) { clearTimeout(statusRetry); statusRetry = null; }
+      let s = null;
+      try { s = await api('/api/faucet/status'); } catch (e) { s = null; }
+      if (!s || typeof s.network !== 'string' || !s.network) {
+        $('statNet').textContent = '…';
+        $('dripBtn').disabled = true;
+        setStatus('Reaching your node… asking again in ' + Math.round(statusRetryMs / 1000) + ' s.');
+        reachingShown = true;
+        statusRetry = setTimeout(loadStatus, statusRetryMs);
+        statusRetryMs = Math.min(statusRetryMs * 2, 30000);
+        return;
+      }
+      statusRetryMs = 2000;
+      if (reachingShown) { setStatus(''); reachingShown = false; }
+      applyNetGate(s.network);
+      $('statReady').textContent = s.ready ? 'yes' : 'no';
+      $('statDemo').textContent = usdm(s.demo_balance) + ' USDm';
     }
     // The amount field is in USDm (100 = 100 USDm); convert to the node's atomic drip unit (1 USDm = 1e8) at submit.
     function amountUsdm(){ return Math.max(0, parseFloat($('amtInput').value) || 0); }

@@ -14,7 +14,7 @@
 
 use crate::fixed::FixedBytes;
 use crate::net::{
-    chunk_payload, cover_cell, is_cover, CoverScheduler, NetError, Reassembler, CELL_SIZE,
+    chunk_payload, is_cover, CoverScheduler, NetError, Reassembler, CELL_SIZE,
 };
 
 /// Cells emitted per constant-rate slot. The wire shows a CONSTANT, load-independent burst every
@@ -68,11 +68,11 @@ const DELIVERY_LEDGER_CAP: usize = 512;
 /// cell re-asks (ChunkReq), re-gossips, or resyncs; that is already how every lost Tor cell is handled.
 /// Worst case per peer pump: 4,096 × CELL_SIZE (4,096 B) = 16 MB, a protocol constant, forever.
 /// O1-FOOTPRINT-REVIEWED: the queue can never hold more than this, whatever any producer does.
-pub(crate) const OUTBOUND_CELLS_MAX: usize = 4096;
+pub const OUTBOUND_CELLS_MAX: usize = 4096;
 /// Re-askable bulk (serves, beacons, gossip echoes) stops 512 cells short of the absolute bound so that
 /// consensus and user cells (blocks, txs, votes, asks, letters) still ride through a queue that bulk has
 /// filled — a reserve, not an exemption: past `OUTBOUND_CELLS_MAX` every class is refused.
-pub(crate) const OUTBOUND_BULK_MAX: usize = OUTBOUND_CELLS_MAX - 512;
+pub const OUTBOUND_BULK_MAX: usize = OUTBOUND_CELLS_MAX - 512;
 use crate::protocol::WireMsg;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -171,6 +171,26 @@ pub trait CellTransport {
     fn mix_request_to(&self, _addr: &str, _req: &[u8]) -> bool {
         false
     }
+    /// ⭐ SOLSTICE V6b — one direct-receive ask (`arti_transport::is_direct_ask`) to the receive onion `addr`, on the charge's
+    /// SESSION: stripe `i` of a charge rides the stream its stage opened (one circuit per stripe, kept open for the charge's
+    /// life), so the tap's PAY needs no fresh circuit or rendezvous. Default: refused.
+    fn direct_session_send(&self, _addr: &str, _req: &[u8]) -> bool {
+        false
+    }
+    /// ⭐⭐ FIN-ASK-PREP — keep ONE PREPARED STREAM to each of `hosts` (the members of the committee this node's next spend will ask),
+    /// each on a circuit of its own, so the tap's lock ask needs no rendezvous; streams to any other host are closed. Default:
+    /// nothing (a transport that cannot aim at an address prepares nothing, and its asks dial as before).
+    fn lock_prepare(&self, _hosts: &[String]) {}
+    /// ⭐⭐ FIN-ASK-HUB — forward one lock ask, as the committee's hub, to member `host` on this node's KEPT hub stream (one circuit a
+    /// member, several streams on it); its answer page joins the bulk inbox. Default: refused.
+    fn hub_forward(&self, _host: &str, _req: &[u8]) -> bool {
+        false
+    }
+    /// ⭐⭐ FIN-ASK-HUB — one payment's ask to its committee's hub and a streamed collect on each stripe, on that payment's own
+    /// prepared streams (fresh ones when none is open); every lock frame joins the bulk inbox as a lock page. Default: refused.
+    fn hub_collect(&self, _host: &str, _ask: &[u8], _collects: &[Vec<u8>]) -> bool {
+        false
+    }
     /// ⭐ DB-308 — how many BLOCK-PAGE asks (the inventory and its GETDATA, one in flight at a time) have ENDED WITH
     /// NOTHING DELIVERED since this transport started: a connect timeout, a stream error, a backoff return, a bad frame.
     /// The runtime reads it when its one ask leaves; a larger count later means that ask is over and the ids it named
@@ -179,6 +199,11 @@ pub trait CellTransport {
     /// ask silently (loopback, the in-process hub) never moves it, and the runtime's backstop still covers it.
     fn block_page_asks_lost(&self) -> u64 {
         0
+    }
+    /// True while the transport still owns a certified sync transfer.
+    /// Unrelated block pages cannot extend a lost transfer's lifetime.
+    fn sync_bundle_in_flight(&self) -> bool {
+        false
     }
     /// ⭐ DB-326 — keep ONE `FOLLOW` ask (kind 20) outstanding to each followed peer host. The transport owns the per-host
     /// bookkeeping: a host with a follow in flight is skipped, so the runtime may offer the ask every tick. Returns how
@@ -255,6 +280,11 @@ pub trait CellTransport {
     fn send_cell_kind(&self, cell: Vec<u8>, kind: u8) -> Result<(), NetError> {
         let _ = kind;
         self.send_cell(cell)
+    }
+    /// Borrow one scheduled cell until the send returns. Queuing transports
+    /// retain their own bytes. The caller keeps the original for retry.
+    fn send_cell_ref(&self, cell: &[u8], kind: u8) -> Result<(), NetError> {
+        self.send_cell_kind(cell.to_vec(), kind)
     }
     /// Non-blocking receive of the next cell from the peer, if one has arrived.
     fn recv_cell(&self) -> Option<Vec<u8>>;
@@ -835,10 +865,39 @@ impl CellTransport for MultiTransport {
             leg.exclude_link(link);
         }
     }
+    /// ⛔⛔ A-F207 (lane o1, 2026-12-02; docs/LOCK-FINAL-DEEP-AUDIT-20261202.md) — THE LOCK ASKS, THE HUB AND THE DIRECT LEG ARE FORWARDED,
+    /// never the trait default. This production wrapper (`serve.rs`: mix, arti, BLE) inherited `false` / no-op for all five, so on EVERY
+    /// serving node a payer's lock asks and hub collects never left — MEASURED (run 33's fin-lock on the launched rig, 908f878a7, 15:2x-15:5x):
+    /// "1 member ask(s) due, 0 left … 0 asked at the hub" every tick with the member addressed and Tor up, and node 1 received no ask — a
+    /// payer's direct ask to a payee's receive onion never left (V6b), and no lock stream was ever prepared (FIN-ASK-PREP). The inert-wrapper
+    /// class `bulk_serve_slot` records above, a fourth time; census S-WRAPPER-FORWARDS (secure.py) now holds the wrapper to every defaulted
+    /// trait method. First leg that accepts wins (only the arti leg dials onions); a prepare goes to every leg that is on.
+    fn mix_request_to(&self, addr: &str, req: &[u8]) -> bool {
+        self.legs.iter().enumerate().any(|(i, leg)| self.leg_on(i) && leg.mix_request_to(addr, req))
+    }
+    fn direct_session_send(&self, addr: &str, req: &[u8]) -> bool {
+        self.legs.iter().enumerate().any(|(i, leg)| self.leg_on(i) && leg.direct_session_send(addr, req))
+    }
+    fn lock_prepare(&self, hosts: &[String]) {
+        for (i, leg) in self.legs.iter().enumerate() {
+            if self.leg_on(i) {
+                leg.lock_prepare(hosts);
+            }
+        }
+    }
+    fn hub_forward(&self, host: &str, req: &[u8]) -> bool {
+        self.legs.iter().enumerate().any(|(i, leg)| self.leg_on(i) && leg.hub_forward(host, req))
+    }
+    fn hub_collect(&self, host: &str, ask: &[u8], collects: &[Vec<u8>]) -> bool {
+        self.legs.iter().enumerate().any(|(i, leg)| self.leg_on(i) && leg.hub_collect(host, ask, collects))
+    }
     /// DB-308: every leg's lost block-page asks. Only a bulk leg ever moves its count; a wrapper that inherited the
     /// default 0 would hide every loss from the runtime (the inert-wrapper class `bulk_serve_slot` records).
     fn block_page_asks_lost(&self) -> u64 {
         self.legs.iter().fold(0u64, |acc, leg| acc.saturating_add(leg.block_page_asks_lost()))
+    }
+    fn sync_bundle_in_flight(&self) -> bool {
+        self.legs.iter().enumerate().any(|(i, leg)| self.leg_on(i) && leg.sync_bundle_in_flight())
     }
     /// DB-326: every leg with a bulk lane follows its own hosts; the wrapper must forward, never inherit the default 0.
     fn bulk_follow_request(&self, req: &[u8]) -> usize {
@@ -1114,6 +1173,22 @@ impl<T: CellTransport> CellChannel<T> {
     pub fn mix_request_to(&self, addr: &str, req: &[u8]) -> bool {
         self.transport.mix_request_to(addr, req)
     }
+    /// V6b — see [`CellTransport::direct_session_send`].
+    pub fn direct_session_send(&self, addr: &str, req: &[u8]) -> bool {
+        self.transport.direct_session_send(addr, req)
+    }
+    /// FIN-ASK-PREP — see [`CellTransport::lock_prepare`].
+    pub fn lock_prepare(&self, hosts: &[String]) {
+        self.transport.lock_prepare(hosts);
+    }
+    /// FIN-ASK-HUB — see [`CellTransport::hub_forward`].
+    pub fn hub_forward(&self, host: &str, req: &[u8]) -> bool {
+        self.transport.hub_forward(host, req)
+    }
+    /// FIN-ASK-HUB — see [`CellTransport::hub_collect`].
+    pub fn hub_collect(&self, host: &str, ask: &[u8], collects: &[Vec<u8>]) -> bool {
+        self.transport.hub_collect(host, ask, collects)
+    }
     /// This node's own dialable address, when its transport has one (the entry-mix coordinator announces it).
     pub fn own_address(&self) -> Option<String> {
         self.transport.peering().own_address()
@@ -1131,6 +1206,9 @@ impl<T: CellTransport> CellChannel<T> {
     /// DB-308: the transport's lost block-page ask count (see `CellTransport::block_page_asks_lost`).
     pub fn block_page_asks_lost(&self) -> u64 {
         self.transport.block_page_asks_lost()
+    }
+    pub fn sync_bundle_in_flight(&self) -> bool {
+        self.transport.sync_bundle_in_flight()
     }
     /// DB-326: offer the `FOLLOW` ask to every followed host without one in flight (see the trait method).
     pub fn bulk_follow_request(&self, req: &[u8]) -> usize {
@@ -1739,12 +1817,12 @@ impl<T: CellTransport> CellChannel<T> {
         for _ in 0..budget {
             let Some((k, out)) = self.outbound.pop_front() else {
                 self.transport
-                    .send_cell_kind(cover_cell(), CELL_KIND_COVER)?;
+                    .send_cell_ref(&crate::net::COVER_BYTES, CELL_KIND_COVER)?;
                 emitted_cover_this_slot += 1;
                 continue;
             };
             emitted_real_this_slot += 1;
-            if let Err(e) = self.transport.send_cell_kind(out.clone(), k) {
+            if let Err(e) = self.transport.send_cell_ref(&out, k) {
                 self.outbound.push_front((k, out));
                 // DIGITAL-CASH-PRIVACY-REVIEWED: an error kind and a local queue depth. Never a message,
                 // note, amount, key or owner.
@@ -1866,7 +1944,13 @@ impl<T: CellTransport> CellChannel<T> {
                 // The reassembler groups cells by msg_id and self-clears the completed message, so it
                 // is NOT reset here — resetting would drop the in-flight chunks of OTHER concurrently
                 // gossiped messages (the interleaving that produced corrupt "Frankenblock" frames).
-                return Ok(WireMsg::from_wire(&frame).map(Some).unwrap_or(None));
+                // ⭐ A-F338: a frame that does not decode (junk, or a newer message another version sends) is dropped and the
+                // drain goes on to the next cell. Answering `None` for it read "nothing complete yet" to the caller, whose drain
+                // ended there: one peer's undecodable frames held every other message to one a tick.
+                match WireMsg::from_wire(&frame) {
+                    Some(m) => return Ok(Some(m)),
+                    None => continue,
+                }
             }
         }
         Ok(None)
@@ -2238,6 +2322,60 @@ mod tests {
         }
     }
 
+    /// A leg that ACCEPTS every lock ask, hub call and direct send and counts what it was handed — the shape of the arti leg's answer.
+    struct LockAcceptingLeg {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+    impl CellTransport for LockAcceptingLeg {
+        fn send_cell(&self, _cell: Vec<u8>) -> Result<(), NetError> {
+            Ok(())
+        }
+        fn recv_cell(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn mix_request_to(&self, _addr: &str, _req: &[u8]) -> bool {
+            self.calls.lock().unwrap().push("mix_request_to");
+            true
+        }
+        fn direct_session_send(&self, _addr: &str, _req: &[u8]) -> bool {
+            self.calls.lock().unwrap().push("direct_session_send");
+            true
+        }
+        fn lock_prepare(&self, _hosts: &[String]) {
+            self.calls.lock().unwrap().push("lock_prepare");
+        }
+        fn hub_forward(&self, _host: &str, _req: &[u8]) -> bool {
+            self.calls.lock().unwrap().push("hub_forward");
+            true
+        }
+        fn hub_collect(&self, _host: &str, _ask: &[u8], _collects: &[Vec<u8>]) -> bool {
+            self.calls.lock().unwrap().push("hub_collect");
+            true
+        }
+    }
+
+    /// ⛔⛔ A-F207 PIN — THE PRODUCTION WRAPPER HANDS EVERY LOCK ASK, HUB CALL AND DIRECT SEND TO A LEG THAT TAKES IT. On the code before it
+    /// (908f878a7) the census S-WRAPPER-FORWARDS measured all five methods absent from `MultiTransport` (red at 6 sites), so the wrapper
+    /// answered the trait's `false` / no-op (transport.rs, the trait's defaults) and a serving node's lock asks never left — run 33
+    /// fin-lock "1 member ask(s) due, 0 left". This pin itself was not run on that code. A leg that answers no (the mix leg, BLE) comes first, as in `serve.rs`, and
+    /// the one that takes it (the arti leg) second: the wrapper reports the take and the taking leg saw each call once.
+    /// TWO-PARTY-REVIEWED: the wrapper and its legs are one node's transport; the two-party proof (a member receives the ask and the
+    /// payer's node assembles the certificate) is `fin-lock` on real nodes.
+    #[test]
+    fn af207_the_wrapper_forwards_lock_asks_hub_calls_and_direct_sends_to_a_leg_that_takes_them() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let refusing = KindRecordingLeg { seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) };
+        let m = MultiTransport::new(vec![Box::new(refusing), Box::new(LockAcceptingLeg { calls: calls.clone() })]);
+        let onion = "a".repeat(56) + ".onion";
+        assert!(m.mix_request_to(&onion, &[crate::spend_lock::BULK_REQ_KIND_LOCK]), "⛔⛔ a lock ask to a committee member never left the wrapper");
+        assert!(m.hub_collect(&onion, &[1], &[vec![2]]), "⛔⛔ a hub collect never left the wrapper");
+        assert!(m.hub_forward(&onion, &[1]), "⛔ a hub forward never left the wrapper");
+        assert!(m.direct_session_send(&onion, &[1]), "⛔ a direct send to a payee's receive onion never left the wrapper");
+        m.lock_prepare(&[onion.clone()]);
+        let got = calls.lock().unwrap().clone();
+        assert_eq!(got, vec!["mix_request_to", "hub_collect", "hub_forward", "direct_session_send", "lock_prepare"], "⛔ the taking leg did not see each call once");
+    }
+
     /// ⭐ WIRING PIN — the per-cell wire-class tag must SURVIVE the [`MultiTransport`] fan-out.
     ///
     /// Two parties, two sides of the hand-off: the SENDER (the pump side calling the wrapper's tagged
@@ -2333,6 +2471,7 @@ mod tests {
             idle.iter().all(|c| is_cover(c)),
             "an idle slot emits the same-size all-cover burst"
         );
+        assert!(idle.iter().all(|c| c.as_slice() == &[0u8; CELL_SIZE]));
     }
 
     #[test]

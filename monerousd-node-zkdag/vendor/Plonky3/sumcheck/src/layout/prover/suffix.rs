@@ -83,7 +83,7 @@ impl<F: TwoAdicField, EF: ExtensionField<F>> Layout<F, EF> for SuffixProver<F, E
         starting_log_inv_rate: usize,
     ) -> (Self, MT::Commitment, MT::ProverData<CodewordRows<F>>)
     where
-        Dft: TwoAdicSubgroupDft<F>,
+        Dft: TwoAdicSubgroupDft<F> + Sync,
         MT: Mmcs<F>,
         Challenger: CanObserve<MT::Commitment>,
     {

@@ -196,6 +196,32 @@ mod tests {
         assert!(folded > 0, "{what}: setup — nothing folded, the pin proved nothing");
     }
 
+    #[test]
+    fn a_spendable_prefix_waits_for_its_installed_floor_before_it_is_reported_settled() {
+        crate::params::set_canon_live_for_test(Some(true));
+        crate::node::measure_final_step_for_test(true);
+        let mut n = testnet_node();
+        let start = genesis_ts(&n);
+        for i in 1..=crate::node::FINAL_DEPTH + 8 {
+            produce(&mut n, start + i as u64 * 60_000, &format!("settle-{i}"));
+            let _ = n.fold_canonical_records();
+            if i == crate::node::FINAL_DEPTH - 1 {
+                assert!(n.final_fold_step().is_some() && n.canon_index > 0);
+                assert_eq!(n.canon_settled_next(), 0);
+            }
+        }
+        let settled = n.canon_settled_next();
+        assert!(settled > 0 && settled < n.canon_index);
+        let floor = n.floor_final_block().expect("the selected chain now has a floor");
+        let step = n.da_record_ordinal(Node::da_record_id_for_block(&floor, 0)).expect("floor applied");
+        let boundary = n.canon_rewind.iter().find(|(o, _)| *o == step + 1).expect("following step");
+        assert_eq!(settled, boundary.1.0);
+        let saved = n.floor_final.take();
+        assert_eq!(n.canon_settled_next(), 0);
+        n.floor_final = saved;
+        assert_eq!(n.canon_settled_next(), settled);
+    }
+
     /// Both produce a sibling on genesis, then ingest each other's sibling — A holds [a1, b1], B holds
     /// [b1, a1]. Six common blocks later the siblings are below the fold depth on both.
     #[test]

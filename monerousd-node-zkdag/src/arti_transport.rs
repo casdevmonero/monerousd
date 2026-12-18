@@ -107,7 +107,7 @@ use std::collections::VecDeque;
 
 /// The sync handle the node core holds. Cloneable-by-`Arc` internals; `send_cell`/`recv_cell` are non-blocking.
 /// Bound on learned peer onion addresses (the address book). Oldest-out; re-learned from Peer gossip.
-pub(crate) const KNOWN_HOSTS_MAX: usize = 256;
+pub const KNOWN_HOSTS_MAX: usize = 256;
 
 pub struct ArtiOnionTransport {
     /// Cells to broadcast to all peers (sync producer → async broadcaster). Tokio's unbounded sender is callable
@@ -327,6 +327,11 @@ impl CellTransport for ArtiOnionTransport {
     fn block_page_asks_lost(&self) -> u64 {
         BLOCK_PAGE_ASKS_LOST.load(std::sync::atomic::Ordering::Relaxed)
     }
+    fn sync_bundle_in_flight(&self) -> bool {
+        // Slot 3 is reserved for kind 4, including the vouched-only form.
+        // The RAII guard releases it on delivery and on every fetch error.
+        BULK_INFLIGHT[3].load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
     /// ⭐ DB-326 — one FOLLOW per followed host (at most `FOLLOW_HOSTS_MAX`): a host with a follow in flight is skipped,
     /// so the runtime offers the ask every tick and exactly the hosts that need one get it. Host-addressed (review R1):
     /// `bulk_raw_request` hashes an ask onto ONE host, which would follow one peer per process and relay over hops at
@@ -406,11 +411,53 @@ impl CellTransport for ArtiOnionTransport {
     fn mix_request_to(&self, addr: &str, req: &[u8]) -> bool {
         // the two kinds that are one request to one named hidden address on a circuit of their own: an entry-mix
         // registration, and a Veil ask (`veil_lane`: a private read, hosting terms, a payment notice, a put, a proof)
-        let aimed = matches!(req.first(), Some(&crate::entry_mix::BULK_REQ_KIND_MIX) | Some(&crate::veil_lane::BULK_REQ_KIND_VEIL));
-        if !aimed || !addr.ends_with(".onion") {
+        if !is_aimed_request(req) || !addr.ends_with(".onion") {
             return false;
         }
         let Some(ctx) = self.bulk_dial.lock().ok().and_then(|g| g.clone()) else { return false };
+        // ⭐⭐ SC8 subnet sessions: a part ask, a part push and a part-lane sample ride a KEPT stream to the subnet member (one a host,
+        // `SUBNET_SESSION_LIFE`), never a fresh circuit an ask; its answer is a bulk page as below. A stream that fails is dropped
+        // and the ask opens a fresh one once.
+        // ⛔ FIN-CERT-DIRECT D2: a lock ask NEVER rides a kept stream — one stream carrying one payer's several statements would link
+        // that payer's payments at the member (DIGITAL CASH: linkage). Each ask takes a fresh circuit below, so a member learns only
+        // that someone asked for one statement.
+        if is_subnet_ask(req) {
+            let (client, host, req, bulk_in) = (ctx.client.clone(), addr.to_string(), req.to_vec(), self.bulk_in.clone());
+            ctx.handle.spawn(async move {
+                for attempt in 0..2 {
+                    let Some(stream) = subnet_session_stream(&client, &host, attempt > 0).await else { continue };
+                    let mut g = stream.lock().await;
+                    let (r, w) = &mut *g;
+                    match bulk_exchange(r, w, &req).await {
+                        Ok(Some(page)) => {
+                            let _ = bulk_in.deposit(page, None);
+                            return;
+                        }
+                        Ok(None) => return, // the member holds nothing for it: silence, the stream stays
+                        Err(_) => {
+                            drop(g);
+                            subnet_session_forget(&host);
+                        }
+                    }
+                }
+            });
+            return true;
+        }
+        // ⭐⭐ FIN-ASK-PREP: a lock ask takes this host's PREPARED stream when one is open (a circuit of its own, opened before the
+        // tap, carrying nothing but keepalives): its ONE ask, then it closes. None open: a fresh circuit below, as before.
+        if req.first() == Some(&crate::spend_lock::BULK_REQ_KIND_LOCK) {
+            if let Some(slot) = lock_ready_take(addr) {
+                let (req, bulk_in) = (req.to_vec(), self.bulk_in.clone());
+                ctx.handle.spawn(async move {
+                    let mut g = slot.lock().await;
+                    let (r, w) = &mut *g;
+                    if let Ok(Some(page)) = bulk_exchange(r, w, &req).await {
+                        let _ = bulk_in.deposit(page, None);
+                    }
+                });
+                return true;
+            }
+        }
         let (client, host, req, bulk_in) = (ctx.client.clone(), addr.to_string(), req.to_vec(), self.bulk_in.clone());
         ctx.handle.spawn(async move {
             let mut prefs = arti_client::StreamPrefs::new();
@@ -428,6 +475,162 @@ impl CellTransport for ArtiOnionTransport {
             if let Ok(Some(page)) = bulk_exchange(&mut r, &mut w, &req).await {
                 let _ = bulk_in.deposit(page, None);
             }
+        });
+        true
+    }
+    fn lock_prepare(&self, hosts: &[String]) {
+        let Some(ctx) = self.bulk_dial.lock().ok().and_then(|g| g.clone()) else { return };
+        // ⭐⭐ FIN-ASK-HUB: a host listed n times keeps n prepared streams (a hub: one a stripe), each its own circuit
+        let want = |h: &String| hosts.iter().filter(|x| *x == h).count();
+        let missing: Vec<String> = {
+            let mut s = lock_ready();
+            s.retain(|(h, _)| hosts.contains(h));
+            let p = lock_preparing();
+            let mut out = Vec::new();
+            let mut seen: Vec<&String> = Vec::new();
+            for h in hosts.iter().filter(|h| h.ends_with(".onion")) {
+                if seen.contains(&h) {
+                    continue;
+                }
+                seen.push(h);
+                let have = s.iter().filter(|(x, _)| x == h).count() + p.iter().filter(|x| *x == h).count();
+                for _ in have..want(h) {
+                    out.push(h.clone());
+                }
+            }
+            out
+        };
+        for host in missing {
+            lock_preparing().push(host.clone());
+            let client = ctx.client.clone();
+            ctx.handle.spawn(async move {
+                let mut prefs = arti_client::StreamPrefs::new();
+                prefs.set_isolation(arti_client::IsolationToken::new());
+                let conn = tokio::time::timeout(
+                    std::time::Duration::from_secs(bulk_connect_budget_secs()),
+                    client.connect_with_prefs((host.as_str(), crate::net::ONION_BULK_PORT), &prefs),
+                )
+                .await;
+                {
+                    let mut p = lock_preparing();
+                    if let Some(i) = p.iter().position(|h| h == &host) {
+                        p.swap_remove(i);
+                    }
+                }
+                let Ok(Ok(stream)) = conn else { return };
+                let slot: DirectSlot = Arc::new(tokio::sync::Mutex::new(stream.split()));
+                {
+                    let mut s = lock_ready();
+                    if s.len() >= LOCK_READY_MAX {
+                        return;
+                    }
+                    s.push((host.clone(), slot.clone()));
+                }
+                // the keepalive, under the member's read guard, while the stream waits in the pool; it ends once the stream is
+                // taken (its ask) or dropped (a new committee), or a keepalive fails (the stream leaves the pool)
+                loop {
+                    tokio::time::sleep(LOCK_KEEP_EVERY).await;
+                    if !lock_ready().iter().any(|(_, s)| Arc::ptr_eq(s, &slot)) {
+                        return;
+                    }
+                    let mut g = slot.lock().await;
+                    let (r, w) = &mut *g;
+                    if bulk_exchange(r, w, &[crate::spend_lock::BULK_REQ_KIND_LOCK_KEEP]).await.is_err() {
+                        drop(g);
+                        lock_ready().retain(|(_, s)| !Arc::ptr_eq(s, &slot));
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    fn hub_forward(&self, host: &str, req: &[u8]) -> bool {
+        if !host.ends_with(".onion") {
+            return false;
+        }
+        let Some(ctx) = self.bulk_dial.lock().ok().and_then(|g| g.clone()) else { return false };
+        let (client, host, req, bulk_in) = (ctx.client.clone(), host.to_string(), req.to_vec(), self.bulk_in.clone());
+        ctx.handle.spawn(async move {
+            for attempt in 0..2 {
+                let Some(slot) = hub_session_stream(&client, &host, attempt > 0).await else { continue };
+                let mut g = slot.lock().await;
+                let (r, w) = &mut *g;
+                match bulk_exchange(r, w, &req).await {
+                    Ok(Some(page)) => {
+                        let _ = bulk_in.deposit(page, None);
+                        return;
+                    }
+                    Ok(None) => return,
+                    Err(_) => {
+                        drop(g);
+                        hub_session_forget(&host);
+                    }
+                }
+            }
+        });
+        true
+    }
+    fn hub_collect(&self, host: &str, ask: &[u8], collects: &[Vec<u8>]) -> bool {
+        if !host.ends_with(".onion") || collects.is_empty() {
+            return false;
+        }
+        let Some(ctx) = self.bulk_dial.lock().ok().and_then(|g| g.clone()) else { return false };
+        for (i, collect) in collects.iter().enumerate() {
+            // this payment's own streams: prepared ones first (each a circuit of its own, never another payment's), else fresh
+            let prepared = lock_ready_take(host);
+            let (client, host, ask, collect, bulk_in) = (ctx.client.clone(), host.to_string(), ask.to_vec(), collect.clone(), self.bulk_in.clone());
+            ctx.handle.spawn(async move {
+                let slot = match prepared {
+                    Some(s) => s,
+                    None => {
+                        let mut prefs = arti_client::StreamPrefs::new();
+                        prefs.set_isolation(arti_client::IsolationToken::new());
+                        let conn = tokio::time::timeout(
+                            std::time::Duration::from_secs(bulk_connect_budget_secs()),
+                            client.connect_with_prefs((host.as_str(), crate::net::ONION_BULK_PORT), &prefs),
+                        )
+                        .await;
+                        let Ok(Ok(stream)) = conn else { return };
+                        Arc::new(tokio::sync::Mutex::new(stream.split()))
+                    }
+                };
+                let mut g = slot.lock().await;
+                let (r, w) = &mut *g;
+                if i == 0 {
+                    if let Ok(Some(page)) = bulk_exchange(r, w, &ask).await {
+                        let _ = bulk_in.deposit(page, None);
+                    }
+                }
+                lock_collect_read(r, w, &collect, &bulk_in).await;
+            });
+        }
+        true
+    }
+    /// ⭐⭐ SOLSTICE V6b — THE DIRECT SESSION: stripe `req[33]` of a direct ask rides session stream `(addr, stripe)`, opened on
+    /// first use (a fresh isolation token: each stripe its own circuit) and kept for [`DIRECT_SESSION_LIFE`] — the stage opens
+    /// it before the tap, the PAY rides it at the tap. A stream that fails is dropped and the ask opens a fresh one once.
+    /// SCALE: ≤ `DIRECT_SESSIONS_MAX` × 4 streams a node, each bounded by its life. AI RESISTANT: (b) — the streams carry
+    /// sealed blobs only. PRIVACY: one session is one charge's payer and payee, which that payment already joins.
+    fn direct_session_send(&self, addr: &str, req: &[u8]) -> bool {
+        if !is_direct_ask(req) || !addr.ends_with(".onion") || req.len() < 35 {
+            return false;
+        }
+        let Some(ctx) = self.bulk_dial.lock().ok().and_then(|g| g.clone()) else { return false };
+        let (client, host, req) = (ctx.client.clone(), addr.to_string(), req.to_vec());
+        let stripe = usize::from(req[33]);
+        ctx.handle.spawn(async move {
+            for attempt in 0..2 {
+                let stream = direct_session_stream(&client, &host, stripe, attempt > 0).await;
+                let Some(stream) = stream else { continue };
+                let mut g = stream.lock().await;
+                let (r, w) = &mut *g;
+                if matches!(bulk_exchange(r, w, &req).await, Ok(Some(_))) {
+                    return;
+                }
+                drop(g);
+                direct_session_forget(&host, stripe);
+            }
+            ilog("[direct] a direct ask did not reach the receive onion (the payment still settles at its block)");
         });
         true
     }
@@ -531,7 +734,15 @@ impl ArtiOnionTransport {
                 return false;
             }
             let mut rng = crate::pqmix::rng::Rng::new();
-            push_try_order(&known, PUSH_TOR_TRIES, &mut |n| rng.below(n))
+            let mut order = push_try_order(&known, PUSH_TOR_TRIES, &mut |n| rng.below(n));
+            // ⭐⭐ LEAF-TO-PROVER: a push that carries its payer's leaf tries a prover first, drawn by its offered threads
+            if req.first() == Some(&BULK_REQ_KIND_TX_PUSH_LEAF) {
+                if let Some(p) = weighted_prover_host(&mut |n| rng.below(n)) {
+                    order.insert(0, p);
+                    order.truncate(PUSH_TOR_TRIES);
+                }
+            }
+            order
         };
         let (client, req, bulk_in) = (ctx.client.clone(), req.to_vec(), self.bulk_in.clone());
         ctx.handle.spawn(async move {
@@ -856,7 +1067,7 @@ pub fn set_log_node(node: Option<usize>) {
 pub fn net_debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("MONEROUSD_DEBUG")
+        crate::penv::var("MONEROUSD_DEBUG")
             .map(|v| v.split(',').any(|c| matches!(c.trim(), "net" | "all")))
             .unwrap_or(false)
     })
@@ -879,7 +1090,7 @@ pub fn ilog(msg: &str) {
     // peer counts and timings. No note, amount, nullifier, address or key of this user's funds.
     #[cfg(target_os = "ios")]
     {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = crate::penv::var("HOME") {
             let path = std::path::Path::new(&home)
                 .join("Documents")
                 .join("musd-node.log");
@@ -1033,7 +1244,7 @@ fn rebuild_tor_cache_keep_identity(state_dir: &std::path::Path) {
 /// The guard-sample document's (total, disabled) guard counts over its `default` and `restricted` sets — the decode
 /// `reset_wedged_guard_sample` judges, ONE function so the decode doors (`decode_doors::TOR_GUARDS_DOC`, B1 (ii)) drive
 /// the same bytes. `None` when the document is not JSON.
-pub(crate) fn guard_sample_counts(raw: &str) -> Option<(usize, usize)> {
+pub fn guard_sample_counts(raw: &str) -> Option<(usize, usize)> {
     let doc = serde_json::from_str::<serde_json::Value>(raw).ok()?;
     let (mut total, mut disabled) = (0usize, 0usize);
     for set in ["default", "restricted"] {
@@ -1110,15 +1321,15 @@ type BulkStreamHalves = (
 /// BULK_LANES_PER_HOST bounds the worst-case concurrent connects to a service at a constant the
 /// serve side trivially absorbs (each accepted stream loops independently), while giving the
 /// catch-up path parallel throughput. A FIXED shape constant — the pool never grows.
-pub(crate) const BULK_LANES_PER_HOST: usize = 4;
+pub const BULK_LANES_PER_HOST: usize = 4;
 /// The cell fan-out's per-writer shape, read by the fan-out below AND by the simulator's cell lane
 /// (`harness::netsim`), so the bound a simulated link sheds at is this one: a real-page lane of
 /// `WRITER_LANE_PAGES` pages, `WRITER_PARK_PAGES` more parked behind it (the oldest non-control one shed
 /// past that), each page at most `WRITER_PAGE_CELLS` cells (one 128 KB stream-safe write). Fixed shape
 /// constants, unchanged from the fan-out's own literals (64, 8, 32).
-pub(crate) const WRITER_LANE_PAGES: usize = 64;
-pub(crate) const WRITER_PARK_PAGES: usize = 8;
-pub(crate) const WRITER_PAGE_CELLS: usize = 32;
+pub const WRITER_LANE_PAGES: usize = 64;
+pub const WRITER_PARK_PAGES: usize = 8;
+pub const WRITER_PAGE_CELLS: usize = 32;
 type BulkHostLane = Arc<[tokio::sync::Mutex<Option<BulkStreamHalves>>; BULK_LANES_PER_HOST]>;
 
 /// DB-230 (T0): what one bulk conversation cost — which lane it rode, how long it waited for that lane,
@@ -1295,6 +1506,13 @@ async fn serve_bulk_stream(
                 return;
             }
         }
+        // ⭐⭐ FIN-ASK-HUB: a collect is answered as a stream of lock frames, then the end frame (`serve_lock_collect`)
+        if crate::spend_lock::parse_lock_collect(&req).is_some() {
+            if !serve_lock_collect(&req, &bulk_serve, &mut w).await {
+                return;
+            }
+            continue;
+        }
         let resp = bulk_answer(&req, &bulk_serve).await;
         let mut out = Vec::with_capacity(4 + resp.len());
         out.extend_from_slice(&(resp.len() as u32).to_le_bytes());
@@ -1307,7 +1525,21 @@ async fn serve_bulk_stream(
 
 /// One ask's answer, on whichever lane carried the ask: the serve callback, plus the held follow (DB-326). The mix layer
 /// answers through this same function, so the two lanes cannot drift.
-pub(crate) async fn bulk_answer(req: &[u8], bulk_serve: &crate::transport::BulkServeSlot) -> Vec<u8> {
+pub async fn bulk_answer(req: &[u8], bulk_serve: &crate::transport::BulkServeSlot) -> Vec<u8> {
+    // ⭐⭐ FIN-ASK (2026-11-25): the SERVE side's own time for an ask, so a measured round trip (`[bulk] page fetched … in X ms` on the
+    // asker) splits into Tor's legs and this node's serve — the design input that decides the finality hub's shape (design doc
+    // 'FIN-ASK — THE HUB ON MEASURED LEGS'). DIGITAL-CASH-PRIVACY-REVIEWED: a protocol kind byte, two lengths and a duration; no
+    // asker, host, id, note or key. CACHE-ONLY: a log line, read by no rule.
+    let started = std::time::Instant::now();
+    let resp = bulk_answer_inner(req, bulk_serve).await;
+    let ms = started.elapsed().as_millis();
+    if req.first() != Some(&BULK_REQ_KIND_BLOCK_FOLLOW) {
+        ilog(&format!("[bulk] answered ask kind {} of {} byte(s) with {} byte(s) in {ms} ms (serve side)", req.first().copied().unwrap_or(0), req.len(), resp.len()));
+    }
+    resp
+}
+
+async fn bulk_answer_inner(req: &[u8], bulk_serve: &crate::transport::BulkServeSlot) -> Vec<u8> {
     let cb = bulk_serve.lock().ok().and_then(|g| g.clone());
     let is_follow = req.first() == Some(&BULK_REQ_KIND_BLOCK_FOLLOW);
     let hold_until = tokio::time::Instant::now() + FOLLOW_HOLD;
@@ -1347,7 +1579,7 @@ pub(crate) async fn bulk_answer(req: &[u8], bulk_serve: &crate::transport::BulkS
 }
 
 /// Claims one of the `FOLLOW_HOSTS_MAX` follow slots for `host`. The guard of the fetch that follows releases it.
-pub(crate) fn follow_slot_claim(host: &str) -> bool {
+pub fn follow_slot_claim(host: &str) -> bool {
     let mut following = match FOLLOW_HOSTS.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -1360,7 +1592,7 @@ pub(crate) fn follow_slot_claim(host: &str) -> bool {
 }
 
 /// Gives a slot back when the ask it was claimed for could not be sent.
-pub(crate) fn follow_slot_release(host: &str) {
+pub fn follow_slot_release(host: &str) {
     let mut following = match FOLLOW_HOSTS.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -2343,21 +2575,21 @@ mod bulk_stall_pins {
 /// `bulk_raw_request` (this file, "within the last 5 minutes" in the field doc), moved unchanged;
 /// the slot count mirrors the dispatcher's own arm list; per-kind attribution is the 9/6 frozen-
 /// height diagnosis's proven mechanism (kind-4 starvation invisible to the global freshness bit).
-pub(crate) const BULK_REQ_KIND_SLOTS: usize = 11;
+pub const BULK_REQ_KIND_SLOTS: usize = 11;
 /// Slot of the RANGE ask — the kind-8 marker shape and the exact-len-12 legacy door are ONE lane
 /// served identically, so they share one freshness slot.
-pub(crate) const BULK_REQ_KIND_RANGE: usize = 8;
+pub const BULK_REQ_KIND_RANGE: usize = 8;
 /// Slot of the kind-9 BLOCK DESCENT ask (`[9][nloc u8][locator ids nloc×32][asked ids…]`,
 /// ≥34 bytes — the Bitcoin-style block-locator form; block identity, never a score floor,
 /// names the shared ancestry) — the C1 block lane's marker shape; distinct from kind 7 so a
 /// descent starvation is never hidden behind plain by-id block successes.
-pub(crate) const BULK_REQ_KIND_BLOCK_DESCENT: usize = 9;
+pub const BULK_REQ_KIND_BLOCK_DESCENT: usize = 9;
 /// Slot index for unrecognised shapes.
-pub(crate) const BULK_REQ_KIND_OTHER: usize = 10;
+pub const BULK_REQ_KIND_OTHER: usize = 10;
 /// Milliseconds a kind's last success stays "proven" — the same 5-minute figure the lane has always
 /// used (the former inline `300_000` in `bulk_raw_request`), unchanged; only its ATTRIBUTION moved
 /// from global to per-kind.
-pub(crate) const BULK_KIND_FRESH_MS: u64 = 300_000;
+pub const BULK_KIND_FRESH_MS: u64 = 300_000;
 
 /// ⭐ DB-275b — THE ONE BULK HOST CHOICE. Every ask goes to a healthy host picked by a hash of its bytes (the
 /// 2026-08-13 spread), EXCEPT a kind-19 GETDATA: it names ids from the last kind-18 INVENTORY, which only the host
@@ -2366,7 +2598,7 @@ pub(crate) const BULK_KIND_FRESH_MS: u64 = 300_000;
 /// returns its host as the new inventory host. MEASURED why: at ≥3 peers the hash sent a GETDATA to a peer whose
 /// inventory did not name those ids — during a heal that peer answers empty and the ids wait for another inventory.
 /// Returns (the host for this ask, Some(host) when this ask is an inventory whose host must be remembered).
-pub(crate) fn pick_bulk_host(req: &[u8], healthy: &[&String], last_inv_host: Option<&str>) -> (String, Option<String>) {
+pub fn pick_bulk_host(req: &[u8], healthy: &[&String], last_inv_host: Option<&str>) -> (String, Option<String>) {
     let mut acc: usize = req.len();
     for b in req.iter().take(16) {
         acc = acc.wrapping_mul(31).wrapping_add(*b as usize);
@@ -2408,7 +2640,7 @@ fn rotates_on_empty(req: &[u8]) -> bool {
 /// ⭐ DB-348 — the candidate hosts for an ask: the min-penalty subset of the hosts that have NOT answered this exact
 /// ask empty. When every host has (or the ask does not rotate), the candidates are the min-penalty subset of all hosts,
 /// and the second value says every host was already tried, so the caller starts the round again. Pure: pinned directly.
-pub(crate) fn bulk_rotation_candidates<'a>(
+pub fn bulk_rotation_candidates<'a>(
     req: &[u8],
     hosts: &'a [String],
     penalty: impl Fn(&str) -> u32,
@@ -2471,7 +2703,7 @@ fn bulk_note_answer(key: &[u8; 32], host: &str, empty: bool) {
 /// ⭐ DB-348's ONE answer rule over an answered-empty set, for any host naming: an answer that carried nothing files
 /// `host` under `key` (once, at most `BULK_NOTFOUND_CAP` entries, oldest out); a page forgets every entry of `key`. arti
 /// keeps the set process-wide; the simulator keeps one per simulated node (DB-450) — one rule, so the two cannot drift.
-pub(crate) fn note_answer_in<H: PartialEq + Clone>(g: &mut VecDeque<([u8; 32], H)>, key: &[u8; 32], host: &H, empty: bool) {
+pub fn note_answer_in<H: PartialEq + Clone>(g: &mut VecDeque<([u8; 32], H)>, key: &[u8; 32], host: &H, empty: bool) {
     if !empty {
         g.retain(|(k, _)| k != key);
         return;
@@ -2487,7 +2719,7 @@ pub(crate) fn note_answer_in<H: PartialEq + Clone>(g: &mut VecDeque<([u8; 32], H
 
 /// Classify one bulk request into its freshness slot — MIRRORING the serve dispatcher's arm order
 /// and length guards exactly, so the slot a success freshens is the kind the peer answered.
-pub(crate) fn bulk_req_kind_slot(req: &[u8]) -> usize {
+pub fn bulk_req_kind_slot(req: &[u8]) -> usize {
     // Exact-length legacy door FIRST — mirrors the dispatcher: a 12-byte ask IS the pre-marker
     // range form whatever its first byte says (no marker kind defines a 12-byte shape; dispatched
     // after the marker arms it collided with kinds 0/2/4 whenever `from`'s low byte matched).
@@ -2513,7 +2745,7 @@ pub(crate) fn bulk_req_kind_slot(req: &[u8]) -> usize {
 /// dual-path while its kind is unproven (the paced cell ask fires alongside the spawned bulk
 /// fetch) — so a kind whose fetches are all dying re-arms its own cell ask within
 /// `BULK_KIND_FRESH_MS`, whatever the other kinds are doing.
-pub(crate) fn bulk_kind_proven(
+pub fn bulk_kind_proven(
     last_ok: &[std::sync::atomic::AtomicU64; BULK_REQ_KIND_SLOTS],
     slot: usize,
     now_ms: u64,
@@ -2523,7 +2755,7 @@ pub(crate) fn bulk_kind_proven(
 }
 
 /// Record one successful bulk page for the request kind that asked for it.
-pub(crate) fn mark_bulk_kind_ok(
+pub fn mark_bulk_kind_ok(
     last_ok: &[std::sync::atomic::AtomicU64; BULK_REQ_KIND_SLOTS],
     slot: usize,
     now_ms: u64,
@@ -2874,7 +3106,36 @@ const BULK_FIRST_CONTACT_TIMEOUT_SECS: u64 = crate::net::FIRST_CONTACT_BUDGET_SE
 /// The nodes a push over Tor tries, in order: `tries` attempts over `known` in a random order (`below(n)` draws from
 /// `0..n`), going round the same order again when fewer nodes than attempts are known. Every attempt is its own fresh
 /// circuit, so trying one node again is a new, unlinkable attempt, and no node is tried twice before every node was tried.
-pub(crate) fn push_try_order(known: &[String], tries: usize, below: &mut dyn FnMut(usize) -> usize) -> Vec<String> {
+/// ⭐⭐ SOLSTICE LEAF-TO-PROVER (design §9.24) — the onions of the known nodes that offer proving threads, with those threads
+/// (`PeerRecord::prove_threads`, each ≤ `PROVE_THREADS_MAX`), as the runtime last read them from its peer directory
+/// (`NodeRuntime::route_leaf_to_prover`, each maintenance pass). SCALE: one row a known prover, ≤ `peer_directory::MAX_PEERS`.
+static PROVER_HOSTS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Replace the prover table (the runtime's refresh).
+pub fn note_prover_hosts(table: Vec<(String, u32)>) {
+    *PROVER_HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = table;
+}
+
+/// A prover's onion drawn with probability in proportion to its offered threads; `None` when no known node offers any.
+pub fn weighted_prover_host(below: &mut dyn FnMut(usize) -> usize) -> Option<String> {
+    let t = PROVER_HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    weighted_pick(&t, below)
+}
+
+/// The draw itself: row i with probability `w_i / Σ w`.
+pub fn weighted_pick(table: &[(String, u32)], below: &mut dyn FnMut(usize) -> usize) -> Option<String> {
+    let total: u64 = table.iter().map(|(_, w)| u64::from(*w)).sum();
+    let mut at = below(usize::try_from(total).ok().filter(|t| *t > 0)?) as u64;
+    for (h, w) in table {
+        if at < u64::from(*w) {
+            return Some(h.clone());
+        }
+        at -= u64::from(*w);
+    }
+    None
+}
+
+pub fn push_try_order(known: &[String], tries: usize, below: &mut dyn FnMut(usize) -> usize) -> Vec<String> {
     if known.is_empty() {
         return Vec::new();
     }
@@ -2883,6 +3144,103 @@ pub(crate) fn push_try_order(known: &[String], tries: usize, below: &mut dyn FnM
         order.swap(i, below(i + 1));
     }
     order.iter().cycle().take(tries).cloned().collect()
+}
+
+#[cfg(all(test, feature = "pins-node"))]
+mod prover_pick_tests {
+    /// ⭐⭐ LEAF-TO-PROVER — the prover draw is in proportion to each row's offered threads (every draw position counted once), a
+    /// row offering 0 is never drawn, and an empty or all-zero table draws nobody (the push then goes to a random node).
+    /// TWO-PARTY-REVIEWED: one node's own draw over the records it verified; the prover that takes the push meets the unchanged
+    /// kind-36 door (its own check of the leaf).
+    #[test]
+    fn a_leafed_push_draws_a_prover_by_its_offered_threads() {
+        let t = vec![("a.onion".to_string(), 1u32), ("z.onion".to_string(), 0), ("b.onion".to_string(), 3)];
+        let mut counts = std::collections::BTreeMap::new();
+        for at in 0..4usize {
+            let got = super::weighted_pick(&t, &mut |n| {
+                assert_eq!(n, 4, "⛔ the draw is not over the threads' total");
+                at
+            });
+            *counts.entry(got.expect("a pick")).or_insert(0) += 1;
+        }
+        assert_eq!(counts.get("a.onion"), Some(&1), "⛔ one thread drew other than once in four");
+        assert_eq!(counts.get("b.onion"), Some(&3), "⛔ three threads drew other than three in four");
+        assert!(!counts.contains_key("z.onion"), "⛔ a node offering no threads was drawn");
+        assert_eq!(super::weighted_pick(&[], &mut |_| 0), None, "⛔ an empty table drew a prover");
+        assert_eq!(super::weighted_pick(&[("z.onion".to_string(), 0)], &mut |_| 0), None, "⛔ an all-zero table drew a prover");
+    }
+}
+
+// TWO-PARTY-REVIEWED: new pins of one node's own local filing and drawing (lane eco, 2026-12-08, S-UNTESTED); no assertion weakened.
+#[cfg(all(test, feature = "pins-node"))]
+mod direct_and_subnet_tests {
+    /// ⭐ THE SUBNET SESSION CARRIES PART TRAFFIC ONLY: a part ask, a part push, an OLI forward and a part-lane DA sample (a 13-byte
+    /// kind-10 ask) ride it; a DA ask of any other length, a direct ask and an empty frame do not.
+    #[test]
+    fn the_subnet_session_takes_part_traffic_and_nothing_else() {
+        use crate::node::part_fetch::{BULK_REQ_KIND_OLI_FWD, BULK_REQ_KIND_PART_BODY, BULK_REQ_KIND_PART_PUSH};
+        for k in [BULK_REQ_KIND_PART_BODY, BULK_REQ_KIND_PART_PUSH, BULK_REQ_KIND_OLI_FWD] {
+            assert!(super::is_subnet_ask(&[k, 1, 2]), "⛔ part kind {k} did not ride the subnet session");
+        }
+        let mut da = vec![crate::protocol::DA_CHUNK_REQ_KIND; 13];
+        assert!(super::is_subnet_ask(&da), "⛔ a 13-byte DA sample ask did not ride the subnet session");
+        da.push(0);
+        assert!(!super::is_subnet_ask(&da), "⛔ a DA ask of another length rode the subnet session");
+        assert!(!super::is_subnet_ask(&[super::BULK_REQ_KIND_DIRECT_PAY; 40]), "⛔ a direct ask rode the subnet session");
+        assert!(!super::is_subnet_ask(&[]), "⛔ an empty frame rode the subnet session");
+    }
+
+    /// ⭐ SIM-LOCK-ASK — THE ONE DECIDER OF AN AIMED REQUEST: a lock ask, a registration, a Veil ask, a direct ask and a part ask
+    /// each go to one named hidden address; a block follow (a kept-stream kind) and an empty frame never do.
+    /// TWO-PARTY-REVIEWED: a pure classifier of one frame; its two-party proof is fin-lock (`sim_ui_fin_lock_…`), where node 0's
+    /// lock ask crosses the simulated wire to node 1, which signs and serves the lock back.
+    #[test]
+    fn an_aimed_request_is_a_lock_mix_veil_direct_or_subnet_ask_and_nothing_else() {
+        let lock = crate::spend_lock::lock_ask(&crate::spend_lock::LockAsk { tags: [[7u8; 32], [8u8; 32]], out0_cm: [1u8; 32], out1_cm: [2u8; 32], expiry: 9 });
+        assert!(super::is_aimed_request(&lock), "⛔ a payer's lock ask was not aimed at its committee member");
+        assert!(super::is_aimed_request(&[crate::entry_mix::BULK_REQ_KIND_MIX, 1]), "⛔ a registration was not aimed");
+        assert!(super::is_aimed_request(&[crate::veil_lane::BULK_REQ_KIND_VEIL, 1]), "⛔ a Veil ask was not aimed");
+        assert!(super::is_aimed_request(&[super::BULK_REQ_KIND_DIRECT_PAY; 40]), "⛔ a direct ask was not aimed");
+        assert!(super::is_aimed_request(&[crate::node::part_fetch::BULK_REQ_KIND_PART_BODY, 1]), "⛔ a part ask was not aimed");
+        assert!(!super::is_aimed_request(&[super::BULK_REQ_KIND_BLOCK_FOLLOW, 0, 0]), "⛔ a block follow was aimed at one address");
+        assert!(!super::is_aimed_request(&[]), "⛔ an empty frame was aimed");
+    }
+
+    /// ⭐ THE DIRECT INBOX FILES DIRECT ASKS ONLY, BOUNDED, THE OLDEST OUT: a frame that is not a direct ask or is past
+    /// `DIRECT_INBOX_BYTES` is never filed; past `DIRECT_INBOX_MAX` asks the newest are kept in order; a take drains it.
+    #[test]
+    fn the_direct_inbox_files_only_direct_asks_and_keeps_the_newest_in_order() {
+        let _ = super::direct_inbox_take();
+        let ask = |i: u8| {
+            let mut a = vec![super::BULK_REQ_KIND_DIRECT_STAGE; 40];
+            a[1] = i;
+            a
+        };
+        super::direct_inbox_put(&[super::BULK_REQ_KIND_DIRECT_STAGE; 33]); // too short to carry its sid
+        super::direct_inbox_put(&[7u8; 40]); // not a direct kind
+        let mut big = vec![super::BULK_REQ_KIND_DIRECT_PAY; super::DIRECT_INBOX_BYTES + 1];
+        big[1] = 0xEE;
+        super::direct_inbox_put(&big);
+        assert!(super::direct_inbox_take().is_empty(), "⛔ the inbox filed a frame that is not a bounded direct ask");
+        let n = super::DIRECT_INBOX_MAX + 5;
+        for i in 0..n {
+            super::direct_inbox_put(&ask(i as u8));
+        }
+        let got = super::direct_inbox_take();
+        assert_eq!(got.len(), super::DIRECT_INBOX_MAX, "⛔ the inbox held other than its bound");
+        assert_eq!(got.first().map(|a| a[1]), Some(5), "⛔ the inbox did not drop the oldest first");
+        assert_eq!(got.last().map(|a| a[1]), Some((n - 1) as u8), "⛔ the inbox lost the newest ask");
+        assert!(super::direct_inbox_take().is_empty(), "⛔ a take did not drain the inbox");
+    }
+
+    /// ⭐ THE PROVER DRAW READS THE TABLE THE RUNTIME LAST WROTE: with one prover offering threads it is drawn; with none, nobody.
+    #[test]
+    fn the_prover_draw_reads_the_runtimes_table() {
+        super::note_prover_hosts(vec![("idle.onion".to_string(), 0), ("p.onion".to_string(), 2)]);
+        assert_eq!(super::weighted_prover_host(&mut |n| n - 1).as_deref(), Some("p.onion"), "⛔ the offering prover was not drawn");
+        super::note_prover_hosts(Vec::new());
+        assert_eq!(super::weighted_prover_host(&mut |_| 0), None, "⛔ an empty table drew a prover");
+    }
 }
 
 #[cfg(all(test, feature = "pins-node"))]
@@ -2927,21 +3285,25 @@ fn bulk_connect_budget_secs() -> u64 {
 /// parents. BORROWED: Bitcoin BIP130 (announce every block) + BIP152 high-bandwidth mode (no extra round trip), and the
 /// rusty-kaspa relay flow; on a request/response onion lane the push is a long-poll. MEASURED (NETSIM, seed 1, 60 s, Q13
 /// wire, PoW grind modeled): pull relay L p50 2.8 s and one chain in 8% of samples; one-leg delivery 1.2 s and 67%.
-pub(crate) const BULK_REQ_KIND_BLOCK_FOLLOW: u8 = 20;
+pub const BULK_REQ_KIND_BLOCK_FOLLOW: u8 = 20;
 /// ⭐⭐ DB-444 — THE TX FETCH: `[21][try u8][tx id 32]` → `TXBODIES ‖ id ‖ len u32 ‖ PqTx` when the host pools the tx and has
 /// announced it, else `TXBODIES ‖ id` (the tagged `notfound`). Bitcoin `getdata(MSG_TX)`, Kaspa `RequestTransactions`;
 /// the try byte moves each re-ask's hashed host. docs/DB-444.
-pub(crate) const BULK_REQ_KIND_TX_FETCH: u8 = 21;
+pub const BULK_REQ_KIND_TX_FETCH: u8 = 21;
 /// Tx fetches in flight at once, process-wide: one host's lanes. Each answers one body (~496 KB measured), so this bounds
 /// the inbound a node commits to payments at once; the runtime also keeps at most one per live peer.
-pub(crate) const TX_FETCH_INFLIGHT: usize = BULK_LANES_PER_HOST;
+pub const TX_FETCH_INFLIGHT: usize = BULK_LANES_PER_HOST;
 /// ⭐ THE TX PUSH: `[26] ‖ PqTx`. A wallet's own transaction leaves its node only this way, through our own network's origin
 /// plane to one random node, which pools it and announces it as its own (BORROWED: Dandelion++'s stem and fluff, Fanti et al.
 /// 2018, run over a mixnet instead of one hop). The sending node never announces it, so no peer learns whose payment it is.
 /// Answered `TXPUSHED`. Never carried over Tor (`ArtiTransport::bulk_raw_request` refuses it).
-pub(crate) const BULK_REQ_KIND_TX_PUSH: u8 = 26;
+pub const BULK_REQ_KIND_TX_PUSH: u8 = 26;
+/// ⭐⭐ SOLSTICE (A-F134's leaf path) — an own payment pushed as its TREE form + the PAYER's own leaf (`[36] ‖ u32 LE tree len ‖
+/// tree ‖ leaf`): the holder adopts it as a bundle of one (`Node::adopt_bundle_by_trees`, the leaf verified over the tree's
+/// statement), so it proves no leaf and the full body never leaves the payer's node. Routed exactly as a push.
+pub const BULK_REQ_KIND_TX_PUSH_LEAF: u8 = 36;
 /// A push answer: received; the push is over when the network echoes the id back.
-pub(crate) const TX_PUSHED_TAG: &[u8; 8] = b"TXPUSHED";
+pub const TX_PUSHED_TAG: &[u8; 8] = b"TXPUSHED";
 /// ⭐ THE RELAY FACES ASK (lane af57, 2026-11-15; user: "finish pqmix to fully replace tor now"): `[30][nonce 8]` →
 /// `RELAYFCE ‖ n u8 ‖ (len u16 LE ‖ signed mix record)ⁿ`, at most `pqmix::runtime::RELAY_FACES_ANSWER_MAX` records, each
 /// naming a relay face of our own network.
@@ -2963,41 +3325,459 @@ pub(crate) const TX_PUSHED_TAG: &[u8; 8] = b"TXPUSHED";
 ///
 /// Privacy: it serves only records that name a relay face, which is public by design (spec §1 limit 2). A hidden node's
 /// record is never served, and an answer names no hidden address.
-pub(crate) const BULK_REQ_KIND_RELAY_FACES: u8 = 30;
+pub const BULK_REQ_KIND_RELAY_FACES: u8 = 30;
 /// The kind-30 answer's tag.
-pub(crate) const RELAY_FACES_TAG: &[u8; 8] = b"RELAYFCE";
+pub const RELAY_FACES_TAG: &[u8; 8] = b"RELAYFCE";
 /// ⭐ §14 THE BUNDLE RELAY — A BUNDLE TAKE: `[31][bundle id 32]` → `BUNDLEHD ‖ id ‖ len u32 LE ‖ postcard BundleHead` (the
 /// tree-form bodies in order and the root) when the holder leases it to this asker, else `BUNDLEHD ‖ id` (not held free).
 /// A producer about to produce asks the node that announced it (`WireMsg::BundleInv`). Public chain data: the bodies and
 /// root ride the block that lays them, so the ask goes one hop on our own network (`pqmix::is_public_ask`).
-pub(crate) const BULK_REQ_KIND_BUNDLE_TAKE: u8 = 31;
+pub const BULK_REQ_KIND_BUNDLE_TAKE: u8 = 31;
 /// ⭐ §14 — ONE TAKEN MEMBER'S FULL BODY: `[32][bundle id 32][index u16 LE]` → `BUNDLEMB ‖ id ‖ index ‖ len u32 LE ‖ PqTx`,
 /// served only to the lease holder's asks while the lease runs, else `BUNDLEMB ‖ id ‖ index` (the `notfound`). One member
 /// an answer, so an answer is one transaction's size (~500 KB), never a bundle's. The producer needs the carriers to lay
 /// the ledger rows (`settlement_delta::lay_block_ledger` reads them); every other node never pulls them.
-pub(crate) const BULK_REQ_KIND_BUNDLE_MEMBER: u8 = 32;
+pub const BULK_REQ_KIND_BUNDLE_MEMBER: u8 = 32;
 /// The kind-31 answer's tag.
-pub(crate) const BUNDLE_HEAD_TAG: &[u8; 8] = b"BUNDLEHD";
+pub const BUNDLE_HEAD_TAG: &[u8; 8] = b"BUNDLEHD";
 /// The kind-32 answer's tag.
-pub(crate) const BUNDLE_MEMBER_TAG: &[u8; 8] = b"BUNDLEMB";
+pub const BUNDLE_MEMBER_TAG: &[u8; 8] = b"BUNDLEMB";
 /// Whether `req` is a kind-31 bundle take (its exact shape).
-pub(crate) fn is_bundle_take_ask(req: &[u8]) -> bool {
+pub fn is_bundle_take_ask(req: &[u8]) -> bool {
     req.len() == 33 && req[0] == BULK_REQ_KIND_BUNDLE_TAKE
 }
 /// Whether `req` is a kind-32 bundle member ask (its exact shape).
-pub(crate) fn is_bundle_member_ask(req: &[u8]) -> bool {
+pub fn is_bundle_member_ask(req: &[u8]) -> bool {
     req.len() == 35 && req[0] == BULK_REQ_KIND_BUNDLE_MEMBER
 }
 /// Whether `req` is a kind-30 relay faces ask (its exact shape).
-pub(crate) fn is_relay_faces_ask(req: &[u8]) -> bool {
+pub fn is_relay_faces_ask(req: &[u8]) -> bool {
     req.len() == 9 && req[0] == BULK_REQ_KIND_RELAY_FACES
 }
 /// Whether `req` is a tx push.
-pub(crate) fn is_tx_push_ask(req: &[u8]) -> bool {
-    req.len() > 1 && req[0] == BULK_REQ_KIND_TX_PUSH
+/// ⭐⭐ SOLSTICE V6b — THE DIRECT RECEIVE (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.9). Kind 34: a payer's sealed
+/// wrapper staged at the payee's node before the tap (`[34] ‖ sid(32) ‖ sealed`); kind 35: the tap's message (`[35] ‖ sid(32) ‖
+/// sealed`). Both are OPAQUE here: the node never holds a key that opens them; the payee's wallet reads them from
+/// [`direct_inbox_take`], opens them with its own keys, and submits the payment to its own node through the ordinary door.
+pub const BULK_REQ_KIND_DIRECT_STAGE: u8 = 34;
+pub const BULK_REQ_KIND_DIRECT_PAY: u8 = 35;
+/// The receive service's answer, whatever it was sent (it says nothing about the inbox to the sender).
+pub const DIRECT_TAG: &[u8] = b"MUSD-DIRECT1";
+/// The inbox's bounds: blobs and bytes, the oldest out. O1-FOOTPRINT-REVIEWED: bounded by protocol constant (64 blobs,
+/// 4 MiB), drained by the local wallet. A payment is 2 × 4 stripes (the wallet's `direct::STRIPES`).
+const DIRECT_INBOX_MAX: usize = 64;
+const DIRECT_INBOX_BYTES: usize = 4 * 1024 * 1024;
+/// V6b: how long a charge's direct session stays open (the charge's own 120 s window, plus the tap's margin).
+const DIRECT_SESSION_LIFE: std::time::Duration = std::time::Duration::from_secs(150);
+/// V6b: the open sessions a node keeps (each a charge's four stripes), the oldest out. O1-FOOTPRINT-REVIEWED: bounded by
+/// protocol constant (8 sessions × 4 streams).
+const DIRECT_SESSIONS_MAX: usize = 8;
+type DirectHalves = (tor_proto::client::stream::DataReader, tor_proto::client::stream::DataWriter);
+type DirectSlot = Arc<tokio::sync::Mutex<DirectHalves>>;
+#[allow(clippy::type_complexity)]
+fn direct_sessions() -> std::sync::MutexGuard<'static, Vec<(String, usize, std::time::Instant, DirectSlot)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<(String, usize, std::time::Instant, DirectSlot)>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn direct_session_forget(host: &str, stripe: usize) {
+    direct_sessions().retain(|(h, i, _, _)| !(h == host && *i == stripe));
+}
+/// The session stream for `(host, stripe)`: the open one while its life lasts, else a fresh circuit (`fresh` forces one).
+async fn direct_session_stream(
+    client: &Arc<TorClient<tor_rtcompat::PreferredRuntime>>,
+    host: &str,
+    stripe: usize,
+    fresh: bool,
+) -> Option<DirectSlot> {
+    {
+        let mut s = direct_sessions();
+        s.retain(|(_, _, at, _)| at.elapsed() < DIRECT_SESSION_LIFE);
+        if !fresh {
+            if let Some((_, _, _, slot)) = s.iter().find(|(h, i, _, _)| h == host && *i == stripe) {
+                return Some(slot.clone());
+            }
+        }
+    }
+    let mut prefs = arti_client::StreamPrefs::new();
+    prefs.set_isolation(arti_client::IsolationToken::new());
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(bulk_connect_budget_secs()),
+        client.connect_with_prefs((host, crate::net::ONION_BULK_PORT), &prefs),
+    )
+    .await;
+    let Ok(Ok(stream)) = conn else { return None };
+    let slot: DirectSlot = Arc::new(tokio::sync::Mutex::new(stream.split()));
+    let mut s = direct_sessions();
+    s.retain(|(h, i, _, _)| !(h == host && *i == stripe));
+    while s.len() >= DIRECT_SESSIONS_MAX * 4 {
+        s.remove(0);
+    }
+    s.push((host.to_string(), stripe, std::time::Instant::now(), slot.clone()));
+    Some(slot)
+}
+
+/// ⭐⭐ FIN-ASK-PREP — THE PREPARED LOCK STREAMS: one a member of the committee this node's next spend asks
+/// ([`CellTransport::lock_prepare`]), each opened on a circuit of its own BEFORE the tap and carrying exactly ONE lock ask
+/// ([`lock_ready_take`] removes it; the stream closes once that ask is answered). Unlinkability is the fresh circuit's: no stream
+/// ever carries two asks. Kept open by a keepalive (`spend_lock::BULK_REQ_KIND_LOCK_KEEP`) every [`LOCK_KEEP_EVERY`], inside the
+/// member's 60 s read guard (`BULK_READ_GUARD`). SCALE: at most [`LOCK_READY_MAX`] streams (the committees of two hinted shards,
+/// `FIN_COMMITTEE_C` each), constant in nodes, width and height; one 5-byte frame a stream every 40 s.
+/// O1-FOOTPRINT-REVIEWED: bounded by protocol constant (2 × FIN_COMMITTEE_C streams).
+const LOCK_READY_MAX: usize = 2 * crate::validator::FIN_COMMITTEE_C;
+const LOCK_KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(40);
+fn lock_ready() -> std::sync::MutexGuard<'static, Vec<(String, DirectSlot)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<(String, DirectSlot)>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// The hosts whose prepared stream is being dialed now (so one hint never dials a host twice). Bounded as [`lock_ready`].
+fn lock_preparing() -> std::sync::MutexGuard<'static, Vec<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// Take `host`'s prepared stream out of the pool for its ONE ask (`None` when none is open).
+fn lock_ready_take(host: &str) -> Option<DirectSlot> {
+    let mut s = lock_ready();
+    let i = s.iter().position(|(h, _)| h == host)?;
+    Some(s.swap_remove(i).1)
+}
+
+/// ⭐⭐ FIN-ASK-HUB — A HUB'S KEPT STREAMS to its committee's members: one circuit a member (one isolation token a host),
+/// [`HUB_STREAMS`] streams on it so asks in flight never queue behind one another, kept [`HUB_SESSION_LIFE`]. Each carries EVERY payer's
+/// asks the hub forwards, so a member learns statements from the hub and nothing that links two payments of one payer. SCALE: a node
+/// hubs ≈ k/N committees (≈ 0.26 at every scale the model runs), so ≈ 16 member circuits a node; bounded by [`HUB_SESSIONS_MAX`].
+/// O1-FOOTPRINT-REVIEWED: bounded by protocol constant (HUB_SESSIONS_MAX hosts × HUB_STREAMS streams).
+const HUB_STREAMS: usize = 4;
+const HUB_SESSIONS_MAX: usize = 4 * crate::validator::FIN_COMMITTEE_C;
+const HUB_SESSION_LIFE: std::time::Duration = std::time::Duration::from_secs(600);
+#[allow(clippy::type_complexity)]
+fn hub_sessions() -> std::sync::MutexGuard<'static, Vec<(String, std::time::Instant, arti_client::IsolationToken, Vec<DirectSlot>)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<(String, std::time::Instant, arti_client::IsolationToken, Vec<DirectSlot>)>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn hub_session_forget(host: &str) {
+    hub_sessions().retain(|(h, _, _, _)| h != host);
+}
+/// A free stream of the kept session to `host` (a new stream on its circuit while it has fewer than [`HUB_STREAMS`]; `fresh` forces a
+/// new session).
+async fn hub_session_stream(client: &Arc<TorClient<tor_rtcompat::PreferredRuntime>>, host: &str, fresh: bool) -> Option<DirectSlot> {
+    let token = {
+        let mut s = hub_sessions();
+        s.retain(|(_, at, _, _)| at.elapsed() < HUB_SESSION_LIFE);
+        if fresh {
+            s.retain(|(h, _, _, _)| h != host);
+        }
+        if let Some((_, _, _, slots)) = s.iter().find(|(h, _, _, _)| h == host) {
+            if let Some(free) = slots.iter().find(|x| x.try_lock().is_ok()) {
+                return Some(free.clone());
+            }
+            if slots.len() >= HUB_STREAMS {
+                return slots.first().cloned(); // every stream busy: wait on the first
+            }
+        }
+        s.iter().find(|(h, _, _, _)| h == host).map(|(_, _, t, _)| *t)
+    };
+    let token = token.unwrap_or_else(arti_client::IsolationToken::new);
+    let mut prefs = arti_client::StreamPrefs::new();
+    prefs.set_isolation(token);
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(bulk_connect_budget_secs()),
+        client.connect_with_prefs((host, crate::net::ONION_BULK_PORT), &prefs),
+    )
+    .await;
+    let Ok(Ok(stream)) = conn else { return None };
+    let slot: DirectSlot = Arc::new(tokio::sync::Mutex::new(stream.split()));
+    let mut s = hub_sessions();
+    match s.iter_mut().find(|(h, _, _, _)| h == host) {
+        Some((_, _, _, slots)) => slots.push(slot.clone()),
+        None => {
+            while s.len() >= HUB_SESSIONS_MAX {
+                s.remove(0);
+            }
+            s.push((host.to_string(), std::time::Instant::now(), token, vec![slot.clone()]));
+        }
+    }
+    Some(slot)
+}
+
+/// ⭐⭐ FIN-ASK-HUB — wake every held collect: a lock page was taken (`node_runtime`), so a stripe may hold new locks.
+fn lock_growth_notify() -> &'static tokio::sync::Notify {
+    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+pub fn lock_notify() {
+    lock_growth_notify().notify_waiters();
+}
+/// How long a hub holds one collect open (the payer asks the members directly after `HUB_FALLBACK_MS` anyway).
+const LOCK_COLLECT_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// ⭐⭐ FIN-ASK-HUB — the payer's side of one collect: the request, then every frame until [`spend_lock::LOCK_COLLECT_END`], each lock
+/// frame into the bulk inbox as a lock page (the one lock door counts it). Bounded by the hold and the read guard.
+async fn lock_collect_read(
+    r: &mut tor_proto::client::stream::DataReader,
+    w: &mut tor_proto::client::stream::DataWriter,
+    req: &[u8],
+    bulk_in: &Arc<BulkInbox>,
+) {
+    use futures::io::{AsyncReadExt, AsyncWriteExt};
+    let mut out = Vec::with_capacity(4 + req.len());
+    out.extend_from_slice(&(req.len() as u32).to_le_bytes());
+    out.extend_from_slice(req);
+    if w.write_all(&out).await.is_err() || w.flush().await.is_err() {
+        return;
+    }
+    for _ in 0..crate::spend_lock::CERT_LOCKS_MAX {
+        let mut lb = [0u8; 4];
+        if !matches!(tokio::time::timeout(BULK_READ_GUARD, r.read_exact(&mut lb)).await, Ok(Ok(()))) {
+            return;
+        }
+        let len = u32::from_le_bytes(lb) as usize;
+        if len == 0 || len > BULK_FRAME_MAX {
+            return;
+        }
+        let mut body = vec![0u8; len];
+        if !matches!(tokio::time::timeout(BULK_READ_GUARD, r.read_exact(&mut body)).await, Ok(Ok(()))) {
+            return;
+        }
+        if body == crate::spend_lock::LOCK_COLLECT_END {
+            return;
+        }
+        if body.starts_with(crate::spend_lock::LOCK_PAGE_TAG) {
+            let _ = bulk_in.deposit(body, None);
+        } else {
+            return;
+        }
+    }
+}
+
+/// ⭐⭐ FIN-ASK-HUB — the hub's side of one collect, on the stream it arrived on: the node's collect serve (`LOCKCOL1 ‖ done ‖
+/// locks`) read again each time a lock page is taken, every lock of the stripe not yet sent written as one lock frame, and the end
+/// frame once the quorum is held and all of the stripe is sent (or the hold ends). False when the stream broke.
+async fn serve_lock_collect(req: &[u8], bulk_serve: &crate::transport::BulkServeSlot, w: &mut tor_proto::client::stream::DataWriter) -> bool {
+    use futures::io::AsyncWriteExt;
+    let deadline = tokio::time::Instant::now() + LOCK_COLLECT_HOLD;
+    let mut sent: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    let frame = |b: &[u8]| {
+        let mut f = Vec::with_capacity(4 + b.len());
+        f.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        f.extend_from_slice(b);
+        f
+    };
+    loop {
+        let woke = lock_growth_notify().notified();
+        let Some(cb) = bulk_serve.lock().ok().and_then(|g| g.clone()) else { break };
+        let r = req.to_vec();
+        let page = tokio::task::spawn_blocking(move || cb(&r, crate::transport::BulkServeTurn::Arrival)).await.unwrap_or_default();
+        if page.len() < 9 || &page[..8] != crate::spend_lock::LOCK_COLLECT_TAG {
+            break;
+        }
+        let done = page[8] == 1;
+        let locks: Vec<crate::spend_lock::SpendLock> = postcard::from_bytes(&page[9..]).unwrap_or_default();
+        let fresh: Vec<crate::spend_lock::SpendLock> =
+            locks.into_iter().filter(|l| sent.insert(*blake3::hash(&l.to_wire()).as_bytes())).collect();
+        if !fresh.is_empty() {
+            let mut body = crate::spend_lock::LOCK_PAGE_TAG.to_vec();
+            body.extend_from_slice(&postcard::to_allocvec(&fresh).unwrap_or_default());
+            if w.write_all(&frame(&body)).await.is_err() || w.flush().await.is_err() {
+                return false;
+            }
+        }
+        if done || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        // the next lock page wakes it; a short bound covers a lock taken between the read and the wait
+        let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(100)), woke).await;
+    }
+    w.write_all(&frame(crate::spend_lock::LOCK_COLLECT_END)).await.is_ok() && w.flush().await.is_ok()
+}
+
+/// ⭐ SC8 subnet sessions — how long a kept stream to a part's subnet member stays open, and how many a node keeps (its own table,
+/// so part traffic never evicts a payment's direct session). O1-FOOTPRINT-REVIEWED: bounded by protocol constant (32 streams).
+const SUBNET_SESSION_LIFE: std::time::Duration = std::time::Duration::from_secs(600);
+const SUBNET_SESSIONS_MAX: usize = 32;
+#[allow(clippy::type_complexity)]
+fn subnet_sessions() -> std::sync::MutexGuard<'static, Vec<(String, std::time::Instant, DirectSlot)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<(String, std::time::Instant, DirectSlot)>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn subnet_session_forget(host: &str) {
+    subnet_sessions().retain(|(h, _, _)| h != host);
+}
+/// The kept stream to `host` while its life lasts, else a fresh circuit (`fresh` forces one).
+async fn subnet_session_stream(client: &Arc<TorClient<tor_rtcompat::PreferredRuntime>>, host: &str, fresh: bool) -> Option<DirectSlot> {
+    {
+        let mut s = subnet_sessions();
+        s.retain(|(_, at, _)| at.elapsed() < SUBNET_SESSION_LIFE);
+        if !fresh {
+            if let Some((_, _, slot)) = s.iter().find(|(h, _, _)| h == host) {
+                return Some(slot.clone());
+            }
+        }
+    }
+    let mut prefs = arti_client::StreamPrefs::new();
+    prefs.set_isolation(arti_client::IsolationToken::new());
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(bulk_connect_budget_secs()),
+        client.connect_with_prefs((host, crate::net::ONION_BULK_PORT), &prefs),
+    )
+    .await;
+    let Ok(Ok(stream)) = conn else { return None };
+    let slot: DirectSlot = Arc::new(tokio::sync::Mutex::new(stream.split()));
+    let mut s = subnet_sessions();
+    s.retain(|(h, _, _)| h != host);
+    while s.len() >= SUBNET_SESSIONS_MAX {
+        s.remove(0);
+    }
+    s.push((host.to_string(), std::time::Instant::now(), slot.clone()));
+    Some(slot)
+}
+/// Whether `req` is a part ask, a part push or a part-lane DA sample (the subnet session's traffic).
+pub fn is_subnet_ask(req: &[u8]) -> bool {
+    matches!(
+        req.first(),
+        Some(&crate::node::part_fetch::BULK_REQ_KIND_PART_BODY)
+            | Some(&crate::node::part_fetch::BULK_REQ_KIND_PART_PUSH)
+            | Some(&crate::node::part_fetch::BULK_REQ_KIND_OLI_FWD)
+    ) || (req.len() == 13 && req.first() == Some(&crate::protocol::DA_CHUNK_REQ_KIND))
+}
+
+/// Whether `req` is a direct-receive ask (its kind and the sid it must carry).
+pub fn is_direct_ask(req: &[u8]) -> bool {
+    req.len() > 33 && matches!(req[0], BULK_REQ_KIND_DIRECT_STAGE | BULK_REQ_KIND_DIRECT_PAY)
+}
+
+/// ⭐ THE ONE DECIDER of which requests go to ONE NAMED hidden address (`mix_request_to`), each on a circuit of its own: an
+/// entry-mix registration, a Veil ask (`veil_lane`: a private read, hosting terms, a payment notice, a put, a proof), a payer's
+/// direct ask to a payee's receive onion (V6b), a subnet session's part ask, push, part-lane sample or locator forward (SC8), and
+/// a payer's lock ask to a committee member (FIN-CERT-DIRECT D2, never a kept stream). arti's leg and the simulator's wire both
+/// read it (SIM-LOCK-ASK, lane speed5-tests 2026-12-09: the simulator kept its own narrower copy, MIX only, so every lock ask
+/// returned false there, "1 member ask(s) due, 0 left", and no payment ever formed a lock certificate on the simulator).
+pub fn is_aimed_request(req: &[u8]) -> bool {
+    matches!(req.first(), Some(&crate::entry_mix::BULK_REQ_KIND_MIX) | Some(&crate::veil_lane::BULK_REQ_KIND_VEIL))
+        || is_direct_ask(req)
+        || is_subnet_ask(req)
+        || req.first() == Some(&crate::spend_lock::BULK_REQ_KIND_LOCK)
+}
+fn direct_inbox() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Vec<u8>>> {
+    static INBOX: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = std::sync::OnceLock::new();
+    INBOX.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// File one direct ask (bounded, the oldest out).
+pub fn direct_inbox_put(req: &[u8]) {
+    if !is_direct_ask(req) || req.len() > DIRECT_INBOX_BYTES {
+        return;
+    }
+    let mut q = direct_inbox();
+    while q.len() >= DIRECT_INBOX_MAX || q.iter().map(Vec::len).sum::<usize>() + req.len() > DIRECT_INBOX_BYTES {
+        if q.pop_front().is_none() {
+            break;
+        }
+    }
+    q.push_back(req.to_vec());
+}
+/// Every filed direct ask, drained (the local wallet's read).
+pub fn direct_inbox_take() -> Vec<Vec<u8>> {
+    direct_inbox().drain(..).collect()
+}
+/// This node's RECEIVE onion, once its service exists: a hidden address apart from the peering onion its peers know.
+pub fn receive_onion() -> Option<String> {
+    RECV_ONION.get().cloned()
+}
+static RECV_ONION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// ⭐⭐ V6b — the RECEIVE onion service: its own nickname (its own key, so its address is not this node's peering identity),
+/// the bulk port only, and only the two direct kinds: every other ask is refused unread, so nobody can ask it for chain data
+/// and match its answers to the peering node's. §9.6: (1)-(4) it admits nothing into chain state; (5) one frame of at most
+/// `DIRECT_INBOX_BYTES`, a 16-blob ring; (6) parity: the bulk lane's own read guard and frame bound. SCALE: one service a
+/// node. AI RESISTANT: (b) code — an inbox blob is opened only by the wallet's own keys, so a forged one is noise.
+/// cons: one onion service (Tor's intro circuits) per node; two payment requests of one node name one receive onion.
+fn spawn_receive_service(client_slot: Arc<std::sync::RwLock<Arc<TorClient<tor_rtcompat::PreferredRuntime>>>>) {
+    tokio::spawn(async move {
+        loop {
+            let client = client_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let launched = "musdm-recv"
+                .parse::<HsNickname>()
+                .ok()
+                .and_then(|n| OnionServiceConfigBuilder::default().nickname(n).build().ok())
+                .and_then(|cfg| client.launch_onion_service(cfg).ok().flatten());
+            match launched {
+                Some((svc, rr)) => {
+                    if let Some(n) = svc.onion_address() {
+                        let _ = RECV_ONION.set(n.display_unredacted().to_string());
+                    }
+                    ilog("[recv] the receive onion service is up (its address is not this node's peering onion)");
+                    let mut streams = tor_hsservice::handle_rend_requests(rr);
+                    while let Some(sr) = streams.next().await {
+                        let bulk = matches!(
+                            sr.request(),
+                            tor_proto::client::stream::IncomingStreamRequest::Begin(b) if b.port() == crate::net::ONION_BULK_PORT
+                        );
+                        if !bulk {
+                            drop(sr);
+                            continue;
+                        }
+                        tokio::spawn(async move {
+                            if let Ok(stream) = sr.accept(Connected::new_empty()).await {
+                                serve_direct_stream(stream).await;
+                            }
+                        });
+                    }
+                    drop(svc);
+                    ilog("[recv] the receive service's request stream ended — relaunching it");
+                }
+                None => ilog("[recv] the receive onion service did not launch — retrying in 5 s"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+}
+
+/// One direct ask a stream: the bulk lane's frame (`u32 LE ‖ body`, the read guard), filed if it is a direct kind, answered
+/// with [`DIRECT_TAG`] either way.
+async fn serve_direct_stream(stream: tor_proto::client::stream::DataStream) {
+    let (mut r, mut w) = stream.split();
+    // a session stream carries the stage before the tap and the pay at it: serve its asks until it closes or idles past the
+    // charge's life
+    while serve_direct_one(&mut r, &mut w).await {}
+}
+
+async fn serve_direct_one(r: &mut tor_proto::client::stream::DataReader, w: &mut tor_proto::client::stream::DataWriter) -> bool {
+    let mut lb = [0u8; 4];
+    if !matches!(tokio::time::timeout(DIRECT_SESSION_LIFE, r.read_exact(&mut lb)).await, Ok(Ok(()))) {
+        return false;
+    }
+    let len = u32::from_le_bytes(lb) as usize;
+    if len == 0 || len > DIRECT_INBOX_BYTES {
+        return false;
+    }
+    let mut req: Vec<u8> = Vec::new();
+    let read = tokio::time::timeout(BULK_READ_GUARD, async {
+        let mut chunk = [0u8; crate::net::CELL_SIZE];
+        while req.len() < len {
+            let want = std::cmp::min(chunk.len(), len - req.len());
+            if r.read_exact(&mut chunk[..want]).await.is_err() {
+                return false;
+            }
+            req.extend_from_slice(&chunk[..want]);
+        }
+        true
+    })
+    .await;
+    if !matches!(read, Ok(true)) {
+        return false;
+    }
+    direct_inbox_put(&req);
+    let mut out = Vec::with_capacity(4 + DIRECT_TAG.len());
+    out.extend_from_slice(&(DIRECT_TAG.len() as u32).to_le_bytes());
+    out.extend_from_slice(DIRECT_TAG);
+    w.write_all(&out).await.is_ok() && w.flush().await.is_ok()
+}
+
+pub fn is_tx_push_ask(req: &[u8]) -> bool {
+    req.len() > 1 && (req[0] == BULK_REQ_KIND_TX_PUSH || req[0] == BULK_REQ_KIND_TX_PUSH_LEAF)
 }
 /// Whether `req` is a DB-444 tx fetch (its exact shape).
-pub(crate) fn is_tx_fetch_ask(req: &[u8]) -> bool {
+pub fn is_tx_fetch_ask(req: &[u8]) -> bool {
     req.len() == 34 && req[0] == BULK_REQ_KIND_TX_FETCH
 }
 /// ⭐⭐ DB-454 — ONE BAND STEP BY ID (Bitcoin `getdata` for a `BandInv` id; docs/DB-454-BAND-STEP-INV-GETDATA.md):
@@ -3005,18 +3785,18 @@ pub(crate) fn is_tx_fetch_ask(req: &[u8]) -> bool {
 /// it. Served from the door's verified copies, its applied proofs inside the journal reach, and the server's OWN proofs
 /// held ahead of their predecessor — never a third party's unverified copy. Pulled by the node that WANTS the step, aimed
 /// at the peer that announced it (DB-448's shape), so every landing copy is solicited.
-pub(crate) const BULK_REQ_KIND_BAND_STEP: u8 = 22;
+pub const BULK_REQ_KIND_BAND_STEP: u8 = 22;
 /// DB-454: is `req` a band step pull?
-pub(crate) fn is_band_step_ask(req: &[u8]) -> bool {
+pub fn is_band_step_ask(req: &[u8]) -> bool {
     req.len() == 33 && req[0] == BULK_REQ_KIND_BAND_STEP
 }
 /// Peers followed at once. BORROWED: BIP152's three high-bandwidth peers. Bounds the per-block serve work (§9.6 Q5, S1):
 /// a node holds at most this many follows OF OTHERS per peer that follows it, each a bounded kind-13 page walk.
-pub(crate) const FOLLOW_HOSTS_MAX: usize = 3;
+pub const FOLLOW_HOSTS_MAX: usize = 3;
 /// How long a server holds an empty follow. DERIVED: the answer must reach the asker inside its header guard
 /// (`BULK_PROGRESS_GUARD`, 12 s) with half of it left for a slow circuit's round trip. It only ever runs out on an idle
 /// or halted peer; with blocks flowing, the answer leaves the moment one lands.
-pub(crate) const FOLLOW_HOLD: std::time::Duration = std::time::Duration::from_secs(BULK_PROGRESS_GUARD.as_secs() / 2);
+pub const FOLLOW_HOLD: std::time::Duration = std::time::Duration::from_secs(BULK_PROGRESS_GUARD.as_secs() / 2);
 /// Hosts with a follow in flight. O1-FOOTPRINT-REVIEWED: bounded by FOLLOW_HOSTS_MAX (a host enters only when fewer are
 /// held, and leaves when its fetch ends).
 static FOLLOW_HOSTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -3057,7 +3837,7 @@ fn is_consensus_ask(req: &[u8]) -> bool {
 }
 /// Both admission checks a bulk ask must pass: its kind slot has room, and — for a data page — the
 /// process-wide non-block cap has room AND no bundle fetch is in flight (the bundle owns the circuit).
-pub(crate) fn bulk_inflight_admits(req: &[u8]) -> bool {
+pub fn bulk_inflight_admits(req: &[u8]) -> bool {
     let slot = bulk_inflight_slot(req);
     // ⭐ DB-192 — NAME WHICH CONDITION REFUSED A ROOTS RUN, instead of guessing at it.
     //
@@ -3106,7 +3886,7 @@ pub(crate) fn bulk_inflight_admits(req: &[u8]) -> bool {
 
 /// ⛔ DB-295 — WHY a bulk ask was refused. One verdict per ask; the `[id-lane]` line prints it instead of a guess.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BulkRefusal {
+pub enum BulkRefusal {
     /// These exact bytes are already in flight, and that fetch answers this ask (Bitcoin Core `mapBlocksInFlight`).
     Duplicate,
     /// The ask's own in-flight slot is at its cap.
@@ -3129,7 +3909,7 @@ pub(crate) enum BulkRefusal {
 
 impl BulkRefusal {
     /// The reason in words, for a log line. DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase, nothing about the ask.
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             BulkRefusal::Duplicate => "the same ask is already in flight",
             BulkRefusal::SlotFull => "its in-flight slot is full",
@@ -3337,7 +4117,7 @@ fn bulk_ask_key(req: &[u8]) -> [u8; 32] {
 /// it `notfound` (Bitcoin Core `TxRequestTracker` tracks per item, never per request). Before DB-448 every re-ask carried
 /// a new try byte, so the set never excluded a host. The DB-295 in-flight key keeps the try byte: a backstop re-ask must
 /// never be refused behind its own stale fetch, which would hold the want queue's head.
-pub(crate) fn bulk_rotation_key(req: &[u8]) -> [u8; 32] {
+pub fn bulk_rotation_key(req: &[u8]) -> [u8; 32] {
     // R4: every part of one block pull is filed by the block — the parts go to ONE host (a host holds the whole block
     // or none of it), and a host that answered one part `notfound` is skipped for the others.
     if crate::block_part::parse_ask_any(req).is_some() {
@@ -3364,7 +4144,7 @@ fn foreign_links() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<
     F.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) fn link_id_of(onion: &str) -> u64 {
+pub fn link_id_of(onion: &str) -> u64 {
     let h = blake3::hash(onion.trim().as_bytes());
     let b = h.as_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | 1
@@ -3391,13 +4171,13 @@ thread_local! {
 /// DB-295: take this thread's last bulk-ask verdict, so a caller's line says SENT or REFUSED (and why) instead of
 /// guessing a lane from `bulk_raw_request`'s bool, which is also `false` for an ask that WAS sent while its kind is
 /// unproven.
-pub(crate) fn take_last_bulk_verdict() -> Option<Result<(), BulkRefusal>> {
+pub fn take_last_bulk_verdict() -> Option<Result<(), BulkRefusal>> {
     LAST_BULK_VERDICT.with(|v| v.take())
 }
 
 /// DB-306 test door: a stand-in transport names its verdict on this thread exactly as `bulk_raw_request` does.
 #[cfg(test)]
-pub(crate) fn set_last_bulk_verdict_for_test(v: Result<(), BulkRefusal>) {
+pub fn set_last_bulk_verdict_for_test(v: Result<(), BulkRefusal>) {
     LAST_BULK_VERDICT.with(|c| c.set(Some(v)));
 }
 
@@ -3431,7 +4211,7 @@ pub fn note_warm_waiting(v: bool) {
 /// 364 s). After: the pins `db295_*` and gate Q9, still to be run.
 /// MUST-STAY-GREEN: `non_block_bulk_pages_in_flight_are_capped_while_block_asks_pass`, and every caller's `false` path,
 /// which already treats a refusal as "re-ask on the next drain".
-pub(crate) fn bulk_inflight_acquire(req: &[u8]) {
+pub fn bulk_inflight_acquire(req: &[u8]) {
     BULK_INFLIGHT[bulk_inflight_slot(req)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !is_consensus_ask(req) {
         BULK_NONBLOCK_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3487,7 +4267,7 @@ pub(crate) fn bulk_inflight_acquire(req: &[u8]) {
 /// regress step 1 when I moved them.
 const BULK_INFLIGHT_CAPS: [usize; BULK_INFLIGHT_SLOTS] = [1, 8, 1, 1, 1, 2, 2, 2, TX_FETCH_INFLIGHT];
 /// By-id block parts in flight at once (the by-id slot's cap): what a catch-up can spread across the lanes.
-pub(crate) const BULK_BY_ID_INFLIGHT: usize = BULK_INFLIGHT_CAPS[1];
+pub const BULK_BY_ID_INFLIGHT: usize = BULK_INFLIGHT_CAPS[1];
 
 /// ⭐⭐⭐ DB-192b — THE ROOTS-RUN SLOT WIDENS **ONLY WHILE IT IS UNBLOCKING SOMETHING.**
 ///
@@ -3560,22 +4340,22 @@ fn bulk_inflight_slot(req: &[u8]) -> usize {
 /// re-admitted while its first copy was in flight. After: the pins `db295_*` and gate Q9, still to be run.
 /// MUST-STAY-GREEN: `non_block_bulk_pages_in_flight_are_capped_while_block_asks_pass` (each acquire's slot and data
 /// count are released exactly once, as before).
-pub(crate) struct InflightGuard {
+pub struct InflightGuard {
     slot: usize,
     data: bool,
-    pub(crate) key: [u8; 32],
+    pub key: [u8; 32],
     /// DB-308: set when this fetch deposited a page for the runtime. A block-page fetch that drops without it is
     /// counted in `BLOCK_PAGE_ASKS_LOST`.
-    pub(crate) delivered: bool,
+    pub delivered: bool,
     /// ⭐ DB-316d: the page went INTO the inbox, so the in-flight key now belongs to that entry and is released by
     /// the entry's exit, not by this Drop.
-    pub(crate) deposited: bool,
+    pub deposited: bool,
     /// ⭐ DB-326: the host a FOLLOW fetch holds in `FOLLOW_HOSTS`, released when this fetch ends however it ends.
-    pub(crate) follow_host: Option<String>,
+    pub follow_host: Option<String>,
 }
 impl InflightGuard {
     /// The release matching `bulk_inflight_acquire(req)`. Every field derives from the same request bytes.
-    pub(crate) fn new(req: &[u8]) -> Self {
+    pub fn new(req: &[u8]) -> Self {
         InflightGuard {
             slot: bulk_inflight_slot(req),
             data: !is_consensus_ask(req),
@@ -3643,13 +4423,13 @@ const BULK_INBOX_MAX: usize = 64;
 /// `take`, `drain_all` (census-pinned: `db316d_the_inbox_has_exactly_four_exits`). Nothing outside this impl touches
 /// `entries`. Bounded: ≤ `BULK_INBOX_MAX` entries, so ≤ 64 keys (2 KiB) beyond those of fetches in flight.
 #[derive(Default)]
-pub(crate) struct BulkInbox {
+pub struct BulkInbox {
     entries: Mutex<std::collections::VecDeque<(Vec<u8>, Option<[u8; 32]>)>>,
 }
 impl BulkInbox {
     /// Queue one fetched page with its ask's key; the oldest beyond `BULK_INBOX_MAX` is shed and its key released.
     /// `true` = queued (the key now belongs to the entry).
-    pub(crate) fn deposit(&self, page: Vec<u8>, key: Option<[u8; 32]>) -> bool {
+    pub fn deposit(&self, page: Vec<u8>, key: Option<[u8; 32]>) -> bool {
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back((page, key));
         let mut shed = Vec::new();
@@ -3663,7 +4443,7 @@ impl BulkInbox {
         true
     }
     /// DB-71: consensus pages leave first; everything else keeps its order for the bounded take.
-    pub(crate) fn take_consensus(&self, max: usize) -> Vec<Vec<u8>> {
+    pub fn take_consensus(&self, max: usize) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
@@ -3680,14 +4460,14 @@ impl BulkInbox {
         Self::release_keys(out)
     }
     /// TRUE bounded pop: the remainder stays queued for the next tick — nothing dropped, order kept.
-    pub(crate) fn take(&self, max: usize) -> Vec<Vec<u8>> {
+    pub fn take(&self, max: usize) -> Vec<Vec<u8>> {
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let n = max.min(q.len());
         let out: Vec<_> = q.drain(..n).collect();
         drop(q);
         Self::release_keys(out)
     }
-    pub(crate) fn drain_all(&self) -> Vec<Vec<u8>> {
+    pub fn drain_all(&self) -> Vec<Vec<u8>> {
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let out: Vec<_> = q.drain(..).collect();
         drop(q);
@@ -4060,7 +4840,7 @@ mod real_page_drop_line_tests {
 /// cannot carry the real load" text fired while the pump printed a drained queue on the same boot).
 /// Names + counts only — the same fields the [pump] emit-rate line already prints; never content,
 /// note, amount, key, owner or peer identity.
-pub(crate) fn real_page_drop_line(
+pub fn real_page_drop_line(
     dropped_kinds: &[u16; crate::transport::CELL_KIND_SLOTS],
     wrote_pages_total: u64,
     stalls: u32,
@@ -4133,7 +4913,7 @@ async fn run_onion(
     // dive (e.g. `tor_circmgr=debug`). `try_init` because a second call in-process must not panic — the wallet
     // embeds this node, and a duplicate subscriber is not a reason to lose the mesh.
     {
-        let filter = std::env::var("MONEROUSD_TOR_LOG").unwrap_or_else(|_| {
+        let filter = crate::penv::var("MONEROUSD_TOR_LOG").unwrap_or_else(|_| {
             // The comment above PROMISED info on the three subsystems that decide how fast an onion
             // comes up, but the code shipped plain `warn` — and the 2026-08-22 guard-wedge forensics
             // paid for that drift: 2664 guardmgr WARNs with no channel-level cause attached, and the
@@ -4303,6 +5083,7 @@ async fn run_onion(
     let client_slot: Arc<std::sync::RwLock<Arc<TorClient<tor_rtcompat::PreferredRuntime>>>> =
         Arc::new(std::sync::RwLock::new(client.clone()));
     serve_loopback_onion_socks(Arc::clone(&client_slot));
+    spawn_receive_service(Arc::clone(&client_slot));
     // Consecutive failed/timed-out dials across ALL dial tasks since the last successful connect —
     // task-local counters provably under-count (the 2026-07-31 lesson: 86 failures, heal fired zero
     // times, because each short-lived task reset its own count). One shared counter, reset on ANY
@@ -4318,6 +5099,24 @@ async fn run_onion(
             handle: tokio::runtime::Handle::current(),
             client: client.clone(),
         });
+    }
+    // ⭐⭐ FIN-ASK-INBOX: the mix's onion carrier dials through this client, one circuit of its own a link (`pqmix::carrier::Onion`)
+    {
+        let c = client.clone();
+        let _ = crate::pqmix::carrier::ONION_DIAL.set(Box::new(move |addr: String| {
+            let c = c.clone();
+            Box::pin(async move {
+                let (host, port) = addr.rsplit_once(':')?;
+                let port: u16 = port.parse().ok()?;
+                let mut prefs = arti_client::StreamPrefs::new();
+                prefs.set_isolation(arti_client::IsolationToken::new());
+                let s = tokio::time::timeout(std::time::Duration::from_secs(bulk_connect_budget_secs()), c.connect_with_prefs((host, port), &prefs))
+                    .await
+                    .ok()?
+                    .ok()?;
+                Some(Box::new(s) as crate::pqmix::carrier::BoxStream)
+            })
+        }));
     }
     // The Tor-wide probe (`tor_reachable`): once cells have been silent for half the outage bound, two fresh circuits to two
     // different known onions, every probe interval. A slow peer or a stalled circuit fails one; only Tor itself fails both.
@@ -4463,7 +5262,7 @@ async fn run_onion(
             // same client swap (fresh circuits + HS re-publish) then supervised exit.
             const INBOUND_SILENT_ESCALATE_AT: u32 = 10;
             // (bulk-wedge evidence thresholds live at module scope beside their counters)
-            let supervised = std::env::var("MONEROUSD_SUPERVISED")
+            let supervised = crate::penv::var("MONEROUSD_SUPERVISED")
                 .map(|v| v == "1")
                 .unwrap_or(false);
             let process_started = std::time::Instant::now();
@@ -5262,6 +6061,21 @@ async fn run_onion(
                                     tor_proto::client::stream::IncomingStreamRequest::Begin(b)
                                         if b.port() == crate::net::ONION_BULK_PORT
                                 );
+                                // ⭐⭐ FIN-ASK-INBOX — the third virtual port: a MIX LINK over Tor (`pqmix::carrier::ONION_MIX_PORT`), handed
+                                // to the running mix as any inbound link (its handshake proves nothing of the dialler, and Tor shows no IP)
+                                let is_mix = matches!(
+                                    stream_request.request(),
+                                    tor_proto::client::stream::IncomingStreamRequest::Begin(b)
+                                        if b.port() == crate::pqmix::carrier::ONION_MIX_PORT
+                                );
+                                if is_mix {
+                                    tokio::spawn(async move {
+                                        if let Ok(stream) = stream_request.accept(Connected::new_empty()).await {
+                                            crate::pqmix::accept_onion_link(Box::new(stream));
+                                        }
+                                    });
+                                    continue;
+                                }
                                 if is_bulk {
                                     let bulk_serve = bulk_serve_acc.clone();
                                     tokio::spawn(async move {
@@ -6501,14 +7315,14 @@ static ZERO_CELL_IDLES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// ring, so a dial can prove something), arti's own status does NOT already call it reachable (the status gate
 /// announces that case itself), and nothing has announced yet. A `Bootstrapping` service is never dialed — that
 /// is the address peers dial into a void — and an announced one is never re-proven.
-pub(crate) fn self_dial_due(bootstrapping: bool, fully_reachable: bool, published: bool) -> bool {
+pub fn self_dial_due(bootstrapping: bool, fully_reachable: bool, published: bool) -> bool {
     !bootstrapping && !fully_reachable && !published
 }
 
 /// Consecutive failed self-dials, while arti names a FAILED DESCRIPTOR UPLOAD, before the onion service is relaunched.
-pub(crate) const SELF_DIAL_HEAL_AFTER: u32 = 6;
+pub const SELF_DIAL_HEAL_AFTER: u32 = 6;
 /// The shortest time between two such relaunches (a relaunch uploads afresh; a wait lets that upload land first).
-pub(crate) const SELF_DIAL_HEAL_EVERY_MS: u64 = 300_000;
+pub const SELF_DIAL_HEAL_EVERY_MS: u64 = 300_000;
 
 /// ⭐ A SERVICE WHOSE DESCRIPTOR NEVER REACHED THE RING IS RELAUNCHED, NOT LEFT DARK FOR AN HOUR (lane onionheal, 2026-11-15).
 /// MEASURED 2026-11-15 (rig af58c, main bc4fc829 + the tor-netdir patch, two real nodes, a consensus WITH bandwidth-weights):
@@ -6526,7 +7340,7 @@ pub(crate) const SELF_DIAL_HEAL_EVERY_MS: u64 = 300_000;
 /// cons: at most one relaunch per five minutes while the upload keeps failing (one service launch, a few circuits); a node that
 /// is reachable or announced is never relaunched by this rule.
 /// AI RESISTANT: (b) ordinary code: it decides only when the node republishes its own onion; it reads nothing a peer sends.
-pub(crate) fn self_dial_heal_due(fails: u32, upload_failed: bool, since_last_ms: u64) -> bool {
+pub fn self_dial_heal_due(fails: u32, upload_failed: bool, since_last_ms: u64) -> bool {
     fails >= SELF_DIAL_HEAL_AFTER && upload_failed && since_last_ms >= SELF_DIAL_HEAL_EVERY_MS
 }
 
@@ -6534,11 +7348,13 @@ pub(crate) fn self_dial_heal_due(fails: u32, upload_failed: bool, since_last_ms:
 /// ⭐ THE NODE'S OWN ROUTE TO ONION SERVICES: a SOCKS5 port on loopback served by this node's embedded Tor client. MEASURED (real
 /// nodes, 2026-11-04): the price relays and the Bitcoin watcher reach their `.onion` services through `btc_watch::agent`, which reads
 /// `MONEROUSD_TOR_SOCKS`, and a default node (embedded Arti) never set it: no validator ever quoted, `/price_marks` stayed empty, and
-/// every buy answered "no certified BTC price". An operator-set proxy still wins. Onion only by construction: a name that is not
-/// `.onion` and any address form is refused, so this port can never open a clearnet exit, and it binds 127.0.0.1 alone like the RPC.
+/// every buy answered "no certified BTC price". An operator-set proxy still wins. What it opens is `price_relay::tor_route_admits`:
+/// a `.onion` service, or an exchange of `price_relay::EXCHANGES` on 443 through a Tor exit (PRICE-SOURCES; A-F256, 2026-12-07:
+/// admitting `.onion` alone refused every exchange, so SOL was never priced). Any other name and any address form is refused, so
+/// this port never reaches a host the price relay was not told to ask, and it binds 127.0.0.1 alone like the RPC.
 /// cons: one loopback port and a task per open connection, at most `ONION_SOCKS_CONNS`; no consensus effect.
 fn serve_loopback_onion_socks(client: Arc<std::sync::RwLock<Arc<TorClient<tor_rtcompat::PreferredRuntime>>>>) {
-    if std::env::var("MONEROUSD_TOR_SOCKS").is_ok_and(|v| !v.is_empty()) {
+    if crate::penv::var("MONEROUSD_TOR_SOCKS").is_ok_and(|v| !v.is_empty()) {
         return;
     }
     const ONION_SOCKS_CONNS: usize = 16;
@@ -6559,15 +7375,30 @@ fn serve_loopback_onion_socks(client: Arc<std::sync::RwLock<Arc<TorClient<tor_rt
             let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
             let c = client.read().unwrap_or_else(|e| e.into_inner()).clone();
             tokio::spawn(async move {
-                let _ = onion_socks_connection(tcp, c).await;
+                // the dial a request the door admits is handed: this node's Tor client, bounded at 75 s
+                let dial = move |host: String, port: u16| async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(75), c.connect((host.as_str(), port))).await.ok()?.ok()
+                };
+                let _ = onion_socks_connection(tcp, dial).await;
                 drop(permit);
             });
         }
     });
 }
 
-/// One SOCKS5 CONNECT to a `.onion` name, relayed over the Tor client until either side closes. `None` ends the connection.
-async fn onion_socks_connection(mut tcp: tokio::net::TcpStream, client: Arc<TorClient<tor_rtcompat::PreferredRuntime>>) -> Option<()> {
+/// One SOCKS5 CONNECT to a name `price_relay::tor_route_admits` admits, relayed over `dial`'s stream until either side closes.
+/// `None` ends the connection. A request it refuses (another name, an address form, another command) is answered "not
+/// allowed" (code 2) and never dialled; a dial that gives no stream (refused, or past its own bound) is answered "host
+/// unreachable" (code 4). `dial` is this node's Tor client in production (`serve_loopback_onion_socks`); the door takes it
+/// as a parameter so a test drives the real handshake and rule over an in-memory stream (S-UNTESTED, lane eco 2026-12-07:
+/// A-F256 changed this door and no test could reach a function that needed a live Tor client).
+async fn onion_socks_connection<S, D, F, Fut>(mut tcp: S, dial: F) -> Option<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    D: futures::AsyncRead + futures::AsyncWrite + Unpin,
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Option<D>>,
+{
     use tokio::io::{AsyncReadExt as TokioRead, AsyncWriteExt as TokioWrite};
     let mut hello = [0u8; 2];
     TokioRead::read_exact(&mut tcp, &mut hello).await.ok()?;
@@ -6591,18 +7422,18 @@ async fn onion_socks_connection(mut tcp: tokio::net::TcpStream, client: Arc<TorC
     let mut port = [0u8; 2];
     TokioRead::read_exact(&mut tcp, &mut port).await.ok()?;
     let host = String::from_utf8(name).ok()?;
-    if !host.ends_with(".onion") {
+    // A-F256: a `.onion` service, or an exchange the price relay asks on HTTPS (one list, `price_relay::EXCHANGES`); nothing else.
+    if !crate::price_relay::tor_route_admits(&host, u16::from_be_bytes(port)) {
         TokioWrite::write_all(&mut tcp, &refuse).await.ok()?;
         return None;
     }
-    let stream = tokio::time::timeout(std::time::Duration::from_secs(75), client.connect((host.as_str(), u16::from_be_bytes(port)))).await.ok()?.ok();
-    let Some(stream) = stream else {
+    let Some(stream) = dial(host, u16::from_be_bytes(port)).await else {
         TokioWrite::write_all(&mut tcp, &[5u8, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
         return None;
     };
     TokioWrite::write_all(&mut tcp, &[5u8, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
-    let (mut onion_read, mut onion_write) = stream.split();
-    let (mut local_read, mut local_write) = tcp.split();
+    let (mut onion_read, mut onion_write) = futures::AsyncReadExt::split(stream);
+    let (mut local_read, mut local_write) = tokio::io::split(tcp);
     let up = async {
         let mut b = [0u8; 8192];
         loop {
@@ -6627,6 +7458,74 @@ async fn onion_socks_connection(mut tcp: tokio::net::TcpStream, client: Arc<TorC
     tokio::select! {
         r = up => r,
         r = down => r,
+    }
+}
+
+#[cfg(test)]
+mod socks_route_tests {
+    //! TWO-PARTY-REVIEWED: this pins the door's ADMISSION RULE only — which names the node's loopback port dials and which it
+    //! refuses undialled. Both of its users are in the node's own process (the price relay and the chain watchers ask it on
+    //! 127.0.0.1); the crossing to the far side (an exchange behind a Tor exit, an onion service) is proven on real nodes by
+    //! `ui-live-sol-holding`, where a SOL mark forms only when this door reaches the exchanges ("n of 4 exchanges answered").
+    use super::onion_socks_connection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One SOCKS5 CONNECT through the real door over an in-memory stream: the reply code, and what it dialled (if anything).
+    /// The dial gives no stream, so an admitted request is answered "host unreachable" (4) after it is dialled.
+    fn one_connect(request: Vec<u8>) -> (u8, Option<(String, u16)>) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a test runtime");
+        rt.block_on(async move {
+            let (mut asker, door_end) = tokio::io::duplex(4096);
+            let dialled = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let seen = std::sync::Arc::clone(&dialled);
+            let dial = move |host: String, port: u16| {
+                *seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((host, port));
+                async { None::<futures::io::Cursor<Vec<u8>>> }
+            };
+            let door = onion_socks_connection(door_end, dial);
+            let ask = async move {
+                asker.write_all(&[5, 1, 0]).await.expect("greeting");
+                let mut method = [0u8; 2];
+                asker.read_exact(&mut method).await.expect("method reply");
+                assert_eq!(method, [5, 0], "the door answers 'no authentication'");
+                asker.write_all(&request).await.expect("request");
+                let mut reply = [0u8; 10];
+                asker.read_exact(&mut reply).await.expect("a 10-byte reply");
+                reply[1]
+            };
+            let (gone, code) = tokio::join!(door, ask);
+            assert!(gone.is_none(), "a request with no stream ends the connection");
+            let d = dialled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            (code, d)
+        })
+    }
+
+    fn domain(host: &str, port: u16) -> Vec<u8> {
+        let mut r = vec![5, 1, 0, 3, u8::try_from(host.len()).expect("a short name")];
+        r.extend_from_slice(host.as_bytes());
+        r.extend_from_slice(&port.to_be_bytes());
+        r
+    }
+
+    /// ⛔ A-F256 at the door itself (S-UNTESTED: the door A-F256 changed, reached through its real handshake). The node's loopback
+    /// Tor route DIALS what the price relay asks — every exchange of `price_relay::EXCHANGES` on 443, and `.onion` services — and
+    /// refuses, without dialling, any other clearnet host, an exchange on another port, and an address form. RED before A-F256:
+    /// the door dialled `.onion` alone, so Kraken on 443 was answered 2 and never dialled.
+    #[test]
+    fn af256_the_socks_door_dials_the_exchanges_and_onions_and_refuses_every_other_host_undialled() {
+        for ex in crate::price_relay::EXCHANGES {
+            let host = ex.url.trim_start_matches("https://").split('/').next().unwrap_or_default().to_string();
+            let (code, dialled) = one_connect(domain(&host, 443));
+            assert_eq!(dialled, Some((host.clone(), 443)), "⛔ the price relay asks {host} on 443 and the door did not dial it");
+            assert_eq!(code, 4, "an admitted request whose dial gave no stream is answered 'host unreachable'");
+        }
+        let onion = "a".repeat(56) + ".onion";
+        assert_eq!(one_connect(domain(&onion, 18_081)), (4, Some((onion.clone(), 18_081))), "an onion service is dialled");
+        for (host, port) in [("api.binance.com", 443), ("api.kraken.com", 80), ("example.org", 443), ("api.kraken.com.evil.org", 443)] {
+            assert_eq!(one_connect(domain(host, port)), (2, None), "⛔ the door dialled {host}:{port}, a host the price relay never asks");
+        }
+        let ipv4 = vec![5, 1, 0, 1, 127, 0, 0, 1, 0x01, 0xBB];
+        assert_eq!(one_connect(ipv4), (2, None), "⛔ an address form was dialled");
     }
 }
 

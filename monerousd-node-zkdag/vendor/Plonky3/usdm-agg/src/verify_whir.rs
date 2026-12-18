@@ -292,6 +292,10 @@ pub fn emit_whir_verify(asm: &mut Asm, cfg: &CarrierWhirConfig, proof: Option<&C
             return Err(format!("round {r}: a shape past this program's registers (ood {}, folding {}, pow {})", rp.ood_samples, folding, rp.pow_bits));
         }
         // parse_with_round: the new root (latched in the other bank), then each out-of-domain point and its answer
+        // ⭐ LEAF-CAP: this ISA program reads one root a tree; a capped commitment is refused here, never read as its first entry
+        if rproof.and_then(|p| p.commitment.as_ref()).is_some_and(|c| c.as_ref().len() != 1) {
+            return Err(format!("round {r}: a capped commitment (this program verifies cap height 0 only)"));
+        }
         let root: [Fa4; RATE] = rproof.and_then(|p| p.commitment.as_ref()).map_or([Fa4::ZERO; RATE], |c| c.as_ref()[0]);
         asm.observe_root(&root, (r + 1) % 2);
         for i in 0..rp.ood_samples {

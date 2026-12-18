@@ -120,7 +120,7 @@ pub fn apply_chain_bridge_credit(node: &mut crate::node::Node, blob: &[u8]) -> C
 /// succeeds, when the bonded set may already have moved to the step's POST-state, so it must never re-tally. It
 /// retires the node's own staged copy of the same commitment, so a credit both staged here and carried by a block lands
 /// exactly once.
-pub(crate) fn reconcile_attested_credit(node: &mut crate::node::Node, cm: &[u8; 32], amount: u64) -> CreditApply {
+pub fn reconcile_attested_credit(node: &mut crate::node::Node, cm: &[u8; 32], amount: u64) -> CreditApply {
     let had_record_before = node.holds_record_with_cm(cm);
     let _staged_copy_dropped = node.unstage_credit_note(cm);
     if had_record_before {

@@ -91,6 +91,9 @@ pub struct OrderFillTx {
     /// The taker bind's endpoint bytes (see `maker_membership_tip`).
     /// O1-FOOTPRINT-REVIEWED: bounded by ORDER_FILL_MEMBERSHIP_TIP_MAX (`decode` refuses wider).
     pub taker_membership_tip: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch BOTH halves state: a fill lands in one record, so its two spends' tags are their notes'
+    /// for that record's epoch (strict landing); a resting order is fillable in the epoch its maker proved it in.
+    pub tag_epoch: u64,
 }
 
 impl OrderFillTx {
@@ -109,6 +112,7 @@ impl OrderFillTx {
             nullifier: self.maker_nullifier,
             leaf_commit: self.maker_leaf_commit,
             payout_cm: self.maker_payout_cm,
+            tag_epoch: self.tag_epoch,
         }
     }
 
@@ -118,6 +122,7 @@ impl OrderFillTx {
             leaf_commit: self.taker_leaf_commit,
             change_cm: self.taker_change_cm,
             payout_cm: self.taker_payout_cm,
+            tag_epoch: self.tag_epoch,
         }
     }
 
@@ -278,7 +283,7 @@ mod tests {
             taker_membership_carrier: Vec::new(),
             taker_membership_tip: Vec::new(),
             notes: [vec![1u8; 64], vec![2u8; 64], vec![3u8; 64]],
-            owner_clues: [vec![0xA0; 8], vec![0xA1; 8], vec![0xA2; 8]],
+            owner_clues: [vec![0xA0; 8], vec![0xA1; 8], vec![0xA2; 8]], tag_epoch: 0,
         }
     }
 
@@ -401,7 +406,7 @@ mod tests {
             asset_b: wrapped_asset_tag_u32(1),
             expires_at_height: crate::order_book::snap_expiry(1_000_000),
         };
-        let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5_001, 5_002, 5_003, 5_004])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[5_011, 5_012, 5_013, 5_014]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+        let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5_001, 5_002, 5_003, 5_004])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[5_011, 5_012, 5_013, 5_014]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
         let (mc, mp) = prove_order_maker_half(&mw, &t).expect("maker half proves");
         let mut note = vec![0u8; crate::cover::PQ_NOTE_BYTES];
         note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(mp.payout_cm));

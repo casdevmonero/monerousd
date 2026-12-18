@@ -203,6 +203,13 @@ impl LightRoundSsa {
         Ok(Self { lv, cfg, nvars: shapes.iter().map(|&(nv, _)| nv).collect(), root, oods, claims: Vec::new(), open })
     }
 
+    /// ⭐ SC8 R6b — the round's commitment root as the program loaded it (eight words), so a caller binds the commitment it
+    /// verified to a statement value (a DA bundle's root to the header's part DA root).
+    #[must_use]
+    pub fn root_addrs(&self) -> [crate::ssa::Addr; crate::ssa::RATE] {
+        self.root
+    }
+
     /// Record `cols` of table `table` at `point` (the table's own arity) `= vals`; absorbs `vals`.
     pub fn add_claim_at(&mut self, b: &mut Builder, ch: &mut crate::ssa::Chal, table: usize, cols: &[usize], vals: &[Ext], point: &[Ext]) -> Result<(), String> {
         let nv = *self.nvars.get(table).ok_or("a claim on a table the round does not have")?;
@@ -246,7 +253,9 @@ impl LightRoundSsa {
         };
         let base = b.phase.clone();
         b.phase = format!("{base} / light round whir");
-        let r = whir.emit(b, ch, &cfg, open.as_ref(), root, claimed, &mut init);
+        // cap height 0: the one root's own value is its cap (read back from the program, as it loaded it)
+        let rootw: [Fa4; crate::ssa::RATE] = core::array::from_fn(|l| b.val(root[l]));
+        let r = whir.emit(b, ch, &cfg, open.as_ref(), root, &[vec![rootw]], 0, claimed, &mut init);
         b.phase = base;
         r?;
         err.map_or(Ok(()), Err)
@@ -533,7 +542,7 @@ pub(crate) mod tests {
         let vb = build(None, &vals_native).expect("the statement-only program builds");
         let (_, prog) = crate::ssa::lay(&b).expect("lays");
         let (_, vprog) = crate::ssa::lay(&vb).expect("lays");
-        assert_eq!(prog.fixed, vprog.fixed, "⛔ the program depends on the proof's values");
+        assert_eq!(prog.table, vprog.table, "⛔ the program depends on the proof's values");
         println!("[v2-ledger] light round of 3 tables on the SSA row: {} ops, {} rows (T = 2^{}), built in {} ms", b.ops.len(), prog.rows, prog.nvars, t0.elapsed().as_millis());
         let lie = |round: &LightRound, vals: &[Vec<Ea4>]| -> bool { build(Some(round), vals).map_or(true, |b| b.mismatch.is_some()) };
         let mut moved = vals_native.clone();
@@ -563,9 +572,12 @@ pub(crate) mod tests {
             Some(usdm_decider::nullifier_insert_air::poseidon_pair_native(*a, *b))
         };
         let rows = usdm_decider::settlement_delta::plan_ledger_rows(s, pbs.len(), &[], &[], &filing).expect("the block is stateable");
-        let (proof, published, _) = usdm_decider::tree_ledger::prove_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0).expect("the tree ledger proves");
-        assert!(usdm_decider::tree_ledger::verify_tree_ledger(&proof, dom, &onr, &dsr, sc, &published, 0), "CALIBRATION: the node's door accepts it");
-        let bind = usdm_decider::tree_ledger::tree_ledger_stated(dom, &onr, &dsr, sc, &published, 0).expect("the statement").bind;
+        let t = std::time::Instant::now();
+        let (proof, published, _) = usdm_decider::tree_ledger::prove_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0, 0).expect("the tree ledger proves");
+        // ⭐ A-F131: a part's ledger proof time sizes the producer's per-block work (the reach model's input)
+        println!("[measure] ledger_prove_ms {}", t.elapsed().as_millis());
+        assert!(usdm_decider::tree_ledger::verify_tree_ledger(&proof, dom, &onr, &dsr, sc, &published, 0, 0), "CALIBRATION: the node's door accepts it");
+        let bind = usdm_decider::tree_ledger::tree_ledger_stated(dom, &onr, &dsr, sc, &published, 0, 0).expect("the statement").bind;
         (proof, bind, sc, onr.len(), dsr.len())
     }
 
@@ -590,7 +602,8 @@ pub(crate) mod tests {
                 let clue = lanes_of(&[0xC1, 0xE5, i, 9]);
                 let (_bytes, cms, nf, lc) = w::prove_spend_validity_carrier_with_commit_bytes(&wit, clue).expect("the production spend proves");
                 let f = |d: Digest| -> [Fa4; DIGEST_LANES] { core::array::from_fn(|j| Fa4::from_u64(d[j])) };
-                w::validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(clue), &f(w::spend_tag1(&wit)))
+                // ⭐⭐ SC9-FEE-COMMIT: a note-class spend's bind names its fee commitment (the ledger's tuple reads it at digest 8)
+                w::note_spend_public_bind(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(clue), &f(w::spend_tag1(&wit)), 0, &f(usdm_decider::whir_rec_block::epoch_words(0)), &f(w::fee_commitment(wit.fee, &wit.lc_blind)))
             })
             .collect()
     }
@@ -615,17 +628,19 @@ pub(crate) mod tests {
         };
         let rows = usdm_decider::settlement_delta::plan_ledger_rows(s, pbs.len(), &[], &[], &filing).expect("the block is stateable");
         let t0 = std::time::Instant::now();
-        let (proof, published, _) = usdm_decider::tree_ledger::prove_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0).expect("the tree ledger proves");
+        let (proof, published, _) = usdm_decider::tree_ledger::prove_tree_ledger(&pbs, &rows, dom, &onr, &dsr, s, 0, 0).expect("the tree ledger proves");
         println!("[v2-ledger] tree ledger proof {} B, proved in {} ms", proof.len(), t0.elapsed().as_millis());
-        let native = |p: &[u8]| usdm_decider::tree_ledger::verify_tree_ledger(p, dom, &onr, &dsr, sc, &published, 0);
+        let native = |p: &[u8]| usdm_decider::tree_ledger::verify_tree_ledger(p, dom, &onr, &dsr, sc, &published, 0, 0);
         assert!(native(&proof), "CALIBRATION: the node's door accepts the honest proof");
-        let bind = usdm_decider::tree_ledger::tree_ledger_stated(dom, &onr, &dsr, sc, &published, 0).expect("the statement").bind;
+        let bind = usdm_decider::tree_ledger::tree_ledger_stated(dom, &onr, &dsr, sc, &published, 0, 0).expect("the statement").bind;
         let plan = usdm_decider::tree_ledger::tree_ledger_plan(onr.len(), dsr.len()).expect("the plan");
         let build = |bytes: Option<&[u8]>| -> Result<Builder, String> {
             let mut b = Builder::new();
             let ba = b.public_vals(&bind);
             let mut sp: Vec<Ext> = (0..DIGEST_LANES).map(|c| b.konst_ext(Ea4::from(Fa4::from_u64(sc[c])))).collect();
             sp.push(b.konst_ext(usdm_decider::whir_rec_block::clock_const(0)));
+            // ⭐ B4: then the block's stated epoch's eight words (`gate_trace::tree_ledger_step_publics`)
+            sp.extend(usdm_decider::whir_rec_block::epoch_words(0).iter().map(|x| b.konst_ext(Ea4::from(Fa4::from_u64(*x)))));
             let cp = vec![b.konst_ext(Ea4::ZERO)];
             emit_tree_ledger_door(&mut b, &plan, &ba, &sp, &cp, bytes, &mut crate::verify_whir_ssa::WhirOnSsa)?;
             Ok(b)
@@ -638,7 +653,7 @@ pub(crate) mod tests {
         let vb = build(None).expect("the statement-only program builds");
         let (_, prog) = crate::ssa::lay(&b).expect("lays");
         let (_, vprog) = crate::ssa::lay(&vb).expect("lays");
-        assert_eq!(prog.fixed, vprog.fixed, "⛔ the program depends on the proof's values");
+        assert_eq!(prog.table, vprog.table, "⛔ the program depends on the proof's values");
         println!(
             "[v2-ledger] THE TREE LEDGER DOOR on the SSA row: {} ops, {} rows (T = 2^{}), built in {} ms",
             b.ops.len(),

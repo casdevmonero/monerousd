@@ -47,7 +47,7 @@ fn spend(i: u64) -> (Vec<u8>, SpendTuple, Digest4) {
     let (blob, cms, nf, lc, d) = prove_unfiled_spend(&w).expect("the production spend proves");
     let b = crate::spend_frontier::leaf_to_cm_bytes;
     let tag1 = b(usdm_decider::whir_rec_block::spend_tag1(&w));
-    (blob, SpendTuple { out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag1 }, d)
+    (blob, SpendTuple { fee_cm: [0u8; 32], out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag1, tag_epoch: 0, }, d)
 }
 
 fn roots2() -> (crate::hash::Hash32, crate::hash::Hash32) {
@@ -69,10 +69,13 @@ fn db351_a_transition_verifies_only_under_the_filing_its_spends_bound() {
     let (blob, cms, nf, lc, d) = prove_filed_spend(&witness(60), [None, Some(k)]).expect("a filed spend proves");
     let b = crate::spend_frontier::leaf_to_cm_bytes;
     let tag1 = b(usdm_decider::whir_rec_block::spend_tag1(&witness(60)));
-    let t = SpendTuple { out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag1 };
+    let t = SpendTuple { fee_cm: [0u8; 32], out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag1, tag_epoch: 0, };
     let (onr, _dsr) = roots2();
     let nt = build(&[(blob, t, d)], &onr).expect("the producer lays the transition");
-    let tag = |cm: &[u8; 32], k: &[u8; K]| [cm.as_slice(), k.as_slice()].concat();
+    // ⭐ A-F277: a filing record is `cm ‖ k ‖ h`, `h` the output's body hash (the fixture's one note spelling, as the prover bound)
+    let tag = |cm: &[u8; 32], k: &[u8; K]| {
+        [cm.as_slice(), k.as_slice(), crate::oli::note_body_hash(&crate::note_transition::fixture_note(cm)).as_slice()].concat()
+    };
     let honest = tag(&t.out1_cm, &k);
     assert!(verify(&nt, &onr, &honest).is_some(), "CALIBRATION: the block filing exactly the bound key verifies");
     let unrelated = [honest.clone(), tag(&[9u8; 32], &[3u8; K])].concat();
@@ -105,7 +108,11 @@ fn claim_race() -> (crate::node::Node, crate::node::Node, [[u8; 32]; 2], [crate:
     let (key, d) = (lanes_of(&[0x5107, 0xde71, 3, 4]), 1u64);
     let w = |k: u64| SpendValidityWitness {
         value_in: 1_000_000_000,
-        owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes_of(&[0x329, k, 2, 2])),
+        // ⭐ V3 piece 1b: a device claim spends a note sealed in the claim's own bucket (so both racers lay ONE tag)
+        owner: usdm_decider::whir_rec_block::owner_with_key_word(
+            usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes_of(&[0x329, k, 2, 2])),
+            usdm_decider::whir_rec_block::device_claim_key_word(key, d), // ⭐ U1g': laid, not stepped
+        ),
         value_out: (1_000_000_000) - 100000,
         fee: usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, // §BR-14
         lc_blind: lanes_of(&[0x363, k, 9, 9]),
@@ -220,9 +227,10 @@ fn db329_a_tuple_whose_claim_tag_is_not_the_carriers_is_neither_laid_nor_admitte
     let a = verify(&nt, &onr, &[]).expect("a peer admits the honest transition");
     assert!(a.admits_deletion(&t.nullifier), "the nullifier is admitted into the spent set");
     assert!(a.admits_deletion(&t.tag1), "the claim tag is admitted into the spent set beside it");
-    let other_claim = crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::whir_rec_block::ordinary_claim_tag(
-        usdm_decider::poseidon2_compress::lanes_of(&[0x363, 99, 98, 97]),
-    ));
+    // another send's claim IN THE SAME BUCKET (⭐ V3 piece 1b: lane 0 is the bucket), so what refuses it is the claim weld
+    let mut other = usdm_decider::slot_ledger::slot_claim_native(usdm_decider::poseidon2_compress::lanes_of(&[0x363, 99, 98, 97]), 0);
+    other[0] = crate::spend_frontier::cm_bytes_to_root(&t.tag1).expect("the honest claim tag is canonical")[0];
+    let other_claim = crate::spend_frontier::leaf_to_cm_bytes(other);
     let lying = SpendTuple { tag1: other_claim, ..t };
     assert!(!carrier_verifies(&blob, &lying, d), "⛔ a carrier verified under another send's claim tag");
     match build(&[(blob, lying, d)], &onr) {
@@ -461,6 +469,10 @@ fn a_block_states_a_five_real_input_spend_and_a_peer_admits_every_tag() {
                 wit.push(TagWitness::Decoy);
             }
         }
+        // ⭐ V3 piece 1b: every row from 2 on publishes the payment's bucket (row 0's lane 0)
+        for j in 2..tags.len() {
+            tags[j][0] = tags[0][0];
+        }
         let p = prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("the carrier proves");
         // ⭐ THE BYTES A BLOCK PUBLISHES ARE THE INJECTIVE FORM OF THE TAGS THE CIRCUIT PROVED —
         //   the same round trip the submit door makes, or the two would be different objects.
@@ -569,10 +581,10 @@ fn bond(i: u64) -> (Vec<u8>, BondTuple) {
         out1_opening: sk,
     };
     let (blob, cms, nf, lc) =
-        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, weight)
+        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, weight, 0)
             .expect("the production bond proves");
     let b = crate::spend_frontier::leaf_to_cm_bytes;
-    let spend = BondSpend { out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc) };
+    let spend = BondSpend { out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag_epoch: 0, };
     (blob, BondTuple { spend, weight })
 }
 
@@ -623,7 +635,7 @@ fn db313_a_bond_transition_admits_the_change_and_the_weight_and_never_the_locked
         let claim = usdm_decider::slot_ledger::slot_claim_native(usdm_decider::poseidon2_compress::lanes_of(&[0x313, i as u64]), 0);
         spend_tuples.extend_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(claim));
     }
-    let as_note = NoteTransition { agg: bt.agg.clone(), tuples: spend_tuples, shape: bt.shape, tag_agg: Vec::new(), clock_ms: 0, bodies: [0u8; 32] };
+    let as_note = NoteTransition { agg: bt.agg.clone(), tuples: spend_tuples, shape: bt.shape, tag_agg: Vec::new(), clock_ms: 0, bodies: [0u8; 32], tag_epoch: 0, };
     assert!(verify(&as_note, &onr, &[]).is_none(), "⛔⛔ DB-313: a bond aggregate verified as a note transition");
     // TAMPER 5 — a list that drops a bond while the shape still names two.
     let mut short = bt.clone();
@@ -724,8 +736,9 @@ fn rf3_the_ledger_transition_round_trips_at_one_shape_and_every_tamper_rejects()
     let other = crate::block::cover_seed_commit_of(lanes_of(&[9, 9, 9, 9]));
     assert!(verify_ledger(&busy, &onr, &other, &tags, &hdr(&busy).0, &hdr(&busy).1, &rc).is_none(), "⛔ another header seed commit");
     let mut filed = tags.clone();
-    let at = filed.chunks_exact(48).position(|r| r[..32] == t.out0_cm).expect("the spend output is filed") * 48;
-    filed[at + 32..at + 48].copy_from_slice(&[7u8; crate::oli::K_BYTES]);
+    let rec = crate::oli::FILING_REC;
+    let at = filed.chunks_exact(rec).position(|r| r[..32] == t.out0_cm).expect("the spend output is filed") * rec;
+    filed[at + 32..at + 32 + crate::oli::K_BYTES].copy_from_slice(&[7u8; crate::oli::K_BYTES]);
     assert!(verify_ledger(&busy, &onr, &commit, &filed, &hdr(&busy).0, &hdr(&busy).1, &rc).is_none(), "⛔ a filing the payer never bound");
     let mut rows = decode_ledger_published(&busy.tuples).expect("the producer's list decodes");
     let r = rows.iter().position(|p| p[PUB_FLAGS][0] == 0).expect("an unjustified note cell");
@@ -809,7 +822,7 @@ fn r4_a_real_ledger_proves_note_tag_and_member_as_one_batch_and_every_other_form
     let class = ledger_shape_wire().expect("the ledger class states");
     let mt = MemberTransition { agg: Vec::new(), tuples: Vec::new(), shape: class };
     let door = |mt: &MemberTransition| {
-        let l = LedgerDoor { real_notes: None, cover_key: None, padded_tags: &ht, seed_commit: &commit, ring_commit: &rc };
+        let l = LedgerDoor { real_notes: None, cover_key: None, padded_tags: &ht, seed_commit: &commit, ring_commit: &rc, pair_lane: &[], root_proves: false };
         spends_proven_on_block_with(&nt, Some(mt), &onr, &tags, Some(l), false, false)
     };
     let (d, members) = door(&mt).expect("⛔ the block door refuses the honest joined ledger");
@@ -1027,10 +1040,17 @@ fn filed_spend(i: u64) -> ((Vec<u8>, SpendTuple, Digest4), Vec<u8>) {
     let (blob, cms, nf, lc, d) = prove_filed_spend(&w, keys.map(Some)).expect("the production spend proves");
     let b = crate::spend_frontier::leaf_to_cm_bytes;
     let tag1 = b(usdm_decider::whir_rec_block::spend_tag1(&w));
-    let t = SpendTuple { out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag1 };
+    let t = SpendTuple { fee_cm: [0u8; 32], out0_cm: b(cms[0]), out1_cm: b(cms[1]), nullifier: b(nf), leaf_commit: b(lc), tag1, tag_epoch: 0, };
     let mut recs = [(t.out0_cm, keys[0]), (t.out1_cm, keys[1])];
     recs.sort();
-    let tags = recs.iter().flat_map(|(cm, k)| cm.iter().chain(k.iter()).copied()).collect();
+    // A-F277: a filing record is `cm ‖ k ‖ h`, h the output's note-body hash (`prove_filed_spend` binds the fixture's one spelling)
+    let tags = recs
+        .iter()
+        .flat_map(|(cm, k)| {
+            let h = crate::oli::note_body_hash(&crate::note_transition::fixture_note(cm));
+            cm.iter().chain(k.iter()).chain(h.iter()).copied().collect::<Vec<u8>>()
+        })
+        .collect();
     ((blob, t, d), tags)
 }
 
@@ -1122,16 +1142,17 @@ fn rf3_c1_is_filed_splits_no_class_and_the_filing_count_is_constant() {
             split.push(format!("{col}: spend {spend_filed:?} vs cover {cover_filed:?}"));
         }
     }
-    eprintln!("[rf3-c1] filing records busy {} quiet {}; split {split:?}", busy_tags.len() / 48, quiet_tags.len() / 48);
+    let rec = crate::oli::FILING_REC;
+    eprintln!("[rf3-c1] filing records busy {} quiet {}; split {split:?}", busy_tags.len() / rec, quiet_tags.len() / rec);
     assert!(split.is_empty(), "⛔ H1: 'is filed' names the spend rows: {split:?}");
     assert_eq!(busy_tags.len(), quiet_tags.len(), "⛔ the filing's record count names the spend count");
-    assert_eq!(busy_tags.len(), 48 * 2 * usdm_decider::settlement_delta::LEDGER_ROWS, "every published note, once");
+    assert_eq!(busy_tags.len(), rec * 2 * usdm_decider::settlement_delta::LEDGER_ROWS, "every published note, once");
 
     // each non-uniform filing is refused by the door AND never laid by the producer
     let swap = |v: &[u8], i: usize| {
         let mut w = v.to_vec();
-        let (a, b) = w.split_at_mut((i + 1) * 48);
-        a[i * 48..].swap_with_slice(&mut b[..48]);
+        let (a, b) = w.split_at_mut((i + 1) * rec);
+        a[i * rec..].swap_with_slice(&mut b[..rec]);
         w
     };
     let extra = [busy_tags.as_slice(), &[0xffu8; 48]].concat();

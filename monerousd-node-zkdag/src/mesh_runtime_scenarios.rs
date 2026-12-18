@@ -45,6 +45,9 @@ pub(crate) mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: h,
             tx_ids: Vec::new(),
@@ -62,6 +65,12 @@ pub(crate) mod tests {
             tag_evidence: Vec::new(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
     use crate::block::Block;

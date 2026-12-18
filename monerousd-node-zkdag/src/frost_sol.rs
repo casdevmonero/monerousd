@@ -34,6 +34,8 @@ use std::collections::BTreeMap;
 
 use frost_ed25519 as frost; // CLASSICAL-CRYPTO-EXEMPT: Solana's own Ed25519, the Solana vault's threshold key (bridge endpoint)
 use frost_ed25519::rand_core::{CryptoRng, RngCore}; // CLASSICAL-CRYPTO-EXEMPT: the crate's own RNG traits (bridge endpoint)
+/// The engine's types, re-exported so the lanes that carry its packages never name the curve's crate.
+pub use frost_ed25519::{keys, round1, round2, Identifier, SigningPackage, VerifyingKey}; // CLASSICAL-CRYPTO-EXEMPT: the Solana vault engine's types (bridge endpoint)
 
 /// The slots a vault's key is cut into: the Bitcoin leaf's (`btc_tx::custody_slots`).
 pub const SLOTS: u16 = 60;

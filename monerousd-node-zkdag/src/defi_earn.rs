@@ -86,6 +86,32 @@ pub fn deposit_terms(x: u64, t: i64) -> Option<DepositTerms> {
     Some(DepositTerms { sold, coin, joined, refund, units })
 }
 
+/// ⭐ E1c — A COIN DEPOSIT, the SAT deposit mirrored on the pair's coin (docs/E1C-TWO-SIDED-JOIN-DEEP-AUDIT-20261128.md, "Decided,
+/// revised"): of `q` coin, `h = ⌊q/2⌋` is SOLD through the batch as a buy with no maximum, its SAT `s = ⌊(h − ⌈h·f⌉)·d_{t+1}/n_{t+1}⌋`
+/// (the buyers' price `p_{t+1}`, less the fee) stays in the pool, and the rest `q − h` joins beside it. Its units are the largest
+/// `u` with `u²·d_t ≤ s²·n_t` (`u ≤ s·√p_t`), the claim relation's own bound (`br15_audit::PositionWitness::units_max`): since
+/// `s·p_t < h ≤ q − h`, `u² ≤ s·(q − h)`, never more than the geometric mean of what joined, so `c_pool` cannot fall. In an EMPTY
+/// pool a SAT deposit's sold half and a coin deposit's cross each other in one deposit batch, so the first providers' own amounts set
+/// the pool's first price (Uniswap's first provider, as a batch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoinDepositTerms {
+    pub sold: u64,
+    pub sat: u64,
+    pub joined: u64,
+    pub units: u64,
+}
+
+/// The coin deposit's terms (`None` past 2^64 or for a deposit too small to buy a unit).
+#[must_use]
+pub fn coin_deposit_terms(q: u64, t: i64) -> Option<CoinDepositTerms> {
+    let sold = q / 2;
+    let (n1, d1) = tick_ratio(t + 1);
+    let sat = times(sold - usdm_decider::br15_audit::claim_fee(sold), (d1, n1))?;
+    let (n, d) = tick_ratio(t);
+    let units = usdm_decider::br15_audit::largest_root_fit(sat, d, n);
+    (units > 0).then_some(CoinDepositTerms { sold, sat, joined: q - sold, units })
+}
+
 /// What a withdrawal of `u` units pays at an EARN batch whose tick `a` brackets the pool's ratio (`p_a ≤ Y/X < p_{a+1}`):
 /// `⌊u·c/r'⌋` SAT with `r' ≥ √p_{a+1}` and `⌊u·c·r⌋` coin with `r ≤ √p_a` — each at most the unit's pro-rata share.
 #[must_use]
@@ -128,6 +154,47 @@ pub fn squared_at_least(k: i64, t: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// ⭐ E1c PIN — A COIN DEPOSIT NEVER MINTS MORE THAN WHAT IT ADDS: across the tick range and amounts, the units' square is at
+    /// most the SAT its sold half bought times the coin that joined (exact integers: `c_pool` cannot fall), the joined coin covers that
+    /// SAT at the sellers' price `p_t` (toward the pool), the coin is all accounted for, and the units are exactly the claim
+    /// relation's bound for the same position (`PositionWitness::units_max` with `coin`).
+    /// TWO-PARTY-REVIEWED: the native arithmetic against the decider's own position bound; the claim and share relations' pins are
+    /// `br15_audit`'s.
+    #[test]
+    fn a_coin_deposit_never_mints_more_than_the_geometric_mean_of_what_it_adds() {
+        use usdm_decider::br15_audit as ba;
+        let mut checked = 0;
+        for t in (-crate::defi_clear::TICK_RANGE + 2..crate::defi_clear::TICK_RANGE - 2).step_by(997) {
+            for q in [1_000_000u64, 5_000_000_000, 9, 123_456_789, 987_654_321_000] {
+                let Some(c) = coin_deposit_terms(q, t) else { continue };
+                checked += 1;
+                assert_eq!(c.sold + c.joined, q, "the coin is all accounted for");
+                let (n, d) = tick_ratio(t);
+                assert!(u128::from(c.units) * u128::from(c.units) <= u128::from(c.sat) * u128::from(c.joined), "⛔ more units than √(s·joined) at tick {t}");
+                assert!(u128::from(c.sat) * n <= u128::from(c.joined) * d, "⛔ the joined coin does not cover the SAT at p_t (tick {t})");
+                let (n1, d1) = tick_ratio(t + 1);
+                let pos = ba::PositionWitness {
+                    x: q,
+                    x_blind: [0; 8],
+                    bucket: 0,
+                    from_withdrawal: false,
+                    entry: 0,
+                    now: 0,
+                    p_num: d1,
+                    p_den: n1,
+                    j_min: 0,
+                    s_num: n,
+                    s_den: d,
+                    extra: ba::LeafExtra { earn: false, dep: true },
+                    coin: true,
+                };
+                assert_eq!(pos.units_max(), Some(c.units), "⛔ the wallet's units are not the claim relation's (tick {t}, q {q})");
+            }
+        }
+        assert!(checked > 100, "CALIBRATION: the sweep met real deposits ({checked})");
+    }
+
     use super::*;
 
     /// ⭐ THE ROOTS ARE BOUNDS, EXACTLY: over the whole tick range, `sqrt_down(t)² ≤ p_t ≤ sqrt_up(t)²` on the grid's own

@@ -99,9 +99,11 @@ pub fn drive(door: &str, bytes: &[u8]) -> Option<Verdict> {
         }
         PRICE_RELAY_ANSWER => {
             // every network's convention parses the same outside bytes: a body is accepted when any of them reads a price
-            let any = [crate::price_relay::Network::Bisq, crate::price_relay::Network::Haveno]
-                .into_iter()
-                .any(|n| std::hint::black_box(crate::price_relay::parse(n, bytes)).is_some());
+            // (PRICE-SOURCES 2026-12-02: the exchanges' readers too, every network of `price_relay::NETWORKS`)
+            let any = crate::price_relay::NETWORKS.into_iter().any(|n| {
+                std::hint::black_box(crate::price_relay::parse(n, bytes)).is_some()
+                    || std::hint::black_box(crate::price_relay::parse_exchange(n, bytes, 0)).is_some()
+            });
             Some(verdict(any))
         }
         #[cfg(feature = "arti-onion")]

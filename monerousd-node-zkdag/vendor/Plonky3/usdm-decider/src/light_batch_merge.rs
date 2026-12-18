@@ -87,6 +87,29 @@ pub struct LaidStatement<'a> {
     pub bind: Vec<Fa4>,
 }
 
+/// [`first_violation`] for every row: `(table, row, first broken law, the row's law count)` of each row that breaks a law.
+#[must_use]
+pub fn violations(laid: &LaidStatement<'_>) -> Vec<(usize, usize, usize, usize)> {
+    use p3_field::PrimeCharacteristicRing;
+    let mut out = Vec::new();
+    for (t, table) in laid.tables.iter().enumerate() {
+        let cols = table.len();
+        let rows = table.first().map_or(0, Vec::len);
+        let c = (laid.make)(t, Ea4::ONE);
+        let zero = |_: usize, _: &[Ea4]| Ea4::ZERO;
+        for r in 0..rows {
+            let vals: Vec<Ea4> = (0..cols).map(|k| Ea4::from(table[k][r])).collect();
+            let latch = crate::air_zerocheck::OobLatch::new();
+            let row = Row::new(&vals, &latch);
+            let res = c.residuals(&row, &zero, &[]);
+            if let Some(law) = res.iter().position(|v| *v != Ea4::ZERO) {
+                out.push((t, r, law, res.len()));
+            }
+        }
+    }
+    out
+}
+
 /// What one statement brings to a joined VERIFY — every field derived by the verifier from its own inputs.
 pub struct StatedStatement<'a> {
     pub make: MakeConstraint<'a>,

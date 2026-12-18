@@ -210,8 +210,10 @@ pub struct BlockNode {
     pub blue_work: u128,
     /// Selected-parent chain length (genesis = 0).
     pub selected_chain_len: u64,
-    /// Topological insertion order. Blocks are added only after their parents, so this is a valid
-    /// topological order (parents always have a smaller `topo_order` than their children).
+    /// This node's RECEIVE order (an insertion counter). ⛔ A-F181: NOT a topological order — a resume, a fold carry or an anchor places a
+    /// child before its parent, and the parent then enters as a wanted shell with a NEWER counter (`add_wanted_shell`). Never read it as
+    /// "an ancestor sorts below its descendants" in a consensus walk (`which_in_past_of` walks the held past whole). The receive index
+    /// (`by_receive`) is its one honest reader.
     pub topo_order: u64,
     /// ⛔ DB-282 — IS THIS BLOCK IN THE STRUCTURE THIS NODE SETTLED ON? `true` on a DAG that never installed an
     /// anchor (a from-genesis node settles everything it admits). Once an anchor lands (a DSYNC adopt or a checkpoint
@@ -226,6 +228,17 @@ pub struct BlockNode {
     /// the window holds this entry (`keep_depth`). O1-FOOTPRINT-REVIEWED: at most a block's tags (~256 × 32 B) per entry of
     /// a constant window, shared by `Arc`, never a history.
     pub chain_tags: Option<std::sync::Arc<Vec<[u8; 32]>>>,
+    /// ⛔ A-F125 — the block's objects the FOLD REFUSED, as indexes into its plain object items (`Block::solstice_object_items`),
+    /// recorded by the fold step beside `chain_tags` (the object verdicts of `objects_decide_at_fold` and the record's strip),
+    /// so the canon step's fold makes no leaf of a refused object's notes. BORROWED: Kaspa's acceptance data.
+    /// O1-FOOTPRINT-REVIEWED: at most a block's object count (≤ BLOCK_FIXED_TX_COUNT × 2 B) per entry of the constant window.
+    pub object_refused: Option<std::sync::Arc<Vec<u16>>>,
+    /// ⛔⛔ A-F173-ONE-VERDICT — the tags (nullifier and claim tag) of the block's tree-form PAYMENTS whose OWN door the fold step
+    /// refused (the root-proven wrapper's window rules, a root that does not prove: `Node::respend_decide_at_fold`), recorded beside
+    /// `object_refused` so the record's fold makes each a loser (`span_fold_ssa::BlockItems::refused_pay`) and the row is stripped
+    /// of exactly the record's losers: one verdict for the row and the record. Empty on an honest chain.
+    /// O1-FOOTPRINT-REVIEWED: at most two tags of each refused payment of one block per entry of the constant window, shared by `Arc`.
+    pub pay_refused: Option<std::sync::Arc<Vec<[u8; 32]>>>,
 }
 
 /// The GHOSTDAG block-DAG.
@@ -512,6 +525,24 @@ impl Dag {
         self.by_receive.values().rev()
     }
 
+    /// ⭐ A-F163 (lane eco, 2026-12-08) — up to `n` held ids in RECEIVE order strictly after `cursor` (a `topo_order`), wrapping
+    /// to the oldest held once the newest is passed, with the `topo_order` of the last one returned (the caller's next cursor;
+    /// `cursor` itself when nothing is held). Successive calls from the returned cursor visit every held block once per
+    /// ⌈held / n⌉ calls, whatever the window's size: a resumable bounded scan in place of a walk of the window (`block_ids`,
+    /// a collect and a sort of every id). No id is returned twice in one call.
+    /// SCALE: O(log held + n) on the receive index the DAG already keeps; no new store. Constant in height.
+    pub fn received_after(&self, cursor: u64, n: usize) -> (Vec<BlockId>, u64) {
+        let mut out = Vec::with_capacity(n.min(self.by_receive.len()));
+        let mut last = cursor;
+        let after = self.by_receive.range((std::ops::Bound::Excluded(cursor), std::ops::Bound::Unbounded));
+        let wrapped = self.by_receive.range(..=cursor);
+        for (t, id) in after.chain(wrapped).take(n) {
+            out.push(*id);
+            last = *t;
+        }
+        (out, last)
+    }
+
     /// ⭐ ONE ENCODING for the record-address key. `Node::da_record_id_for_block` multiplies this by the
     /// per-height stride to name a record; [`Self::block_for_record_key`] inverts it. Both used to spell
     /// the mask out themselves — two copies of a consensus encoding, which is exactly the drift this crate
@@ -765,13 +796,21 @@ impl Dag {
         &self,
         count: usize,
     ) -> Vec<(BlockId, Vec<BlockId>, u64, u64, bool)> {
-        let mut ids: Vec<BlockId> = self.blocks.keys().copied().collect();
-        ids.sort_by_key(|id| (self.blocks[id].blue_work, *id));
-        ids.iter()
-            .rev()
-            .take(count)
-            .map(|id| {
-                let n = &self.blocks[id];
+        if count == 0 {
+            return Vec::new();
+        }
+        // Block ids break all work ties, so the page has one exact order
+        // regardless of hash iteration, arrival order or partitioning.
+        // Select the page in linear time and only sort the requested rows.
+        let mut rows: Vec<_> = self.blocks.iter().collect();
+        let rank = |(id, node): &(&BlockId, &BlockNode)| std::cmp::Reverse((node.blue_work, **id));
+        if rows.len() > count {
+            rows.select_nth_unstable_by_key(count, rank);
+            rows.truncate(count);
+        }
+        rows.sort_unstable_by_key(rank);
+        rows.into_iter()
+            .map(|(id, n)| {
                 let on_selected = self
                     .selected_chain
                     .get(n.selected_chain_len as usize)
@@ -991,6 +1030,68 @@ impl Dag {
         self.finality_floor
     }
 
+    /// ⭐⭐ A-F158 (lane last20, 2026-11-29) — THE FLOOR IS OUT-WORKED: the heaviest available tip whose selected chain LEAVES
+    /// the finality floor while carrying at least `lead_steps` selected-chain steps of work more than the head, or `None`.
+    ///
+    /// WHY. The work-final floor is a block `FINAL_DEPTH` steps below THIS node's own tip (`Node::refresh_work_final`); the
+    /// head keeps it at any work ([`Self::selected_tip`]) and a template leaves out every tip heavier than the head
+    /// ([`Self::template_parents`]). A node that grew `FINAL_DEPTH` steps alone therefore pinned itself to its own branch for
+    /// good: it held every block of the heavier chain and never selected one. MEASURED in netsim on main e52f47fa (three real
+    /// nodes, a seeded clock): node 0 cut off 51 s grew 21 steps alone and stood at tip 87 against 107 four simulated minutes
+    /// after the cut ended; cut off 20 s (8 steps) it rejoined. The swarm's net seed 2 is the same red.
+    /// THE RULE, borrowed: Nakamoto's — the chain with the most work is the chain (Bitcoin; Kaspa selects by blue work). The
+    /// floor's own security statement is "reversing a final block needs an attacker to out-work the honest chain over
+    /// FINAL_DEPTH steps": a held chain that forked below the floor and now carries MORE work than the head has done exactly
+    /// that, so the floor it leaves is the one that was set on a losing branch. This names that tip; the node releases the
+    /// floor (`Node::sync_finality_floor_into_dag`) and the fold's own reorg path re-seats it (`rewind_fold_to_common`, then
+    /// the certified re-anchor past its journals) — what the node's own restart already does (the floor is never persisted).
+    /// `lead_steps` (the work the head's chain laid over its last `lead_steps` steps) is the hysteresis: two branches level
+    /// within it release nothing, and two nodes can never release toward each other at once (each sees its own chain at
+    /// least as heavy as the other sees it, so only one of the two inequalities can hold).
+    /// NEVER RELEASED HERE: the certified anchor ([`Self::anchor_floor`]) — a tip outside its future is not named.
+    /// AI RESISTANT: (b) arithmetic over public work every node checks; a peer cannot name a tip into this without the
+    /// work, and a withheld block's future (W1) is not available, so it is not named.
+    /// SCALE: one pass over the tips (≤ the DAG width) and one selected-chain walk per tip down to the floor's blue score;
+    /// constant in nodes, seats and height. Stores nothing.
+    /// cons: none on the heavier chain's nodes (no tip there leaves their floor with more work); on the out-worked node the
+    /// blocks above the fork point re-fold in the heavier chain's order, once.
+    pub fn floor_out_worked_by(&self, lead_steps: usize) -> Option<BlockId> {
+        let floor = self.finality_floor.filter(|f| self.blocks.contains_key(f))?;
+        let anchor = self.anchor_floor.filter(|a| self.blocks.contains_key(a));
+        if anchor.is_some_and(|a| !self.descends_from_finality_floor(&floor, &a)) {
+            return None; // the floor stands down under this anchor already (`finality_admits`): nothing is pinned by it
+        }
+        let head = self.selected_tip()?;
+        if !self.descends_from_finality_floor(&head, &floor) {
+            return None; // no block keeps the floor: work decides among the tips already (`selected_tip`, point 3)
+        }
+        let head_work = self.blocks.get(&head)?.blue_work;
+        // the work the head's own chain laid over its last `lead_steps` steps (never below the floor: that span is final)
+        let mut below = head;
+        for _ in 0..lead_steps {
+            if below == floor {
+                break;
+            }
+            match self.blocks.get(&below).and_then(|n| n.selected_parent) {
+                Some(p) => below = p,
+                None => break,
+            }
+        }
+        let lead = head_work.saturating_sub(self.blocks.get(&below)?.blue_work);
+        if lead == 0 {
+            return None; // the head IS the floor: there is no measure of a step yet
+        }
+        let need = head_work.saturating_add(lead);
+        self.tips
+            .iter()
+            .copied()
+            .filter(|t| self.blocks.get(t).is_some_and(|n| n.blue_work >= need))
+            .filter(|t| self.availability_admits(t) == 1)
+            .filter(|t| anchor.map_or(true, |a| self.descends_from_finality_floor(t, &a)))
+            .filter(|t| !self.descends_from_finality_floor(t, &floor))
+            .max_by_key(|t| self.order_key(t))
+    }
+
     /// ⭐ A-F115 — release the anchor floor a RESUME installed (`Node::boot`, right after the checkpoint and its block window
     /// are back): this node's own checkpoint tip is a cache, not a chain authority, so the fork choice returns to weight and
     /// the quorum's floor. Only the boot calls it, before any network door has run, so the floor it releases can only be the
@@ -1147,14 +1248,35 @@ impl Dag {
     /// structure here. Only HELD blocks are marked (an absent parent id stays absent). One walk over the held past,
     /// once per adopt or restore. Returns how many blocks it settled.
     pub fn settle_connected_past(&mut self, anchor: &BlockId) -> usize {
+        // The anchor precedes its carry. Connect its reverse edges once
+        // those parents arrive, including non-selected merge parents.
+        // The certified root and its selected-parent links stay unchanged.
+        let boundary_before = self.window_boundary();
+        if let Some(parents) = self.blocks.get(anchor).map(|n| n.header.parents.clone()) {
+            for parent in parents {
+                if let Some(n) = self.blocks.get_mut(&parent) {
+                    if !n.children.contains(anchor) {
+                        n.children.push(*anchor);
+                    }
+                }
+            }
+        }
         let mut settled = 0usize;
+        let mut changed = false;
         for id in self.past_of(anchor) {
+            // A carried parent may have entered as a leaf after its
+            // child. No ancestor is a tip, even if already settled.
+            // Reuse this bounded walk on each adopt and restore.
+            changed |= self.tips.remove(&id);
             if let Some(n) = self.blocks.get_mut(&id) {
                 if !n.settled {
                     n.settled = true;
                     settled += 1;
                 }
             }
+        }
+        if changed {
+            self.head_inputs_changed(boundary_before);
         }
         settled
     }
@@ -1264,6 +1386,104 @@ impl Dag {
     ///   determinism pin `speed_l6_*`, and on real nodes pay / change / burst with no dropped payment.
     pub fn fold_depth_at(&self, tip: &BlockId) -> u64 {
         fold_depth_for(self.params.record_fold_depth, self.chain_step_ms(tip))
+    }
+
+    /// Walk the selected ancestry before any fold cap. Return the block, the number of edges
+    /// and whether both confirmation requirements were met. Genesis and an adopted anchor
+    /// bound a short walk but cannot confer finality without the required work.
+    #[must_use]
+    pub fn confirmation_path(&self, tip: BlockId, blue_depth: u64, min_steps: usize) -> Option<(BlockId, usize, bool)> {
+        let score = self.get(&tip)?.blue_score;
+        let mut at = tip;
+        let mut steps = 0usize;
+        loop {
+            let node = self.get(&at)?;
+            if steps >= min_steps && score.saturating_sub(node.blue_score) >= blue_depth {
+                return Some((at, steps, true));
+            }
+            let Some(parent) = node.selected_parent else { return Some((at, steps, false)) };
+            at = parent;
+            steps += 1;
+        }
+    }
+
+    /// A tip can briefly look uncontested between consecutive relay deliveries. Parallel work
+    /// in the confirmation window survives that gap even after the last sibling was merged.
+    /// A single lineage adds exactly one blue block per selected edge. A larger difference,
+    /// or a concurrent tip in that window, requires the work distance before local application.
+    /// No block validity or parent choice depends on this read. A straight chain returns to
+    /// the ordinary depth as the last merge ages out. No saved timers or peer state.
+    #[must_use]
+    pub fn application_depth_at(&self, tip: &BlockId, reach: u64, blue_depth: u64) -> u64 {
+        let ordinary = self.fold_depth_at(tip);
+        if ordinary == 0 || ordinary >= reach {
+            return ordinary;
+        }
+        let Some((ancestor, steps, _)) = self.confirmation_path(*tip, blue_depth, 0) else { return reach };
+        let distance = steps as u64;
+        let (Some(head), Some(base)) = (self.get(tip), self.get(&ancestor)) else { return reach };
+        let parallel = head.blue_score.saturating_sub(base.blue_score) > distance;
+        let contested = parallel || self.tips.iter().any(|other| {
+            other != tip && self.availability_admits(other) == 1
+                && self.get(other).is_some_and(|b| b.blue_score >= base.blue_score)
+        });
+        // Every block between the tip and the proposed root matters. A competing tip six
+        // levels back, or its merge five levels back, can fork below the work-depth root.
+        let depth = if contested { ordinary.max(distance.min(reach)) } else { ordinary };
+        self.shared_fold_depth_at(tip, reach, depth)
+    }
+
+    /// Local application boundary for concurrent producers. A peer may already hold the other
+    /// branch without selecting it. While a tip or a recently merged parent reaches the proposed
+    /// fold boundary, apply only the prefix its selected chain shares with ours. Merging an
+    /// alternate parent does not make its selected ancestry agree with the new block's.
+    ///
+    /// This changes when the canonical order is applied, never the order or the winning branch.
+    /// No wait on another peer, votes or our own fold-capped finality. Old competitors age out
+    /// as the ordinary root advances. A sustained race can defer application at most to the
+    /// whole-body reach. Beyond that the existing rewind and certified re-anchor still apply.
+    /// No retained state across folds or restarts. All walks use the held DAG window.
+    #[must_use]
+    fn shared_fold_depth_at(&self, tip: &BlockId, reach: u64, base: u64) -> u64 {
+        if base == 0 || base >= reach {
+            return base;
+        }
+        let mut root = *tip;
+        for _ in 0..base {
+            let Some(parent) = self.get(&root).and_then(|b| b.selected_parent) else { return base };
+            root = parent;
+        }
+        let Some(cutoff) = self.get(&root).map(|b| b.blue_score) else { return base };
+        let mut depth = base;
+        // Hold the cutoff fixed. A deeper common ancestor must not recruit older rivals or
+        // make the result depend on hash-table iteration order.
+        let mut include = |other: &BlockId| {
+            if other == tip || self.availability_admits(other) == 0
+                || !self.get(other).is_some_and(|b| b.blue_score >= cutoff)
+            {
+                return;
+            }
+            while depth < reach && !self.selected_chain_through(other, &root) {
+                let Some(parent) = self.get(&root).and_then(|b| b.selected_parent) else { break };
+                root = parent;
+                depth += 1;
+            }
+        };
+        for other in &self.tips {
+            include(other);
+        }
+        let mut at = *tip;
+        for _ in 0..base {
+            let Some(b) = self.get(&at) else { break };
+            let Some(parent) = b.selected_parent else { break };
+            for other in &b.header.parents {
+                if *other != parent {
+                    include(other);
+                }
+            }
+            at = parent;
+        }
+        depth
     }
 
     /// ⭐ A BLOCK SETTLES WHEN IT IS FINAL — THE FOLD ROOT (docs/CHAIN-SPEED-ROOT-SPEC-20261110.md §11.8, §11.13; lane speed
@@ -1504,6 +1724,37 @@ impl Dag {
     /// heaviest parent as the selected parent, so a heavier one would carry the block off the head) and inside the merge
     /// depth, whether or not its own chain keeps the floor (A-F58: a lighter non-floor sibling left unmerged is a tip
     /// forever, and its notes never fold).
+    /// ⛔ A-F123 (lane speed5-b4, 2026-11-23; BORROWED: Kaspa — a header-only block is never a virtual parent) — THE TEMPLATE'S
+    /// PARENTS AMONG BLOCKS THIS NODE HOLDS WHOLE. MEASURED (the live origin, 2026-11-23): `template_parents` cited a tip held
+    /// only as a SHELL (a peer's header whose body never came), so the origin's own chain merged a block it could not apply,
+    /// and its fold waited for that body for 3 h 45 min+ — the body was at best on one tester node that never served it. A
+    /// shell is dropped from the parents (a lighter sibling's removal only shrinks the merge set, so the merge-depth bound still
+    /// holds); a shell SELECTED tip is replaced by the heaviest whole parent of the template, else by its nearest whole ancestor
+    /// on its own selected chain — a lone parent is always a valid parent set. So a withheld body orphans only its producer's block. NOT covered (stated): a heavier chain peers build
+    /// ON a withheld body still reaches this node's fold (they hold it whole); that is the body lanes' and B6 custody's.
+    /// AI RESISTANT: (b) code — a producer's free choice of parents; every door judges the block as ever.
+    /// SCALE: one predicate a parent, and at most one selected-chain walk over the shells above the whole ancestor.
+    /// cons: a node that holds a heavy tip only as a shell builds on a lower block until the body lands (its block is lighter).
+    pub fn template_parents_whole(&self, shell: &dyn Fn(&BlockId) -> bool) -> Vec<BlockId> {
+        let parents = self.template_parents();
+        let Some(&sp) = parents.first() else { return parents };
+        if !shell(&sp) {
+            return parents.into_iter().filter(|p| !shell(p)).collect();
+        }
+        // the heaviest WHOLE parent of the template (lighter than the shell tip, so a valid lone parent), else the walk
+        if let Some(w) = parents.iter().copied().find(|p| !shell(p)) {
+            return vec![w];
+        }
+        let mut at = self.blocks.get(&sp).and_then(|n| n.selected_parent);
+        while let Some(id) = at {
+            if !shell(&id) {
+                return vec![id];
+            }
+            at = self.blocks.get(&id).and_then(|n| n.selected_parent);
+        }
+        parents // no whole ancestor held (genesis is whole): the plain template, as before
+    }
+
     pub fn template_parents(&self) -> Vec<BlockId> {
         let mut tips = self.tips();
         tips.sort_by(|a, b| self.finality_bounded_order_key(b).cmp(&self.finality_bounded_order_key(a)));
@@ -1521,10 +1772,9 @@ impl Dag {
         // pick_virtual_parents replaces tips past the pruning point with ancestors on the
         // canonical chain.
         let sp_key = self.order_key(&sp);
-        let within = |parents: &[BlockId]| {
+        let depth = |parents: &[BlockId]| {
             let gd = self.ghostdag_data(parents);
             self.merge_depth_verdict(&gd.selected_parent, Self::mergeset_of(&gd), gd.blue_score)
-                == MergeDepthVerdict::Within
         };
         let mut chosen: Vec<BlockId> = vec![sp];
         // ⛔ A-F58 (lane af58, 2026-11-13): a sibling is merged when it is LIGHTER than the head by GHOSTDAG's own key and
@@ -1552,7 +1802,7 @@ impl Dag {
                         && self.blocks.get(sp0).zip(self.blocks.get(&sp)).is_some_and(|(a, b)| a.blue_score <= b.blue_score))
             })
         };
-        self.merge_refused.borrow_mut().retain(|t, _| tips.contains(t));
+        self.merge_refused.borrow_mut().retain(|t, _| self.tips.contains(t));
         for t in tips.iter().filter(|t| **t != sp) {
             if self.availability_admits(t) != 1 {
                 unavailable += 1;
@@ -1566,16 +1816,26 @@ impl Dag {
                 outside += 1;
                 continue;
             }
-            if within(&[sp, *t]) {
-                chosen.push(*t);
-                self.merge_refused.borrow_mut().remove(t);
-            } else {
-                outside += 1;
-                self.merge_refused.borrow_mut().insert(*t, sp);
+            // A carried page can fill a gap while both tips remain unchanged.
+            // Recheck unknown ancestry on the next template. Only a measured
+            // depth violation survives between calls on this selected chain.
+            match depth(&[sp, *t]) {
+                MergeDepthVerdict::Within => {
+                    chosen.push(*t);
+                    self.merge_refused.borrow_mut().remove(t);
+                }
+                MergeDepthVerdict::Violates => {
+                    outside += 1;
+                    self.merge_refused.borrow_mut().insert(*t, sp);
+                }
+                MergeDepthVerdict::Unevaluable => {
+                    outside += 1;
+                    self.merge_refused.borrow_mut().remove(t);
+                }
             }
         }
         let first_choice = chosen.len();
-        while chosen.len() > 1 && !within(&chosen) {
+        while chosen.len() > 1 && depth(&chosen) != MergeDepthVerdict::Within {
             chosen.pop(); // tips are heaviest-first, so the lightest sibling goes first
         }
         {
@@ -1598,12 +1858,21 @@ impl Dag {
     /// blue_score + blue_work, wires child edges, and updates the tip set. Rejects the bad block
     /// only (never halts). Idempotent on a duplicate.
     pub fn add_block(&mut self, block: Block) -> Result<BlockId, DagError> {
+        self.add_block_body(std::borrow::Cow::Owned(block))
+    }
+
+    /// The DAG retains only the header and ordered transaction IDs. A relay
+    /// holding a full body for the fold can lend it through the same checks.
+    pub(crate) fn add_block_body(&mut self, block: std::borrow::Cow<'_, Block>) -> Result<BlockId, DagError> {
         let id = block.id();
         let boundary_before = self.window_boundary();
         if self.blocks.contains_key(&id) {
             return Err(DagError::Duplicate(id));
         }
-        let header = block.header;
+        let (header, tx_ids) = match block {
+            std::borrow::Cow::Owned(b) => (b.header, b.tx_ids),
+            std::borrow::Cow::Borrowed(b) => (b.header.clone(), b.tx_ids.clone()),
+        };
 
         let (selected_parent, blue_work, blue_score, chain_len) = if header.is_genesis() {
             if self.genesis.is_some() {
@@ -1716,7 +1985,7 @@ impl Dag {
         let is_gen = header.is_genesis();
         let node = BlockNode {
             header,
-            tx_ids: block.tx_ids,
+            tx_ids,
             children: Vec::new(),
             selected_parent,
             blue_score,
@@ -1726,6 +1995,8 @@ impl Dag {
             // admitted by the rule above (or no anchor was ever installed)
             settled: true,
             chain_tags: None,
+            object_refused: None,
+                pay_refused: None,
         };
         if is_gen {
             self.genesis = Some(id);
@@ -1788,6 +2059,8 @@ impl Dag {
                 // DB-282: a folded ancestor sits at or below the fold root — history the carried state counts
                 settled: false,
                 chain_tags: None,
+                object_refused: None,
+                pay_refused: None,
             },
         );
         true
@@ -1889,6 +2162,8 @@ impl Dag {
                 // DB-282: the certified carry is the structure above the anchor
                 settled: true,
                 chain_tags: None,
+                object_refused: None,
+                pay_refused: None,
             },
         );
         self.tips.insert(id);
@@ -1949,6 +2224,15 @@ impl Dag {
             .map(|(k, _)| *k)
             .collect();
         let referenced = !kids.is_empty();
+        // Filling the last missing parent of a selected anchor can change
+        // its history without changing the tip. Wait for the full parent
+        // set before deriving the link. Keep the anchor itself untouched.
+        let fills_selected_gap = kids.iter().any(|child| {
+            self.is_ancestor_of_selected_tip(child) && self.blocks.get(child).is_some_and(|n| {
+                (n.selected_parent.is_none() || n.selected_parent == Some(id))
+                    && n.header.parents.iter().all(|p| *p == id || self.blocks.contains_key(p))
+            })
+        });
         // ⛔ DB-361 — a shell no held block names becomes a TIP: it is a new block in effect and carries the
         // merge-depth rule like `add_block`. A shell held blocks already name is an interior hole of structure that
         // entered only through the certified carry (`add_block` refuses a missing parent), so it is that history.
@@ -1977,6 +2261,8 @@ impl Dag {
                 // door keeps its own admission (parents present); it is not a second graft path for old blocks.
                 settled: true,
                 chain_tags: None,
+                object_refused: None,
+                pay_refused: None,
             },
         );
         // Wire the parent-side child edges (mutating entries that already exist — no new store).
@@ -2000,6 +2286,10 @@ impl Dag {
         // headers without bodies gains nothing — its headers are never extended. SCALE: one mark a shell tip; nothing grows.
         if !referenced {
             self.mark_withheld(id);
+        } else if fills_selected_gap {
+            // Ordinary head refresh skips an unchanged tip. Use the same
+            // bounded index repair as window restore before that fast path.
+            self.rebuild_selected_chain_index();
         }
         self.head_inputs_changed(boundary_before);
         true
@@ -2015,6 +2305,20 @@ impl Dag {
     /// score cannot exist (every selected-chain block is a blue in the anchor's past) and is refused like a lost weight.
     pub fn add_anchor(&mut self, block: Block, blue_work: u128, blue_score: u64, selected_chain_len: u64) -> bool {
         self.add_anchor_weighed(block, blue_work, blue_work, blue_score, selected_chain_len)
+    }
+
+    /// A side branch can be in storage long before it is merged. Decide this
+    /// from the current head's past, including merged parents. A held anchor
+    /// without a head keeps its prior weight until ancestry is available.
+    /// No cached ancestry survives a reorg, restart or join.
+    pub fn separate_anchor_branch(&self, anchor: &BlockId) -> bool {
+        if self.get(anchor).is_none() {
+            return true;
+        }
+        self.selected_tip().is_some_and(|head| {
+            !self.selected_chain_through(&head, anchor)
+                && !self.which_in_past_of(&head, &[*anchor]).contains(anchor)
+        })
     }
 
     /// [`Self::add_anchor`] with the chain it stands for weighed apart from the anchor's own `blue_work`. A bundle from a fork this node does
@@ -2114,6 +2418,8 @@ impl Dag {
                 topo_order,
                 settled: true,
                 chain_tags: None,
+                object_refused: None,
+                pay_refused: None,
             },
         );
         // Reorg to the heavier adopted chain: it is now the SOLE selected tip. Our old (lighter) tips are
@@ -2270,6 +2576,20 @@ impl Dag {
     pub fn set_chain_tags(&mut self, id: &BlockId, tags: std::sync::Arc<Vec<[u8; 32]>>) {
         if let Some(n) = self.blocks.get_mut(id) {
             n.chain_tags = Some(tags);
+        }
+    }
+
+    /// ⛔ A-F125: record the fold's refused object items of `id` (indexes into its plain object items), on its window entry.
+    /// ⛔⛔ A-F173-ONE-VERDICT: the fold step's refused tree-form payments' tags (`BlockNode::pay_refused`)
+    pub fn set_pay_refused(&mut self, id: &BlockId, tags: std::sync::Arc<Vec<[u8; 32]>>) {
+        if let Some(n) = self.blocks.get_mut(id) {
+            n.pay_refused = Some(tags);
+        }
+    }
+
+    pub fn set_object_refused(&mut self, id: &BlockId, refused: std::sync::Arc<Vec<u16>>) {
+        if let Some(n) = self.blocks.get_mut(id) {
+            n.object_refused = Some(refused);
         }
     }
 
@@ -2514,11 +2834,19 @@ impl Dag {
     /// blocks inserted since the oldest target, never the DAG's history, and stops once every target is found.
     pub fn which_in_past_of(&self, from: &BlockId, targets: &[BlockId]) -> std::collections::HashSet<BlockId> {
         let want: std::collections::HashSet<BlockId> = targets.iter().copied().collect();
-        let floor = targets.iter().filter_map(|t| self.blocks.get(t)).map(|n| n.topo_order).min();
+        // ⛔⛔ A-F181 PAST-WALK (lane o1, 2026-12-01): NO FLOOR — the walk covers the block's whole held past (the prune horizon bounds it) and
+        // ends as soon as every target is found. It pruned at `topo_order`, this node's RECEIVE counter: a parent healed as a wanted shell after
+        // its child (a resume, a fold carry, an anchor) took a NEWER counter than the child, the walk pruned the child and answered "not in the
+        // past" — the fold then refused items their first fold had admitted (MEASURED Solstice run 20, block 1e7db96c's 32 items at its
+        // re-fold; pin `a_f181_a_parent_healed_as_a_shell_after_its_child_is_still_in_its_descendants_past`, two DAGs over the same blocks
+        // disagreeing). Blue work is no safe floor either: an anchor carries the producer's value, a shell computes its own from what this
+        // node holds, and the two need not order (two dag pins with carried values went red under a blue-work floor). The answer is now a
+        // function of the blocks and their parent links alone — the fold's question on every node alike. SCALE: one walk of at most the
+        // held DAG (a constant of the prune horizon), visited once each; a target absent from the DAG is answered at once.
+        if !targets.iter().any(|t| self.blocks.contains_key(t)) {
+            return std::collections::HashSet::new();
+        }
         let mut found = std::collections::HashSet::new();
-        let Some(floor) = floor else {
-            return found;
-        };
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![*from];
         while let Some(b) = stack.pop() {
@@ -2529,9 +2857,6 @@ impl Dag {
                 continue;
             }
             let Some(n) = self.blocks.get(&b) else { continue };
-            if n.topo_order < floor {
-                continue;
-            }
             if want.contains(&b) {
                 found.insert(b);
             }
@@ -2582,6 +2907,23 @@ mod tests {
             transitions_root: crate::block::empty_transitions_root(),
             cover_seed_commit: crate::hash::Hash32::ZERO,
             member_ring_commit: crate::hash::Hash32::ZERO,
+            solstice_root: crate::hash::Hash32::ZERO,
+            solstice_pay: 0,
+            solstice_objects: crate::hash::Hash32::ZERO,
+            solstice_ledger_bind: 0,
+            pair_notes_root: crate::hash::Hash32::ZERO,
+            solstice_part_ios: Vec::new(),
+            solstice_part_ledger_ios: Vec::new(),
+            solstice_parts_root: Hash32::ZERO,
+            solstice_sidecars_root: Hash32::ZERO,
+            solstice_parts: 0,
+            solstice_ledger_tree_io: Hash32::ZERO,
+            solstice_part_da_roots: Vec::new(),
+            solstice_part_bodies: Vec::new(),
+            solstice_spacing_ms: 0,
+            solstice_part_sidecars: Vec::new(),
+            solstice_part_counts: Vec::new(),
+            solstice_held: 0,
             account_targets_root: crate::block::da_sidecar_root_of(&[]),
             bond_set_root: crate::block::da_sidecar_root_of(&[]),
             dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -2609,6 +2951,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: hdr(parents, nonce),
             tx_ids: vec![],
@@ -2626,6 +2971,12 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
     // Variable per-block DAA work — lets a test drive `blue_work` and `blue_score` APART (a short heavy
@@ -2638,6 +2989,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: h,
             tx_ids: vec![],
@@ -2655,6 +3009,12 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
 
@@ -2707,6 +3067,132 @@ mod tests {
         let skewed = dag.chain_step_ms(&late).expect("a measure");
         assert_eq!(skewed, (5_000 * 31 + 60_000) / 31, "the span over the steps");
         assert!((FOLD_DEPTH_MIN..=4).contains(&fold_depth_for(4, Some(skewed))));
+    }
+
+    /// ⛔ A-F181 REDUCTION (lane o1, 2026-12-01; docs/UX-A-PLUS-DEEP-AUDIT-20261201.md 'Run 20') — A BLOCK HEALED AS A SHELL AFTER ITS CHILD
+    /// IS STILL IN ITS DESCENDANTS' PAST, ON EVERY NODE ALIKE. A resume, a fold carry or an anchor can place a child before its parent, and
+    /// the parent then enters as a wanted shell with a NEWER receive counter (`topo_order`) than its child. `which_in_past_of` prunes at
+    /// the target's `topo_order` ("parents always have a smaller topo_order", the field's own doc), so a descendant's walk could stop below
+    /// the shell and answer "not in the past" — at the fold, "the spend's window block is not in the past of the block that carries it",
+    /// which run 20 read for 32 items their first fold had admitted. Hypothesis under test: RED here means the floor reads receive order.
+    /// TWO-PARTY-REVIEWED: the two parties are two nodes' DAGs over the SAME blocks — `inorder` grafted them as a live node does, `resumed`
+    /// placed the child first and healed the parent as a shell, as a restarted or joining node does — and the assertion is that they AGREE
+    /// on what is in a block's past (the fold's rule must be a function of the blocks, never of a node's arrival order).
+    #[test]
+    fn a_f181_a_parent_healed_as_a_shell_after_its_child_is_still_in_its_descendants_past() {
+        let g_blk = blk(vec![], 0);
+        let gid = g_blk.id();
+        let p = blk(vec![gid], 1); // the parent
+        let pid = p.id();
+        let c = blk(vec![pid], 2); // its child
+        let cid = c.id();
+        let d = blk(vec![cid], 3); // a descendant
+        // the first node: every block grafted in order
+        let mut inorder = Dag::new();
+        inorder.add_block(g_blk.clone()).unwrap();
+        inorder.add_block(p.clone()).unwrap();
+        inorder.add_block(c.clone()).unwrap();
+        let did = inorder.add_block(d.clone()).unwrap();
+        assert!(inorder.which_in_past_of(&did, &[pid]).contains(&pid), "CALIBRATION: in order, the parent is in the descendant's past");
+        // the second node: the child placed first (as a resume or a carry places it), the parent healed later as a shell
+        let mut resumed = Dag::new();
+        resumed.add_block(g_blk).unwrap();
+        // the child's carried blue data is its true GHOSTDAG data (a certified carry binds it), read off the in-order node
+        let cn = inorder.get(&cid).expect("the in-order node holds the child");
+        let (cw, cs, cl) = (cn.blue_work, cn.blue_score, cn.selected_chain_len);
+        assert!(resumed.add_anchor(c, cw, cs, cl), "CALIBRATION: the child is placed before its parent, as an anchor");
+        assert!(resumed.add_wanted_shell(p), "CALIBRATION: the parent heals as a wanted shell, after its child");
+        let did2 = resumed.add_block(d).expect("the descendant grafts on the child");
+        assert_eq!(did, did2, "CALIBRATION: the same descendant on both nodes");
+        assert!(resumed.which_in_past_of(&cid, &[pid]).contains(&pid), "⛔ A-F181: the healed parent is not in its own child's past");
+        assert!(resumed.which_in_past_of(&did2, &[pid]).contains(&pid), "⛔ A-F181: the two nodes disagree on what is in a block's past");
+        assert!(resumed.which_in_past_of(&did2, &[gid]).contains(&gid), "genesis stays in the descendant's past");
+    }
+
+    #[test]
+    fn application_considers_a_later_arriving_tip_below_the_ordinary_cutoff() {
+        let mut d = Dag::new();
+        let parent = d.add_block(blk(vec![], 0)).unwrap();
+        let (mut head, mut other) = (parent, parent);
+        for i in 1..=25 {
+            head = d.add_block(blk(vec![head], 2 * i)).unwrap();
+            if i <= 19 {
+                other = d.add_block(blk(vec![other], 2 * i + 1)).unwrap();
+            }
+        }
+        assert_eq!(d.application_depth_at(&head, 32, 19), 25);
+        assert_eq!(d.application_depth_at(&head, 23, 19), 23);
+        for i in 51..=66 {
+            head = d.add_block(blk(vec![head], i)).unwrap();
+        }
+        assert_eq!(d.application_depth_at(&head, 32, 19), d.fold_depth_at(&head));
+    }
+
+    #[test]
+    fn recent_pages_preserve_work_ties_and_selected_membership_after_merge() {
+        let mut d = Dag::new();
+        assert!(d.dag_recent_view(1).is_empty());
+        let g = d.add_block(blk(vec![], 0)).unwrap();
+        let a = d.add_block(blk(vec![g], 1)).unwrap();
+        let b = d.add_block(blk(vec![g], 2)).unwrap();
+        d.add_block(blk(vec![a, b], 3)).unwrap();
+        let mut ids = d.block_ids();
+        ids.sort_by_key(|id| std::cmp::Reverse((d.blocks[id].blue_work, *id)));
+        assert_eq!(d.len(), ids.len());
+        for count in 0..=ids.len() + 1 {
+            let rows = d.dag_recent_view(count);
+            assert_eq!(rows.len(), count.min(ids.len()));
+            for ((id, parents, score, stamp, selected), expected) in rows.iter().zip(&ids) {
+                let n = &d.blocks[expected];
+                assert_eq!(id, expected);
+                assert_eq!(parents, &n.header.parents);
+                assert_eq!((*score, *stamp, *selected), (n.blue_score, n.header.timestamp, d.selected_chain.contains(id)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_recent_merge_preserves_the_work_distance_between_peer_deliveries() {
+        let mut d = Dag::new();
+        let mut head = d.add_block(blk(vec![], 0)).unwrap();
+        for i in 1..=24 {
+            head = d.add_block(blk(vec![head], i)).unwrap();
+        }
+        assert_eq!(d.application_depth_at(&head, 32, 19), d.fold_depth_at(&head));
+        let a = d.add_block(blk(vec![head], 25)).unwrap();
+        let b = d.add_block(blk(vec![head], 26)).unwrap();
+        let mut tip = d.add_block(blk(vec![a, b], 27)).unwrap();
+        for i in 28..=33 {
+            tip = d.add_block(blk(vec![tip], i)).unwrap();
+        }
+        let (ancestor, depth, met) = d.confirmation_path(tip, 19, 2).unwrap();
+        assert!(met && d.get(&ancestor).unwrap().blue_score < d.get(&head).unwrap().blue_score);
+        assert_eq!(d.application_depth_at(&tip, 32, 19), depth as u64);
+        assert_eq!(d.confirmation_path(a, 0, 1), Some((head, 1, true)));
+        for i in 34..=53 {
+            tip = d.add_block(blk(vec![tip], i)).unwrap();
+        }
+        assert_eq!(d.application_depth_at(&tip, 32, 19), d.fold_depth_at(&tip));
+    }
+
+    #[test]
+    fn two_active_tips_apply_their_shared_prefix_until_the_merge_is_buried() {
+        let mut d = Dag::new();
+        let genesis = d.add_block(blk(vec![], 0)).unwrap();
+        let (mut a, mut b) = (genesis, genesis);
+        for i in 1..=10 {
+            a = d.add_block(blk(vec![a], 2 * i)).unwrap();
+            b = d.add_block(blk(vec![b], 2 * i + 1)).unwrap();
+        }
+        assert_eq!(d.shared_fold_depth_at(&a, 32, d.fold_depth_at(&a)), 10);
+        assert_eq!(d.shared_fold_depth_at(&b, 32, d.fold_depth_at(&b)), 10);
+        assert_eq!(d.shared_fold_depth_at(&a, 6, d.fold_depth_at(&a)), 6);
+        let mut head = d.add_block(blk(vec![a, b], 22)).unwrap();
+        assert_eq!(d.shared_fold_depth_at(&head, 32, d.fold_depth_at(&head)), 11);
+        for i in 23..=28 {
+            head = d.add_block(blk(vec![head], i)).unwrap();
+        }
+        assert_eq!(d.shared_fold_depth_at(&head, 32, d.fold_depth_at(&head)), d.fold_depth_at(&head));
     }
 
     #[test]
@@ -2906,6 +3392,114 @@ mod tests {
         (g, c)
     }
 
+    #[test]
+    fn a_filled_parent_page_restores_the_same_template_on_both_peers() {
+        let params = db361_params(8);
+        let mut live = Dag::with_params(params.clone());
+        let mut resumed = Dag::with_params(params);
+        let mut parents = vec![];
+        let mut common = None;
+        for nonce in 0..=15 {
+            let block = blk(parents, nonce);
+            let id = live.add_block(block.clone()).unwrap();
+            assert_eq!(resumed.add_block(block).unwrap(), id);
+            if nonce == 11 {
+                common = Some(id);
+            }
+            parents = vec![id];
+        }
+        let page = blk(vec![common.unwrap()], 50);
+        let p = live.add_block(page.clone()).unwrap();
+        let carried = blk(vec![p], 51);
+        let c = live.add_block(carried.clone()).unwrap();
+        let side = blk(vec![c], 52);
+        let tip = live.add_block(side.clone()).unwrap();
+        let at = live.get(&c).unwrap();
+        assert!(resumed.add_ancestor_anchor(carried.header, vec![], at.blue_work, at.blue_score, None));
+        let end = live.get(&tip).unwrap();
+        assert!(resumed.add_carried_block(side, end.blue_work, end.blue_score));
+        assert_eq!(live.selected_tip(), resumed.selected_tip());
+        let want = live.template_parents();
+        assert!(want.contains(&tip));
+        assert!(!resumed.template_parents().contains(&tip));
+        assert!(resumed.add_wanted_shell(page));
+        assert_eq!(resumed.template_parents(), want, "filled parent must restore the same template");
+        let next = blk(want, 60);
+        assert_eq!(live.add_block(next.clone()).unwrap(), resumed.add_block(next).unwrap());
+        assert_eq!(live.selected_tip(), resumed.selected_tip());
+    }
+
+    #[test]
+    fn restoring_the_parent_of_a_selected_anchor_repairs_the_whole_index() {
+        for depth in [2u64, 5, 32] {
+            let mut live = Dag::new();
+            let mut back = Dag::new();
+            let genesis = blk(vec![], 0);
+            let mut id = live.add_block(genesis.clone()).unwrap();
+            assert_eq!(back.add_block(genesis).unwrap(), id);
+            let mut earlier = Vec::new();
+            for n in 1..depth {
+                let parent = blk(vec![id], n);
+                id = live.add_block(parent.clone()).unwrap();
+                earlier.push(parent);
+            }
+            let anchor = blk(vec![id], depth);
+            let at = live.add_block(anchor.clone()).unwrap();
+            let n = live.get(&at).unwrap();
+            assert!(back.add_anchor(anchor, n.blue_work, n.blue_score, n.selected_chain_len));
+            assert!(!back.is_ancestor_of_selected_tip(&id));
+            let child = blk(vec![at], depth + 1);
+            assert_eq!(live.add_block(child.clone()).unwrap(), back.add_block(child).unwrap());
+            for parent in earlier {
+                assert!(back.add_wanted_shell(parent));
+            }
+            assert_eq!(live.selected_tip(), back.selected_tip());
+            assert_eq!(live.selected_chain_tail(40), back.selected_chain_tail(40), "parent missing from selected index");
+            assert!(back.is_ancestor_of_selected_tip(&id));
+            assert_eq!(live.dag_recent_view(40), back.dag_recent_view(40));
+            let next = blk(vec![live.selected_tip().unwrap()], depth + 2);
+            assert_eq!(live.add_block(next.clone()).unwrap(), back.add_block(next).unwrap());
+            assert_eq!(live.selected_chain_tail(40), back.selected_chain_tail(40));
+        }
+    }
+
+    #[test]
+    fn carried_parents_are_interior_after_adoption() {
+        for depth in [2u64, 5, 32] {
+            let mut live = Dag::new();
+            let mut back = Dag::new();
+            let genesis = blk(vec![], 0);
+            let mut id = live.add_block(genesis.clone()).unwrap();
+            assert_eq!(back.add_block(genesis).unwrap(), id);
+            let mut earlier = Vec::new();
+            for n in 1..depth {
+                let parent = blk(vec![id], n);
+                id = live.add_block(parent.clone()).unwrap();
+                earlier.push(parent);
+            }
+            let anchor = blk(vec![id], depth);
+            let at = live.add_block(anchor.clone()).unwrap();
+            let n = live.get(&at).unwrap();
+            assert!(back.add_anchor(anchor, n.blue_work, n.blue_score, n.selected_chain_len));
+            assert!(!back.is_ancestor_of_selected_tip(&id));
+            for parent in earlier {
+                let n = live.get(&parent.id()).unwrap();
+                assert!(back.add_carried_block(parent, n.blue_work, n.blue_score));
+            }
+            back.settle_connected_past(&at);
+            back.rebuild_selected_chain_index();
+            assert_eq!(live.selected_tip(), back.selected_tip());
+            assert_eq!(live.selected_chain_tail(40), back.selected_chain_tail(40), "parent missing from selected index");
+            assert!(back.is_ancestor_of_selected_tip(&id));
+            assert_eq!(live.dag_recent_view(40), back.dag_recent_view(40));
+            assert_eq!(live.template_parents(), back.template_parents(), "carried parent still selectable");
+            assert_eq!(live.tips(), back.tips(), "carried parent still selectable");
+            let next = blk(vec![live.selected_tip().unwrap()], depth + 1);
+            assert_eq!(live.add_block(next.clone()).unwrap(), back.add_block(next).unwrap());
+            assert_eq!(live.selected_chain_tail(40), back.selected_chain_tail(40));
+        }
+    }
+
     fn db361_params(merge_depth: usize) -> ChainParams {
         let mut p = ChainParams::default();
         p.merge_depth_cap = merge_depth;
@@ -2951,6 +3545,30 @@ mod tests {
             tip = open.add_block(blk(vec![tip], i)).unwrap();
         }
         assert!(open.add_block(blk(vec![tip, side], 2_000)).is_ok(), "calibration: within the release depth it is admitted");
+    }
+
+    /// ⛔ A-F123 (lane speed5-b4, 2026-11-23; the live origin's fold waited 3 h 45 min+ on a merged shell's body) — A TEMPLATE
+    /// NEVER CITES A SHELL. A shell sibling is dropped; a shell selected tip is replaced by its nearest whole selected ancestor;
+    /// with no shell the template is unchanged (calibration).
+    #[test]
+    fn af123_a_template_never_cites_a_block_held_only_as_a_shell() {
+        let mut dag = Dag::with_params(db361_params(crate::params::MERGE_DEPTH_CAP_DEFAULT));
+        let g = dag.add_block(blk(vec![], 0)).unwrap();
+        let a = dag.add_block(blk(vec![g], 1)).unwrap();
+        let b = dag.add_block(blk(vec![a], 2)).unwrap();
+        let side = dag.add_block(blk(vec![a], 3)).unwrap();
+        let plain = dag.template_parents();
+        assert_eq!(dag.template_parents_whole(&|_| false), plain, "CALIBRATION: with no shell the template is unchanged");
+        assert!(plain.len() == 2, "CALIBRATION: the plain template merges both tips: {plain:?}");
+        let sp = plain[0];
+        let other = plain[1];
+        let no_sib = dag.template_parents_whole(&|id| *id == other);
+        assert_eq!(no_sib, vec![sp], "⛔ A-F123: a shell sibling was cited");
+        let no_sp = dag.template_parents_whole(&|id| *id == sp);
+        assert_eq!(no_sp, vec![other], "⛔ A-F123: a shell selected tip was not replaced by the heaviest whole tip");
+        let both = dag.template_parents_whole(&|id| *id == sp || *id == other);
+        assert_eq!(both, vec![a], "⛔ A-F123: with every tip a shell the template does not stand on the nearest whole ancestor");
+        let _ = (b, side);
     }
 
     /// DB-361 PIN 2 — the boundary: a side block whose chain meets at the floor is admitted, one below is refused.
@@ -3035,25 +3653,40 @@ mod tests {
     /// `false` at once and the head stayed on its own branch (the 23-re-anchor loop of evidence-af80-20261116).
     #[test]
     fn af80_a_held_anchor_off_the_heads_chain_re_anchors_the_head() {
-        // g → c1 → c2 → c3 is this node's own branch (the head); s1 = blk([c1], 40) is the peer's block, held on a side branch
+        // g → c1 → c2 → c3 → c4 is this node's own branch (the head); s1 = blk([c1], 40) is the peer's block, held on a side branch
+        // FIXTURE-DEFECT (lane o1, 2026-11-30): the own branch ended at c3, so in the second case below (s1 with a child s2)
+        // the two tips stood at EQUAL blue work and the head was whichever id sorted higher: once ids fell the other way the
+        // head was already above the anchor and the door answered `false`, as it must (MEASURED red on main 075a941f and on
+        // the upgrade branch at that case's call). One more own block makes the premise a fact of the fixture, not of a hash.
         let build = || {
             let mut dag = Dag::new();
             let g = dag.add_block(blk(vec![], 0)).unwrap();
             let c1 = dag.add_block(blk(vec![g], 1)).unwrap();
             let c2 = dag.add_block(blk(vec![c1], 2)).unwrap();
             let c3 = dag.add_block(blk(vec![c2], 3)).unwrap();
+            let c4 = dag.add_block(blk(vec![c3], 4)).unwrap();
             let s1 = dag.add_block(blk(vec![c1], 40)).unwrap();
-            let ours = dag.get(&c3).map(|n| n.blue_work).unwrap();
-            (dag, c1, c3, s1, ours)
+            let ours = dag.get(&c4).map(|n| n.blue_work).unwrap();
+            (dag, c1, c4, s1, ours)
         };
         // a held LEAF anchor that wins by the chain it stands for becomes the head
         let (mut dag, c1, own, s1, ours) = build();
         assert_eq!(dag.selected_tip(), Some(own), "premise: the head is this node's own branch");
-        assert!(dag.add_anchor_weighed(blk(vec![c1], 40), 1, ours + 1, 2, 2), "⛔ A-F80: the held anchor did not re-anchor");
+        assert!(dag.separate_anchor_branch(&s1));
+        assert!(!dag.separate_anchor_branch(&own));
+        assert!(!dag.separate_anchor_branch(&c1));
+        let weight = if dag.separate_anchor_branch(&s1) { ours + 1 } else { 1 };
+        assert!(dag.add_anchor_weighed(blk(vec![c1], 40), 1, weight, 2, 2), "⛔ A-F80: the held anchor did not re-anchor");
         assert_eq!(dag.selected_tip(), Some(s1), "⛔ A-F80: the head stayed off the certified anchor's chain");
+        let (mut merged, _, main, side, _) = build();
+        let both = merged.add_block(blk(vec![main, side], 42)).unwrap();
+        assert_eq!(merged.selected_tip(), Some(both));
+        assert!(!merged.selected_chain_through(&both, &side));
+        assert!(!merged.separate_anchor_branch(&side), "a merged sibling must not count the suffix twice");
         // a held anchor WITH a child: the head is the tip in its future, and the anchor is never put in the tip set
-        let (mut dag, c1, _, s1, ours) = build();
+        let (mut dag, c1, own, s1, ours) = build();
         let s2 = dag.add_block(blk(vec![s1], 41)).unwrap();
+        assert_eq!(dag.selected_tip(), Some(own), "premise: the head is this node's own branch, off the anchor's chain");
         assert!(dag.add_anchor_weighed(blk(vec![c1], 40), 1, ours + 1, 2, 2));
         assert_eq!(dag.selected_tip(), Some(s2), "the head is the held tip above the anchor");
         assert!(!dag.tips().contains(&s1), "a block with children is never a tip");
@@ -3661,6 +4294,98 @@ mod tests {
         assert!(dag.add_block(blk(vec![carried_id], 9)).is_ok(), "a block on a carried block is admitted");
     }
 
+    /// ⭐⭐ A-F158 PIN — THE FLOOR IS OUT-WORKED ONLY BY A HELD CHAIN THAT LEFT IT WITH MORE WORK THAN THE HEAD PLUS THE LEAD.
+    /// The rule a node cut off past the final depth rejoins by (`Dag::floor_out_worked_by`; the node's release is
+    /// `Node::sync_finality_floor_into_dag`, proven on three real nodes in netsim by `harness::swarm`'s one-fault test).
+    /// Each arm is one DAG, built alike by two parties:
+    /// - no floor: nothing is named (work already decides);
+    /// - a rival that left the floor and is LIGHTER than the head: not named;
+    /// - a rival that left the floor, heavier than the head but INSIDE the lead: not named (the hysteresis);
+    /// - the same rival at the lead: named, and once the floor is released the head is that rival;
+    /// - a heavier block that KEEPS the floor: not named (it is simply the head);
+    /// - the head consumed by a merge under the heavier rival (A-F40's state, no tip keeps the floor): the merging tip is named.
+    /// TWO-PARTY-REVIEWED: two DAGs fed the same blocks derive the same answer at every arm (the loop); what crosses nodes
+    /// is proven by the netsim test, three independent nodes.
+    #[test]
+    fn af158_a_floor_is_out_worked_only_by_a_held_chain_that_left_it_with_the_lead_on_both_parties() {
+        const LEAD_STEPS: usize = 2;
+        // g → a → b(floor) → c → d(head), and a rival r1 → r2 forked at g. A block's blue work is the work BELOW it
+        // (`ghostdag`: the selected parent's blue work plus the work of its merge set's blue blocks), so the rival tip's
+        // weight is set by its parent's header work `w`: blue_work(r2) = work(g) + w.
+        let chain = |w: Option<u128>| {
+            let mut dag = Dag::new();
+            let g = dag.add_block(blk(vec![], 1)).unwrap();
+            let a = dag.add_block(blk(vec![g], 2)).unwrap();
+            let b = dag.add_block(blk(vec![a], 3)).unwrap();
+            let c = dag.add_block(blk(vec![b], 4)).unwrap();
+            let d = dag.add_block(blk(vec![c], 5)).unwrap();
+            let r = w.map(|w| {
+                let r1 = dag.add_block(blk_w(vec![g], 6, w)).unwrap();
+                dag.add_block(blk(vec![r1], 7)).unwrap()
+            });
+            (dag, b, d, r)
+        };
+        let work = |dag: &Dag, id: &BlockId| dag.get(id).unwrap().blue_work;
+        for party in ["party-A", "party-B"] {
+            let (mut dag, b, d, _) = chain(None);
+            assert_eq!(dag.floor_out_worked_by(LEAD_STEPS), None, "{party}: with no floor nothing is named");
+            dag.set_finality_floor(Some(b));
+            assert_eq!(dag.selected_tip(), Some(d), "{party} setup: the head keeps the floor");
+            assert_eq!(dag.floor_out_worked_by(LEAD_STEPS), None, "{party}: one chain, nothing left the floor");
+            let (head_work, lead) = (work(&dag, &d), work(&dag, &d) - work(&dag, &b));
+            assert!(lead >= 2, "{party} setup: two steps of the head's chain carry work");
+            let need = head_work + lead;
+            // the rival tip's blue work is `base + w`: `base` is read from the DAG, never assumed
+            let base = {
+                let (dag, _, _, r) = chain(Some(1));
+                work(&dag, &r.unwrap()) - 1
+            };
+            let (w_lighter, w_inside, w_at) = (head_work - 1 - base, head_work + 1 - base, need - base);
+
+            let (mut dag, b, d, r) = chain(Some(w_lighter));
+            dag.set_finality_floor(Some(b));
+            assert!(work(&dag, &r.unwrap()) < head_work && dag.finality_admits(&r.unwrap()) == 0, "{party} setup: lighter, off the floor");
+            assert_eq!(dag.floor_out_worked_by(LEAD_STEPS), None, "⛔ {party}: a LIGHTER rival was named as out-working the floor");
+            assert_eq!(dag.selected_tip(), Some(d), "{party}: the head stands");
+
+            let (mut dag, b, d, r) = chain(Some(w_inside));
+            dag.set_finality_floor(Some(b));
+            let rw = work(&dag, &r.unwrap());
+            assert!(rw > head_work && rw < need, "{party} setup: heavier than the head and inside the lead ({rw} in {head_work}..{need})");
+            assert_eq!(dag.floor_out_worked_by(LEAD_STEPS), None, "⛔ {party}: a rival INSIDE the lead was named (no hysteresis)");
+            assert_eq!(dag.selected_tip(), Some(d), "{party}: inside the lead the head keeps its floor");
+
+            let (mut dag, b, d, r) = chain(Some(w_at));
+            dag.set_finality_floor(Some(b));
+            assert_eq!(work(&dag, &r.unwrap()), need, "{party} setup: the rival carries exactly the lead over the head");
+            assert_eq!(dag.selected_tip(), Some(d), "{party} setup: before the release the floor still pins the head");
+            assert_eq!(
+                dag.floor_out_worked_by(LEAD_STEPS),
+                r,
+                "⛔ {party} A-F158: a held chain that left the floor and carries the lead over the head is not named — the node stays on its branch for good"
+            );
+            dag.set_finality_floor(None); // what the node does on that answer
+            assert_eq!(dag.selected_tip(), r, "{party}: once released, the head is the heavier chain");
+
+            // CONTROL: the head's own chain grows far heavier than the rival; the rival left the floor and is now lighter
+            let (mut dag, b, d, r) = chain(Some(w_at));
+            dag.set_finality_floor(Some(b));
+            let e1 = dag.add_block(blk_w(vec![d], 8, need * 4)).unwrap();
+            let e2 = dag.add_block(blk(vec![e1], 9)).unwrap();
+            assert!(work(&dag, &e2) > work(&dag, &r.unwrap()), "{party} setup: the floor-keeping chain is the heavier one again");
+            assert_eq!(dag.selected_tip(), Some(e2), "{party} setup: the head moved up its own chain");
+            assert_eq!(dag.floor_out_worked_by(LEAD_STEPS), None, "⛔ {party}: a floor was named out-worked by a chain lighter than its head");
+
+            // A-F40's state: the head is consumed by a merge under the heavier rival; no TIP keeps the floor any more
+            let (mut dag, b, d, r) = chain(Some(w_at));
+            dag.set_finality_floor(Some(b));
+            let merge = dag.add_block(blk(vec![r.unwrap(), d], 10)).unwrap();
+            assert_eq!(dag.get(&merge).unwrap().selected_parent, r, "{party} setup: the merge's selected parent is the rival");
+            assert_eq!(dag.selected_tip(), Some(d), "{party} setup: the head stays on the block that keeps the floor (A-F40)");
+            assert_eq!(dag.floor_out_worked_by(LEAD_STEPS), Some(merge), "⛔ {party} A-F158: the merging tip that left the floor is not named");
+        }
+    }
+
     /// ⭐ A-F37 PIN (RED-first): a block template builds on the FINALITY-RESPECTING head, not the
     /// plain-heaviest tip. BORROWED: Ethereum proposers build on the fork-choice head; Kaspa virtual
     /// parents never leave the finality point. The fix is one line: template_parents sorts by
@@ -3788,7 +4513,13 @@ mod tests {
             assert_eq!(dag.tips(), vec![n], "{party}: one tip remains — nothing is stranded");
 
             // CONTROL (A-F54's guard stays): a HEAVIER sibling that abandons the floor is never merged.
-            let h1 = dag.add_block(blk_w(vec![a], 8, 1_000_000_000)).unwrap();
+            // FIXTURE-DEFECT (lane o1, 2026-11-30): one heavy block is not a heavier TIP. A block's blue work is its selected
+            // parent's plus the work of the blues it merges, never its own (`ghostdag_data`), so `blk_w([a], 8, 1e9)` alone
+            // stood at 200 against the head's 600 and this premise was red, as written on 2026-11-13 (MEASURED 2026-11-30
+            // on main 075a941f and on the upgrade branch: "setup: heavier"), so the control below it never ran. The heavy
+            // block's weight is carried by the block built on it; every assertion is as it was.
+            let h0 = dag.add_block(blk_w(vec![a], 8, 1_000_000_000)).unwrap();
+            let h1 = dag.add_block(blk(vec![h0], 10)).unwrap();
             assert!(dag.get(&h1).unwrap().blue_work > dag.get(&n).unwrap().blue_work, "{party} setup: heavier");
             assert_eq!(dag.finality_admits(&h1), 0, "{party} setup: it abandons the floor");
             let parents = dag.template_parents();
@@ -3846,6 +4577,35 @@ mod tests {
         assert!(!dag.template_parents().contains(&sid), "⛔ SH1: the template built on a header-only tip");
         assert!(dag.clear_withheld(&sid), "the body landing clears the mark");
         assert_eq!(dag.selected_tip(), Some(sid), "⛔ SH1: the shell did not lead once its body landed");
+    }
+
+    /// ⭐ A-F163 (lane eco, 2026-12-08): `received_after` is the resumable bounded scan the missing-record question reads in place
+    /// of a walk of the window — every held block is visited within ⌈held / n⌉ calls from its own cursor, no call returns an id
+    /// twice, and an empty DAG returns nothing and keeps the cursor.
+    /// TWO-PARTY-REVIEWED: one DAG's index read in rounds; no second party's view is claimed.
+    #[test]
+    fn received_after_visits_every_held_block_once_a_round_from_its_own_cursor() {
+        let mut dag = Dag::new();
+        let mut ids = vec![dag.add_block(blk(vec![], 0)).unwrap()];
+        for i in 1..=20u64 {
+            ids.push(dag.add_block(blk(vec![*ids.last().unwrap()], 5_000 * i)).unwrap());
+        }
+        let held = dag.by_receive.len();
+        assert_eq!(held, 21, "calibration: every block is in the receive index");
+        let (mut cursor, mut seen) = (0u64, std::collections::HashSet::new());
+        for _ in 0..held.div_ceil(4) {
+            let (got, next) = dag.received_after(cursor, 4);
+            assert!(got.len() <= 4, "a call returns at most n ids");
+            seen.extend(got);
+            cursor = next;
+        }
+        assert_eq!(seen.len(), held, "every held block is visited within ceil(held / n) calls");
+        assert!(ids.iter().all(|id| seen.contains(id)), "the visited ids are the held ones");
+        let (all, _) = dag.received_after(cursor, 1_000);
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!((all.len(), distinct.len()), (held, held), "n past the window returns the window once, never an id twice");
+        let (none, c) = Dag::new().received_after(7, 4);
+        assert!(none.is_empty() && c == 7, "an empty DAG returns nothing and keeps the cursor");
     }
 
 }

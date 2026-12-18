@@ -31,7 +31,7 @@ pub struct MoneroRegtest {
 }
 
 fn bin_dir() -> String {
-    match std::env::var("MONEROUSD_XMR_BIN_DIR") {
+    match crate::penv::var("MONEROUSD_XMR_BIN_DIR") {
         Ok(d) if !d.is_empty() => d,
         _ => "/opt/homebrew/bin".to_string(),
     }

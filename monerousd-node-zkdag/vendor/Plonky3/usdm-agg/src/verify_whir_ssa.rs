@@ -69,7 +69,7 @@ fn sumcheck_fold(b: &mut Builder, ch: &mut Chal, data: Option<&p3_sumcheck::Sumc
             None
         } else {
             if bb > crate::ssa::NLOW {
-                return Err(format!("a grind of {bb} bits is past a Bits row"));
+                return Err(format!("a grind of {bb} bits is past a Bits row (in phase [{}], fold round {i})", b.phase));
             }
             let mut next = || w.as_mut().and_then(|it| it.next().copied()).unwrap_or(Fa4::ZERO);
             Some((bb as u8, [next(), next()]))
@@ -93,14 +93,55 @@ fn leaf_digest(b: &mut Builder, words: &[Addr]) -> [Addr; RATE] {
     st[..RATE].try_into().expect("eight lanes")
 }
 
+/// ⭐⭐ SOLSTICE LEAF-CAP — a commitment's CAP (its 2^c digests, `CarrierParams::cap_height` c) observed digest by digest (the native
+/// challenger's order, `DuplexChallenger::observe(&MerkleCap)`), then hashed to the tree's ROOT in circuit: 2^c − 1 compressions in
+/// fixed left/right order (`comp` at index 0), the tree's own compression. Returns the root and the cap tree's levels natively (level 0
+/// the cap, the last the root), from which the merger fills each query's top c siblings. At c = 0 it is one load and one observe of
+/// the root, today's program exactly. SOUND: every query still walks its full depth to this root, so a path is accepted only to the
+/// committed tree (any other sibling at a cap level is a compression collision). cons: 2^c − 1 compressions and 8 (2^c − 1) more
+/// absorbed lanes a tree; a proof carries c fewer siblings a query (32 c B) and 2^c − 1 more digests a tree.
+pub(crate) fn observe_cap(b: &mut Builder, ch: &mut Chal, cap: &[[Fa4; RATE]]) -> ([Addr; RATE], Vec<Vec<[Fa4; RATE]>>) {
+    let mut addrs: Vec<[Addr; RATE]> = cap
+        .iter()
+        .map(|d| {
+            let a = b.load(d);
+            let r: [Addr; RATE] = a[..].try_into().expect("eight");
+            ch.observe_all(b, &r);
+            r
+        })
+        .collect();
+    let mut levels = vec![cap.to_vec()];
+    while addrs.len() > 1 {
+        let mut next = Vec::with_capacity(addrs.len() / 2);
+        let mut vals = Vec::with_capacity(addrs.len() / 2);
+        for pair in addrs.chunks(2) {
+            let (n, _, _) = b.comp(pair[0], pair[1], ZERO, ONE, Fa4::ONE, None);
+            vals.push(core::array::from_fn(|l| b.val(n[l])));
+            next.push(n);
+        }
+        addrs = next;
+        levels.push(vals);
+    }
+    (addrs.first().copied().unwrap_or([ZERO; RATE]), levels)
+}
+
 /// One STIR query: the index, the leaf, the walk to `root` carrying `g^index`, the fold at `fold_pt`. Returns
-/// `(fold, g^index)`.
+/// `(fold, g^index)`. ⭐ LEAF-CAP: `lower` are the proof's k − c siblings; the top c are the cap tree's (`caps`, native, level 0 the
+/// cap), picked at the drawn index — the walk is the full k levels to `root`.
 #[allow(clippy::too_many_arguments)]
-fn query(b: &mut Builder, ch: &mut Chal, k: usize, kg: Fa4, ext_leaf: bool, values: &[Fa4], salt: &[Fa4], sibs: &[[Fa4; RATE]], root: [Addr; RATE], fold_pt: &[Ext]) -> Result<(Ext, Ext), String> {
-    if k > crate::ssa::NLOW || sibs.len() != k {
-        return Err(format!("a query of {k} levels and {} siblings", sibs.len()));
+fn query(b: &mut Builder, ch: &mut Chal, k: usize, kg: Fa4, ext_leaf: bool, values: &[Fa4], salt: &[Fa4], lower: &[[Fa4; RATE]], caps: &[Vec<[Fa4; RATE]>], root: [Addr; RATE], fold_pt: &[Ext]) -> Result<(Ext, Ext), String> {
+    let c = caps.len().saturating_sub(1);
+    if k > crate::ssa::NLOW || c > k || lower.len() + c != k {
+        return Err(format!("a query of {k} levels, {} siblings and a cap of height {c}", lower.len()));
     }
     let idx = ch.draw_index_sum(b, k as u8);
+    let iv = p3_field::PrimeField64::as_canonical_u64(&b.val(idx)) as usize;
+    let mut sibs = lower.to_vec();
+    for j in 0..c {
+        // the node at cap-tree level j is the walk's at level k − c + j; its sibling is its pair in that level
+        let pos = (iv >> (k - c + j)) & ((1usize << (c - j)) - 1);
+        sibs.push(caps[j].get(pos ^ 1).copied().unwrap_or([Fa4::ZERO; RATE]));
+    }
     let mut words = b.load(values);
     let salt_a = b.load(salt);
     words.extend_from_slice(&salt_a);
@@ -140,6 +181,7 @@ fn query(b: &mut Builder, ch: &mut Chal, k: usize, kg: Fa4, ext_leaf: bool, valu
     Ok((vals[0], Ext([var, ZERO, ZERO, ZERO])))
 }
 
+/// A query's opening: its values, salt and the proof's siblings (`k` of them below the cap: the walk's depth less the cap height).
 fn opening(q: Option<&QueryOpening<Fa4, Ea4, (Vec<Vec<Fa4>>, Vec<[Fa4; 8]>)>>, f: usize, ext: bool, k: usize) -> (Vec<Fa4>, Vec<Fa4>, Vec<[Fa4; RATE]>) {
     match q {
         Some(QueryOpening::Base { values, proof }) => (values.clone(), proof.0.first().cloned().unwrap_or_default(), proof.1.clone()),
@@ -176,7 +218,10 @@ fn ood_weight(b: &mut Builder, local: &[Ext], y: Ext) -> Ext {
 }
 
 impl WhirSsa for WhirOnSsa {
-    fn emit(&mut self, b: &mut Builder, ch: &mut Chal, cfg: &CarrierWhirConfig, proof: Option<&CarrierWhirProof>, root: [Addr; RATE], claim: Ext, init_weight: &mut dyn FnMut(&mut Builder, &[Ext]) -> Ext) -> Result<(), String> {
+    fn emit(&mut self, b: &mut Builder, ch: &mut Chal, cfg: &CarrierWhirConfig, proof: Option<&CarrierWhirProof>, root: [Addr; RATE], root_caps: &[Vec<[Fa4; RATE]>], cap_height: usize, claim: Ext, init_weight: &mut dyn FnMut(&mut Builder, &[Ext]) -> Ext) -> Result<(), String> {
+        if root_caps.len() != cap_height + 1 {
+            return Err(format!("a first tree's cap of {} levels at cap height {cap_height}", root_caps.len()));
+        }
         let n_rounds = cfg.n_rounds();
         if proof.is_some_and(|p| p.rounds.len() != n_rounds) {
             return Err("the proof's rounds are not the configuration's".into());
@@ -188,16 +233,19 @@ impl WhirSsa for WhirOnSsa {
         sumcheck_fold(b, ch, proof.map(|p| &p.initial_sumcheck), &cfg.starting_fold_grinds(), &mut claim, &mut coords)?;
         let mut fold_start = 0usize;
         let mut prev_root = root;
+        let mut prev_caps: Vec<Vec<[Fa4; RATE]>> = root_caps.to_vec();
         // (num_variables, out-of-domain points, query points, α) a round, for the closing weights
         let mut meta: Vec<(usize, Vec<Ext>, Vec<Ext>, Ext)> = Vec::new();
         for r in 0..n_rounds {
             b.phase = format!("{base} / round {r}");
             let rp = &cfg.round_parameters[r];
             let rproof = proof.map(|p| &p.rounds[r]);
-            let rootw: [Fa4; RATE] = rproof.and_then(|p| p.commitment.as_ref()).map_or([Fa4::ZERO; RATE], |c| c.as_ref()[0]);
-            let ra = b.load(&rootw);
-            let new_root: [Addr; RATE] = ra[..].try_into().expect("eight");
-            ch.observe_all(b, &new_root);
+            // ⭐ LEAF-CAP: the round's cap (2^c digests), observed and hashed to its root here
+            let capv: Vec<[Fa4; RATE]> = rproof.and_then(|p| p.commitment.as_ref()).map_or_else(|| vec![[Fa4::ZERO; RATE]; 1 << cap_height], |c| c.as_ref().to_vec());
+            if capv.len() != 1 << cap_height {
+                return Err(format!("a round's cap of {} digests at cap height {cap_height}", capv.len()));
+            }
+            let (new_root, new_caps) = observe_cap(b, ch, &capv);
             let mut ys = Vec::new();
             let mut answers = Vec::new();
             for i in 0..rp.ood_samples {
@@ -218,8 +266,8 @@ impl WhirSsa for WhirOnSsa {
             let mut points = Vec::new();
             for qi in 0..rp.num_queries {
                 b.phase = format!("{base} / round {r} query {qi}");
-                let (values, salt, sibs) = opening(rproof.and_then(|p| p.queries.get(qi)), f, r > 0, k);
-                let (fv, z) = query(b, ch, k, rp.folded_domain_gen, r > 0, &values, &salt, &sibs, prev_root, &fold_pt)?;
+                let (values, salt, sibs) = opening(rproof.and_then(|p| p.queries.get(qi)), f, r > 0, k.saturating_sub(cap_height));
+                let (fv, z) = query(b, ch, k, rp.folded_domain_gen, r > 0, &values, &salt, &sibs, &prev_caps, prev_root, &fold_pt)?;
                 folds.push(fv);
                 points.push(z);
             }
@@ -232,6 +280,7 @@ impl WhirSsa for WhirOnSsa {
             fold_start = coords.len();
             sumcheck_fold(b, ch, rproof.map(|p| &p.sumcheck), &cfg.round_fold_grinds(r), &mut claim, &mut coords)?;
             prev_root = new_root;
+            prev_caps = new_caps;
         }
         // the final polynomial, its grind, its queries
         b.phase = format!("{base} / final polynomial");
@@ -253,8 +302,8 @@ impl WhirSsa for WhirOnSsa {
         let fold_pt: Vec<Ext> = coords[fold_start..fold_start + f].to_vec();
         for qi in 0..cfg.final_queries {
             b.phase = format!("{base} / final query {qi}");
-            let (values, salt, sibs) = opening(proof.and_then(|p| p.final_queries.get(qi)), f, n_rounds > 0, k);
-            let (fv, z) = query(b, ch, k, fin.folded_domain_gen, n_rounds > 0, &values, &salt, &sibs, prev_root, &fold_pt)?;
+            let (values, salt, sibs) = opening(proof.and_then(|p| p.final_queries.get(qi)), f, n_rounds > 0, k.saturating_sub(cap_height));
+            let (fv, z) = query(b, ch, k, fin.folded_domain_gen, n_rounds > 0, &values, &salt, &sibs, &prev_caps, prev_root, &fold_pt)?;
             // SelectStatement::verify: Σ c_i z^i == fold (Horner from the top)
             let mut acc = *coeffs.last().expect("a coefficient");
             for c in coeffs.iter().rev().skip(1) {
@@ -301,5 +350,37 @@ impl WhirSsa for WhirOnSsa {
         let rhs = b.mul(wsum, fval);
         b.assert_eq(claim, rhs);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod leaf_cap_tests {
+    use super::*;
+
+    /// ⭐ SOLSTICE LEAF-CAP — the circuit's cap hash IS the tree's root: one matrix committed at cap height 0 and at cap height 5
+    /// (the same salts), the second's 32 digests observed and hashed by `observe_cap` reach exactly the first's one root; one changed
+    /// cap digest reaches another root (refused at the walk's last level). Fast: a 2^10-row commitment and 31 compressions.
+    #[test]
+    fn leaf_cap_hashes_to_the_trees_root_and_a_changed_cap_entry_does_not() {
+        use p3_commit::Mmcs;
+        use rand::SeedableRng;
+        let rows = 1usize << 10;
+        let vals: Vec<Fa4> = (0..rows * 4).map(|i| Fa4::from_u64(i as u64 * 7 + 3)).collect();
+        let m = || p3_matrix::dense::RowMajorMatrix::new(vals.clone(), 4);
+        let at = |cap: usize| usdm_decider::committed_air::mmcs_with_cap(rand::rngs::SmallRng::seed_from_u64(9), cap).commit_matrix(m()).0;
+        let root: Vec<[Fa4; RATE]> = at(0).as_ref().to_vec();
+        let cap: Vec<[Fa4; RATE]> = at(5).as_ref().to_vec();
+        assert_eq!((root.len(), cap.len()), (1, 32), "the commitments are a root and a 32-digest cap");
+        let hashed = |cap: &[[Fa4; RATE]]| -> [Fa4; RATE] {
+            let mut b = Builder::new();
+            let mut ch = Chal::new();
+            let (r, levels) = observe_cap(&mut b, &mut ch, cap);
+            assert_eq!(levels.len(), 6, "a height-5 cap has five levels above it and the root");
+            core::array::from_fn(|l| b.val(r[l]))
+        };
+        assert_eq!(hashed(&cap), root[0], "⛔ the cap does not hash to the tree's root");
+        let mut bad = cap.clone();
+        bad[17][3] += Fa4::ONE;
+        assert_ne!(hashed(&bad), root[0], "⛔ a changed cap entry hashed to the same root");
     }
 }

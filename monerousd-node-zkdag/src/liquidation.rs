@@ -279,10 +279,17 @@ mod tests {
             };
             let before = ratio_bps(&o, p);
             let [retired_commit, seized_commit, new_reserve_commit, new_minted_commit, new_pool_t, new_pool_p, new_pool_s] = plan.commits(&o);
+            // FIXTURE-DEFECT (lane o1, 2026-11-30): an arbitrary close id is `Replay` since A-F114 went live (see
+            // `peg::tests::build_v2`); the fixture builds the id the production trigger builds. No assertion is changed.
+            let (position_id, epoch_id) = if crate::params::canon_live() {
+                node_a.liquidation_close_id_now(NATIVE_PEG_ASSET_ID).expect("CALIBRATION: a marked PSM has a close id")
+            } else {
+                ([step as u8; 32], step as u64)
+            };
             let h = crate::liquidation_tx::LiquidationHeader {
-                epoch_id: step as u64,
+                epoch_id,
                 asset_id: NATIVE_PEG_ASSET_ID,
-                position_id: [step as u8; 32],
+                position_id,
                 retired_commit,
                 seized_commit,
                 new_reserve_commit,

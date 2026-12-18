@@ -39,6 +39,9 @@ pub(crate) mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: crate::block::genesis_header_for_network(&p.genesis_parity_commit),
             tx_ids: vec![],
@@ -56,6 +59,12 @@ pub(crate) mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         };
         Node::with_params(g, p).expect("a testnet party builds")
     }
@@ -151,14 +160,14 @@ pub(crate) mod tests {
             MakerHalfWitness {
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[7_001, 7_002, 7_003, 7_004])),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[7_011, 7_012, 7_013, 7_014]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
             TakerHalfWitness {
                 value_in: 10_000_000,
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[8_001, 8_002, 8_003, 8_004])),
                 change_opening: usdm_decider::poseidon2_compress::lanes_of(&[8_011, 8_012, 8_013, 8_014]),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[8_021, 8_022, 8_023, 8_024]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
         )
     }
@@ -223,7 +232,7 @@ pub(crate) mod tests {
             taker_membership_carrier: binds.1 .0.clone(),
             taker_membership_tip: binds.1 .1.clone(),
             notes: notes.clone(),
-            owner_clues: [owner(1), owner(2), owner(3)],
+            owner_clues: [owner(1), owner(2), owner(3)], tag_epoch: 0,
         };
         let tx_id = crate::mempool::PqTx::content_id(&fill.wire());
         submitter
@@ -271,7 +280,7 @@ pub(crate) mod tests {
                 &n1,
                 &n2,
                 [owner(1), owner(2), owner(3)],
-                [None, None],
+                [None, None], 0,
             );
             assert_eq!(
                 v,
@@ -303,7 +312,7 @@ pub(crate) mod tests {
                 &n1,
                 &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_a.clone()), Some(tb_a.clone())]),
+             [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "PRECONDITION: the honest fill settles on the submitter"
         );
@@ -347,7 +356,7 @@ pub(crate) mod tests {
         let (mb_b, tb_b, planted_b) = trade_binds(&mut b, &t, &resting.maker, &tp, 71_000);
         deliver_planted(&planted_b, &mut a, 71_000);
         assert_eq!(
-            b.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], [Some(mb_b.clone()), Some(tb_b.clone())]),
+            b.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], [Some(mb_b.clone()), Some(tb_b.clone())], 0),
             OrderFillOutcome::Settled,
             "PRECONDITION: the fill publishes on B"
         );
@@ -389,7 +398,7 @@ pub(crate) mod tests {
                 &n1,
                 &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_b.clone()), Some(tb_b.clone())]),
+             [Some(mb_b.clone()), Some(tb_b.clone())], 0),
             OrderFillOutcome::Settled,
             "the gossiped order fills on the party that read it"
         );
@@ -502,7 +511,7 @@ pub(crate) mod tests {
                 &n1,
                 &n2,
                 [owner(1), owner(2), owner(3)],
-                [Some(served_bind), Some(tb.clone())]
+                [Some(served_bind), Some(tb.clone())], 0
             ),
             OrderFillOutcome::Settled,
             "⛔ the taker on B could not settle with the maker's bind B's book served"
@@ -542,7 +551,7 @@ pub(crate) mod tests {
             b.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_b.clone()), Some(tb_b.clone())]),
+             [Some(mb_b.clone()), Some(tb_b.clone())], 0),
             OrderFillOutcome::Settled,
             "B fills it first"
         );
@@ -552,7 +561,7 @@ pub(crate) mod tests {
         let second = a.execute_order_fill(
             &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
             [owner(1), owner(2), owner(3)],
-         [Some(mb_a.clone()), Some(tb_a.clone())]);
+         [Some(mb_a.clone()), Some(tb_a.clone())], 0);
         assert_eq!(
             second,
             OrderFillOutcome::Settled,
@@ -589,7 +598,7 @@ pub(crate) mod tests {
             taker_membership_carrier: tb_a.0.clone(),
             taker_membership_tip: tb_a.1.clone(),
             notes: [n0.clone(), n1.clone(), n2.clone()],
-            owner_clues: [owner(1), owner(2), owner(3)],
+            owner_clues: [owner(1), owner(2), owner(3)], tag_epoch: 0,
         };
         for (who, node) in [("A", &mut a), ("B", &mut b)] {
             let applied = crate::node::objects::order_fill_tx::apply_chain_dex_object(node, &fill.wire());
@@ -682,7 +691,7 @@ pub(crate) mod tests {
         let outcome = a.execute_order_fill(
             &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
             [owner(1), owner(2), owner(3)],
-         [None, None]);
+         [None, None], 0);
         eprintln!("[aq] a fill on a party that has produced ONE block: {outcome:?}");
 
         // ⭐⭐⭐ §AQ IS CLOSED, AND THIS REFUSAL IS NOW THE CORRECT ANSWER — NOT A SYMPTOM.
@@ -743,7 +752,7 @@ pub(crate) mod tests {
             a.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_a.clone()), Some(tb_a.clone())]),
+             [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "A settles the fill it received"
         );
@@ -771,7 +780,7 @@ pub(crate) mod tests {
             taker_membership_carrier: tb_a.0.clone(),
             taker_membership_tip: tb_a.1.clone(),
             notes: [n0.clone(), n1.clone(), n2.clone()],
-            owner_clues: [owner(1), owner(2), owner(3)],
+            owner_clues: [owner(1), owner(2), owner(3)], tag_epoch: 0,
         };
         let applied = crate::node::objects::order_fill_tx::apply_chain_dex_object(&mut b, &fill.wire());
         assert_eq!(
@@ -785,7 +794,7 @@ pub(crate) mod tests {
         let second_on_b = b.execute_order_fill(
             &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
             [owner(1), owner(2), owner(3)],
-         [Some(mb_b.clone()), Some(tb_b.clone())]);
+         [Some(mb_b.clone()), Some(tb_b.clone())], 0);
         assert_ne!(
             second_on_b, OrderFillOutcome::Settled,
             "⛔ B settled the same order a SECOND time after applying it once (got {second_on_b:?}) — the \
@@ -1035,7 +1044,7 @@ pub(crate) mod tests {
         deliver_planted(&planted, &mut c, 75_000);
         let before = [a.peg().fee_pools().total(), b.peg().fee_pools().total(), c.peg().fee_pools().total()];
         assert_eq!(
-            a.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], [Some(mb.clone()), Some(tb.clone())]),
+            a.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], [Some(mb.clone()), Some(tb.clone())], 0),
             OrderFillOutcome::Settled,
             "A settles the fill"
         );
@@ -1101,7 +1110,7 @@ pub(crate) mod tests {
             a.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_a.clone()), Some(tb_a.clone())]),
+             [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "A settles the submitted fill"
         );
@@ -1257,7 +1266,7 @@ pub(crate) mod tests {
             node_a.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_a.clone()), Some(tb_a.clone())]),
+             [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "the fill settles on node_a"
         );
@@ -1308,7 +1317,7 @@ pub(crate) mod tests {
             owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[9_001, 9_002, 9_003, 9_004])),
             change_opening: usdm_decider::poseidon2_compress::lanes_of(&[9_011, 9_012, 9_013, 9_014]),
             payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[9_021, 9_022, 9_023, 9_024]),
-            lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+            lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
         };
         let (tc2, tp2) = prove_order_taker_half(&tw2, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT)
             .expect("the second taker's half proves");
@@ -1336,7 +1345,7 @@ pub(crate) mod tests {
             a.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc1, &tp1, &t, &n0, &n1a, &n1b,
                 [owner(1), owner(2), owner(3)],
-                [Some(mb_a.clone()), Some(tb_a.clone())]),
+                [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "PRECONDITION: A publishes taker 1's fill"
         );
@@ -1344,7 +1353,7 @@ pub(crate) mod tests {
             b.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc2, &tp2, &t, &n0, &n2a, &n2b,
                 [owner(1), owner(4), owner(5)],
-                [Some(mb_b.clone()), Some((k2c, k2t))]),
+                [Some(mb_b.clone()), Some((k2c, k2t))], 0),
             OrderFillOutcome::Settled,
             "PRECONDITION: B, having heard nothing of A's fill, publishes taker 2's"
         );
@@ -1472,7 +1481,7 @@ pub(crate) mod tests {
             .produce(at, Hash32::hash(b"carried-fill"), Hash32::hash(b"carried-fill-m"))
             .expect("the producer lays a block");
         blk.output_notes = fill.notes.concat();
-        blk.header.output_notes_root = crate::block::da_notes_root_of(&blk.output_notes);
+        blk.seal_output_notes();
         blk.note_commitments = producer.note_commitment_carrier_for_test(&blk.output_notes);
         blk.header.note_commitments_root = Hash32::hash(&blk.note_commitments);
         let carriage = crate::chain_object::carriage_of(&fill.wire()).expect("a fill has a carriage form");
@@ -1524,7 +1533,7 @@ pub(crate) mod tests {
                 taker_membership_carrier: kc,
                 taker_membership_tip: kt,
                 notes: notes.clone(),
-                owner_clues: [owner(1), owner(2), owner(3)],
+                owner_clues: [owner(1), owner(2), owner(3)], tag_epoch: 0,
             }
         };
         let cms: Vec<[u8; 32]> = notes.iter().map(|n| <[u8; 32]>::try_from(&n[..32]).expect("a note leads with its cm")).collect();

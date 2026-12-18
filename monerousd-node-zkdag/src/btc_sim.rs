@@ -98,6 +98,10 @@ pub struct SimBitcoin {
     pub block_interval_ms: u64,
     pub plant: Plant,
     coinbases_made: u64,
+    // One test-only delivery slot. A second Bitcoin engine must validate
+    // these signed bytes against its own chain before it can credit them.
+    #[cfg(test)]
+    pub last_wire: Option<String>,
 }
 
 impl SimBitcoin {
@@ -116,6 +120,8 @@ impl SimBitcoin {
             block_interval_ms: BLOCK_INTERVAL_MS,
             plant: Plant::None,
             coinbases_made: 0,
+            #[cfg(test)]
+            last_wire: None,
         };
         sim.mine(COINBASE_MATURITY + 1);
         sim.next_block_at_ms = sim.block_interval_ms; // the initial mining is instant; the clock's first block is one interval in
@@ -457,6 +463,8 @@ impl SimBitcoin {
         }
         let display = btc_tx::txid_display_hex(&tx.txid);
         self.push_mempool(tx, replaced);
+        #[cfg(test)]
+        { self.last_wire = Some(raw_hex.to_owned()); }
         Ok(display)
     }
 
@@ -488,6 +496,22 @@ impl SimBitcoin {
             }
         }
         self.mempool.iter().find(|t| &t.txid == txid).map(|t| (t, None))
+    }
+
+    /// The actual miner cost, including change and all other outputs.
+    /// Read spent prevouts from the confirmed chain, never a wallet estimate.
+    pub fn confirmed_fee(&self, id: &[u8; 32]) -> Option<u64> {
+        let (tx, height) = self.find_tx(id)?;
+        let height = height?;
+        if tx.coinbase || tx.inputs.is_empty() || tx.outputs.is_empty() { return None; }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        for input in &tx.inputs {
+            let (parent, at) = self.find_tx(&input.txid)?;
+            if at? > height || !seen.insert((input.txid, input.vout)) { return None; }
+            total = total.checked_add(parent.outputs.get(input.vout as usize)?.value_sats)?;
+        }
+        tx.outputs.iter().try_fold(total, |left, out| left.checked_sub(out.value_sats))
     }
 
     pub fn tx_out(&self, txid_display: &str, vout: u32) -> Option<(u64, Vec<u8>)> {
@@ -853,8 +877,28 @@ fn slot() -> &'static RwLock<Option<Arc<Mutex<SimBitcoin>>>> {
     S.get_or_init(|| RwLock::new(None))
 }
 
+// A simulated node may have a separate Bitcoin engine. The normal
+// process-local watcher still fills its own cache from that engine.
+#[cfg(test)]
+fn local_peer() -> &'static Mutex<std::sync::Weak<Mutex<SimBitcoin>>> {
+    static LOCAL: crate::process_ctx::PerProcess<Mutex<std::sync::Weak<Mutex<SimBitcoin>>>> = crate::process_ctx::PerProcess::new();
+    LOCAL.get_or_init(|| Mutex::new(std::sync::Weak::new()))
+}
+
+#[cfg(test)]
+pub fn attach_peer(seed: u64) -> Arc<Mutex<SimBitcoin>> {
+    assert!(crate::process_ctx::ProcessCtx::capture().key().is_some(), "peer belongs to a simulated node");
+    let chain = Arc::new(Mutex::new(SimBitcoin::new(seed)));
+    *local_peer().lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&chain);
+    chain
+}
+
 /// The installed simulated chain, if any: `btc_watch::btc_source` hands it to every caller as `BtcSource::Sim`.
 pub fn installed() -> Option<Arc<Mutex<SimBitcoin>>> {
+    #[cfg(test)]
+    if let Some(peer) = local_peer().lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+        return Some(peer);
+    }
     slot().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 

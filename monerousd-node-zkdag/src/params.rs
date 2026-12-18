@@ -411,6 +411,8 @@ impl Default for ChainParams {
 /// * testnet ⇒ [`TESTNET_OPEN_MINT_ALLOWANCE`]: the OPEN faucet, as a checkable chain rule. Anyone can
 ///   mint valueless test USDm within the per-credit bound — the same trust model as the existing open
 ///   `/faucet/drip`, but as a chain object any producer includes and every node applies identically.
+/// * the rig network (A-F111, regtest) ⇒ the same allowance (RIG-FAUCET, lane eco 2026-12-06: regtest's free coins; see
+///   [`ChainParams::genesis_mint_allowance`]).
 /// * mainnet (and every unknown network — the value-bearing safe default) ⇒ 0: no credit can satisfy
 ///   `amount <= 0` (a zero-amount credit is refused at decode), so the classes stay fail-closed there
 ///   until the bonded ≥2/3 threshold arm (the peg's existing `threshold_ok` model) is wired as a second
@@ -435,8 +437,15 @@ pub const MAX_TX_WEIGHT_BYTES: u32 = 1_800_000;
 
 impl ChainParams {
     /// The chain's open-mint allowance — see [`TESTNET_OPEN_MINT_ALLOWANCE`]. Pure `f(genesis identity)`.
+    /// ⭐ RIG-FAUCET (lane eco, 2026-12-06): the RIG network (A-F111, Bitcoin's regtest borrowed) derives the testnet's allowance too,
+    /// as regtest hands its user free coins. MEASURED why: the upgrade rehearsal is the one rig on this network (its Solstice schedule
+    /// starts at 0), and its faucet was refused there (net/upgrade.py, run 8d 11-30: FAUCET_CREDIT_REFUSED), so the bridge chain's
+    /// operator held only SAT, and since SAT-PRIV (every payment pays its fee in USDm, wallet `mint_fee_stamp`) its carried SAT could
+    /// never be sent after the handoff: the rehearsal could not prove pre-upgrade money spendable at all. Every other rig runs the
+    /// testnet's rules and faucet. Mainnet and every unknown network still derive 0; only the exact rig identity (its whole bytes,
+    /// launch suffix included) is added. cons: one more whole-bytes compare per mint-class admission.
     pub fn genesis_mint_allowance(&self) -> u64 {
-        if self.genesis_parity_commit == network_genesis_prefix("testnet") {
+        if self.genesis_parity_commit == network_genesis_prefix("testnet") || self.genesis_parity_commit == network_genesis_prefix("rig") {
             TESTNET_OPEN_MINT_ALLOWANCE
         } else {
             0
@@ -494,13 +503,13 @@ pub fn upgrade1_height(p: &ChainParams) -> u64 {
     if UPGRADE1_AT_GENESIS_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
         return 0;
     }
-    if p.genesis_parity_commit == network_genesis_prefix("rig") {
-        0
-    } else if p.genesis_parity_commit == network_genesis_prefix("testnet") {
-        TESTNET_UPGRADE1_HEIGHT
-    } else {
-        u64::MAX
-    }
+    // ⛔ SOLSTICE (lane speed5-b4, 2026-11-23; user: "if a consensus change is found to be needed to close something before the solstice
+    // upgrade then change it now"): A-F110's rules from GENESIS on every network, mainnet included. READ: the testnet passed 7,000
+    // long ago, but mainnet read `u64::MAX`, so a mainnet launched from this tree would produce on the TIMER (census S-TIMER-PRODUCTION,
+    // A-F110: an isolated minority lays chain weight at the honest rate). The Solstice regenesis restarts every network from genesis, so
+    // no chain's history needs the old rule, and its branches are deleted (TESTNET == PRODUCTION: every hard fork at height 1).
+    let _ = p;
+    0
 }
 
 /// Whether a block at `blue_score` on the chain `p` names is under NETWORK UPGRADE 1's rules.
@@ -518,7 +527,66 @@ pub fn process_network_is_rig() -> bool {
         return true;
     }
     static RIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RIG.get_or_init(|| std::env::var("MONEROUSD_NET").map_or(false, |n| net_magic(&n) == RIG_NETWORK_ID))
+    *RIG.get_or_init(|| crate::penv::var("MONEROUSD_NET").map_or(false, |n| net_magic(&n) == RIG_NETWORK_ID))
+}
+
+/// ⭐ A LOCAL NETWORK'S OWN LAUNCH (lane eco, 2026-12-06; user that day: "start with one bond at launch which is the founding bond
+/// and the bridge is instantly active"; the shape A-F111's row owed and never built). BORROWED: Bitcoin's regtest has a genesis of
+/// its own, made locally. A node started with `MONEROUSD_LOCAL_LAUNCH=<folder>` (scratchpad/net/rig_launch.py: the launch
+/// command's own output, ONE founding operator whose key the rig's node 0 holds) takes `sat_set_aside.bin` and `defi_launch.bin`
+/// from that folder in place of the compiled files, on the testnet's RULES or the rig network's — NEVER on mainnet: a process
+/// whose network is mainnet (or unnamed) reads the compiled files alone whatever the environment says. The bytes pass exactly the
+/// checks the compiled ones pass (`defi_launch::verified_launch`: the set-aside's own proof, the launch verdict, every founding
+/// seat's signed statement), and the network's genesis commits to their digest ([`network_genesis_prefix`]: the testnet run
+/// suffix and the rig suffix both read [`effective_launch_artifacts`]), so a node with other launch files is ANOTHER network: a
+/// rig with its own launch can never join the live testnet (a rig on the compiled launch shared the live testnet's genesis).
+/// Why the testnet's rules and not the rig network's: a rig must run the release's own rules (TESTNET == PRODUCTION), and the rig
+/// network differs in its deployment schedule (`deployment::SOLSTICE_1_0_RIG`, signalled from blue score 92); since RIG-FAUCET
+/// (2026-12-06) its open-mint allowance is the testnet's (`ChainParams::genesis_mint_allowance`).
+/// AI RESISTANT: (a) for what the files claim (the same proofs as the compiled launch); (c) the operator who sets the variable
+/// moves only their own node onto a network of its own. SCALE: two files read once a process (~650 KB); nothing accumulates.
+#[must_use]
+pub fn local_launch_files() -> Option<&'static (Vec<u8>, Vec<u8>)> {
+    static FILES: std::sync::OnceLock<Option<(Vec<u8>, Vec<u8>)>> = std::sync::OnceLock::new();
+    FILES
+        .get_or_init(|| {
+            let net = crate::penv::var("MONEROUSD_NET").ok()?;
+            if !local_launch_allowed(&net) {
+                return None;
+            }
+            crate::penv::var("MONEROUSD_LOCAL_LAUNCH").ok().and_then(|d| rig_launch_from_dir(std::path::Path::new(&d)))
+        })
+        .as_ref()
+}
+
+/// May a process on network `net` take a local launch? Never mainnet — nor any name that reads as mainnet (an unknown or empty
+/// name is mainnet, [`net_magic`]'s safe default).
+#[must_use]
+pub fn local_launch_allowed(net: &str) -> bool {
+    net_magic(net) != MAINNET_NETWORK_ID
+}
+
+/// The launch files this process's network commits to: a local launch ([`local_launch_files`]) or the compiled files.
+#[must_use]
+pub fn effective_launch_artifacts() -> [u8; 32] {
+    // LAUNCH-DIGEST-ONCE (lane speed5-tests, 2026-12-11; the real-work inventory's `params::launch_artifacts_digest` root, in 9
+    // of run 401dcdc7c's tests): its inputs are process constants (`local_launch_files` is a OnceLock, the compiled files are
+    // statics), so its ~650 KB hash is taken once a process, never per genesis-prefix call (every RPC network check).
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *DIGEST.get_or_init(|| match local_launch_files() {
+        Some((sat, defi)) => launch_artifacts_digest(sat, defi),
+        None => launch_artifacts_digest(crate::sat_set_aside::CANONICAL, crate::defi_launch::CANONICAL),
+    })
+}
+
+/// The two launch files of one folder, `(sat_set_aside.bin, defi_launch.bin)`: `None` unless both read and neither is empty (a
+/// half-written launch is no launch). Pure but for the two reads.
+#[must_use]
+pub fn rig_launch_from_dir(dir: &std::path::Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    // O1-INFINITY-REVIEWED: two genesis files of a fixed launch (the compiled launch's own bytes, ~650 KB), read once at boot; no chain state is reconstructed from disk and nothing grows with height or count
+    let sat = std::fs::read(dir.join("sat_set_aside.bin")).ok()?;
+    let defi = std::fs::read(dir.join("defi_launch.bin")).ok()?; // O1-INFINITY-REVIEWED: the same fixed genesis file, read once
+    (!sat.is_empty() && !defi.is_empty()).then_some((sat, defi))
 }
 
 /// ⭐⭐ THE MAINNET LAUNCH ANCHOR (user 2026-11-12, on the public-testnet rollout: the mainnet genesis "has to be tied to
@@ -725,7 +793,19 @@ pub fn network_genesis_prefix(net: &str) -> Vec<u8> {
     if magic == TESTNET_NETWORK_ID {
         testnet_run_suffix(&mut v, TESTNET_RUN);
     }
+    if magic == RIG_NETWORK_ID {
+        rig_launch_suffix(&mut v, local_launch_files());
+    }
     v
+}
+
+/// A launched rig network's genesis commits to its launch files, as a testnet run does ([`local_launch_files`]); a rig with no
+/// launch keeps the bare prefix, byte for byte as before.
+pub fn rig_launch_suffix(v: &mut Vec<u8>, files: Option<&(Vec<u8>, Vec<u8>)>) {
+    if let Some((sat, defi)) = files {
+        v.extend_from_slice(b"MUSD-RIG-LAUNCH");
+        v.extend_from_slice(&launch_artifacts_digest(sat, defi));
+    }
 }
 
 /// The testnet prefix of run `run` ([`TESTNET_RUN`] is this release's): the netsim's reset test boots one node on the
@@ -746,7 +826,9 @@ fn testnet_run_suffix(v: &mut Vec<u8>, run: u32) {
     }
     v.extend_from_slice(b"MUSD-TESTNET-RUN");
     v.extend_from_slice(&run.to_le_bytes());
-    v.extend_from_slice(&launch_artifacts_digest(crate::sat_set_aside::CANONICAL, crate::defi_launch::CANONICAL));
+    // the launch this process runs: the compiled files, or a local network's own (`local_launch_files`, never on mainnet) — so a
+    // node on the testnet's rules with other launch files is another network, never the live testnet
+    v.extend_from_slice(&effective_launch_artifacts());
 }
 
 /// ⭐ THE TESTNET RUN (lane speed5, 2026-11-18, finding A-F101) — the public testnet's genesis, and so its network id and every
@@ -1112,6 +1194,15 @@ mod tests {
             0,
             "the testnet magic in the wrong byte order is a different identity"
         );
+        // ⭐ RIG-FAUCET: the rig network (regtest) derives the same open allowance, by its exact whole bytes; a perturbed rig identity
+        // derives nothing. Red before RIG-FAUCET: the first assertion read 0.
+        let rig = network_genesis_prefix("rig");
+        assert_ne!(rig, testnet, "the rig is its own network, never the testnet");
+        assert_eq!(with_commit(rig.clone()).genesis_mint_allowance(), TESTNET_OPEN_MINT_ALLOWANCE, "the rig network (regtest) has the open faucet");
+        let mut rig_extended = rig.clone();
+        rig_extended.push(0u8);
+        assert_eq!(with_commit(rig_extended).genesis_mint_allowance(), 0, "rig-prefix-plus-payload is not the rig: whole bytes only");
+        assert_eq!(with_commit(rig[..rig.len() - 1].to_vec()).genesis_mint_allowance(), 0, "a truncated rig identity grants nothing");
     }
 
     #[test]

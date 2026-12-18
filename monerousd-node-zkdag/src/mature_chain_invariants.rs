@@ -31,6 +31,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: crate::block::genesis_header_for_network(&p.genesis_parity_commit),
             tx_ids: vec![],
@@ -47,6 +50,12 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         };
         Node::with_params(g, p).expect("a testnet party builds")
     }
@@ -80,14 +89,14 @@ mod tests {
             MakerHalfWitness {
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[9_001, 9_002, 9_003, 9_004])),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[9_011, 9_012, 9_013, 9_014]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
             TakerHalfWitness {
                 value_in: 10_000_000,
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[9_101, 9_102, 9_103, 9_104])),
                 change_opening: usdm_decider::poseidon2_compress::lanes_of(&[9_111, 9_112, 9_113, 9_114]),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[9_121, 9_122, 9_123, 9_124]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
         )
     }
@@ -167,12 +176,12 @@ mod tests {
         a.post_order(resting.clone()).expect("rests");
         assert_eq!(
             a.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
-                [owner(1), owner(2), owner(3)], [Some(mb_a.clone()), Some(tb_a.clone())]),
+                [owner(1), owner(2), owner(3)], [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "the first fill settles"
         );
         let second = a.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
-            [owner(1), owner(2), owner(3)], [Some(mb_a.clone()), Some(tb_a.clone())]);
+            [owner(1), owner(2), owner(3)], [Some(mb_a.clone()), Some(tb_a.clone())], 0);
         assert_ne!(
             second, OrderFillOutcome::Settled,
             "⛔ FUND SAFETY: the same order filled twice on ONE node (got {second:?}) — the burn did not \
@@ -234,7 +243,7 @@ mod tests {
             a.execute_order_fill(
                 &resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
                 [owner(1), owner(2), owner(3)],
-             [Some(mb_a.clone()), Some(tb_a.clone())]),
+             [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "A settles the trade it was serving"
         );
@@ -286,7 +295,7 @@ mod tests {
         a.post_order(resting.clone()).expect("rests");
         assert_eq!(
             a.execute_order_fill(&resting.maker_bytes, &resting.maker, &tc, &tp, &t, &n0, &n1, &n2,
-                [owner(1), owner(2), owner(3)], [Some(mb_a.clone()), Some(tb_a.clone())]),
+                [owner(1), owner(2), owner(3)], [Some(mb_a.clone()), Some(tb_a.clone())], 0),
             OrderFillOutcome::Settled,
             "A settles the fill"
         );

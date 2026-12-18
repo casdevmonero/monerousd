@@ -84,13 +84,16 @@ impl SatoshiRewardTx {
         // the note travels whole in the object and as a `chain_object::note_ref` (cm ‖ H(note)) in a block's carriage form —
         // both widths are the reward; anything else is not (MEASURED 2026-10-04: full-width-only made the producer's own
         // carriage filter drop every reward, so peers recorded none and the spine roots split)
-        let width_ok = r.note.len() == crate::cover::PQ_NOTE_BYTES || r.note.len() == crate::chain_object::NOTE_REF_BYTES;
+        let width_ok = r.note.len() == crate::cover::PQ_NOTE_BYTES || r.note.len() == crate::faucet::PAIR_NOTE_BYTES || r.note.len() == crate::chain_object::NOTE_REF_BYTES;
         if !width_ok
             || r.owner_clue.is_empty()
             || r.owner_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX
             || crate::spend_frontier::cm_bytes_to_root(&r.opening).is_none()
             || r.amount == 0
-            || r.amount != reward_at(r.key)
+            // ⭐ SAT E2: under the Solstice switch the amount is the fold's to judge against the block's time and spacing
+            // (`Node::sat_reward_due`); context-free, it is only bounded by the widest spacing's first-era reward
+            || (!crate::params::canon_live() && r.amount != reward_at(r.key))
+            || (crate::params::canon_live() && r.amount > crate::sat_schedule::reward_for(0, crate::chain_timing::SPACING_MAX_MS))
         {
             return None;
         }
@@ -141,18 +144,23 @@ impl SatoshiRewardTx {
     /// The reward object for the block's parent `key`: the scheduled amount, the sealed note, its public opening and its clue.
     #[must_use]
     pub fn seal(recipient: &RewardRecipient, index: u64, key: u64, seal_seed: Option<[u8; 32]>) -> Option<SatoshiRewardTx> {
-        let amount = reward_at(key);
+        Self::seal_amount(recipient, index, key, reward_at(key), seal_seed)
+    }
+
+    /// ⭐ SAT E2 — [`Self::seal`] for a stated `amount` (under the Solstice switch, `Node::sat_reward_due`).
+    #[must_use]
+    pub fn seal_amount(recipient: &RewardRecipient, index: u64, key: u64, amount: u64, seal_seed: Option<[u8; 32]>) -> Option<SatoshiRewardTx> {
         if amount == 0 {
             return None;
         }
         // ⛔ DB-395: sealed to the operator wallet's (scan_ek, spk) — the note commits to `P(spk, seed)`, so this node (which
         // holds every byte it sealed) can neither spend its reward nor compute the reward's nullifier.
-        let (note, opening) = crate::faucet::seal_asset_note(&recipient.scan_ek, &recipient.spk, amount, asset_tag(), seal_seed)?;
+        let (note, opening) = seal_reward_note(recipient, index, amount, asset_tag(), seal_seed)?;
         let owner_clue = reward_clue(&recipient.sat_loc_sk, index);
         let r = SatoshiRewardTx {
             key,
             amount,
-            note: note.to_vec(),
+            note,
             opening: crate::spend_frontier::leaf_to_cm_bytes(opening),
             owner_clue,
         };
@@ -161,8 +169,77 @@ impl SatoshiRewardTx {
     }
 }
 
+/// ⭐ SOLSTICE D6′ — THE REWARD PAIR: the pair secret every node-sealed note of one recipient is a pair note under, at its
+/// `"sat"` index (the index its clue already carries), so the operator wallet opens it with no ciphertext (`faucet::open_pair_note`)
+/// and finds it by the same sweep. Derived from the reward-only locator key the node already holds and the wallet derives from
+/// its seed: no new provisioning, no new secret. The node can read what it sealed (as today: it sealed it) and never spend it
+/// (the note commits to the wallet's `spk`).
+#[must_use]
+pub fn reward_pair(sat_loc_sk: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/reward-pair/v1");
+    h.update(sat_loc_sk);
+    *h.finalize().as_bytes()
+}
+
+/// ⭐ SOLSTICE D6′ — THE ONE SEALER of a node-sealed note (a SAT reward, a miner payout, a prover payout): under the switch a
+/// 65 B PAIR note (`faucet::PAIR_NOTE_BYTES`) under [`reward_pair`] at `index`, laid in the block's pair lane (`produce.rs`
+/// `lay_note`); before it today's whole KEM note. Returns the note and its opening, as `faucet::seal_asset_note`.
+/// ASSUMPTION (named, NO ASSUMPTIONS): one `"sat"` index sequence per recipient — every index is laid once
+/// (`Node::advance_reward_index`, persisted; a re-provision keeps the larger index, `provision_reward_recipient_at`). Two nodes
+/// provisioned with ONE recipient and overlapping indices would lay two notes at one (pair, index): for equal amounts one note
+/// twice (one spends, the other is the same nullifier). The locator design already needs the index unique (one index entry a
+/// key); an operator running two nodes provisions each from the wallet's next free index (NOT CONFIRMED: the wallet's
+/// provisioning of a second node — read with the wallet's pair book, D6′ step 3).
+#[must_use]
+pub fn seal_reward_note(
+    recipient: &RewardRecipient,
+    index: u64,
+    amount: u64,
+    asset: [u64; 3],
+    seal_seed: Option<[u8; 32]>,
+) -> Option<(Vec<u8>, crate::spend_frontier::Digest4)> {
+    if crate::params::canon_live() {
+        let (note, opening) = crate::faucet::seal_pair_note(&reward_pair(&recipient.sat_loc_sk), index, &recipient.spk, amount, asset, [0; crate::faucet::PAIR_MEMO_BYTES]);
+        return Some((note.to_vec(), opening));
+    }
+    let (note, opening) = crate::faucet::seal_asset_note(&recipient.scan_ek, &recipient.spk, amount, asset, seal_seed)?;
+    Some((note.to_vec(), opening))
+}
+
 /// The OLI domain of mining rewards — the wallet sweeps it beside `"recv"` and `"chg"`.
 pub const SAT_LOC_DOMAIN: &str = "sat";
+
+/// ⭐ SOLSTICE AGGREGATE L2 — THE LOCATOR KEY OF MERGE WORKER `w` (w ≥ 1; the node itself is w = 0, the key as provisioned). A
+/// node-sealed note is a deterministic pair note under `reward_pair(key)` at its index (`seal_reward_note`), and the locator
+/// index holds one entry a key (`oli.rs` `table_lookup`), so two sealers on ONE key would make the same note at the same index
+/// (the second share unpaid, its locator shadowed). Each worker seals under its own key, so the node and every worker of one
+/// wallet have disjoint index spaces BY CONSTRUCTION (BORROWED: the wallet's own device slots, DB-329 `chg.<d>`). The wallet
+/// sweeps the `"sat"` domain under each `w` from 1 until the first that holds nothing, and labels what it finds `"sat.<w>"`.
+#[must_use]
+pub fn worker_loc_key(sat_loc_sk: &[u8; 32], w: u64) -> [u8; 32] {
+    if w == 0 {
+        return *sat_loc_sk;
+    }
+    let mut h = blake3::Hasher::new_derive_key("MonerousD/satoshi/worker-loc/v1");
+    h.update(sat_loc_sk);
+    h.update(&w.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// The wallet's label for what it located under worker `w`'s key (`"sat.<w>"`), and its inverse (`Some(w)` for `w` ≥ 1,
+/// `Some(0)` for `"sat"` itself, `None` for any other domain).
+#[must_use]
+pub fn sat_worker_label(w: u64) -> String {
+    if w == 0 { SAT_LOC_DOMAIN.to_string() } else { format!("{SAT_LOC_DOMAIN}.{w}") }
+}
+
+#[must_use]
+pub fn sat_worker_of(label: &str) -> Option<u64> {
+    if label == SAT_LOC_DOMAIN {
+        return Some(0);
+    }
+    label.strip_prefix("sat.")?.parse::<u64>().ok().filter(|w| *w > 0)
+}
 
 /// Who this node's mining rewards are sealed to (docs §8.1): the operator wallet's PUBLIC scan key, a locator key for the
 /// `"sat"` domain only (never the wallet's `loc_sk`), and the next reward's locator index. Provisioned by the wallet over
@@ -411,7 +488,15 @@ mod tests {
         let (rc, dk) = RewardRecipient::for_test(&[7u8; 32]);
         let r = SatoshiRewardTx::build(&rc, 3, 1_000, Some([5u8; 32])).expect("a reward builds");
         assert_eq!(r.amount, INITIAL_REWARD);
-        let (amount, _seed, asset) = crate::faucet::scan_asset_note(&r.note, &dk, &rc.spk).expect("the recipient's wallet scans its reward");
+        // under the constant chain the reward is a PAIR note at its index (`seal_reward_note`), which the wallet opens at its reward
+        // pair; before it, an ML-KEM asset note it scans with its decapsulation key (the test read the old shape alone and went red
+        // the day `canon_live` turned on)
+        let opened = if crate::params::canon_live() {
+            crate::faucet::open_pair_note(&r.note, &reward_pair(&rc.sat_loc_sk), 3, &rc.spk)
+        } else {
+            crate::faucet::scan_asset_note(&r.note, &dk, &rc.spk)
+        };
+        let (amount, _seed, asset) = opened.expect("the recipient's wallet scans its reward");
         assert_eq!((amount, asset), (INITIAL_REWARD, asset_tag()), "sealed to the recipient, denominated in SAT");
         assert_eq!(reward_clue_index(&rc.sat_loc_sk, &r.owner_clue), Some(3), "the clue names its index to the key holder");
         let (other, _) = RewardRecipient::for_test(&[8u8; 32]);
@@ -421,8 +506,15 @@ mod tests {
         assert!(RewardRecipient::decode(&rc.encode()[..rc.encode().len() - 1]).is_none(), "a truncated file is not a recipient");
         let back = SatoshiRewardTx::decode(&r.encode()).expect("round-trips");
         assert!(back.credit_is_authorised(), "the honest reward's opening recomputes its note's commitment at (amount, SAT)");
+        // ⭐ SAT E2: under the constant chain the amount is the FOLD's to hold to the block's time and spacing
+        // (`apply_sat_reward_at_fold`, pinned by `sat_e2_the_reward_is_a_share_of_time_not_a_count_of_blocks`); decode, which
+        // reads no block, refuses only an amount past the widest spacing's reward. Before it, decode held the per-key schedule.
         let mut more = r.clone();
-        more.amount += 1;
+        more.amount = if crate::params::canon_live() {
+            crate::sat_schedule::reward_for(0, crate::chain_timing::SPACING_MAX_MS) + 1
+        } else {
+            more.amount + 1
+        };
         assert!(SatoshiRewardTx::decode(&more.encode()).is_none(), "a reward that is not the schedule's is not a reward");
         let mut later = r.clone();
         later.key = HALVING_INTERVAL;

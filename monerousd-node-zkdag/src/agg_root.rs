@@ -44,10 +44,12 @@ pub const TREE_TAG: [u8; 4] = *b"AGT1";
 /// time, level by level; one payment is its own root). The room rule's arithmetic (`NodeRuntime::agg_room`).
 #[must_use]
 pub fn merges_for(k: usize) -> usize {
-    let (mut n, mut m) = (k, 0usize);
+    // ⭐ FAN4: `tree_of`'s arity by level (4, 4, then 2)
+    let (mut n, mut m, mut l) = (k, 0usize, 0usize);
     while n > 1 {
-        n = n.div_ceil(usdm_agg::tree_ssa::FAN_IN);
+        n = n.div_ceil(usdm_agg::tree_ssa::arity_at(l));
         m += n;
+        l += 1;
     }
     m
 }
@@ -73,12 +75,22 @@ pub struct PaymentStatement {
     pub hours: u64,
     pub member: MemberTuple,
     pub tags: Vec<Digest>,
-    /// ⭐ A-F114 (B′): the constant-node form's wrapper statement `[nf tag lanes, binder, lc, end]`; `None`, the member form.
-    pub absence: Option<[Digest; 4]>,
+    /// ⭐ A-F114 (B′): the constant-node form's wrapper statement `[nf tag lanes, binder, lc, end, R]` (B1b: `R` the open
+    /// epoch's window root the spend states; the node checks it against its own window); `None`, the member form.
+    pub absence: Option<[Digest; 3]>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend gate proved its public tag `nf` for (the leaf's io binds it; the block door
+    /// holds every tree-form payment to its block's one `NoteTransition::tag_epoch`).
+    pub epoch: u64,
+    /// ⭐⭐ SOLSTICE SC9-FEE-COMMIT — the spend's fee commitment (`PqTx::fee_cm` as a digest): the gate's public in place of a
+    /// stated fee; the leaf's io binds it.
+    pub fee_cm: Digest,
+    /// ⭐⭐ SAT-PRIV step 4 — leg B's cross-bind `lc_b'` (the canon form only): `lc` is `P(absence[0], lc_b)`
+    /// (`usdm_agg::tree_ssa::PaymentStatement::lc_b`).
+    pub lc_b: Option<Digest>,
 }
 
 /// The tree's own statement type (lane agg's crate holds the member tuple as its four digests).
-fn tree_statement(st: &PaymentStatement) -> usdm_agg::tree_ssa::PaymentStatement {
+pub fn tree_statement(st: &PaymentStatement) -> usdm_agg::tree_ssa::PaymentStatement {
     usdm_agg::tree_ssa::PaymentStatement {
         c0: st.c0,
         c1: st.c1,
@@ -91,6 +103,9 @@ fn tree_statement(st: &PaymentStatement) -> usdm_agg::tree_ssa::PaymentStatement
         member: [st.member.leaf_commit, st.member.binder, st.member.anchor, st.member.outs],
         tags: st.tags.clone(),
         absence: st.absence,
+        epoch: st.epoch,
+        fee_cm: st.fee_cm,
+        lc_b: st.lc_b,
     }
 }
 
@@ -163,7 +178,22 @@ pub fn prove_leaf(st: &PaymentStatement, spend: &[u8], member: &[u8], cover: &[u
 /// PRODUCER — merge leaves (each with the one statement it proves) into the block's root, in carried order, along the
 /// tree's canonical shape (`usdm_agg::tree_ssa::prove_root`). `None` when a child does not verify.
 #[must_use]
-pub fn prove_merge(children: &[(PaymentStatement, Vec<u8>)]) -> Option<Vec<u8>> {
+/// ⭐ V8 prover market piece 3 — `payouts`: the merges' payout openings in level order (`tree_ssa::paid_merges` of `tree_of(n)`,
+/// n − 1 of them; empty: none).
+/// ⭐ SOLSTICE SC3p — [`prove_merge`] along `tree_ssa::tree_of_parts(counts)` (the children in part order). The stand-in proves
+/// nothing and has no tree shape, so a stand-in build answers as [`prove_merge`] does.
+#[must_use]
+pub fn prove_merge_parts(children: &[(PaymentStatement, Vec<u8>)], payouts: &[PayoutLanes], counts: &[usize]) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if stand_in_on() {
+        return prove_merge(children, payouts);
+    }
+    let statements: Vec<usdm_agg::tree_ssa::PaymentStatement> = children.iter().map(|(st, _)| tree_statement(st)).collect();
+    let leaves: Vec<Vec<u8>> = children.iter().map(|(_, l)| l.clone()).collect();
+    usdm_agg::tree_ssa::prove_root_parts(&statements, &leaves, payouts, counts)
+}
+
+pub fn prove_merge(children: &[(PaymentStatement, Vec<u8>)], payouts: &[PayoutLanes]) -> Option<Vec<u8>> {
     #[cfg(test)]
     if stand_in_on() {
         if children.is_empty() || children.iter().any(|(st, leaf)| leaf.as_slice() != stand_in_statement(st)) {
@@ -173,8 +203,11 @@ pub fn prove_merge(children: &[(PaymentStatement, Vec<u8>)]) -> Option<Vec<u8>> 
     }
     let statements: Vec<usdm_agg::tree_ssa::PaymentStatement> = children.iter().map(|(st, _)| tree_statement(st)).collect();
     let leaves: Vec<Vec<u8>> = children.iter().map(|(_, l)| l.clone()).collect();
-    usdm_agg::tree_ssa::prove_root(&statements, &leaves)
+    usdm_agg::tree_ssa::prove_root(&statements, &leaves, payouts)
 }
+
+/// A payout opening as the 8 lanes a merge's io absorbs.
+pub type PayoutLanes = [usdm_decider::hiding_decider::Fa4; 8];
 
 /// ⭐ §14 THE BUNDLE RELAY — how many payments a root covers, read from the root itself (`usdm_agg::tree_ssa::NodeProof::
 /// payments`). HOSTILE BYTES: it only tells the door where one root's statements end and the next one's begin;
@@ -195,26 +228,26 @@ pub fn root_payments(root: &[u8]) -> Option<usize> {
     Some(np.payments).filter(|n| *n > 0)
 }
 
-/// ⭐ §14 — ANY NODE MERGES: two bundles of the same power-of-two size, each its statements in carried order and its root,
-/// into one bundle of twice the size (`usdm_agg::tree_ssa::prove_merge`; a merge of two canonical trees of 2^j is the
-/// canonical tree of 2^(j+1), so [`verify_root`] checks the result unchanged). `None` when the sizes differ or are not a
-/// power of two, or a child does not verify inside the merge.
-/// SAFE AT SCALE: one merge = two children, whatever the bundle size (the tree's fan-in); the caller chooses when.
+/// ⭐⭐ FAN4 — ANY NODE MERGES `tree_ssa::arity_for_size(s)` bundles of one canonical size `s` (four below 16, two from 16 up) into
+/// the next canonical node (`tree_of` of their total, so [`verify_root`] checks it unchanged), with the new merge's c − 1 payout
+/// openings `tops`. `None` when the sizes differ, are no canonical node's, the count is not that size's arity, or a child does
+/// not verify inside the merge. SAFE AT SCALE: one merge = at most four children, whatever the bundle size.
 #[must_use]
-pub fn merge_bundles(a: (&[PaymentStatement], &[u8]), b: (&[PaymentStatement], &[u8])) -> Option<Vec<u8>> {
-    if a.0.len() != b.0.len() || !a.0.len().is_power_of_two() {
+pub fn merge_bundles_n(children: &[(&[PaymentStatement], &[u8], &[PayoutLanes])], tops: &[PayoutLanes]) -> Option<Vec<u8>> {
+    let s = children.first()?.0.len();
+    if children.iter().any(|c| c.0.len() != s) || usdm_agg::tree_ssa::arity_for_size(s) != Some(children.len()) || tops.len() + 1 != children.len() {
         return None;
     }
     #[cfg(test)]
     if stand_in_on() {
-        let (ra, rb) = (stand_in_bundle_root(a.0), stand_in_bundle_root(b.0));
-        if a.1 != ra.as_slice() || b.1 != rb.as_slice() {
+        if children.iter().any(|c| c.1 != stand_in_bundle_root(c.0).as_slice()) {
             return None;
         }
-        return Some(stand_in_bundle_root(&[a.0, b.0].concat()));
+        return Some(stand_in_bundle_root(&children.iter().flat_map(|c| c.0.to_vec()).collect::<Vec<_>>()));
     }
     let side = |s: &[PaymentStatement]| s.iter().map(tree_statement).collect::<Vec<_>>();
-    usdm_agg::tree_ssa::prove_merge(&[(side(a.0), a.1.to_vec()), (side(b.0), b.1.to_vec())])
+    let kids: Vec<_> = children.iter().map(|c| (side(c.0), c.1.to_vec(), c.2.to_vec())).collect();
+    usdm_agg::tree_ssa::prove_merge_n(&kids, tops)
 }
 
 #[cfg(test)]
@@ -237,7 +270,7 @@ pub fn verify_roots(statements: &[PaymentStatement], roots: &[Vec<u8>]) -> bool 
     for root in roots {
         let Some(n) = root_payments(root) else { return false };
         let Some(end) = at.checked_add(n).filter(|e| *e <= statements.len()) else { return false };
-        if !verify_root(&statements[at..end], root) {
+        if !verify_root(&statements[at..end], &[], root) {
             return false;
         }
         at = end;
@@ -249,7 +282,7 @@ pub fn verify_roots(statements: &[PaymentStatement], roots: &[Vec<u8>]) -> bool 
 /// (`usdm_agg::tree_ssa::verify_root`: the statements' digests, every deferred program claim natively, the root proof).
 /// Refuses an empty statement list and an oversized root before any of it.
 #[must_use]
-pub fn verify_root(statements: &[PaymentStatement], root: &[u8]) -> bool {
+pub fn verify_root(statements: &[PaymentStatement], payouts: &[PayoutLanes], root: &[u8]) -> bool {
     if statements.is_empty() || root.is_empty() || root.len() > ROOT_MAX_BYTES {
         return false;
     }
@@ -258,5 +291,5 @@ pub fn verify_root(statements: &[PaymentStatement], root: &[u8]) -> bool {
         return root == stand_in_root(&statements.iter().map(stand_in_statement).collect::<Vec<_>>()).as_slice();
     }
     let sts: Vec<usdm_agg::tree_ssa::PaymentStatement> = statements.iter().map(tree_statement).collect();
-    usdm_agg::tree_ssa::verify_root(&sts, root)
+    usdm_agg::tree_ssa::verify_root(&sts, payouts, root)
 }

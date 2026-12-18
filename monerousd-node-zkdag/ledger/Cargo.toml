@@ -25,14 +25,21 @@ pins-core = []
 pins-node = []
 pins-harness = []
 # DEV/TEST ONLY, as on the node: the simulated Bitcoin and its confirmation injector.
-bridge-test-oracle = []
+bridge-test-oracle = ["usdm-ledger-base/bridge-test-oracle"]
 # The node's TESTS need this crate's `#[cfg(test)]` hooks (a simulated node's own datadir — DB-406 —, the test census recorder,
 # test-only constructors). With `test-hooks` on, build.rs sets `cfg(test)` on this crate, so every gate keeps its spelling and
 # means what it meant in the single crate under test. Only the node's DEV-dependency turns it on: `cargo build --release`
 # (net/build.sh, every real-node binary) never carries a hook.
-test-hooks = []
+test-hooks = ["usdm-ledger-base/test-hooks"]
+# ALLOC-CENSUS (2026-11-29): the node's diagnostic `sysalloc` build forwards here, so `oscall::allocator_census` reads no jemalloc then
+# (oscall lives in usdm-ledger-base since the ledger split: the feature forwards on to it).
+sysalloc = ["usdm-ledger-base/sysalloc"]
 
 [dependencies]
+usdm-ledger-base = { path = "../ledger-base", default-features = false }
+bs58 = "0.5" # B4-ROW: a Solana account is Base58 of 32 bytes (the coin table recognises it; already in this lockfile, 0.5.1)
+zcash_address = "0.14" # B5-ROW: bridge_assets reads a Zcash unified address (encoding only, no curve)
+zcash_protocol = "0.11" # B5-ROW: its PoolType
 # A-F113: OS randomness without a file descriptor (oscall::os_random) — every platform, never cfg(unix): Windows builds read it too
 getrandom = "0.2"
 zeroize = { version = "1", features = ["derive"] }  # wipe secret key material (OMR clue secret)
@@ -49,19 +56,29 @@ pqcrypto-mlkem = "0.1.1"
 fips203 = "0.4"
 pqcrypto-traits = "0.3.5"
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 postcard = { version = "1", features = ["use-std"] }
 thiserror = "1"
 p3-koala-bear = { path = "../vendor/Plonky3/koala-bear" }
 p3-field = { path = "../vendor/Plonky3/field" }
 p3-symmetric = { path = "../vendor/Plonky3/symmetric" }
 usdm-decider = { path = "../vendor/Plonky3/usdm-decider" }
+# K5 (money received while away never expires): the issuance window's rules, instantiated with the chain's compression (k5_window);
+# its SHAKE is sha3 0.10.9, already in this lockfile — no new crate in the node's build channel
+usdm-k5 = { path = "../vendor/Plonky3/usdm-k5" }
 libc = "0.2"
 signal-hook = "0.4"
 memory-stats = "1.2"
 
 [dev-dependencies]
+# Standalone ledger tests use the same base fixtures that the node's tests enable.
+usdm-ledger-base = { path = "../ledger-base", default-features = false, features = ["test-hooks"] }
 usdm-decider = { path = "../vendor/Plonky3/usdm-decider", features = ["test-support"] }
 
 # lane speed5 2026-11-18: `nix` is Unix-only (it compiles empty on Windows); `oscall` gates its calls on cfg(unix).
+# ALLOC-CENSUS (2026-11-29): `oscall::allocator_census` (shared with the node by path) reads jemalloc's own account through its safe control crate.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }  # `stats` compiles jemalloc's own counters in (negligible cost, jemalloc.3)
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs", "process", "signal", "syslog", "time", "user"] }

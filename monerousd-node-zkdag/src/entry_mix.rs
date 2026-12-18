@@ -238,6 +238,13 @@ pub struct OutputReg {
     pub burn: Vec<u8>,
     /// The one-step membership of the credential in the signed record root.
     pub membership: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
+    /// ⭐ B4 layer 7 / ⭐ U1 — the credential's KEY WORD (`whir_rec_block::note_key_word` of its opening): the burn publishes its
+    /// tag with it, and the round rebuilds that exact tag from `nf` and this. 24 bits (its 13-bit bucket on top); it names a range
+    /// of the sort key, never the note (the opening is per note).
+    pub bucket: u64,
 }
 
 /// A coin as Bitcoin holds it: value, scriptPubKey, confirmations.
@@ -375,7 +382,14 @@ impl Round {
             return Err("every credential of the round is redeemed");
         }
         let nf = cm_bytes_to_root(&o.nf).ok_or("the nullifier is not a canonical digest")?;
-        if !usdm_decider::verify_bond_validity_carrier_with_commit_bytes(&o.burn, output_cm(&self.terms, &o.spk), o.out1_cm, nf, self.terms.denom, o.leaf_commit, w::PROTOCOL_FEE_ATOMIC) {
+        // ⭐ PERFECT-CHAIN B4: the burn publishes the credential's TAG for its stated epoch; the membership step below binds the
+        // nullifier itself (the round's record, never the chain's, so no epoch evolves it)
+        if o.bucket >= 1 << w::KEY_WORD_BITS {
+            return Err("the key word is past its width");
+        }
+        let mut tag = w::epoch_tag(&nf, o.tag_epoch);
+        tag[0] = o.bucket; // B4 layer 7 / U1: the gate's tag, under the credential's key word (the burn proof binds it)
+        if !usdm_decider::verify_bond_validity_carrier_with_commit_bytes(&o.burn, output_cm(&self.terms, &o.spk), o.out1_cm, tag, self.terms.denom, o.leaf_commit, w::PROTOCOL_FEE_ATOMIC, o.tag_epoch) {
             return Err("the burn does not prove one ladder unit to this output");
         }
         if !usdm_decider::note_membership_air::verify_note_membership_one_step(&o.membership, o.leaf_commit, nf, root) {
@@ -514,7 +528,7 @@ pub fn check_record(terms: &RoundTerms, leaves: &[Digest4], root: &Digest4, sig:
 /// signed record — both under ONE fresh blind (the cross-bind). `None` when the record does not hold the credential or a
 /// proof does not prove (the wallet registers nothing).
 #[must_use]
-pub fn prove_output(terms: &RoundTerms, leaves: &[Digest4], cred: &Credential, spk: &[u8]) -> Option<OutputReg> {
+pub fn prove_output(terms: &RoundTerms, leaves: &[Digest4], cred: &Credential, spk: &[u8], tag_epoch: u64) -> Option<OutputReg> {
     if !is_p2tr(spk) {
         return None;
     }
@@ -534,12 +548,22 @@ pub fn prove_output(terms: &RoundTerms, leaves: &[Digest4], cred: &Credential, s
         out1_value: 0,
         out1_opening: w::fresh_lc_blind()?,
     };
-    let (burn, out_cms, nf, lc) = w::prove_bond_validity_carrier_with_commit_bytes(&wit, terms.denom)?;
+    let (burn, out_cms, tag, lc) = w::prove_bond_validity_carrier_with_commit_bytes(&wit, terms.denom, tag_epoch)?;
+    // ⭐ PERFECT-CHAIN B4: the burn publishes the credential's TAG for `tag_epoch`; its cross-bind (and so the membership step
+    // beside it) binds the credential's PRIVATE nullifier `P(nk, cm)`, the one the gate welds. Binding the tag here made the
+    // check below fail on every output under B4.
+    let nf = w::note_nullifier(&cred.owner.nk, &cm);
+    if !w::tag_is_of(&tag, &nf, tag_epoch) {
+        return None;
+    }
     let membership = usdm_decider::note_membership_air::prove_note_member_step_bytes(cm, &siblings, &dirs, root, nf, lc_blind)?;
     if usdm_decider::note_membership_air::note_leaf_commitment(cm, nf, lc_blind) != lc {
         return None;
     }
-    Some(OutputReg { spk: spk.to_vec(), nf: leaf_to_cm_bytes(nf), leaf_commit: lc, out1_cm: out_cms[1], burn, membership })
+    // the round's own set refuses a credential twice by its nullifier (a credential lives in one round's record, never in the
+    // chain's records), so the registration names the nullifier and the door derives the burn's tag from it
+    let bucket = w::seed_key_word(&cred.owner.seed); // ⭐ U1g': the credential's seed key word
+    Some(OutputReg { spk: spk.to_vec(), nf: leaf_to_cm_bytes(nf), leaf_commit: lc, out1_cm: out_cms[1], burn, membership, tag_epoch, bucket })
 }
 
 /// ⛔ THE TRUSTLESS SIGNING RULE (refuter 4): the wallet signs its input ONLY when the round's transaction spends its coin
@@ -717,6 +741,8 @@ impl MixRequest {
                 out.extend_from_slice(&digest_to_lane_bytes(&o.out1_cm));
                 put32(&mut out, &o.burn);
                 put32(&mut out, &o.membership);
+                out.extend_from_slice(&o.tag_epoch.to_le_bytes()); // ⭐ B4: the epoch the burn states
+                out.extend_from_slice(&o.bucket.to_le_bytes()); // ⭐ B4 layer 7: the bucket its tag is published in
             }
             MixRequest::Sign { txid, vout, sig } => {
                 out.push(WHAT_SIGN);
@@ -756,7 +782,9 @@ impl MixRequest {
                 let out1_cm = r.digest()?;
                 let burn = r.bytes32(MIX_PROOF_MAX)?.to_vec();
                 let membership = r.bytes32(MIX_PROOF_MAX)?.to_vec();
-                MixRequest::Output(OutputReg { spk, nf, leaf_commit, out1_cm, burn, membership })
+                let tag_epoch = r.u64()?;
+                let bucket = r.u64()?;
+                MixRequest::Output(OutputReg { spk, nf, leaf_commit, out1_cm, burn, membership, tag_epoch, bucket })
             }
             WHAT_SIGN => {
                 let txid = r.a32()?;
@@ -1130,14 +1158,14 @@ mod tests {
             assert!(check_record(&t, &leaves, &root, &sig, &u.cred).is_some(), "every user finds its credential in the signed record");
         }
         // user 0 redeems honestly
-        let o0 = prove_output(&t, &leaves, &us[0].cred, &us[0].out_spk).expect("the burn proves");
+        let o0 = prove_output(&t, &leaves, &us[0].cred, &us[0].out_spk, 0).expect("the burn proves");
         round.register_output(o0).expect("an honest output registers");
         // REFUTER 1: the same credential again (a fresh proof, another script) — one nullifier, one output
         let (_, again_spk) = vault("again", 0);
-        let o0b = prove_output(&t, &leaves, &us[0].cred, &again_spk).unwrap();
+        let o0b = prove_output(&t, &leaves, &us[0].cred, &again_spk, 0).unwrap();
         assert_eq!(round.register_output(o0b).unwrap_err(), "this credential is already redeemed");
         // REFUTER 3: user 1's burn bound to its script, registered for another script
-        let mut o1 = prove_output(&t, &leaves, &us[1].cred, &us[1].out_spk).unwrap();
+        let mut o1 = prove_output(&t, &leaves, &us[1].cred, &us[1].out_spk, 0).unwrap();
         let honest_spk = std::mem::replace(&mut o1.spk, again_spk.clone());
         assert_eq!(round.register_output(o1.clone()).unwrap_err(), "the burn does not prove one ladder unit to this output");
         o1.spk = honest_spk;
@@ -1146,11 +1174,11 @@ mod tests {
         let forged = Credential::fresh().unwrap();
         let mut fake_leaves = leaves.clone();
         fake_leaves[2] = forged.cm(&t);
-        let o_forged = prove_output(&t, &fake_leaves, &forged, &again_spk).expect("it proves against its own record");
+        let o_forged = prove_output(&t, &fake_leaves, &forged, &again_spk, 0).expect("it proves against its own record");
         assert_eq!(round.register_output(o_forged).unwrap_err(), "the credential is not a member of this round's record");
-        assert!(prove_output(&t, &leaves, &forged, &again_spk).is_none(), "and no proof against the signed record exists");
+        assert!(prove_output(&t, &leaves, &forged, &again_spk, 0).is_none(), "and no proof against the signed record exists");
         for u in &us[2..] {
-            round.register_output(prove_output(&t, &leaves, &u.cred, &u.out_spk).unwrap()).expect("an honest output registers");
+            round.register_output(prove_output(&t, &leaves, &u.cred, &u.out_spk, 0).unwrap()).expect("an honest output registers");
         }
         let tx = round.close_outputs().expect("the transaction");
         // REFUTER 4a: a transaction missing (or redirecting) a user's output gets no signature from that user
@@ -1205,7 +1233,7 @@ mod tests {
         register_all(&mut round, &sim, &us);
         let (leaves, root, _) = round.close_inputs().unwrap();
         let t = round.terms.clone();
-        let regs: Vec<OutputReg> = us.iter().map(|u| prove_output(&t, &leaves, &u.cred, &u.out_spk).unwrap()).collect();
+        let regs: Vec<OutputReg> = us.iter().map(|u| prove_output(&t, &leaves, &u.cred, &u.out_spk, 0).unwrap()).collect();
         let held: Vec<Digest4> = leaves.clone();
         let mut singled_out = 0usize;
         for o in &regs {

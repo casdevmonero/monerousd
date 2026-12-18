@@ -46,6 +46,24 @@ pub fn withdrawal_fee_bps(
     (min_bps as u128 + span * u_sq_bps / 10_000) as u32
 }
 
+/// ⭐ SOLSTICE V8 PROVER MARKET (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.7) — the share of every ordinary payment's flat
+/// fee that pays the prover who aggregated it: 1,500 atomic (0.000015 USDm ≈ $0.000015), the MEASURED aggregation cost (≈ 1.0-1.4
+/// core-seconds a payment at ≈ $0.04 a core-hour). The payer's fee is unchanged ($0.001, `PROTOCOL_FEE_ATOMIC`); this share is taken
+/// FIRST and the rest splits 40/25/25/10 exactly as approved ([`fee_split_at`]). A consensus constant (set at Solstice, changed only
+/// through the §8 deployment path). Security is paid by the secured: the payments being aggregated pay their aggregation.
+pub const PROVING_SHARE_ATOMIC: u64 = 1_500;
+
+/// ⭐ SOLSTICE V8 — split a block step's fees between its provers and the protocol: `(proving, protocol)` with `proving =
+/// PROVING_SHARE_ATOMIC × proved_payments` capped at `fee`, and `protocol = fee − proving`, so the two sum to `fee` EXACTLY (no value
+/// is created or lost; the protocol part then goes through [`fee_split_at`]). `proved_payments` counts the payments a carried bundle
+/// proved; a payment no bundle covers (the producer's own root) pays its share to the producer's own payout, never to nobody.
+/// AI RESISTANT: (b) arithmetic every node runs on public counts, bounded by conservation.
+#[must_use]
+pub fn proving_split(fee: u64, proved_payments: u64) -> (u64, u64) {
+    let proving = PROVING_SHARE_ATOMIC.saturating_mul(proved_payments).min(fee);
+    (proving, fee - proving)
+}
+
 /// ⭐ §BR-14 / spec §1 item 6 — split a protocol fee into (stakers 40 %, SAT bonders 25 %, surplus buffer 25 %, miner pool
 /// 10 %), each rounded down, the rounding remainder to the surplus buffer, so the four parts sum to `fee` EXACTLY and none
 /// overflows (Kani: `fee_split_conserves_and_keeps_its_shares`, refuted on a planted mutant). Zero-dep, path-included.
@@ -73,10 +91,80 @@ pub fn fee_split_at(fee: u64, era: u64) -> (u64, u64, u64, u64) {
     (stakers, bonders, surplus, miner)
 }
 
+/// ⭐⭐ BRIDGE-COVER COVER-PENDULUM (lane eco, 2026-12-06; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md) — the percentage points of
+/// each protocol fee one SHORT cover period moves from the surplus buffer's share to the bonders' share.
+pub const COVER_STEP_PCT: u64 = 5;
+/// The most short periods the pendulum counts: `COVER_STEP_MAX × COVER_STEP_PCT` = 25 points, the surplus buffer's whole share.
+pub const COVER_STEP_MAX: u64 = 5;
+
+/// ⭐⭐ BRIDGE-COVER COVER-PENDULUM — what moves from the surplus buffer's share `surplus` to the bonders' share of a protocol
+/// `fee` while the bridge's cover has been short for `steps` periods: `steps × COVER_STEP_PCT` % of the fee (steps capped at
+/// [`COVER_STEP_MAX`]), never more than `surplus`. So the four shares of [`fee_split_at`] still sum to the fee exactly; nothing
+/// is minted, and no payer pays more. BORROWED: THORChain's incentive pendulum (system income shifts toward bonders while bond
+/// is short of the pooled value), driven here by the chain's own proven cover bit instead of a public pool depth.
+/// AI RESISTANT: (b) arithmetic every node runs over public words.
+#[must_use]
+pub fn cover_shift(fee: u64, surplus: u64, steps: u64) -> u64 {
+    let pts = steps.min(COVER_STEP_MAX) * COVER_STEP_PCT;
+    (fee / 100 * pts + (fee % 100) * pts / 100).min(surplus)
+}
+
 /// ⭐ §BR-11 — the miner pool's per-block payout for a quarter: the closed quarter's accrual divided by the number of blocks
 /// it folded (at least one), rounded down, so `rate × blocks ≤ accrual` — the payouts can never overdraw what the quarter
 /// credited (Kani: `miner_rate_never_overdraws`). Zero-dep, path-included.
 #[must_use]
 pub fn miner_rate(accrual: u64, blocks: u64) -> u64 {
     accrual / blocks.max(1)
+}
+
+#[cfg(test)]
+mod solstice_proving_split {
+    use super::*;
+
+    /// ⭐ SOLSTICE V8 — the prover market's split conserves: proving + protocol = fee for every fee and count (a grid that includes
+    /// zero, one payment, a block's worth, a count whose shares exceed the fee, and u64::MAX), and the protocol part's own split
+    /// conserves after it; the proving part never exceeds the fee.
+    #[test]
+    fn v8_the_proving_split_conserves_every_fee() {
+        for &fee in &[0u64, 1, 1_499, 1_500, 100_000, 3_200_000, u64::MAX] {
+            for &n in &[0u64, 1, 2, 32, 66, 67, 2_000, u64::MAX] {
+                let (proving, protocol) = proving_split(fee, n);
+                assert_eq!(proving.checked_add(protocol), Some(fee), "fee {fee}, {n} payments");
+                assert!(proving <= fee);
+                let (a, b, c, d) = fee_split_at(protocol, 0);
+                assert_eq!(a as u128 + b as u128 + c as u128 + d as u128, protocol as u128, "the approved split of the rest conserves");
+            }
+        }
+        assert_eq!(proving_split(32 * 100_000, 32), (32 * PROVING_SHARE_ATOMIC, 32 * (100_000 - PROVING_SHARE_ATOMIC)), "a block of 32 payments");
+    }
+}
+
+#[cfg(test)]
+mod cover_pendulum {
+    use super::*;
+
+    /// ⭐⭐ BRIDGE-COVER COVER-PENDULUM — a short cover moves 5 points of the fee a period from the buffer's share to the bonders',
+    /// up to the buffer's whole share; the four shares conserve the fee at every era, step and fee; a held cover moves nothing.
+    #[test]
+    fn bridge_cover_the_pendulum_moves_the_buffers_share_to_bonders_and_conserves_every_fee() {
+        assert_eq!(cover_shift(10_000, 2_500, 0), 0, "a held cover moves nothing");
+        assert_eq!(cover_shift(10_000, 2_500, 1), 500, "one short period: 5 % of the fee");
+        assert_eq!(cover_shift(10_000, 2_500, 5), 2_500, "five: the buffer's whole quarter");
+        assert_eq!(cover_shift(10_000, 2_500, 9), 2_500, "the steps are capped at five");
+        assert_eq!(cover_shift(10_000, 300, 5), 300, "never more than the buffer's share");
+        for &fee in &[0u64, 1, 99, 100, 101, 1_234_567, u64::MAX] {
+            for era in 0..4 {
+                for steps in 0..8 {
+                    let (st, bo, su, mi) = fee_split_at(fee, era);
+                    let m = cover_shift(fee, su, steps);
+                    assert!(m <= su, "⛔ the shift took more than the buffer's share (fee {fee}, era {era}, steps {steps})");
+                    let (bo2, su2) = (bo + m, su - m);
+                    assert_eq!(st as u128 + bo2 as u128 + su2 as u128 + mi as u128, fee as u128, "⛔ the shares do not sum to the fee");
+                    if steps >= COVER_STEP_MAX && fee >= 100 {
+                        assert!(su2 <= su / 100 + 1, "CALIBRATION: at the cap the buffer keeps only rounding ({su2} of {su})");
+                    }
+                }
+            }
+        }
+    }
 }

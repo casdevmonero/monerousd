@@ -301,6 +301,14 @@ pub fn gpu_grind(gp: &GpuPerm, base: &[u64; 16], witness_idx: usize, out_idx: us
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn gpu_ready() -> bool {
+    // ⭐ NO SHARED GPU IN THE SIMULATOR (lane speed5-tests, 2026-12-11): a process that runs the simulator's doubles hashes and
+    // transforms on its CPU. The GPU passes return the very digests the CPU passes do (each spot-checked, above), so nothing a
+    // node computes changes; only the queue goes. MEASURED (`sample` of reset in the ecosystem run of bf3f9cdea, 10 test processes
+    // at once): a node's step thread sat 483 of 514 samples in `gpu_leaves_checked` under `da_whir::commit_payload`, waiting on
+    // the one Metal queue every process shares, and every test ran its whole 296 s without a verdict.
+    if crate::sim_double::armed() {
+        return false;
+    }
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| {
         let src = std::ffi::CString::new(kernel_source()).expect("the kernel source has no NUL");
@@ -584,8 +592,18 @@ fn spot_rows(h: usize) -> [usize; 4] {
 /// The forward transform of `x` (h × w raw words) on the GPU, spot-checked. `Err` = a spot check failed.
 pub fn gpu_dft_checked(x: &[u32], h: usize, w: usize, root: Fa4) -> Result<Option<Vec<u32>>, ()> {
     let mut out = x.to_vec();
-    if !gpu_ntt(&mut out, h, w, root, None) {
-        return Ok(None);
+    Ok(gpu_dft_in_place(x, &mut out, h, w, root)?.then_some(out))
+}
+
+/// ⭐ A-F232 — the forward transform IN PLACE: `out` holds a copy of `x` on entry and the transform on `Ok(true)`; `x` stays
+/// for the spot checks. `Ok(false)` = the GPU did not run (the caller's CPU transform runs on its own input); `Err` = a spot
+/// check failed. Two buffers of `h × w` words in all (the input and `out`), never a third.
+fn gpu_dft_in_place(x: &[u32], out: &mut [u32], h: usize, w: usize, root: Fa4) -> Result<bool, ()> {
+    if x.len() != h * w || out.len() != h * w {
+        return Ok(false);
+    }
+    if !gpu_ntt(out, h, w, root, None) {
+        return Ok(false);
     }
     for (k, r) in spot_rows(h).into_iter().enumerate() {
         let c = (k * 7919) % w;
@@ -593,48 +611,62 @@ pub fn gpu_dft_checked(x: &[u32], h: usize, w: usize, root: Fa4) -> Result<Optio
             return Err(());
         }
     }
-    Ok(Some(out))
+    Ok(true)
 }
 
 /// The LDE of `x` (evaluations on the subgroup of order h) onto `shift` times the subgroup of order `h << added`, on
 /// the GPU, both passes spot-checked. `Err` = a spot check failed.
 pub fn gpu_lde_checked(x: &[u32], h: usize, w: usize, added: usize, shift: Fa4) -> Result<Option<Vec<u32>>, ()> {
+    let mut out = vec![0u32; (h << added) * w];
+    out[..h * w].copy_from_slice(x);
+    Ok(gpu_lde_in_place(x, &mut out, h, w, added, shift)?.then_some(out))
+}
+
+/// ⭐ A-F232 — the LDE IN PLACE: `out` (`(h << added) × w` words) holds `x` in its first `h × w` words and zeros after on
+/// entry, the extension on `Ok(true)`. Pass 1 leaves `h ·` the coefficients in `out[..h × w]`; the four coefficient columns
+/// pass 2's spot checks read are kept (4 × h words), never the whole coefficient matrix. `Ok(false)` / `Err` as
+/// [`gpu_dft_in_place`].
+fn gpu_lde_in_place(x: &[u32], out: &mut [u32], h: usize, w: usize, added: usize, shift: Fa4) -> Result<bool, ()> {
+    let big = h << added;
+    if x.len() != h * w || out.len() != big * w {
+        return Ok(false);
+    }
     let log_h = h.trailing_zeros() as usize;
     let root = <Fa4 as p3_field::TwoAdicField>::two_adic_generator(log_h);
     let out_root = <Fa4 as p3_field::TwoAdicField>::two_adic_generator(log_h + added);
     let inv_root = root.inverse();
     let inv_h = Fa4::from_u32(h as u32).inverse();
-    // pass 1: h · coefficients (the inverse transform without its 1/h)
-    let mut coeffs = x.to_vec();
-    if !gpu_ntt(&mut coeffs, h, w, inv_root, None) {
-        return Ok(None);
+    // pass 1: h · coefficients (the inverse transform without its 1/h), in the output's first h × w words
+    if !gpu_ntt(&mut out[..h * w], h, w, inv_root, None) {
+        return Ok(false);
     }
     for (k, r) in spot_rows(h).into_iter().enumerate() {
         let c = (k * 104_729) % w;
-        if eval_entry(x, h, w, c, r, inv_root, None) != coeffs[r * w + c] {
+        if eval_entry(x, h, w, c, r, inv_root, None) != out[r * w + c] {
             return Err(());
         }
     }
+    // the coefficient columns pass 2's spot checks read
+    let check_cols: [usize; 4] = core::array::from_fn(|k| (k * 15_485_863) % w);
+    let kept: Vec<Vec<u32>> = check_cols.iter().map(|&c| (0..h).map(|j| out[j * w + c]).collect()).collect();
     // pass 2: the zero-padded coefficients, row r scaled by (1/h)·shift^r, evaluated on the subgroup of order h << added
-    let big = h << added;
     let mut prescale = vec![0u32; big];
     let mut s = inv_h;
     for p in prescale.iter_mut().take(h) {
         *p = raw(s);
         s *= shift;
     }
-    let mut out = vec![0u32; big * w];
-    out[..h * w].copy_from_slice(&coeffs);
-    if !gpu_ntt(&mut out, big, w, out_root, Some(&prescale)) {
-        return Ok(None);
+    if !gpu_ntt(out, big, w, out_root, Some(&prescale)) {
+        // the GPU did not run pass 2: `out` holds coefficients, never an answer — the caller drops it and its CPU
+        // extension runs on its own untouched input
+        return Ok(false);
     }
     for (k, r) in spot_rows(big).into_iter().enumerate() {
-        let c = (k * 15_485_863) % w;
-        if eval_entry(&coeffs, h, w, c, r, out_root, Some(&prescale[..h])) != out[r * w + c] {
+        if eval_entry(&kept[k], h, 1, 0, r, out_root, Some(&prescale[..h])) != out[r * w + check_cols[k]] {
             return Err(());
         }
     }
-    Ok(Some(out))
+    Ok(true)
 }
 
 fn dft_job_fe(bytes: &[u8]) -> Option<Fa4> {
@@ -647,51 +679,73 @@ fn dft_distrust() {
     }
 }
 
-fn accel_dft(job: &p3_dft::accel::DftJob<'_>) -> Option<Vec<u8>> {
-    let words_n = job.height * job.width;
-    if DFT_DISTRUST.load(Ordering::Relaxed)
-        || job.value_type != core::any::type_name::<Fa4>()
-        || !(dft_min_words()..=GPU_MAX_DFT_WORDS).contains(&words_n)
-    {
-        return None;
+/// ⭐ A-F232 — raw bytes as the 4-byte words they hold, WITHOUT a copy; `None` when they are not whole aligned words (then
+/// the CPU transform runs). Every buffer here is a `Vec` of a 4-byte field type, so it is aligned.
+fn as_words(bytes: &[u8]) -> Option<&[u32]> {
+    // SAFETY: every 4-byte pattern is a valid `u32`; `align_to` hands back only the aligned middle, checked whole below.
+    let (head, mid, tail) = unsafe { bytes.align_to::<u32>() };
+    (head.is_empty() && tail.is_empty()).then_some(mid)
+}
+
+/// [`as_words`] for the output the accelerator writes.
+fn as_words_mut(bytes: &mut [u8]) -> Option<&mut [u32]> {
+    // SAFETY: as `as_words`; the caller's buffer is borrowed mutably for the call.
+    let (head, mid, tail) = unsafe { bytes.align_to_mut::<u32>() };
+    (head.is_empty() && tail.is_empty()).then_some(mid)
+}
+
+/// The DFT accelerator takes a job of its own field, inside its size range, while no spot check has failed — asked before
+/// the caller allocates the output.
+fn accel_takes(job: &p3_dft::accel::DftJob<'_>) -> bool {
+    let out_n = (job.height << job.added_bits).saturating_mul(job.width);
+    !DFT_DISTRUST.load(Ordering::Relaxed)
+        && job.value_type == core::any::type_name::<Fa4>()
+        && (dft_min_words()..=GPU_MAX_DFT_WORDS).contains(&out_n)
+}
+
+/// `out` holds a copy of the input on entry (the `DftAccel` contract) and the transform when `true`.
+fn accel_dft(job: &p3_dft::accel::DftJob<'_>, out: &mut [u8]) -> bool {
+    if !accel_takes(job) {
+        return false;
     }
-    let root = dft_job_fe(job.root)?;
-    match gpu_dft_checked(&words(job.values), job.height, job.width, root) {
-        Ok(Some(out)) => {
+    let (Some(root), Some(x), Some(out)) = (dft_job_fe(job.root), as_words(job.values), as_words_mut(out)) else {
+        return false;
+    };
+    match gpu_dft_in_place(x, out, job.height, job.width, root) {
+        Ok(true) => {
             GPU_DFT_PASSES.fetch_add(1, Ordering::Relaxed);
-            Some(word_bytes(&out))
+            true
         }
-        Ok(None) => None,
+        Ok(false) => false,
         Err(()) => {
             dft_distrust();
-            None
+            false
         }
     }
 }
 
-fn accel_lde(job: &p3_dft::accel::DftJob<'_>) -> Option<Vec<u8>> {
-    let out_n = (job.height << job.added_bits) * job.width;
-    if DFT_DISTRUST.load(Ordering::Relaxed)
-        || job.value_type != core::any::type_name::<Fa4>()
-        || !(dft_min_words()..=GPU_MAX_DFT_WORDS).contains(&out_n)
-    {
-        return None;
+/// `out` holds the input then zeros on entry (the `DftAccel` contract) and the extension when `true`.
+fn accel_lde(job: &p3_dft::accel::DftJob<'_>, out: &mut [u8]) -> bool {
+    if !accel_takes(job) {
+        return false;
     }
-    let shift = dft_job_fe(job.shift)?;
-    match gpu_lde_checked(&words(job.values), job.height, job.width, job.added_bits, shift) {
-        Ok(Some(out)) => {
+    let (Some(shift), Some(x), Some(out)) = (dft_job_fe(job.shift), as_words(job.values), as_words_mut(out)) else {
+        return false;
+    };
+    match gpu_lde_in_place(x, out, job.height, job.width, job.added_bits, shift) {
+        Ok(true) => {
             GPU_DFT_PASSES.fetch_add(1, Ordering::Relaxed);
-            Some(word_bytes(&out))
+            true
         }
-        Ok(None) => None,
+        Ok(false) => false,
         Err(()) => {
             dft_distrust();
-            None
+            false
         }
     }
 }
 
-static DFT_ACCEL: p3_dft::accel::DftAccel = p3_dft::accel::DftAccel { dft: accel_dft, lde: accel_lde };
+static DFT_ACCEL: p3_dft::accel::DftAccel = p3_dft::accel::DftAccel { takes: accel_takes, dft: accel_dft, lde: accel_lde };
 
 /// The transforms the GPU has answered in this process.
 #[must_use]
@@ -1059,14 +1113,69 @@ mod tests {
         let hooked = crate::hiding_decider::Dft16::default();
         let cpu = p3_dft::Radix2Dit::<Fa4>::default();
         let m = mat(4242, 1 << 13, 16);
-        assert_eq!(raws(&hooked.dft_batch(m.clone())), raws(&cpu.dft_batch(m.clone())), "dft_batch");
-        assert_eq!(
-            raws(&hooked.coset_lde_batch(m.clone(), 1, Fa4::GENERATOR)),
-            raws(&cpu.coset_lde_batch(m, 1, Fa4::GENERATOR)),
-            "coset_lde_batch"
-        );
+        // The transforms run in a pool of `GPU_DFT_FEW_THREADS` threads (a phone's or a wallet's prove), where 2^17 words
+        // reach the GPU; on a wider pool the floor is `GPU_MIN_DFT_WORDS_WIDE` and this matrix would stay on the CPU, so
+        // the test would decide the machine's core count, never the claim (lane eco 2026-12-06: red on a 10-core machine
+        // before and after A-F232; green in a 4-thread pool).
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(GPU_DFT_FEW_THREADS).build().expect("a 4-thread pool");
+        assert!(pool.install(rayon::current_num_threads) <= GPU_DFT_FEW_THREADS);
+        let (hd, hl) = pool.install(|| (hooked.dft_batch(m.clone()), hooked.coset_lde_batch(m.clone(), 1, Fa4::GENERATOR)));
+        assert_eq!(raws(&hd), raws(&cpu.dft_batch(m.clone())), "dft_batch");
+        assert_eq!(raws(&hl), raws(&cpu.coset_lde_batch(m, 1, Fa4::GENERATOR)), "coset_lde_batch");
         assert!(!DFT_DISTRUST.load(Ordering::SeqCst), "no spot check may have failed");
         assert!(GPU_DFT_PASSES.load(Ordering::SeqCst) - before >= 2, "both transforms must have taken the GPU path");
+    }
+
+    /// ⭐ A-F232 PIN (lane eco, 2026-12-06) — THE GPU ACCELERATOR'S SIDE OF THE BUFFER CONTRACT (`p3_dft::accel::DftAccel`):
+    /// [`accel_takes`] takes this field's job inside its range (in a pool of `GPU_DFT_FEW_THREADS`) and refuses another field's;
+    /// [`accel_dft`] writes the CPU's transform into the output it is handed holding the input; [`accel_lde`] writes the CPU's
+    /// extension into the output holding the input then zeros. The input is a shared borrow (the spot checks read it after), so
+    /// it cannot be written. The crate side (`try_dft`/`try_lde` hand those outputs) is pinned in `p3_dft::accel`.
+    /// TWO-PARTY-REVIEWED: the GPU and the CPU reference are the two parties, both here; the boundary that matters for money, a
+    /// proof crossing two nodes, is every proof's own verify.
+    #[test]
+    fn af232_the_gpu_accelerator_writes_the_cpu_answer_into_its_output() {
+        use p3_dft::TwoAdicSubgroupDft;
+        assert!(install_blocking().starts_with("on"), "install must succeed on this machine");
+        fn bytes(v: &[u32]) -> &[u8] {
+            // SAFETY: a slice of u32 is `4 · len` initialised, 4-aligned bytes.
+            unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
+        }
+        fn bytes_mut(v: &mut [u32]) -> &mut [u8] {
+            // SAFETY: as `bytes`, borrowed mutably for the call.
+            unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), v.len() * 4) }
+        }
+        let (log_h, w) = (13usize, 16usize);
+        let h = 1usize << log_h;
+        let m = mat(9191, h, w);
+        let x = raws(&m);
+        let root = [raw(<Fa4 as p3_field::TwoAdicField>::two_adic_generator(log_h))];
+        let shift = [raw(Fa4::GENERATOR)];
+        let (xb, rb, sb) = (bytes(&x), bytes(&root), bytes(&shift));
+        let job = move |added_bits: usize, ty: &'static str| p3_dft::accel::DftJob {
+            value_type: ty,
+            values: xb,
+            height: h,
+            width: w,
+            root: rb,
+            inv_root: &[],
+            inv_height: &[],
+            shift: sb,
+            out_root: &[],
+            added_bits,
+        };
+        let fa4 = core::any::type_name::<Fa4>();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(GPU_DFT_FEW_THREADS).build().expect("a 4-thread pool");
+        assert!(pool.install(|| accel_takes(&job(0, fa4)) && accel_takes(&job(1, fa4))), "⛔ the GPU refused its own field's jobs");
+        assert!(!pool.install(|| accel_takes(&job(0, "another::Field"))), "⛔ the GPU took another field's job");
+        let mut out = x.clone();
+        assert!(pool.install(|| accel_dft(&job(0, fa4), bytes_mut(&mut out))), "the GPU answers the transform");
+        assert_eq!(out, raws(&p3_dft::Radix2Dit::<Fa4>::default().dft_batch(m.clone())), "⛔ the GPU wrote another transform");
+        let mut ext = vec![0u32; (h << 1) * w];
+        ext[..h * w].copy_from_slice(&x);
+        assert!(pool.install(|| accel_lde(&job(1, fa4), bytes_mut(&mut ext))), "the GPU answers the extension");
+        assert_eq!(ext, raws(&p3_dft::Radix2Dit::<Fa4>::default().coset_lde_batch(m.clone(), 1, Fa4::GENERATOR)), "⛔ the GPU wrote another extension");
+        assert!(!DFT_DISTRUST.load(Ordering::SeqCst), "no spot check may have failed");
     }
 
     /// ⛔ A prove never waits for the GPU (lane af58, 2026-11-16): `install()`, which every prove calls, answers at once — it

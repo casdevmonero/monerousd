@@ -84,7 +84,7 @@ impl ReserveCost {
     #[must_use]
     pub fn as_pq_tx(&self, stamp_bits: u32) -> crate::mempool::PqTx {
         let blob = self.wire();
-        let mut tx = crate::mempool::PqTx {
+        let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             id: crate::mempool::PqTx::content_id(&blob),
             weight: blob.len() as u32,
@@ -105,6 +105,7 @@ impl ReserveCost {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         let mut s = 0u64;
         loop {
@@ -118,8 +119,8 @@ impl ReserveCost {
     }
 }
 
-/// THE ONE DECODE, and the one place this class's bounds live: strict full consumption; a bridge ledger's id (a coin
-/// ledger books no cost); a fee above zero; a sum proof inside the decider's bound; a bound proof that is empty exactly
+/// THE ONE DECODE, and the one place this class's bounds live: strict full consumption; a bridge coin's ledger id, its
+/// USDm ledger or (A-F356, when that reserve cannot take the fee) its coin ledger, never a slot that backs nothing; a fee above zero; a sum proof inside the decider's bound; a bound proof that is empty exactly
 /// when the fee is at or under the ledger's floor; one to `MAX_COST_ATTESTORS` attestations inside the ML-DSA ceilings.
 #[must_use]
 pub fn decode(payload: &[u8]) -> Option<ReserveCost> {
@@ -236,8 +237,11 @@ mod tests {
         assert!(decode(&tail).is_none(), "⛔ a trailing byte was read as a cost");
         let on = |ledger: u32| ReserveCost { header: ReserveCostHeader { ledger, ..c.header }, ..c.clone() };
         assert!(!refused(&on(crate::peg::vault_ledger(3, crate::peg::XMR_PEG_ASSET_ID))), "a higher vault's Monero ledger books a cost");
-        assert!(refused(&on(crate::peg::COIN_BTC_ASSET_ID)), "⛔ a coin ledger booked a cost (Bitcoin's custody books it on the bridge ledger)");
-        assert!(refused(&on(7)), "⛔ a registered wrapped asset booked a custody cost");
+        // ⛔ A-F356 (design change, said plainly): a coin ledger now books a cost when its coin's USDm reserve cannot take the
+        // fee (`Node::reserve_cost_asset`), so its cost decodes; a ledger that backs nothing still books none. The id 7 this
+        // line used to refuse became Ether's USDm ledger at USDM-ANY-COIN, so it asserted a refusal the table no longer made.
+        assert!(!refused(&on(crate::peg::COIN_BTC_ASSET_ID)), "a coin ledger's cost decodes (its coin's USDm reserve could not take the fee)");
+        assert!(refused(&on(crate::peg::RESERVED_PEG_ASSET_IDS[0])), "⛔ a reserved slot (it backs nothing) booked a custody cost");
         assert!(refused(&on(crate::peg::VAULT_LEDGER_BIT | 0xff)), "⛔ a malformed ledger id booked a cost");
         assert!(refused(&ReserveCost { header: ReserveCostHeader { cost: 0, ..c.header }, ..c.clone() }), "⛔ a cost of nothing decoded");
         assert!(refused(&ReserveCost { sum: Vec::new(), ..c.clone() }), "⛔ a cost with no sum proof decoded");
@@ -256,7 +260,7 @@ mod tests {
         let mut tail = s.wire();
         tail.push(0);
         assert!(ReserveCostSig::decode(&tail).is_none(), "⛔ a trailing byte was read as a cost signature");
-        assert!(off(&ReserveCostSig { header: ReserveCostHeader { ledger: crate::peg::COIN_BTC_ASSET_ID, ..c.header }, ..s.clone() }), "⛔ a cost signature named a ledger that books no cost");
+        assert!(off(&ReserveCostSig { header: ReserveCostHeader { ledger: crate::peg::RESERVED_PEG_ASSET_IDS[0], ..c.header }, ..s.clone() }), "⛔ a cost signature named a ledger that books no cost");
         assert!(off(&ReserveCostSig { header: ReserveCostHeader { cost: 0, ..c.header }, ..s.clone() }), "⛔ a signature over a cost of nothing decoded");
         assert!(off(&ReserveCostSig { evidence: Vec::new(), ..s.clone() }), "⛔ a cost signature with no evidence decoded");
         assert!(off(&ReserveCostSig { evidence: vec![0u8; COST_EVIDENCE_MAX + 1], ..s.clone() }), "⛔ evidence past its bound decoded");

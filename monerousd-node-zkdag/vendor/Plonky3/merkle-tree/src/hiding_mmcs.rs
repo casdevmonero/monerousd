@@ -202,7 +202,7 @@ where
         &self,
         leaf: M,
         cosets: usize,
-        mut coset_rows: impl FnMut(&M, usize) -> RowMajorMatrix<P::Value>,
+        coset_rows: impl Fn(&M, usize) -> RowMajorMatrix<P::Value> + Sync,
     ) -> (Self::Commitment, Self::ProverData<M>) {
         // the SAME salt draw `commit` makes (one height × SALT_ELEMS matrix from the same rng), so a streamed commit
         // and a classic commit from equal rng states are byte-identical; each coset row gets its own row's salts

@@ -8,6 +8,8 @@ members = [
     "usdm-decider",
     # lane agg 2026-11-15: the recursive proof tree (docs/LEVEL-AGGREGATE-SPEC-20261115.md §12)
     "usdm-agg",
+    # lane o1 2026-12-03: K5 — money received while away never expires (docs/LATE-UPDATE-FUNDS-DEEP-AUDIT-20261202.md §K5 v2)
+    "usdm-k5",
     "air",
     "baby-bear",
     "batch-stark",

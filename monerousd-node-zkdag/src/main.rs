@@ -22,7 +22,7 @@ use usdmd_node::block::{Block, BlockHeader};
 // ⛔ THIS IS NOT A CAP, A WINDOW OR AN AGE-OUT. Nothing is refused, bounded or dropped — every allocation
 // still succeeds, and no note, proof or carrier is affected. It changes only when pages the process has
 // ALREADY FREED are handed back to the operating system.
-#[cfg(not(target_env = "msvc"))]
+#[cfg(all(not(target_env = "msvc"), not(feature = "sysalloc")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -34,11 +34,20 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // to the operating system (a background purger, a 1 s dirty decay, no muzzy stage, four arenas); no
 // allocation is refused, capped or aged out, and no consensus rule, wire format or gate is touched.
 // Bitcoin Core ships the same class of allocator tuning for the same reason.
-#[cfg(not(target_env = "msvc"))]
+// ⭐ ALLOC-PURGE (2026-11-29; user: "runninng the wallet should be lean and constant time like the node"). MEASURED on the live
+// origin (pid 5853, main's channel build, this configuration): `/ram_census` 262 MB of stores against a footprint that read
+// 2,388 → 2,195 → 2,883 → 2,046 → 1,562 MB within one hour, 16,915 anonymous extents of 32–112 KB all swapped out, and the
+// footprint FELL by 1.3 GB while the node served 100 half-megabyte requests — freed pages the 1 s decay had not returned,
+// because a decay ticks only when its arena allocates, and jemalloc's background purger is not guaranteed on every platform
+// this binary runs on. The uptime report then read that retention as the node's growth (+22.6 MB per 1,000 blocks). A dirty
+// page now leaves at the free that made it dirty (`dirty_decay_ms:0`): the process's resident set follows what the program
+// holds (`oscall::allocator_census` prints both). cons: one `madvise` per freed extent (the prover frees a few large traces a
+// block — microseconds); no allocation is refused, capped or aged out; no consensus rule, wire format or gate is touched.
+#[cfg(all(not(target_env = "msvc"), not(feature = "sysalloc")))]
 #[allow(non_upper_case_globals)]
 #[export_name = "_rjem_malloc_conf"]
 pub static malloc_conf: &[u8] =
-    b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:4\0";
+    b"background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0,narenas:4\0";
 use usdmd_node::governance::{Chamber, EnactOutcome, ParamChange};
 use usdmd_node::hash::Hash32;
 use usdmd_node::node::Node;
@@ -202,6 +211,216 @@ fn pick_free_rpc_port(preferred: u16) -> u16 {
     preferred
 }
 
+// ── ⭐ STAGED UPGRADES (lane eco, 2026-12-02; deployment.rs `HALTED_FOR`, `boot_step`; docs/UPGRADABILITY-DEEP-AUDIT-20261202.md) ─────────
+// The owner's choice to upgrade is STAGING the next release (`usdmd-node stage <deployment> <binary>`, or the wallet's Install). At the
+// height that release's deployment is in force, this release (which stops there, SH5b) saves its state as on a TERM and STARTS the staged
+// release in its own place: the same process (Unix exec: the same pid, so launchd, the wallet and the rig keep their handle), the same
+// arguments, the same data folder, which the staged release migrates at boot. No person replaces the program by hand and no node waits for
+// one. A node whose owner staged nothing waits at the halt and says so, as before. Every later boot of the installed program reads
+// `current-<port>` and starts the release the folder crossed into (Cosmovisor's `current` link), unless the installed program implements
+// it itself. SCALE: one probe process per staged file at the halt, two small files per node; nothing per block, per peer or per height.
+// AI RESISTANCE: (c) the owner's own choice of program, exactly as installing one is; a staged program that does not state it
+// implements the deployment (`--implements`, run with an empty home so it can touch no data folder) is never started.
+// LOCAL-STORAGE-REQUIRED: a staged release is a PROGRAM its owner chose to run (as the installed one is), never chain state, and the two
+// control files say which program starts on this machine: no proof, record or wire field can carry a person's choice of program.
+// bound: per home, the programs staged for deployments the running release does not implement yet (each the owner's explicit choice) plus
+// the one each node's `current-<port>` names — every other staged program is removed when a node settles a crossing
+// ([`staged_upgrade_settle`]); `handover-<port>` and `current-<port>` hold under 64 B each. Never a term in height, blocks or notes.
+// O1-INFINITY-REVIEWED: the files read here choose which PROGRAM starts (a deployment name under 64 B), never chain state; the node's
+// authority still comes from its own load and proof. Two files a node at height 1 and at height 10^9: f(fixed constants).
+
+/// `<bin> --implements <name>` answered exactly `implements <name>: yes` and exit 0, within 30 s. It runs with no environment but the
+/// network name and an empty, private home, so a program that does not know the flag (and would start a demo chain) can touch no data
+/// folder; it is ended at the bound, and that is a no.
+fn staged_states_it_implements(bin: &std::path::Path, name: &str) -> bool {
+    use std::io::Read;
+    if !usdmd_node::deployment::valid_deployment_name(name) || !bin.is_file() {
+        return false;
+    }
+    let home = std::env::temp_dir().join(format!("usdmd-implements-{}-{}", std::process::id(), now_unix_ms()));
+    if std::fs::create_dir_all(&home).is_err() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--implements").arg(name).env_clear().env("HOME", &home);
+    if let Ok(net) = std::env::var("MONEROUSD_NET") {
+        cmd.env("MONEROUSD_NET", net);
+    }
+    let answer = match cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() {
+        Err(_) => false,
+        Ok(mut child) => {
+            let began = std::time::Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        let mut out = String::new();
+                        if let Some(mut o) = child.stdout.take() {
+                            let _ = o.read_to_string(&mut out);
+                        }
+                        break st.success() && out.trim() == format!("implements {name}: yes");
+                    }
+                    Ok(None) if began.elapsed() < std::time::Duration::from_secs(30) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                }
+            }
+        }
+    };
+    let _ = std::fs::remove_dir_all(&home);
+    answer
+}
+
+/// Write `text` to `path` whole (a temporary file renamed over it), its folder made first.
+fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Start `bin` in this process's place with this process's arguments (Unix exec). Returns only when it could not be started.
+fn exec_in_place(bin: &std::path::Path) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new(bin).args(std::env::args_os().skip(1)).exec()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bin;
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "starting a staged release in place needs Unix exec")
+    }
+}
+
+/// `usdmd-node stage <deployment> <binary>`: the owner's choice to run the next release when `deployment` is in force. The binary must
+/// state it implements it; it is copied whole to `<state dir>/upgrades/<deployment>/usdmd-node` (owner-only), and nothing runs it until
+/// the height. Exit 0 staged, 1 refused (with why).
+fn run_stage(args: &[String]) -> i32 {
+    let (Some(name), Some(bin)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: usdmd-node stage <deployment> <path to the release's usdmd-node>");
+        return 1;
+    };
+    if !usdmd_node::deployment::valid_deployment_name(name) {
+        eprintln!("[upgrade] ⛔ {name:?} is not a deployment name");
+        return 1;
+    }
+    let src = std::path::Path::new(bin);
+    if !staged_states_it_implements(src, name) {
+        eprintln!("[upgrade] ⛔ {bin} does not state it implements {name} (`{bin} --implements {name}`): nothing staged");
+        return 1;
+    }
+    let dst = usdmd_node::deployment::staged_binary(&usdmd_node::persist::state_dir(), name);
+    let tmp = dst.with_extension("tmp");
+    let staged = dst
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::copy(src, &tmp))
+        .and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))?;
+            }
+            std::fs::rename(&tmp, &dst)
+        });
+    match staged {
+        Ok(()) => {
+            println!("[upgrade] staged {name}: {} — this node starts it by itself at the height {name} is in force", dst.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("[upgrade] ⛔ staging {name} at {} failed: {e}", dst.display());
+            1
+        }
+    }
+}
+
+/// Before `serve` opens its data folder: follow [`usdmd_node::deployment::boot_step`] for the node on `port`.
+fn staged_upgrade_at_boot(port: u16) {
+    use usdmd_node::deployment::{boot_step, current_file, handover_file, implements, staged_binary, BootStep};
+    let dir = usdmd_node::persist::state_dir();
+    let current = std::fs::read_to_string(current_file(&dir, port)).ok(); // O1-INFINITY-REVIEWED: a program choice under 64 B
+    let handover = std::fs::read_to_string(handover_file(&dir, port)).ok(); // O1-INFINITY-REVIEWED: a program choice under 64 B
+    let step = boot_step(current.as_deref(), handover.as_deref(), |n| staged_binary(&dir, n).is_file(), implements);
+    match step {
+        BootStep::RunSelf => {
+            // the staged release, booting: marked first, so a crash from here on is told apart from one before the start
+            if let Some(name) = handover.as_deref().map(str::trim).and_then(|h| h.split(' ').next()).filter(|n| implements(n)) {
+                if let Err(e) = write_whole(&handover_file(&dir, port), &format!("{name} booting\n")) {
+                    eprintln!("[upgrade] ⛔ could not mark the handover to {name} as booting: {e}");
+                }
+                println!("[upgrade] this release implements {name}: taking over the halted state from the release before it");
+            }
+        }
+        BootStep::Forward(name) => {
+            let bin = staged_binary(&dir, &name);
+            println!("[upgrade] this data folder runs {name}: starting the staged release {}", bin.display());
+            let e = exec_in_place(&bin);
+            eprintln!("[upgrade] ⛔ the staged release for {name} could not be started ({e}): this release waits at the halt");
+            let _ = std::fs::remove_file(handover_file(&dir, port));
+        }
+        BootStep::RefuseStaged(name) => {
+            let bin = staged_binary(&dir, &name);
+            let aside = bin.with_extension("refused");
+            let _ = std::fs::rename(&bin, &aside);
+            let _ = std::fs::remove_file(handover_file(&dir, port));
+            eprintln!(
+                "[upgrade] ⛔ the staged release for {name} stopped before it took over this node's state: it is set aside at {} and this \
+                 release runs (it waits at the halt). Stage a release that implements {name} to upgrade.",
+                aside.display()
+            );
+        }
+        BootStep::RefuseStart(name) => {
+            eprintln!(
+                "[upgrade] ⛔ this data folder ({}) has crossed {name}, which this release does not implement, and no release is staged \
+                 for it: install or stage a release that implements {name}. Not starting (an older release never opens a newer one's folder).",
+                dir.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Once the node has loaded its state: a handover this release implements is settled — the folder has crossed into it (`current-<port>`),
+/// and every staged program no node needs any more is removed (the bound above): one this release implements that no node's
+/// `current-*` / `handover-*` names.
+fn staged_upgrade_settle(port: u16) {
+    use usdmd_node::deployment::{current_file, handover_file, implements, valid_deployment_name};
+    let dir = usdmd_node::persist::state_dir();
+    let Some(h) = std::fs::read_to_string(handover_file(&dir, port)).ok() else { return }; // O1-INFINITY-REVIEWED: a program choice under 64 B
+    let Some(name) = h.trim().split(' ').next().filter(|n| implements(n)).map(str::to_string) else { return };
+    if let Err(e) = write_whole(&current_file(&dir, port), &format!("{name}\n")) {
+        eprintln!("[upgrade] ⛔ could not record the crossing into {name}: {e} (the next start forwards here again)");
+        return;
+    }
+    let _ = std::fs::remove_file(handover_file(&dir, port));
+    println!("[upgrade] ✅ this node crossed into {name}: its state was taken over and every later start runs this release");
+    let up = dir.join("upgrades");
+    let Ok(entries) = std::fs::read_dir(&up) else { return };
+    let mut named = vec![name.clone()];
+    let mut staged = Vec::new();
+    for e in entries.flatten() {
+        let file = e.file_name().to_string_lossy().to_string();
+        if file.starts_with("current-") || file.starts_with("handover-") {
+            // O1-INFINITY-REVIEWED: one control file per node of this home (a program choice under 64 B)
+            if let Some(n) = std::fs::read_to_string(e.path()).ok().and_then(|t| t.split_whitespace().next().map(str::to_string)) {
+                named.push(n);
+            }
+        } else if e.path().is_dir() && valid_deployment_name(&file) {
+            staged.push(file);
+        }
+    }
+    for s in staged.iter().filter(|s| implements(s) && !named.contains(s)) {
+        let _ = std::fs::remove_dir_all(up.join(s));
+        println!("[upgrade] the staged program for {s} is no longer needed by any node here: removed");
+    }
+}
+
 fn run_serve() {
     use usdmd_node::rpc::RPC_DEFAULT_PORT;
 
@@ -219,6 +438,8 @@ fn run_serve() {
     if port != preferred {
         println!("[auto-port] preferred RPC port {preferred} busy — auto-selected free {port} (automated multi-node)");
     }
+    // STAGED UPGRADES: before this release opens the data folder, the release the folder crossed into (if not this one) starts instead.
+    staged_upgrade_at_boot(port);
     // GENESIS = DETERMINISTIC PER-NETWORK CONSTANT, NO COMMIT (user 2026-07-13). Genesis identity is PURELY
     // f(network) — this network's id prefix, with ZERO per-device / env input — so two FRESH devices on the same
     // network build a BYTE-IDENTICAL genesis and converge with no split BY CONSTRUCTION, and genesis records NO
@@ -245,6 +466,9 @@ fn run_serve() {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: usdmd_node::block::genesis_header_for_network(&params.genesis_parity_commit),
             tx_ids: vec![],
@@ -262,6 +486,12 @@ fn run_serve() {
             nullifier_proof: usdmd_node::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         },
         params,
     ) {
@@ -287,6 +517,15 @@ fn run_serve() {
     // node's identity (DB-272/DB-341: the one vote key) and its custody opening (§CZ-b). The in-process node (`serve.rs`) and
     // the journey simulator boot through the SAME function, so a simulated restart is this restart.
     // The persist door REFUSES (never wipes) an unreadable or foreign checkpoint; the daemon exits 97 so a skew is noticed.
+    // ⭐ PHONE-RAM SPILL: armed BEFORE the boot (the boot may already lay and cache programs), on every daemon path — the Tor
+    // runtime and the onion mesh (`serve_node_over_onion_mesh`, the rig's) alike. MEASURED why (m25 rig, 292c649c): armed only
+    // in `run_node_runtime`, the onion-mesh daemon never spilled (no `[program-spill]` line; program cache 581 MB in 12 programs).
+    usdmd_node::node_runtime::arm_program_spill(&usdmd_node::persist::state_dir(), port);
+    // ⛔ A-F257: the payment root's constants (the dummy payment and its all-dummy half-part) are built on their own thread from
+    // here, beside the boot, so the first payment block after a start proves at the later blocks' pace (MEASURED: 155-228 s
+    // first, 18-32 s later). The daemon only; the phone's in-process node (`serve.rs`) stays lazy.
+    // ⛔ A-F257 REDESIGN: the proofs are saved in the node's state folder and read back, verified, at the next start.
+    usdmd_node::node_runtime::spawn_root_prebuild(Some(usdmd_node::persist::state_dir()));
     let boot = {
         let (pk, _sk) = load_or_create_validator_key();
         match node.boot(&usdmd_node::persist::BootFiles::for_port(port), pubkey_id(&pk)) {
@@ -298,6 +537,8 @@ fn run_serve() {
         }
     };
     if boot.resumed {
+        // GRIND-RAMP-ON-RESTART (lane o1, 2026-12-02): the runtime serve builds grinds at once at full duty (serve.rs BOOT_RESUMED)
+        usdmd_node::serve::BOOT_RESUMED.store(true, std::sync::atomic::Ordering::SeqCst);
         println!("[persist] resumed committed checkpoint from ~/.usdmd-node/state-{port}.snap (height continues, no wipe)");
         println!("[da-census] retention sweep at boot: {} cover-shaped record(s) dropped, {} referenced record(s) kept", boot.swept.0, boot.swept.1);
         println!("[block-window] {} whole block(s) held on disk ({} KB) — the span this node serves peers from", boot.window.0, boot.window.1 / 1024);
@@ -404,6 +645,7 @@ where
 {
     use std::sync::{Arc, Mutex};
     use usdmd_node::node_runtime::NodeRuntime;
+    // (⭐ PHONE-RAM SPILL is armed before the boot, above, for every daemon path)
     // AUTO-PEER PERSISTENCE (no single point of failure): every peer this node has ever learned was loaded by the ONE
     // boot (`BootFiles::peers`, `~/.usdmd-node/known-peers-<port>.pd`), so it RE-DIALS survivors on restart — after one
     // successful join the pinned seed is never needed again. The runtime persists newly gossip-adopted peers back to it.
@@ -416,6 +658,8 @@ where
     // serve takes — a bulk ask can never serve a page shape the cell path would not.
     let bulk_slot = usdmd_node::transport::CellTransport::bulk_serve_slot(&transport);
     let rt = Arc::new(Mutex::new(NodeRuntime::new(node, transport)));
+    // STAGED UPGRADES: the state is loaded (and, for a staged release taking over, migrated): a handover to this release is settled.
+    staged_upgrade_settle(port);
     // SPEED L7: the height this node had SEEN final before it stopped is re-installed (bound to the chain it resumed),
     // and kept current from here on — a restart never takes back a figure a wallet already showed as final.
     // cons: none on any growth axis — ONE record of 48 B (8 magic + 8 height + 32 block id), rewritten whole each time
@@ -432,8 +676,49 @@ where
         let term_requested = usdmd_node::oscall::term_flag();
         let rt_term = rt_for_term_watcher.clone();
         let port_term = port;
+        // STAGED UPGRADES: the staged file last probed (its length and change time) and the answer, so a staged program is probed once
+        // per file the owner put there, never once a tick.
+        let mut probed: Option<((u64, std::time::SystemTime), bool)> = None;
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            // ⭐ STAGED UPGRADES (see `staged_upgrade_at_boot`): the fold or the producer stopped at an upgrade this release does not
+            // implement, and the owner staged a release that states it does — save as on a TERM, then start it in this process's place.
+            if let Some((name, h)) = usdmd_node::deployment::halted_for() {
+                let dir = usdmd_node::persist::state_dir();
+                let bin = usdmd_node::deployment::staged_binary(&dir, name);
+                let stamp = std::fs::metadata(&bin).ok().map(|m| (m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                let ready = match (stamp, probed) {
+                    (None, _) => false,
+                    (Some(s), Some((was, answer))) if s == was => answer,
+                    (Some(s), _) => {
+                        let answer = staged_states_it_implements(&bin, name);
+                        if !answer {
+                            eprintln!("[upgrade] ⛔ the program staged at {} does not state it implements {name}: not started", bin.display());
+                        }
+                        probed = Some((s, answer));
+                        answer
+                    }
+                };
+                if ready {
+                    eprintln!("[upgrade] {name} is in force from height {h}: saving, then starting the staged release {}", bin.display());
+                    let handover = usdmd_node::deployment::handover_file(&dir, port_term);
+                    let guard = rt_term.lock();
+                    match &guard {
+                        Ok(g) => g.node().persist_blocking(),
+                        Err(e) => eprintln!("[upgrade] ⛔ rt lock failed before the handover: {e} — the staged release starts from the last save"),
+                    }
+                    match write_whole(&handover, &format!("{name}\n")) {
+                        Ok(()) => {
+                            let e = exec_in_place(&bin); // returns only when it could not start
+                            eprintln!("[upgrade] ⛔ the staged release could not be started ({e}): this release waits at the halt");
+                            let _ = std::fs::remove_file(&handover);
+                        }
+                        Err(e) => eprintln!("[upgrade] ⛔ could not record the handover ({e}): this release waits at the halt"),
+                    }
+                    drop(guard);
+                    probed = probed.map(|(s, _)| (s, false)); // never retried on the same file: the owner stages again
+                }
+            }
             // File-based shutdown request: `touch <HOME>/.usdmd-node/shutdown-<port>` asks for a clean
             // save+exit — signal-free, so it cannot suffer the measured silent non-delivery of the
             // sigaction path (two live TERMs, zero handler lines). The file is consumed (removed) on exit.
@@ -831,19 +1116,17 @@ where
             let mut guard = usdmd_node::vote_guard::VoteGuard::for_node_vote_key();
             // Payment locks (spec §11 stage 1): the same key signs them, under its own write-ahead table beside the vote
             // guard's record — what this key locked reaches the disk before the signature, and a restart reads it back.
+            // ⭐⭐ FIN-STAGE S3: the lock table and the key go to the runtime, their one owner (the tick and a lock ask sign there)
             // ⭐⭐ BOND-REDESIGN: this thread owns every worker that signs with the identity; a provision is attached live below.
-            let mut id = usdmd_node::validator::LiveIdentity::current();
-            let mut lock_guard = usdmd_node::spend_lock::LockGuard::for_node_vote_key();
+            let mut id = usdmd_node::lock_vote::attach_identity(&rt);
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 if id.moved() {
-                    id = usdmd_node::validator::LiveIdentity::current();
-                    lock_guard = usdmd_node::spend_lock::LockGuard::for_node_vote_key();
-                    rt.lock().unwrap_or_else(|e| e.into_inner()).node_mut().set_own_validator_id(usdmd_node::pqauth::pubkey_id(&id.pk));
+                    id = usdmd_node::lock_vote::attach_identity(&rt);
                     eprintln!("[validator] the provisioned identity is live on this node (no restart)");
                 }
                 let _ = usdmd_node::vote_guard::vote_tick(&rt, &mut guard, &id.pk, &id.sk);
-                let _ = usdmd_node::spend_lock::lock_tick(&rt, &mut lock_guard, &id.pk, &id.sk);
+                let _ = rt.lock().unwrap_or_else(|e| e.into_inner()).lock_tick_here();
             }
         });
     }
@@ -1407,6 +1690,9 @@ fn main() {
     // The one TLS crypto provider, before any Tor code runs (see `arti_transport::install_tls_provider`): without it the
     // onion thread panicked and no node could publish its onion (every real-process journey of 2026-11-01).
     usdmd_node::arti_transport::install_tls_provider();
+    // A-F213e: rayon's global pool (a block's proof) built at the BLOCK tier before any parallel loop builds it with the defaults,
+    // so a runtime-lock holder (`thread_tier::Serving`) runs before it (`usdm_decider::thread_tier`).
+    let _ = usdm_decider::thread_tier::init_block_pool();
     // Sovereign-hosting run mode: `usdmd-node serve-sites [<site-root>]` binds the LOOPBACK sovereign
     // HTTP server (127.0.0.1:27752) and serves the node's chain-anchored dApp bundles to the local UI
     // (the wallet's dApp browser + Ion Swap launcher). This is the node-first deploy route (Pillar C).
@@ -1424,6 +1710,91 @@ fn main() {
     if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
         println!("usdmd-node v{}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    // ⭐ PROBE-V76 (2026-11-29; user: "prove all fixes you ever do quickly and cheaply"): `usdmd-node probe-v76 <checkpoint>` decodes a
+    // real pre-Solstice checkpoint through the frozen layout and runs the handoff door on it, exactly as `decode_checkpoint` would at
+    // boot — the SHIPPED binary is the proof, in seconds, with no test-crate compile (MEASURED: the `#[test]` form cost 45 min of compile
+    // to run 0.02 s). `MONEROUSD_NET=rig` judges a rig-written checkpoint by the rig's own table. Exit 0: migrates; 2: refused with the
+    // door's reason; 3: not a schema-76 layout at all. An operator's diagnostic: it reads the ONE constant-size checkpoint file named on
+    // the command line and writes nothing; no node state is built from it.
+    // O1-INFINITY-REVIEWED: the checkpoint is the node's own O(1) snapshot (a constant-size object, schema-fixed); the probe decodes
+    // it once and exits — no store, no replay, no term in height.
+    if args.iter().any(|a| a == "probe-v76") {
+        let Some(path) = args.iter().skip_while(|a| *a != "probe-v76").nth(1) else {
+            eprintln!("usage: usdmd-node probe-v76 <state-<port>.snap>");
+            std::process::exit(64);
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("probe-v76: cannot read {path}: {e}");
+                std::process::exit(66);
+            }
+        };
+        match postcard::from_bytes::<usdmd_node::legacy_v76::NodeSnapshotV76>(&bytes) {
+            Ok(old) => println!(
+                "probe-v76: {} bytes decode through the frozen layout: schema {}, chain length {}, anchor blue score {}, resume tip blue score {}, deployment window {}",
+                bytes.len(),
+                old.schema,
+                old.height,
+                old.blue_score,
+                old.resume_tip_score(),
+                old.peg.deployments().window
+            ),
+            Err(e) => println!("probe-v76: the frozen layout does not decode these bytes: {e}"),
+        }
+        match usdmd_node::legacy_v76::migrate_snapshot(&bytes) {
+            Ok(Some(new)) => {
+                println!(
+                    "probe-v76: MIGRATES at the handoff into schema {} at height {} (blue score {})",
+                    new.schema, new.height, new.blue_score
+                );
+                // F22: the chain the checkpoint names is the chain this binary derives — the resume refuses a foreign genesis
+                // (`node/persist.rs`), so the probe asks the same question in seconds
+                let net = std::env::var("MONEROUSD_NET").unwrap_or_else(|_| "testnet".to_string());
+                let own = usdmd_node::block::genesis_header_for_network(&usdmd_node::params::network_genesis_prefix(&net)).id();
+                if new.chain_id != [0u8; 32] && new.chain_id != *own.as_bytes() {
+                    println!(
+                        "probe-v76: the checkpoint names genesis {} but this binary derives {} on network {net}: the resume would refuse it as a foreign chain",
+                        usdmd_node::hash::Hash32(new.chain_id),
+                        own
+                    );
+                    std::process::exit(5);
+                }
+                println!("probe-v76: the checkpoint's chain is this binary's chain (genesis {own} on network {net})");
+                // F21: the sidecar files beside the snapshot cross too — the canon head and ring the resume reads
+                let snap = std::path::PathBuf::from(path);
+                match usdmd_node::persist::load_canon_ring(&snap) {
+                    Some((head, run)) => println!("probe-v76: the canon head beside it decodes: record index {}, {} linked ring record(s) read back", head.0, run.len()),
+                    None => {
+                        println!("probe-v76: NO canon head or ring decodes beside the snapshot: the canonical tag chain would restart empty at the handoff");
+                        std::process::exit(4);
+                    }
+                }
+                return;
+            }
+            Ok(None) => {
+                println!("probe-v76: NOT a schema-76 checkpoint this door recognises");
+                std::process::exit(3);
+            }
+            Err(why) => {
+                println!("probe-v76: the handoff door REFUSED it: {why}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // STAGED UPGRADES (lane eco, 2026-12-02): `usdmd-node --implements <deployment>` says whether THIS release implements that signalled
+    // deployment (its own table, deployment.rs) and starts nothing: exit 0 and `implements <name>: yes`, else exit 1 and `: no`. A node
+    // starts a staged release at an upgrade's height only on this answer.
+    if args.get(1).map(String::as_str) == Some("--implements") {
+        let name = args.get(2).map_or("", String::as_str);
+        let yes = usdmd_node::deployment::valid_deployment_name(name) && usdmd_node::deployment::implements(name);
+        println!("implements {name}: {}", if yes { "yes" } else { "no" });
+        std::process::exit(if yes { 0 } else { 1 });
+    }
+    // `usdmd-node stage <deployment> <binary>`: the owner's choice to run the next release from the height that deployment is in force.
+    if args.get(1).map(String::as_str) == Some("stage") {
+        std::process::exit(run_stage(&args));
     }
     if args.iter().any(|a| a == "stop") {
         std::process::exit(usdmd_node::lifecycle::stop());
@@ -1457,6 +1828,21 @@ fn main() {
     // last step before the launch release is built — writes the mainnet genesis anchor into that tree.
     if args.iter().any(|a| a == "launch-anchor") {
         std::process::exit(run_launch_anchor(&args));
+    }
+    // `usdmd-node launch-gen --to <address> --operators <file> --out <dir> --btc-usd X --xmr-usd Y [--amount SAT]`
+    // (usdm_ledger launch_gen, lane eco 2026-12-06): the launch files made by this very binary — a rig's one-seat launch
+    // (scratchpad/net/rig_launch.py) and the launch command run the same code the node verifies at boot.
+    if args.get(1).is_some_and(|a| a == "launch-gen") {
+        match usdmd_node::launch_gen::run(&args[2..]) {
+            Ok(line) => {
+                println!("{line}");
+                std::process::exit(0);
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        }
     }
     // `usdmd-node verify-release --sums SHA256SUMS --attestations DIR` (docs/INSTALL.md §1): every artifact's digest and
     // ≥ 2 distinct compiled-in builders' ML-DSA-65 attestations over this exact sums file, or exit 1 with the refusal.
@@ -1502,6 +1888,9 @@ fn main() {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
         header: genesis_header(),
         tx_ids: vec![],
@@ -1519,6 +1908,12 @@ fn main() {
         nullifier_proof: usdmd_node::block::NfBlockProof::default(),
         cover_transition: None,
         member_transition: None,
+        da_bundle: Vec::new(),
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
+        solstice_ledgers: Vec::new(),
     }) {
         Ok(n) => n,
         Err(e) => {
@@ -1688,6 +2083,9 @@ fn main() {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
                         header: genesis_header(),
                         tx_ids: vec![],
@@ -1705,6 +2103,12 @@ fn main() {
                         nullifier_proof: usdmd_node::block::NfBlockProof::default(),
                         cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+                        solstice_ledgers: Vec::new(),
                     })
                     .or_fatal("joiner genesis");
                     println!(

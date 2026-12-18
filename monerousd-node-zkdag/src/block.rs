@@ -11,6 +11,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash::Hash32;
 
+/// Postcard 1.1 encodes a byte slice and a sequence of u8 with the same length and
+/// contents. Send these columns to the codec as one slice, including inside a carried
+/// block or a stored window. Reopening a checkpoint needs no version or auxiliary cache.
+/// JSON keeps its sequence representation and still requires an array on input.
+pub(crate) mod byte_field {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            data.serialize(s)
+        } else {
+            s.serialize_bytes(data)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        if d.is_human_readable() {
+            Vec::deserialize(d)
+        } else {
+            serde_bytes::deserialize(d)
+        }
+    }
+}
+
 /// The canonical genesis header (version 1, no parents, zero roots, `BOOTSTRAP_WORK`). Exposed on the lib so
 /// BOTH the daemon `run_serve` AND the in-process [`crate::serve::run_in_process`] (the phone's own node) build
 /// the IDENTICAL genesis — a genesis match is the hard precondition for two nodes to share a chain.
@@ -41,6 +65,23 @@ pub fn genesis_header() -> BlockHeader {
         transitions_root: empty_transitions_root(),
         cover_seed_commit: crate::hash::Hash32::ZERO,
         member_ring_commit: crate::hash::Hash32::ZERO,
+        solstice_root: crate::hash::Hash32::ZERO,
+        solstice_pay: 0,
+        solstice_objects: crate::hash::Hash32::ZERO,
+        solstice_ledger_bind: 0,
+        pair_notes_root: crate::hash::Hash32::ZERO,
+        solstice_part_ios: Vec::new(),
+        solstice_part_ledger_ios: Vec::new(),
+        solstice_parts_root: Hash32::ZERO,
+        solstice_sidecars_root: Hash32::ZERO,
+        solstice_parts: 0,
+        solstice_ledger_tree_io: Hash32::ZERO,
+        solstice_part_da_roots: Vec::new(),
+        solstice_part_bodies: Vec::new(),
+        solstice_spacing_ms: 0,
+        solstice_part_sidecars: Vec::new(),
+        solstice_part_counts: Vec::new(),
+        solstice_held: 0,
         version: 1,
         parents: vec![],
         timestamp: 0,
@@ -332,6 +373,150 @@ pub struct BlockHeader {
     /// cons: 32 B per header, constant; headers are not retained, so zero permanent state.
     #[serde(default)]
     pub member_ring_commit: Hash32,
+    /// ⭐ SOLSTICE V2 (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md) — THE BLOCK'S SUCCINCT COMMITMENT:
+    /// `blake3(D ‖ P)`, `D` = `usdm_agg::span_fold_ssa::block_events_digest` of the block's items (what a span fold proof
+    /// states for this record, so a node holding no body checks the span's transition against the headers alone), `P` = the
+    /// hash of the span proof the block carries (zero when none). Bound into the id: a stripped or swapped proof, or other
+    /// items under the same id, is a different block. cons: 32 B a header, constant.
+    #[serde(default)]
+    pub solstice_root: Hash32,
+    /// ⭐ SOLSTICE V2-d — how many payments the block's ONE root covers (0 or a power of two ≤ `span_fold_ssa::PAY`; a
+    /// producer pads by repeating its last payment, which the fold makes lose). With `solstice_root` it is everything a node
+    /// holding no body needs to check a span proof (`span_fold_ssa::verify_span`). cons: 4 B a header.
+    #[serde(default)]
+    pub solstice_pay: u32,
+    /// ⭐ SOLSTICE V2-g — the block's objects digest (`usdm_agg::span_fold_ssa::objects_digest` of `Block::solstice_object_items`):
+    /// what a span proof binds the block's object region to. cons: 32 B a header.
+    #[serde(default)]
+    pub solstice_objects: Hash32,
+    /// ⭐ SOLSTICE V2-j (3) — the length of the block's ledger node's bind (`tree_ssa::LedgerStatement::bind`), so a node
+    /// holding no body lays the ledger kind's program and checks the ONE root (`block_tree(n)`, payments then ledger) by its
+    /// io. A wrong length only selects a program the root's own kind does not match: the block is refused. cons: 4 B a header.
+    #[serde(default)]
+    pub solstice_ledger_bind: u32,
+    /// ⭐ SOLSTICE D6′ — the header's commitment to the block's PAIR lane (`Block::pair_notes`), bound into the id like
+    /// `note_commitments_root`: a relay that stripped or swapped a pair note must produce a different block. cons: 32 B a header.
+    #[serde(default)]
+    pub pair_notes_root: Hash32,
+    /// ⭐ SOLSTICE SC5 (b) (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md) — the SUBTREE IO of each of the block's k parts
+    /// (`span_fold_ssa::part_io`, lifted), in part order: empty for a one-part block. The block door checks natively that they
+    /// recombine with the ledger and the payouts into the root's io (`recombine_io`), so every shard's span proof is checked
+    /// against its OWN part io here — shard proofs are independent, and a part's custodian needs no other shard's bodies. Bound into
+    /// the id. cons: k × 32 B a header (≤ 256 B at PARTS_MAX = 8).
+    #[serde(default)]
+    pub solstice_part_ios: Vec<Hash32>,
+    /// ⭐ SOLSTICE SC8 R3 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md 'SC8 R3') — each part's LEDGER io (`tree_ssa::ledger_io` of its
+    /// slot ledger's statement), in part order: empty for a one-part block. With `solstice_part_ios` and the payouts above the parts,
+    /// a node that holds only SOME parts recombines the root's io (`span_fold_ssa::recombine_io`, `tree_ssa::ledger_tree_io_of_ios`)
+    /// and checks only the parts it holds against their bodies (`node::solstice_root_recombines`). Bound into the id. FORMAT.
+    /// cons: k × 32 B a header.
+    #[serde(default)]
+    pub solstice_part_ledger_ios: Vec<Hash32>,
+    /// ⭐⭐ SOLSTICE SC8b step 4 — THE PARTS ROOT: one Merkle root over every part's header tuple (`part_tuple_leaf`: subtree io, ledger
+    /// io, DA root, body commitment, sidecar), so a header constant in k commits what the five per-part lists name; a part carries its
+    /// tuple and its path to it. ZERO for a one-part block. Bound into the id. FORMAT (Solstice).
+    #[serde(default)]
+    pub solstice_parts_root: Hash32,
+    /// ⭐ SC8b step 4e — the block's PART COUNT k, stated once (0 for a one-part block), so `parts_of` never reads a k-sized list's
+    /// length. Bound into the id. FORMAT (Solstice).
+    #[serde(default)]
+    pub solstice_parts: u32,
+    /// ⭐ SC8b step 4 — the block's LEDGER-TREE io (`tree_ssa::ledger_tree_io_of_ios` of the part ledger ios, eight u32 LE lanes): what
+    /// each part's ledger path tops at and its recombination path closes with. ZERO for a one-part block. Bound into the id.
+    #[serde(default)]
+    pub solstice_ledger_tree_io: Hash32,
+    /// ⭐⭐ SC8b 4e stage 3b — THE SIDECARS ROOT: one Merkle root (`parts_root`) over a wide block's k part SIDECAR digests
+    /// (`part_sidecar_digest`), ZERO for a one-part block. It is final as soon as the lanes are laid (before any proof), so the
+    /// cross-node accumulators fold it (`fold_lane_of`) and the three lane roots are rooted over it (`lane_sidecars`) — the parts root,
+    /// resealed after the ledger proofs, could not be folded at produce time. A carried part proves its digest to it by its path's
+    /// `sidecar_merkle` (`sidecar_holds`). Bound into the id. FORMAT (Solstice). SCALE: 32 B a header for any k; ⌈log₂ k⌉ × 33 B a
+    /// carried part. AI RESISTANT (b): a function of the header and the carried bytes.
+    #[serde(default)]
+    pub solstice_sidecars_root: Hash32,
+    /// ⭐ SOLSTICE SC8 R6a (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md 'R6 REFINED') — each part's PAIR LANE data-availability root
+    /// (`usdm_decider::da_whir::commitment_root` of the lane: the WHIR Reed–Solomon commitment B6 samples), in part order; empty for a
+    /// one-part block. Under the switch a payment's outputs ride the pair lanes (D6′), outside the record payload's DA, so once a part
+    /// reaches only its custodians its payees' notes must be sampled by every node against this root (`da_whir::
+    /// verify_sample_at_root`: no bundle travels). Bound into the id. FORMAT. cons: k × 32 B a header.
+    #[serde(default)]
+    pub solstice_part_da_roots: Vec<Hash32>,
+    /// ⭐⭐ SOLSTICE SC8 g3 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "SC8 g3 + g5") — each part's PAYMENT BODIES commitment
+    /// (`tx_bodies_commit` under the block's cover key over the part's bodies, `part_body_range`), in part order; empty for a one-part
+    /// block. The note transition's `bodies` then commits these k values and the tables (`carried_commit_parts`), so a node holding
+    /// some parts checks each of its parts' bodies against its own entry and the whole commitment against the header — the verdict a
+    /// whole holder reaches. Keyed by the cover key (as `bodies` is): an outsider cannot test a guessed transaction against it. Bound
+    /// into the id. FORMAT. cons: k × 32 B a header.
+    #[serde(default)]
+    pub solstice_part_bodies: Vec<Hash32>,
+    /// ⭐ SOLSTICE SC8 — the block spacing its epoch targets (the chain's ring, `Node::canon_k`: `spacing_of(k, seats)`), 0 for a one-part
+    /// epoch (today's `MESH_TARGET_SPACING_MS`). The DAA reads the MEDIAN of its window's statements (a lying producer moves one
+    /// sample, as a lying timestamp does), and the fold holds each to the ring (a wrong one is a misfit: its items lose). Bound into
+    /// the id. cons: 4 B a header.
+    #[serde(default)]
+    pub solstice_spacing_ms: u32,
+    /// ⭐ SOLSTICE SC8-g1 — each of a wide block's k parts' SIDECAR digest (`part_sidecar_digest`: its tag slice, its note-commitment
+    /// slice and its locator-tag slice), empty for a one-part block: what a custodian holding only its part checks that part
+    /// against. Bound into the id. cons: k × 32 B a header.
+    #[serde(default)]
+    pub solstice_part_sidecars: Vec<Hash32>,
+    /// ⭐ SOLSTICE SC3p — each part's payment count when the block's parts are its SHARDS' (lockstep: part j holds shard j's payments,
+    /// 0 … 32); EMPTY for D5's consecutive form (parts of 32 but the last, derived from `solstice_pay`). The root's tree is
+    /// `tree_ssa::tree_of_parts` of [`block_part_counts`]. Bound into the id. cons: 4 B a part.
+    #[serde(default)]
+    pub solstice_part_counts: Vec<u32>,
+    /// ⭐⭐ SOLSTICE OBJ-ROOM (docs/SC9-PADS-OBJECT-ROOM-DEEP-AUDIT-20261125.md) — a TIED block's part 0 HELD slots: its last
+    /// `solstice_held` slots are the dummy leaf (no body, no pad; `usdm_agg::pad_tie::TieInputs::held`), so their 8 lane cells each
+    /// carry the block's unstated tags (the reward's, the payouts', its objects', its unstated spends'). 0 for every other block.
+    /// It states the unstated tags' room, a count every holder already reads from the plain object items; never a real count.
+    /// Bound into the id (only when nonzero, so every block made before it keeps its id). cons: 8 B in the id preimage when set.
+    #[serde(default)]
+    pub solstice_held: u32,
+}
+
+/// ⭐ SC3p — the payments a part holds (`usdm_agg::tree_ssa::PART_PAYMENTS`, which this crate does not depend on; pinned equal in
+/// `node::agg_tree_tests`).
+pub const PART_PAYMENTS: usize = 32;
+
+/// ⭐⭐ SC8b 4e stage 3 — a header's STATED part counts (the padded lockstep form's: a stated list marks it): its list while the list
+/// stands, else — a header that states its part count k (`solstice_parts`) AND payments (`solstice_pay`, a padded busy block's 32 k) —
+/// k parts of `PART_PAYMENTS` slots (SC9: every padded part is its slots), else none (a one-part block, or D5's consecutive form, read by `block_part_counts`).
+#[must_use]
+pub fn stated_part_counts(h: &BlockHeader) -> Vec<u32> {
+    if !h.solstice_part_counts.is_empty() {
+        return h.solstice_part_counts.clone();
+    }
+    // a quiet wide block (no payments) states its part count for `parts_of` but no counts: its pay is zero, a padded busy block's 32 k
+    if h.solstice_parts > 0 && h.solstice_pay > 0 {
+        return vec![PART_PAYMENTS as u32; h.solstice_parts as usize];
+    }
+    Vec::new()
+}
+
+/// ⭐ U1h-B7 — part `j`'s STATED count in O(1) (what [`stated_part_counts`] gives at `j`, never its k-long list): its list entry
+/// while the list stands, else a padded busy block's `PART_PAYMENTS` slots, else none.
+#[must_use]
+pub fn stated_part_count(h: &BlockHeader, j: usize) -> Option<u32> {
+    if !h.solstice_part_counts.is_empty() {
+        return h.solstice_part_counts.get(j).copied();
+    }
+    (h.solstice_parts > 0 && h.solstice_pay > 0 && j < h.solstice_parts as usize).then_some(PART_PAYMENTS as u32)
+}
+
+/// ⭐ SC3p — a header's part counts: its stated ones, else D5's consecutive form from `solstice_pay` (parts of
+/// `tree_ssa::PART_PAYMENTS` but the last; one part for a block of ≤ 32).
+#[must_use]
+pub fn block_part_counts(h: &BlockHeader) -> Vec<usize> {
+    let stated = stated_part_counts(h);
+    if !stated.is_empty() {
+        return stated.iter().map(|c| *c as usize).collect();
+    }
+    let n = h.solstice_pay as usize;
+    let p = PART_PAYMENTS;
+    let mut v = vec![p; n / p];
+    if n % p != 0 || v.is_empty() {
+        v.push(n % p);
+    }
+    v
 }
 
 /// §RF-3 — THE ONE SPELLING of a header seed's commitment as the header's word: the 8 lanes of
@@ -403,10 +588,75 @@ pub fn transitions_root_of(
         // An unencodable transition commits a distinct marker, so it can never collide with a real one.
         Some(Err(_)) => buf.push(2),
     };
-    part(note.map(postcard::to_allocvec));
+    // ⭐ SOLSTICE SC8-L2 (A-F129): under the switch a ledger's proof is committed by its DIGEST form (`agg_commit_form`), so the
+    // envelope may carry that form instead of the proof and the commitment is the same either way (one encoding)
+    part(note.map(|nt| if crate::params::canon_live() { postcard::to_allocvec(&agg_commit_form(nt)) } else { postcard::to_allocvec(nt) }));
     part(cover.map(postcard::to_allocvec));
     part(member.map(postcard::to_allocvec));
     Hash32::hash(&buf)
+}
+
+/// ⭐ SOLSTICE SC8-L2 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md A-F129) — A LEDGER PROOF'S DIGEST FORM: the domain prefix then
+/// blake3 of the proof (`AGG_DIGEST_FORM_BYTES` in all). A proof already in that form is its own form; an empty proof (none
+/// carried) stays empty. A real proof is a postcard'd WHIR proof of tens of kilobytes, never this 50-byte shape.
+pub const AGG_DIGEST_FORM: &[u8] = b"MUSD/ledger-agg-digest/v1";
+/// The digest form's length.
+pub const AGG_DIGEST_FORM_BYTES: usize = AGG_DIGEST_FORM.len() + 32;
+
+/// Is `agg` a proof's digest form (a proof that left the common wire)?
+#[must_use]
+pub fn is_agg_digest_form(agg: &[u8]) -> bool {
+    agg.len() == AGG_DIGEST_FORM_BYTES && agg.starts_with(AGG_DIGEST_FORM)
+}
+
+/// `agg`'s digest form (see [`AGG_DIGEST_FORM`]).
+#[must_use]
+pub fn agg_digest_form(agg: &[u8]) -> Vec<u8> {
+    if agg.is_empty() || is_agg_digest_form(agg) {
+        return agg.to_vec();
+    }
+    let mut v = AGG_DIGEST_FORM.to_vec();
+    v.extend_from_slice(Hash32::hash(agg).as_bytes());
+    v
+}
+
+/// A note transition as the transitions commitment hashes it under the switch: its proof by digest form, the rest as carried.
+#[must_use]
+pub fn agg_commit_form(nt: &crate::note_transition::NoteTransition) -> crate::note_transition::NoteTransition {
+    crate::note_transition::NoteTransition { agg: agg_digest_form(&nt.agg), ..nt.clone() }
+}
+
+/// ⭐ SC8-L2 — DOES THIS BLOCK'S ROOT PROVE ITS LEDGERS? Under the switch, exactly when its header states payments: the door then
+/// verifies the one root against the header's io (`spend_evidence::block_spends_are_evidenced`, refused otherwise), whose ledger
+/// node proves every ledger's proof against the statement the native verify would check (`tree_ssa::prove_ledger_node` over
+/// `tree_ledger_stated`'s bind), and the fold credits only root-proven statements. The ONE predicate the envelope's strip and the
+/// native verify's acceptance of a digest form both read.
+#[must_use]
+pub fn root_proves_ledgers(h: &BlockHeader) -> bool {
+    crate::params::canon_live() && h.solstice_pay > 0
+}
+
+/// ⭐⭐ SOLSTICE SC8 g3 — THE COMMON GOSSIP'S FORM OF A WIDE BLOCK once parts travel to their custodians
+/// (`chain_timing::PARTS_TO_CUSTODIANS`): part 0 only (every node's); each part j ≥ 1 reaches its custodians by the part fetch (g5,
+/// `PartBody`), checked against its header sidecar there. `None` (the block as it is) for a one-part block, while the switch is off,
+/// or for a body that is already part 0 alone. Per node a block then costs the frame's fixed part plus the parts it custodies.
+fn parts_off_the_wire(block: &Block) -> Option<Block> {
+    if !(crate::chain_timing::PARTS_TO_CUSTODIANS && wide_lanes(block)) || held_part_list(block).len() <= 1 {
+        return None;
+    }
+    strip_to_parts(block, &|_| false)
+}
+
+/// ⭐ SC8-L2 — the envelope's form of a block: where its root proves its ledgers, every ledger's proof in digest form (the producer
+/// keeps its own block whole); otherwise the block as it is.
+fn ledgers_off_the_wire(block: &Block) -> Option<Block> {
+    if !root_proves_ledgers(&block.header) {
+        return None;
+    }
+    let off = |nt: &crate::note_transition::NoteTransition| crate::note_transition::NoteTransition { agg: agg_digest_form(&nt.agg), ..nt.clone() };
+    let strip = block.note_transition.as_ref().is_some_and(|nt| !nt.agg.is_empty() && !is_agg_digest_form(&nt.agg))
+        || block.solstice_ledgers.iter().any(|nt| !nt.agg.is_empty() && !is_agg_digest_form(&nt.agg));
+    strip.then(|| Block { note_transition: block.note_transition.as_ref().map(off), solstice_ledgers: block.solstice_ledgers.iter().map(off).collect(), ..block.clone() })
 }
 
 /// The transitions commitment of a block that carries none (genesis, idle blocks, header literals).
@@ -417,6 +667,732 @@ pub fn empty_transitions_root() -> Hash32 {
 /// THE ONE definition of a block's nullifier-tag commitment — used by the producer to SET
 /// `BlockHeader::nullifier_tags_root` and by every verifier to CHECK it, so the two can never drift.
 /// `blake3(tag0 ‖ tag1 ‖ …)` in the block's own tag order; an empty set commits `blake3("")`.
+/// ⭐ SOLSTICE SC8-g1 — PART j's SIDECAR DIGEST: its slice of the block's tag lane (`BLOCK_FIXED_NULLIFIER_COUNT` tags a part), of its
+/// note-commitment carrier (`BLOCK_FIXED_NOTE_COUNT` × `NOTE_COMMITMENT_BYTES` a part) and of its locator tags
+/// (`OLI_TAGS_PADDED_BYTES` a part), domain-separated by j; a slice past a lane's end reads empty.
+#[must_use]
+pub fn part_sidecar_digest(block: &Block, j: usize) -> Hash32 {
+    // ⭐ SC8 g3: the part's slices at its POSITION in this body (`part_pos`); the per-block note carrier stays indexed by the part
+    let p = part_pos(block, j).unwrap_or(usize::MAX / 2);
+    let at = |b: &[u8], w: usize, i: usize| -> Vec<u8> {
+        i.checked_mul(w).and_then(|a| b.get(a..(a + w).min(b.len()))).map(<[u8]>::to_vec).unwrap_or_default()
+    };
+    let slice = |b: &[u8], w: usize| -> Vec<u8> { at(b, w, p) };
+    let tw = crate::cover::BLOCK_FIXED_NULLIFIER_COUNT;
+    let tags: Vec<u8> = part_tags(block, j).map(|t| t.iter().flatten().copied().collect()).unwrap_or_default();
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"MONEROUSD-SC8-PART-SIDECAR-v1");
+    pre.extend_from_slice(&(j as u32).to_le_bytes());
+    for part in [
+        tags,
+        at(&block.note_commitments, crate::cover::BLOCK_FIXED_NOTE_COUNT * crate::cover::NOTE_COMMITMENT_BYTES, j),
+        slice(&block.oli_tags, OLI_TAGS_PADDED_BYTES),
+        slice(&block.pair_notes, crate::cover::PAIR_LANE_BYTES), // ⭐ SC8-g2: the part's own pair lane
+    ] {
+        pre.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        pre.extend_from_slice(&part);
+    }
+    Hash32::hash(&pre)
+}
+
+/// ⭐ SOLSTICE SC8-g1 — a block's per-part sidecar digests: one a part of a wide block (1 + `solstice_ledgers`), none for one part.
+#[must_use]
+pub fn part_sidecars_of(block: &Block) -> Vec<Hash32> {
+    if parts_of(block) <= 1 {
+        return Vec::new();
+    }
+    (0..parts_of(block)).map(|j| part_sidecar_digest(block, j)).collect()
+}
+
+/// ⭐⭐ SOLSTICE SC8 R5 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md 'SC8 R3' order) — a WIDE block's whole-lane root (the tag lane, the
+/// locator filing, the pair lane) under the switch: ONE domain-separated hash over its parts' sidecar digests (each binds its part's
+/// slices of all three, `part_sidecar_digest`), so a node holding only some parts checks those parts against their digests and the
+/// roots against the header's digests, and every node reaches the verdict a whole-block holder reaches (no split). A one-part block
+/// keeps its flat roots. FORMAT (inside the Solstice upgrade). SCALE: k digests a header, k ≤ PARTS_CEILING.
+#[must_use]
+pub fn wide_lane_root(domain: &[u8], sidecars: &[Hash32]) -> Hash32 {
+    let mut pre = b"MONEROUSD-SC8-WIDE-LANE-v1".to_vec();
+    pre.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    pre.extend_from_slice(domain);
+    pre.extend_from_slice(&(sidecars.len() as u32).to_le_bytes());
+    for d in sidecars {
+        pre.extend_from_slice(d.as_bytes());
+    }
+    Hash32::hash(&pre)
+}
+/// ⭐ SC8 R6a — a wide block's per-part pair-lane DA roots (one a part, none for one part): each part's lane slice committed by the
+/// WHIR DA (`da_whir::commitment_root`). `None` when a lane slice does not commit.
+#[must_use]
+pub fn part_da_roots_of(block: &Block) -> Option<Vec<Hash32>> {
+    if parts_of(block) <= 1 {
+        return Some(Vec::new());
+    }
+    // ⭐ SC8 g3: the producer's (whole) body only — a stripped body names the roots it does not hold from its header
+    if !block.held_parts.is_empty() {
+        return None;
+    }
+    (0..parts_of(block)).map(|j| part_pair(block, j).and_then(usdm_decider::da_whir::commitment_root).map(Hash32)).collect()
+}
+
+/// The three wide-lane domains.
+pub const WIDE_TAGS: &[u8] = b"tags";
+pub const WIDE_OLI: &[u8] = b"oli";
+pub const WIDE_PAIR: &[u8] = b"pair";
+/// Is `block` a WIDE block under the switch (its lanes rooted over its part sidecars)?
+#[must_use]
+pub fn wide_lanes(block: &Block) -> bool {
+    crate::params::canon_live() && parts_of(block) > 1
+}
+
+/// ⭐⭐ SOLSTICE SC9 (A-F130) — IS EVERY PART PADDED TO `PART_PAYMENTS` SLOTS WITH THE DUMMY PAYMENT (`tree_ssa::dummy_payment`)? The
+/// header then states slots, never a real count (`BlockHeader::solstice_part_counts` = `tree_ssa::padded_counts(k)`, `solstice_pay`
+/// = 32k), the real counts ride the body (`Block::part_reals`), the producer proves each part over its reals then the dummy
+/// (`node::prove_padded_parts`), and every holder recomputes the part ios the same way (`Node::solstice_block_parts`). Off until
+/// the whole of SC9's piece 3 is built. FORMAT when it turns. ⭐ TURNED 2026-11-24 (lane speed5-b4): the dummy, the seeded epoch
+/// trees, the body's real counts, the padded composer and plan, the holders' padded parts and the root tie are built (type-checked,
+/// not run). Still open beside it: SC9b (the span proof's tree counts), SC9c (the payout list's shape), a quiet block's root.
+pub const SC9_PADDING: bool = crate::chain_timing::PARTS_PADDED;
+
+/// ⭐⭐ U1h-B8b — DO A WIDE BLOCK'S PAYOUTS RIDE ITS PARTS? Each part's own openings in its path (`PartPath::payouts`, stripped with
+/// the part), the top alone block-wide (`Block::solstice_payouts`), each payout's note on its funding part's pair lane, and no
+/// `Class::ProverPayout` object in the credit set (the payout is paid by its part's record, U1h-B8c). A node then receives the
+/// payouts of the parts it holds only — never one a payment of the width. Read by the reach model
+/// (`scratchpad/scope/build/perfect-chain.reach.py`) to place the payout bytes; the code above is the form, unconditionally.
+pub const PAYOUTS_RIDE_PARTS: bool = true;
+
+/// Is `block` a padded block (SC9)? ⭐⭐ SC9-PADS: a padded body is a TIED one (its parts' ties ride it, `Block::part_ties`).
+#[must_use]
+pub fn is_padded(block: &Block) -> bool {
+    SC9_PADDING && crate::params::canon_live() && !block.part_ties.is_empty()
+}
+
+/// ⭐⭐ SC9-PADS — one carried part's tie data in a body: its listed leaves as canonical lanes — the paid merges' payout leaves (one
+/// a paid merge of a full part, level order), then the producer fee note's leaf (SC9-PADS-FEES: the part's fees reach its producer
+/// as a hidden note, `usdm_agg::pad_tie::producer_fee_leaf`). No count, no count commitment.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PartTieBody {
+    pub leaves: Vec<[u32; 8]>,
+}
+
+/// ⭐⭐ SC9-PADS — a full part's SLOTS and the payout leaves its tie lists (one a paid merge of `tree_of(32)`), as the ledger crate
+/// states them for the door; the node pins both equal to usdm-agg's (`pad::tests`, `tree_ssa::PART_PAYMENTS` and
+/// `span_fold_ssa::tied_leaf_count`), so a change of the tree shape is red there the day it lands.
+pub const PART_SLOTS: usize = 32;
+pub const TIED_LEAVES: usize = 32;
+/// The field's modulus (KoalaBear), for the door's canonical-lane check.
+pub const LANE_P: u32 = 0x7F00_0001;
+
+impl PartTieBody {
+    /// Is every lane canonical and the leaf list a full part's?
+    #[must_use]
+    pub fn well_formed(&self) -> bool {
+        self.leaves.len() == TIED_LEAVES && self.leaves.iter().all(|l| l.iter().all(|&x| x < LANE_P))
+    }
+}
+
+/// ⭐⭐ SOLSTICE SC8 g3 — THE LANE EVERY CROSS-NODE ACCUMULATOR FOLDS (A_tip, the sparse and cover-conf accumulators, the recent-fold
+/// ring, the fold base, its tally and its served pages): a WIDE block's header part sidecars (one 32-byte digest a part — the same
+/// on every node whatever parts its body carries), any other block's tag lane. A per-shard reader (the canon step, the respend fold,
+/// filing, the ledger door, the order book) reads the carried parts' own tags ([`part_tags`]), never this. Census S-FOLD-LANE.
+/// SCALE: k digests a wide block. AI RESISTANT (b): a function of the header alone.
+#[must_use]
+pub fn fold_lane_of<'a>(h: &BlockHeader, lane: &'a [[u8; 32]]) -> std::borrow::Cow<'a, [[u8; 32]]> {
+    // ⭐ SC8b 4e stage 3b: a header with no sidecar list folds its ONE sidecars root (`lane_sidecars`)
+    if crate::params::canon_live() && header_wide(h) {
+        std::borrow::Cow::Owned(lane_sidecars(h).iter().map(|d| d.0).collect())
+    } else {
+        std::borrow::Cow::Borrowed(lane)
+    }
+}
+
+/// ⭐ SC8b 4e stage 3b — does this HEADER name a wide block (a sidecar list of more than one, or — the list gone — a sidecars root)?
+#[must_use]
+pub fn header_wide(h: &BlockHeader) -> bool {
+    h.solstice_part_sidecars.len() > 1 || h.solstice_sidecars_root != Hash32::ZERO
+}
+
+/// ⭐ SC8b 4e stage 3b — a wide header's PART COUNT: its stated count, else its sidecar list's length (0 for a one-part header).
+#[must_use]
+pub fn header_parts(h: &BlockHeader) -> usize {
+    if h.solstice_parts > 0 {
+        h.solstice_parts as usize
+    } else {
+        h.solstice_part_sidecars.len()
+    }
+}
+
+/// ⭐ SC8b 4e stage 3b — WHAT A WIDE HEADER'S LANES ARE ROOTED OVER (the tag, filing and pair lane roots, `wide_lane_root`) and what
+/// the accumulators fold (`fold_lane_of`): its k sidecar digests while the list stands, else its ONE sidecars root, which commits
+/// them all. The same on every node whatever parts its body carries. SCALE: k digests, then one.
+#[must_use]
+pub fn lane_sidecars(h: &BlockHeader) -> std::borrow::Cow<'_, [Hash32]> {
+    // ⭐ SC8b stage 4: ROOT FIRST — a header that names a sidecars root is read by it alone (its producer's list, until the seal drops
+    // it, never decides a lane root or the fold: every node folds what a peer that never saw the list folds)
+    if h.solstice_sidecars_root != Hash32::ZERO {
+        std::borrow::Cow::Owned(vec![h.solstice_sidecars_root])
+    } else {
+        std::borrow::Cow::Borrowed(&h.solstice_part_sidecars)
+    }
+}
+
+/// ⭐ SC8b 4e stage 3b — is `digest` part `j`'s sidecar under this header: its list entry while the list stands, else a digest that
+/// reaches the sidecars root along the carried path's `sidecar_merkle`. Never an unproven digest.
+#[must_use]
+pub fn sidecar_holds(h: &BlockHeader, j: usize, path: Option<&PartPath>, digest: &Hash32) -> bool {
+    if h.solstice_sidecars_root == Hash32::ZERO {
+        return h.solstice_part_sidecars.get(j) == Some(digest);
+    }
+    h.solstice_sidecars_root != Hash32::ZERO
+        && j < header_parts(h)
+        && path.is_some_and(|p| parts_root_holds(&h.solstice_sidecars_root, digest, j, &p.sidecar_merkle))
+}
+
+/// ⭐ SC8b 4e stage 3b — the carried path of part `j` in this body (by its position), if any.
+#[must_use]
+pub fn carried_path(block: &Block, j: usize) -> Option<&PartPath> {
+    part_pos(block, j).and_then(|p| block.part_paths.get(p))
+}
+
+/// ⭐⭐ SC8b stage 4 — are a header's stated part counts DERIVABLE without its list (the padded form: k parts of `PART_PAYMENTS` slots
+/// from `solstice_parts` and `solstice_pay`)? Such a list is a second encoding of what the header already states.
+#[must_use]
+pub fn counts_derivable(h: &BlockHeader) -> bool {
+    !h.solstice_part_counts.is_empty() && {
+        let bare = BlockHeader { solstice_part_counts: Vec::new(), ..h.clone() };
+        stated_part_counts(&bare) == h.solstice_part_counts
+    }
+}
+
+/// ⭐⭐ SC8b stage 4 — does a header under a PARTS ROOT still carry a k-sized list (a part io, ledger io, DA root, body commitment or
+/// sidecar list, or derivable counts)? One consensus object has one encoding: the door refuses such a header.
+#[must_use]
+pub fn carries_part_lists(h: &BlockHeader) -> bool {
+    h.solstice_parts_root != Hash32::ZERO
+        && (!h.solstice_part_ios.is_empty()
+            || !h.solstice_part_ledger_ios.is_empty()
+            || !h.solstice_part_da_roots.is_empty()
+            || !h.solstice_part_bodies.is_empty()
+            || !h.solstice_part_sidecars.is_empty()
+            || counts_derivable(h))
+}
+
+/// [`fold_lane_of`] of a block.
+#[must_use]
+pub fn fold_lane(block: &Block) -> std::borrow::Cow<'_, [[u8; 32]]> {
+    fold_lane_of(&block.header, &block.nullifier_proof.padded_tags)
+}
+
+/// ⭐⭐ SOLSTICE SC8 g3 — a block's PART COUNT: the header's (its part sidecars) for a stripped body, else 1 + its further ledgers
+/// (a whole body, before or after its header is sealed). The ONE width every reader takes (never `1 + solstice_ledgers.len()`).
+#[must_use]
+pub fn parts_of(block: &Block) -> usize {
+    if block.held_parts.is_empty() {
+        1 + block.solstice_ledgers.len()
+    } else if block.header.solstice_parts > 0 {
+        block.header.solstice_parts as usize // ⭐ SC8b 4e: the header's stated count
+    } else {
+        block.header.solstice_part_sidecars.len().max(1)
+    }
+}
+
+/// ⭐ SC8 g3 — is this body whole (every part carried)?
+#[must_use]
+pub fn is_whole(block: &Block) -> bool {
+    block.held_parts.is_empty()
+}
+
+/// ⭐ SC8 g3 — part `j`'s POSITION among this body's carried parts (`None` when it is not carried or past the width).
+#[must_use]
+pub fn part_pos(block: &Block, j: usize) -> Option<usize> {
+    if j >= parts_of(block) {
+        return None;
+    }
+    if block.held_parts.is_empty() {
+        Some(j)
+    } else {
+        block.held_parts.iter().position(|&p| p as usize == j)
+    }
+}
+
+/// ⭐ SC8 g3 — does this body carry part `j`?
+#[must_use]
+pub fn holds_part(block: &Block, j: usize) -> bool {
+    part_pos(block, j).is_some()
+}
+
+/// ⭐ SC8 g3 — the parts this body carries, in order.
+#[must_use]
+pub fn held_part_list(block: &Block) -> Vec<usize> {
+    if block.held_parts.is_empty() {
+        (0..parts_of(block)).collect()
+    } else {
+        block.held_parts.iter().map(|&p| p as usize).collect()
+    }
+}
+
+/// ⭐ SC8 g3 — part `j`'s spend-tag slice (`BLOCK_FIXED_NULLIFIER_COUNT` tags), when carried. A ONE-part block's whole lane.
+#[must_use]
+pub fn part_tags(block: &Block, j: usize) -> Option<&[[u8; 32]]> {
+    let p = part_pos(block, j)?;
+    if parts_of(block) == 1 {
+        return Some(&block.nullifier_proof.padded_tags);
+    }
+    let w = crate::cover::BLOCK_FIXED_NULLIFIER_COUNT;
+    block.nullifier_proof.padded_tags.get(w * p..w * (p + 1))
+}
+
+/// ⭐ SC8 g3 — part `j`'s locator filing slice (`OLI_TAGS_PADDED_BYTES`), when carried. A ONE-part block's whole filing.
+#[must_use]
+pub fn part_oli(block: &Block, j: usize) -> Option<&[u8]> {
+    let p = part_pos(block, j)?;
+    if parts_of(block) == 1 {
+        return Some(&block.oli_tags);
+    }
+    let w = OLI_TAGS_PADDED_BYTES;
+    // a slice past the filing's end reads empty (`part_sidecar_digest`'s rule)
+    Some(block.oli_tags.get(w * p..(w * (p + 1)).min(block.oli_tags.len())).unwrap_or(&[]))
+}
+
+/// ⭐ SC8 g3 — part `j`'s pair lane (`PAIR_LANE_BYTES`), when carried.
+#[must_use]
+pub fn part_pair(block: &Block, j: usize) -> Option<&[u8]> {
+    let p = part_pos(block, j)?;
+    let w = crate::cover::PAIR_LANE_BYTES;
+    block.pair_notes.get(w * p..w * (p + 1))
+}
+
+/// ⭐ SC8 g3 — part `j`'s ledger (part 0 the block's note transition, part j ≥ 1 its further ledger), when carried.
+#[must_use]
+pub fn part_ledger(block: &Block, j: usize) -> Option<&crate::note_transition::NoteTransition> {
+    let p = part_pos(block, j)?;
+    if j == 0 {
+        block.note_transition.as_ref()
+    } else {
+        block.solstice_ledgers.get(p.checked_sub(1)?)
+    }
+}
+
+/// ⭐ SC8 g3 — the range of `tx_bodies` that is part `j`'s, by the header's part counts over the CARRIED parts in order (a body
+/// without stated counts is one part: every body). `None` when part `j` is not carried or the counts do not cover the bodies.
+#[must_use]
+pub fn part_body_range(block: &Block, j: usize) -> Option<core::ops::Range<usize>> {
+    let counts = &block.header.solstice_part_counts;
+    if counts.is_empty() && block.part_ties.is_empty() {
+        return (j == 0).then(|| 0..block.tx_bodies.len());
+    }
+    holds_part(block, j).then_some(())?;
+    let mut at = 0usize;
+    for q in held_part_list(block) {
+        let c = part_real_count(block, q)?;
+        if q == j {
+            return (at + c <= block.tx_bodies.len()).then_some(at..at + c);
+        }
+        at += c;
+    }
+    None
+}
+
+/// ⭐⭐ SC9-PADS — the number of body ENTRIES carried part `j` holds: its header count, which under the pads is its SLOTS (a tied
+/// body carries every slot, reals then pads), so no reader of a body learns a real count from it. `None` for a part not carried.
+/// ⭐⭐ OBJ-ROOM: part 0 of a block with held slots carries its slots LESS them (`BlockHeader::solstice_held`: the held slots are the
+/// dummy and have no body); `None` when the header holds more than the part's slots.
+#[must_use]
+pub fn part_real_count(block: &Block, j: usize) -> Option<usize> {
+    part_pos(block, j)?;
+    let c = block_part_counts(&block.header).get(j).copied().or_else(|| (parts_of(block) == 1).then_some(block.tx_bodies.len()))?;
+    if j == 0 {
+        c.checked_sub(block.header.solstice_held as usize)
+    } else {
+        Some(c)
+    }
+}
+
+/// ⭐⭐ OBJ-ROOM — part 0's held slots by the header (0 for any block that holds none).
+#[must_use]
+pub fn tied_held(h: &BlockHeader) -> usize {
+    h.solstice_held as usize
+}
+
+/// ⭐⭐ SOLSTICE SC8 g3 — THE STRIP: `block` carrying only the parts `keep` names among those it carries (part 0 always), in the
+/// compact layout [`Block::held_parts`] describes. `None` for a body whose part slices or counts do not have their shape (never a
+/// guessed strip). A one-part block, or a strip that keeps every carried part, is the body as it is.
+#[must_use]
+pub fn strip_to_parts(block: &Block, keep: &dyn Fn(usize) -> bool) -> Option<Block> {
+    let k = parts_of(block);
+    if k <= 1 {
+        return Some(block.clone());
+    }
+    let have = held_part_list(block);
+    let want: Vec<usize> = have.iter().copied().filter(|&j| j == 0 || keep(j)).collect();
+    if want.len() == have.len() {
+        return Some(block.clone());
+    }
+    let mut out = Block {
+        nullifier_proof: NfBlockProof { padded_tags: Vec::new(), ..block.nullifier_proof.clone() },
+        oli_tags: Vec::new(),
+        pair_notes: Vec::new(),
+        solstice_ledgers: Vec::new(),
+        tx_bodies: Vec::new(),
+        held_parts: want.iter().map(|&j| j as u32).collect(),
+        // ⭐ SC8b: the kept parts' paths, by their new positions (a whole body's paths are one a part)
+        part_paths: if block.part_paths.len() == have.len() {
+            want.iter().filter_map(|&j| have.iter().position(|&q| q == j).and_then(|p| block.part_paths.get(p).cloned())).collect()
+        } else {
+            Vec::new()
+        },
+        // ⭐⭐ SC9-PADS: the kept parts' ties (by their new positions)
+        part_ties: if block.part_ties.len() == have.len() {
+            want.iter().filter_map(|&j| have.iter().position(|&q| q == j).and_then(|p| block.part_ties.get(p).cloned())).collect()
+        } else {
+            Vec::new()
+        },
+        ..block.clone()
+    };
+    // a stripped body names its width by its header: a whole body's header must already name it
+    if header_parts(&block.header) != k {
+        return None; // ⭐ SC8b 4e stage 3b: the header's stated width (its list's, while it stands)
+    }
+    for &j in &want {
+        out.nullifier_proof.padded_tags.extend_from_slice(part_tags(block, j)?);
+        out.oli_tags.extend_from_slice(part_oli(block, j)?);
+        out.pair_notes.extend_from_slice(part_pair(block, j)?);
+        if j > 0 {
+            out.solstice_ledgers.push(part_ledger(block, j)?.clone());
+        }
+        if let Some(r) = part_body_range(block, j) {
+            out.tx_bodies.extend_from_slice(&block.tx_bodies[r]);
+        }
+    }
+    Some(out)
+}
+
+/// ⭐⭐ SOLSTICE SC8b step 4 — ONE PART's HEADER TUPLE as a Merkle leaf: its subtree io, its slot ledger io, its pair-lane DA root, its
+/// body commitment and its sidecar digest (the five values a wide header lists today, one a part), domain-separated by blake3. A
+/// header constant in k commits these through [`parts_root`]; a part carries its tuple and [`parts_root_path`]'s siblings.
+#[must_use]
+pub fn part_tuple_leaf(io: &Hash32, ledger_io: &Hash32, da_root: &Hash32, bodies: &Hash32, sidecar: &Hash32) -> Hash32 {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/sc8b/part-tuple/v1");
+    for x in [io, ledger_io, da_root, bodies, sidecar] {
+        h.update(x.as_bytes());
+    }
+    Hash32(*h.finalize().as_bytes())
+}
+
+fn parts_node(l: &Hash32, r: &Hash32) -> Hash32 {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/sc8b/parts-node/v1");
+    h.update(l.as_bytes());
+    h.update(r.as_bytes());
+    Hash32(*h.finalize().as_bytes())
+}
+
+/// ⭐ SC8b step 4 — THE PARTS ROOT over a wide block's part tuples (`part_tuple_leaf`, in part order): a binary Merkle tree whose odd
+/// tail is promoted unchanged (the count is bound by the header's part counts, so no duplicate-last ambiguity). `Hash32::ZERO` for none.
+/// SCALE: one hash in the header for any k.
+#[must_use]
+pub fn parts_root(leaves: &[Hash32]) -> Hash32 {
+    if leaves.is_empty() {
+        return Hash32::ZERO;
+    }
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        level = level.chunks(2).map(|c| if c.len() == 2 { parts_node(&c[0], &c[1]) } else { c[0] }).collect();
+    }
+    level[0]
+}
+
+/// ⭐ SC8b step 4 — part `j`'s Merkle path to [`parts_root`]: at each level its sibling (`None` where its node is an odd tail,
+/// promoted). `None` past the leaves. SCALE: O(log₂ k) hashes a carried part.
+#[must_use]
+pub fn parts_root_path(leaves: &[Hash32], j: usize) -> Option<Vec<Option<Hash32>>> {
+    if j >= leaves.len() {
+        return None;
+    }
+    let (mut level, mut idx) = (leaves.to_vec(), j);
+    let mut out = Vec::new();
+    while level.len() > 1 {
+        out.push(level.get(idx ^ 1).copied().filter(|_| (idx ^ 1) < level.len()));
+        level = level.chunks(2).map(|c| if c.len() == 2 { parts_node(&c[0], &c[1]) } else { c[0] }).collect();
+        idx /= 2;
+    }
+    Some(out)
+}
+
+/// ⭐ SC8b step 4 — does part `j`'s leaf reach `root` along `path` (its side at each level read from `j`'s bits)?
+#[must_use]
+pub fn parts_root_holds(root: &Hash32, leaf: &Hash32, j: usize, path: &[Option<Hash32>]) -> bool {
+    let (mut cur, mut idx) = (*leaf, j);
+    for sib in path {
+        cur = match sib {
+            Some(s) if idx % 2 == 1 => parts_node(s, &cur),
+            Some(s) => parts_node(&cur, s),
+            None => cur,
+        };
+        idx /= 2;
+    }
+    cur == *root
+}
+
+/// ⭐⭐ SC8b step 4d — part `j`'s header TUPLE when a carried path PROVES it against the header's parts root (`parts_root_holds` over
+/// `part_tuple_leaf` of the tuple); `None` without a path, a parts root, or a tuple that does not reach it. The readers take a part's
+/// value from the header's list while the list stands, else from this — never from an unproven tuple.
+#[must_use]
+pub fn proven_tuple(header: &BlockHeader, j: usize, path: Option<&PartPath>) -> Option<[Hash32; 5]> {
+    let p = path?;
+    if header.solstice_parts_root == Hash32::ZERO {
+        return None;
+    }
+    let t = &p.tuple;
+    let leaf = part_tuple_leaf(&t[0], &t[1], &t[2], &t[3], &t[4]);
+    parts_root_holds(&header.solstice_parts_root, &leaf, j, &p.merkle).then_some(p.tuple)
+}
+
+/// ⭐ SC8b 4e stage 3b — WHICH LEVELS of part `j`'s path to a k-leaf `parts_root` hold a sibling (`false`: an odd tail, promoted): a
+/// function of (k, j) alone, so a path travels as its siblings only and its shape is the reader's own.
+#[must_use]
+pub fn parts_path_shape(k: usize, j: usize) -> Vec<bool> {
+    let (mut n, mut idx, mut out) = (k, j, Vec::new());
+    while n > 1 {
+        out.push((idx ^ 1) < n);
+        n = n.div_ceil(2);
+        idx /= 2;
+    }
+    out
+}
+
+/// ⭐ SC8b 4e stage 3b — a part's TUPLE PROOF as a flat hash list (its five tuple values, then the siblings of its path to the parts
+/// root, in level order): what a part-lane sample answer carries when the header lists no DA root (`Node::apply_da_chunk_resp`).
+#[must_use]
+pub fn tuple_proof_flat(path: &PartPath) -> Vec<Hash32> {
+    path.tuple.iter().copied().chain(path.merkle.iter().flatten().copied()).collect()
+}
+
+/// ⭐ SC8b 4e stage 3b — part `j`'s DA root from a flat tuple proof, only when its tuple reaches `parts_root` along a path of the
+/// shape a k-part header gives part j (`parts_path_shape`). `None` for any other list.
+#[must_use]
+pub fn da_root_from_tuple_proof(parts_root: &Hash32, k: usize, j: usize, flat: &[Hash32]) -> Option<Hash32> {
+    if j >= k || *parts_root == Hash32::ZERO {
+        return None;
+    }
+    let shape = parts_path_shape(k, j);
+    let sibs = shape.iter().filter(|&&s| s).count();
+    if flat.len() != 5 + sibs {
+        return None;
+    }
+    let t = [flat[0], flat[1], flat[2], flat[3], flat[4]];
+    let mut it = flat[5..].iter();
+    let path: Vec<Option<Hash32>> = shape.iter().map(|&s| if s { it.next().copied() } else { None }).collect();
+    let leaf = part_tuple_leaf(&t[0], &t[1], &t[2], &t[3], &t[4]);
+    parts_root_holds(parts_root, &leaf, j, &path).then_some(t[2])
+}
+
+/// ⭐ SC8b step 4d — part `j`'s header value `which` (0 io, 1 ledger io, 2 DA root, 3 body commitment, 4 sidecar): the header's list
+/// entry while it stands, else the carried path's proven tuple.
+#[must_use]
+pub fn part_value(list: &[Hash32], j: usize, which: usize, tuple: Option<&[Hash32; 5]>) -> Option<Hash32> {
+    list.get(j).copied().or_else(|| tuple.map(|t| t[which]))
+}
+
+#[cfg(test)]
+mod sc8b_parts_root_tests {
+    use super::*;
+
+    /// ⭐ SC8b 4e stage 3b — for every k ≤ 33 and every part: a part's sidecar reaches the header's sidecars root by its path and its
+    /// tuple proof names its DA root to the parts root; a changed digest, a changed tuple value, another part's index, a dropped or an
+    /// extra sibling are each refused (a header with its list gone never takes an unproven value).
+    #[test]
+    fn sc8b_sidecar_path_and_tuple_proof_hold_and_every_tamper_is_refused() {
+        let h = |x: u64| Hash32::hash(&x.to_le_bytes());
+        for k in 2..=33usize {
+            let digests: Vec<Hash32> = (0..k as u64).map(|j| h(900 + j)).collect();
+            let tuples: Vec<[Hash32; 5]> = (0..k as u64).map(|j| [h(j), h(100 + j), h(200 + j), h(300 + j), h(900 + j)]).collect();
+            let leaves: Vec<Hash32> = tuples.iter().map(|t| part_tuple_leaf(&t[0], &t[1], &t[2], &t[3], &t[4])).collect();
+            let mut hd = genesis_header();
+            hd.solstice_parts = k as u32;
+            hd.solstice_parts_root = parts_root(&leaves);
+            hd.solstice_sidecars_root = parts_root(&digests);
+            assert!(header_wide(&hd) && header_parts(&hd) == k && lane_sidecars(&hd).as_ref() == [hd.solstice_sidecars_root]);
+            for j in 0..k {
+                let path = PartPath {
+                    tuple: tuples[j],
+                    merkle: parts_root_path(&leaves, j).unwrap(),
+                    sidecar_merkle: parts_root_path(&digests, j).unwrap(),
+                    ..Default::default()
+                };
+                assert_eq!(parts_path_shape(k, j), path.merkle.iter().map(Option::is_some).collect::<Vec<_>>(), "k {k} j {j}");
+                assert!(sidecar_holds(&hd, j, Some(&path), &digests[j]), "k {k} j {j}");
+                assert!(!sidecar_holds(&hd, j, Some(&path), &h(7)), "a changed digest, k {k} j {j}");
+                assert!(!sidecar_holds(&hd, j, None, &digests[j]), "no path, k {k} j {j}");
+                assert!(!sidecar_holds(&hd, (j + 1) % k, Some(&path), &digests[j]), "another index, k {k} j {j}");
+                let flat = tuple_proof_flat(&path);
+                assert_eq!(da_root_from_tuple_proof(&hd.solstice_parts_root, k, j, &flat), Some(tuples[j][2]), "k {k} j {j}");
+                for w in 0..5 {
+                    let mut bad = flat.clone();
+                    // A constant replacement matched the original at j=11, w=0.
+                    bad[w].0[0] ^= 1;
+                    assert_ne!(bad[w], flat[w]);
+                    assert_eq!(da_root_from_tuple_proof(&hd.solstice_parts_root, k, j, &bad), None, "tuple value {w}, k {k} j {j}");
+                }
+                assert_eq!(da_root_from_tuple_proof(&hd.solstice_parts_root, k, (j + 1) % k, &flat), None, "another index, k {k} j {j}");
+                if flat.len() > 5 {
+                    assert_eq!(da_root_from_tuple_proof(&hd.solstice_parts_root, k, j, &flat[..flat.len() - 1]), None, "a dropped sibling");
+                }
+                let mut extra = flat.clone();
+                extra.push(h(12));
+                assert_eq!(da_root_from_tuple_proof(&hd.solstice_parts_root, k, j, &extra), None, "an extra sibling, k {k} j {j}");
+            }
+        }
+    }
+
+    /// ⭐ SC8b step 4 — every part's tuple reaches the parts root along its path, for every k ≤ 33; a changed field, a wrong index or a
+    /// dropped sibling does not.
+    #[test]
+    fn sc8b_every_part_tuple_reaches_the_parts_root_and_a_changed_one_does_not() {
+        let h = |x: u64| Hash32::hash(&x.to_le_bytes());
+        for k in 1..=33u64 {
+            let leaves: Vec<Hash32> = (0..k).map(|j| part_tuple_leaf(&h(j), &h(100 + j), &h(200 + j), &h(300 + j), &h(400 + j))).collect();
+            let root = parts_root(&leaves);
+            for j in 0..k as usize {
+                let path = parts_root_path(&leaves, j).expect("a path");
+                assert!(parts_root_holds(&root, &leaves[j], j, &path), "⛔ part {j} of {k} does not reach its root");
+                let moved = part_tuple_leaf(&h(j as u64), &h(100 + j as u64), &h(999), &h(300 + j as u64), &h(400 + j as u64));
+                assert!(!parts_root_holds(&root, &moved, j, &path), "⛔ a changed DA root reached the root");
+                if k > 1 {
+                    assert!(!parts_root_holds(&root, &leaves[j], (j + 1) % k as usize, &path) || leaves[j] == leaves[(j + 1) % k as usize], "⛔ a wrong index reached the root");
+                }
+            }
+        }
+    }
+}
+
+/// ⭐ SC8b — one carried part's recombination path (`Block::part_paths`): its steps `(sibling io, right child, payout)` as eight u32
+/// lanes each, the ledger merge's payout, and its slot ledger's steps in the ledger tree `(sibling io, right child)` (unpaid).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartPath {
+    pub steps: Vec<(Option<[u32; 8]>, bool, [u32; 8])>,
+    pub top: [u32; 8],
+    pub ledger: Vec<(Option<[u32; 8]>, bool)>,
+    /// ⭐ SC8b step 4c — the part's header tuple (`part_tuple_leaf`'s five values: subtree io, ledger io, DA root, body commitment,
+    /// sidecar) and its Merkle path to the header's parts root (`parts_root_path`), sealed by `Block::seal_parts_root`.
+    #[serde(default)]
+    pub tuple: [Hash32; 5],
+    #[serde(default)]
+    pub merkle: Vec<Option<Hash32>>,
+    /// ⭐ SC8b 4e stage 3b — the part's sidecar digest's Merkle path to the header's sidecars root (`parts_root_path` over the k
+    /// digests), sealed by `Block::seal_sidecars_root`.
+    #[serde(default)]
+    pub sidecar_merkle: Vec<Option<Hash32>>,
+    /// ⭐⭐ U1h-B8b — THE PART's OWN PAYOUT OPENINGS: its in-part paid merges' (`tree_ssa::split_payout_indices`, level order; c − 1
+    /// for a part of c slots, a zero entry an unclaimed merge), or empty when the part names none. They ride the part (stripped with
+    /// it), so a node holds the openings of its held parts only — never one a payment of the block's width. Not bound into the id:
+    /// the part's subtree io absorbs them (`span_fold_ssa::part_io`), and that io is the part's tuple under the header's parts root,
+    /// so a moved opening refuses the part (`Node::solstice_root_recombines`). The block's top payout is `top` above, and the body's
+    /// `Block::solstice_payouts` names it once. FORMAT (Solstice). SCALE: ≤ `PART_PAYMENTS` − 1 × 32 B a carried part.
+    #[serde(default)]
+    pub payouts: Vec<[u8; 32]>,
+}
+
+/// ⭐⭐ SOLSTICE SC8 g5 — ONE PART of a wide block, as a part fetch carries it: its tag slice, filing slice, pair lane, ledger (part
+/// j ≥ 1) and payment bodies. Checked by [`merge_part`] against the header's sidecar for the part before it is kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartBody {
+    pub part: u32,
+    pub tags: Vec<[u8; 32]>,
+    pub oli: Vec<u8>,
+    pub pair: Vec<u8>,
+    pub ledger: Option<crate::note_transition::NoteTransition>,
+    pub bodies: Vec<Vec<u8>>,
+    /// ⭐ SC8b — the part's recombination path (`Block::part_paths`), when the serving body carries one.
+    #[serde(default)]
+    pub path: Option<PartPath>,
+    /// ⭐⭐ SC9-PADS — the part's tie data (`Block::part_ties`), when the serving body is tied.
+    #[serde(default)]
+    pub tie: Option<PartTieBody>,
+}
+
+/// ⭐ SC8 g5 — part `j` of `block` as a fetch answers it (`None` when the body does not carry it, or for part 0, which every node
+/// holds).
+#[must_use]
+pub fn part_body_of(block: &Block, j: usize) -> Option<PartBody> {
+    if j == 0 || parts_of(block) <= 1 {
+        return None;
+    }
+    Some(PartBody {
+        part: j as u32,
+        tags: part_tags(block, j)?.to_vec(),
+        oli: part_oli(block, j)?.to_vec(),
+        pair: part_pair(block, j)?.to_vec(),
+        ledger: Some(part_ledger(block, j)?.clone()),
+        bodies: block.tx_bodies.get(part_body_range(block, j)?)?.to_vec(),
+        path: part_pos(block, j).and_then(|p| block.part_paths.get(p).cloned()),
+        tie: part_pos(block, j).and_then(|p| block.part_ties.get(p).cloned()),
+    })
+}
+
+/// ⭐⭐ SC8 g5 — take a fetched part into a stripped body: kept only when its slices hash to the header's sidecar for that part, its
+/// pair lane to the header's part DA root, and its bodies number the header's count for it. `false` (nothing changed) otherwise, or
+/// when the body already carries it. A whole body never changes.
+pub fn merge_part(block: &mut Block, got: PartBody) -> bool {
+    let j = got.part as usize;
+    let k = parts_of(block);
+    if block.held_parts.is_empty() || j == 0 || j >= k || holds_part(block, j) {
+        return false;
+    }
+    let tw = crate::cover::BLOCK_FIXED_NULLIFIER_COUNT;
+    // ⭐ SC8b 4d: the part's header values from the header's lists while they stand, else its path's tuple proven to the parts root
+    let tuple = proven_tuple(&block.header, j, got.path.as_ref());
+    let bodies_c = part_value(&block.header.solstice_part_bodies, j, 3, tuple.as_ref());
+    // ⭐ SC9: the part's bodies are the ones the header commits for it (their count is theirs: the header states slots)
+    let bodies_ok = bodies_c.is_some_and(|c| Hash32(tx_bodies_commit(block.cover_key.as_ref(), &got.bodies)) == c)
+        || (bodies_c.is_none() && got.bodies.len() == block_part_counts(&block.header).get(j).copied().unwrap_or(0));
+    if got.tags.len() != tw
+        || got.pair.len() != crate::cover::PAIR_LANE_BYTES
+        || got.oli.len() != OLI_TAGS_PADDED_BYTES
+        || got.ledger.is_none()
+        || !bodies_ok
+        || part_value(&block.header.solstice_part_da_roots, j, 2, tuple.as_ref())
+            != usdm_decider::da_whir::commitment_root(&got.pair).map(Hash32)
+    {
+        return false;
+    }
+    // the part's position among the carried ones after the merge
+    let p = block.held_parts.iter().position(|&q| q as usize > j).unwrap_or(block.held_parts.len());
+    let mut held = block.held_parts.clone();
+    held.insert(p, j as u32);
+    let mut out = Block { held_parts: held, ..block.clone() };
+    let at_tags = tw * p;
+    out.nullifier_proof.padded_tags.splice(at_tags..at_tags, got.tags.iter().copied());
+    // the filing: every part of a wide block files exactly `OLI_TAGS_PADDED_BYTES` (`uniform_ledger_filing`, 256 records)
+    let ow = OLI_TAGS_PADDED_BYTES;
+    if out.oli_tags.len() != ow * block.held_parts.len() {
+        return false;
+    }
+    out.oli_tags.splice(ow * p..ow * p, got.oli.iter().copied());
+    let pw = crate::cover::PAIR_LANE_BYTES;
+    out.pair_notes.splice(pw * p..pw * p, got.pair.iter().copied());
+    let Some(ledger) = got.ledger.clone() else { return false };
+    out.solstice_ledgers.insert(p - 1, ledger);
+    // the bodies: before part j's range go the carried parts below j
+    let at_bodies: usize = block.held_parts.iter().filter(|&&q| (q as usize) < j).filter_map(|&q| part_real_count(block, q as usize)).sum();
+    out.tx_bodies.splice(at_bodies..at_bodies, got.bodies.iter().cloned());
+    if !block.part_ties.is_empty() {
+        let Some(tie) = got.tie.clone() else { return false }; // ⭐⭐ SC9-PADS: a tied body's fetched part brings its tie
+        out.part_ties.insert(p, tie);
+    }
+    // ⭐ SC8b: its path, by its position (a body's paths are one a carried part, or none)
+    if !block.part_paths.is_empty() {
+        let Some(path) = got.path.clone() else { return false };
+        out.part_paths.insert(p, path);
+    }
+    if Some(part_sidecar_digest(&out, j)) != part_value(&block.header.solstice_part_sidecars, j, 4, tuple.as_ref())
+        || !sidecar_holds(&block.header, j, got.path.as_ref(), &part_sidecar_digest(&out, j))
+    {
+        return false;
+    }
+    *block = out;
+    true
+}
+
+
 pub fn nullifier_tags_root_of(tags: &[[u8; 32]]) -> Hash32 {
     let mut buf = Vec::with_capacity(tags.len() * 32);
     for t in tags {
@@ -472,7 +1448,235 @@ pub fn da_notes_root_of(bytes: &[u8]) -> Hash32 {
     if bytes.is_empty() {
         return Hash32::hash(&[]); // the IDLE sentinel — unchanged, and load-bearing
     }
-    da_notes_commit_of(bytes).root
+    // ⭐ PERFECT-CHAIN B6 (docs/PERFECT-CHAIN-B6-DA-WHIR-DEEP-AUDIT-20261123.md) — THE ROOT IS THE WHIR COMMITMENT of the payload
+    // padded to the blob width (`usdm_decider::da_whir::commitment_root`), the value the block's `da_bundle` proves close to
+    // a codeword, so a sample means the payload is recoverable. FORMAT. Memoized: the fold, graft and admission ask it of
+    // the same payload many times. O1-FOOTPRINT-REVIEWED: at most DA_ROOT_MEMO entries (64 B each), evicted oldest first.
+    let key = *blake3::hash(bytes).as_bytes();
+    if let Some(r) = da_root_memo_get(&key) {
+        return r;
+    }
+    DA_ROOT_COMPUTES.with(|c| c.set(c.get().saturating_add(1)));
+    let r = Hash32(usdm_decider::da_whir::commitment_root(&da_notes_blob(bytes)).expect("the padded blob commits"));
+    da_root_memo_put(key, r);
+    r
+}
+
+thread_local! {
+    /// ⛔ A-F213I — how many WHIR roots THIS thread computed (memo misses of [`da_notes_root_of`]): the off-lock warm's pin reads
+    /// it to see that the runtime's thread computed none under its lock. One counter a thread; it decides nothing.
+    static DA_ROOT_COMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// ⛔ A-F213I — the WHIR roots this thread has computed so far ([`da_notes_root_of`]'s memo misses on it).
+#[must_use]
+pub fn da_root_computes_on_this_thread() -> u64 {
+    DA_ROOT_COMPUTES.with(std::cell::Cell::get)
+}
+
+/// ⛔ A-F213I — TEST BUILDS ONLY: empty the root memo, so a pin sees which thread computes a root its fixture already computed.
+#[cfg(test)]
+pub fn da_root_memo_clear_for_test() {
+    let mut m = da_root_memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.0.clear();
+    m.1.clear();
+}
+
+/// ⭐ B6 piece 1 (docs/PERFECT-CHAIN-B6-DA-WHIR-DEEP-AUDIT-20261123.md, layer 8) — the bytes of a unit after its 32-byte front.
+pub const DA_UNIT_BODY_BYTES: usize = crate::cover::PQ_NOTE_BYTES - 32;
+/// The committed message's fronts prefix (`usdm_decider::da_whir::FRONTS_SEGMENT_BYTES`): the 256 slots' fronts, then the
+/// real count as a u16, zero to the end.
+pub const DA_FRONTS_SEGMENT_BYTES: usize = usdm_decider::da_whir::FRONTS_SEGMENT_BYTES;
+/// The laid-out message's width: the fronts prefix, then 256 unit bodies.
+pub const DA_LAID_BLOB_BYTES: usize = DA_FRONTS_SEGMENT_BYTES + crate::cover::BLOCK_FIXED_NOTE_COUNT * DA_UNIT_BODY_BYTES;
+const _: () = assert!(crate::cover::BLOCK_FIXED_NOTE_COUNT * 32 + 2 <= DA_FRONTS_SEGMENT_BYTES, "the fronts and the count fit the prefix");
+
+/// ⭐ B6 piece 1 — THE FRONTS SEGMENT of a payload: unit i's 32-byte front at `32·i`, the unit count as a u16 at `32·256`,
+/// zeros to [`DA_FRONTS_SEGMENT_BYTES`]. A pure function of the payload; the prefix of [`da_notes_blob`].
+#[must_use]
+pub fn da_fronts_segment(bytes: &[u8]) -> Vec<u8> {
+    let units: Vec<&[u8]> = bytes.chunks(crate::cover::PQ_NOTE_BYTES).take(crate::cover::BLOCK_FIXED_NOTE_COUNT).collect();
+    let mut seg = vec![0u8; DA_FRONTS_SEGMENT_BYTES];
+    for (i, u) in units.iter().enumerate() {
+        let f = u.len().min(32);
+        seg[32 * i..32 * i + f].copy_from_slice(&u[..f]);
+    }
+    let at = 32 * crate::cover::BLOCK_FIXED_NOTE_COUNT;
+    seg[at..at + 2].copy_from_slice(&(units.len() as u16).to_le_bytes());
+    seg
+}
+
+/// The fronts a segment states: its count (≤ 256, else `None`) of 32-byte fronts.
+#[must_use]
+pub fn da_fronts_of_segment(seg: &[u8]) -> Option<Vec<[u8; 32]>> {
+    let at = 32 * crate::cover::BLOCK_FIXED_NOTE_COUNT;
+    if seg.len() != DA_FRONTS_SEGMENT_BYTES {
+        return None;
+    }
+    let k = u16::from_le_bytes([seg[at], seg[at + 1]]) as usize;
+    if k > crate::cover::BLOCK_FIXED_NOTE_COUNT || seg[at + 2..].iter().any(|&b| b != 0) || seg[32 * k..at].iter().any(|&b| b != 0) {
+        return None; // one encoding: past the count every byte is zero
+    }
+    Some((0..k).map(|i| seg[32 * i..32 * i + 32].try_into().expect("32 bytes")).collect())
+}
+
+/// ⭐ B6 — the payload as the DA commitment reads it (FORMAT, layer 8): the fronts segment, then each unit's remaining
+/// [`DA_UNIT_BODY_BYTES`] in order, zero-padded to [`DA_LAID_BLOB_BYTES`]. So the first `2^FRONTS_VARS` words of the
+/// committed message are the fronts, and a node holding only them checks them against the header root
+/// (`da_whir::verify_fronts`). [`da_unlay`] is its inverse.
+#[must_use]
+pub fn da_notes_blob(bytes: &[u8]) -> Vec<u8> {
+    let mut blob = da_fronts_segment(bytes);
+    blob.reserve(DA_LAID_BLOB_BYTES - DA_FRONTS_SEGMENT_BYTES);
+    for u in bytes.chunks(crate::cover::PQ_NOTE_BYTES).take(crate::cover::BLOCK_FIXED_NOTE_COUNT) {
+        let mut body = [0u8; DA_UNIT_BODY_BYTES];
+        if u.len() > 32 {
+            body[..u.len() - 32].copy_from_slice(&u[32..]);
+        }
+        blob.extend_from_slice(&body);
+    }
+    blob.resize(DA_LAID_BLOB_BYTES, 0);
+    blob
+}
+
+/// ⭐ B6 piece 4 — THE INVERSE OF [`da_notes_blob`]: the payload a laid-out message carries (its count of whole units), or
+/// `None` for a message that is not one layout's (a count past 256, a nonzero byte past it). A reconstructed message is
+/// therefore the payload whose root the header commits, or nothing.
+#[must_use]
+pub fn da_unlay(blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.len() != DA_LAID_BLOB_BYTES {
+        return None;
+    }
+    let fronts = da_fronts_of_segment(&blob[..DA_FRONTS_SEGMENT_BYTES])?;
+    let bodies = &blob[DA_FRONTS_SEGMENT_BYTES..];
+    if bodies[fronts.len() * DA_UNIT_BODY_BYTES..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(fronts.len() * crate::cover::PQ_NOTE_BYTES);
+    for (i, f) in fronts.iter().enumerate() {
+        out.extend_from_slice(f);
+        out.extend_from_slice(&bodies[i * DA_UNIT_BODY_BYTES..(i + 1) * DA_UNIT_BODY_BYTES]);
+    }
+    Some(out)
+}
+
+/// ⭐ B6 piece 1 — WHAT A BLOCK CARRIES FOR ITS LEAVES (`Block::da_fronts`): the fronts segment, then the header seed's 32
+/// bytes (`spend_frontier::leaf_to_cm_bytes`). Node routes only, beside the cover key it is derived under; empty for an
+/// empty payload. cons: 12,320 B a block in the gossip envelope (the payload it travels beside is 295,168 B).
+#[must_use]
+pub fn da_fronts_of(bytes: &[u8], key: &crate::cover::CoverKey) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut v = da_fronts_segment(bytes);
+    v.extend_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(crate::cover::header_seed(bytes, key)));
+    v
+}
+
+/// ⛔ B6 FIX (lane speed5-b4, 2026-11-23, netsim join red on 6f441363): A BLOCK'S FRONTS ARE A FUNCTION OF ITS PAYLOAD AND KEY,
+/// so a block that holds both never travels or is judged without them. MEASURED: `Block::da_fronts` is serde-skipped and two
+/// stores that keep a body beside its key (`block_window`'s side fields, the DSYNC carry's sidecars) did not keep it, so every
+/// re-encode of a held block (relay, page, by-id serve, re-feed) carried a key and no fronts and peers refused it
+/// `DaFrontsInvalid` — 2,289 refusals in one launch sim, four joiners and a seed stuck on a SHELL whose body no door admitted.
+/// THE ONE rule, used by both envelopes and the admission check: the carried fronts, else the ones the held payload derives,
+/// else none (a custody-only node carries its own). No new state; no byte on any store.
+/// cons: one fronts derivation (256 front reads + one seed hash) per encode or check of such a block, microseconds.
+#[must_use]
+pub fn fronts_or_derived(block: &Block) -> std::borrow::Cow<'_, [u8]> {
+    if !block.da_fronts.is_empty() || block.output_notes.is_empty() {
+        return std::borrow::Cow::Borrowed(&block.da_fronts);
+    }
+    match &block.cover_key {
+        Some(k) => std::borrow::Cow::Owned(da_fronts_of(&block.output_notes, k)),
+        None => std::borrow::Cow::Borrowed(&block.da_fronts),
+    }
+}
+
+/// The two parts of a carried [`da_fronts_of`]: the segment and the seed. `None` for any other length or a seed past the field.
+#[must_use]
+pub fn da_fronts_parts(carried: &[u8]) -> Option<(&[u8], crate::spend_frontier::Digest4)> {
+    if carried.len() != DA_FRONTS_SEGMENT_BYTES + 32 {
+        return None;
+    }
+    let (seg, seed) = carried.split_at(DA_FRONTS_SEGMENT_BYTES);
+    Some((seg, crate::spend_frontier::cm_bytes_to_root(seed.try_into().ok()?)?))
+}
+
+/// ⭐ B6 piece 1 — ADMISSION OF A BLOCK'S CARRIED FRONTS, with no payload: the segment is the one the header root commits
+/// (`da_whir::verify_fronts` against the block's bundle) and the seed is the one the header commits
+/// (`P(HEADER_SEED_DOMAIN, seed) = cover_seed_commit`, on a block that carries a ledger; a block without one commits ZERO and
+/// its seed is bound only through its holders). §9.6: (1) the block's PoW; (2) the bundle's fronts claim and the seed's
+/// Poseidon commit; (3) no value: it states what the root already commits; (4) none (a statement about the header);
+/// (5) one blake3 of 12 KB, 4,096 multiply-adds and the bundle's verify; (6) parity with `da_bundle_admits`; (7) constant a
+/// block; (8) (a) proofs.
+#[must_use]
+pub fn da_fronts_admit(header: &BlockHeader, bundle: &[u8], carried: &[u8]) -> bool {
+    if header.output_notes_root == Hash32::hash(&[]) {
+        return carried.is_empty();
+    }
+    let Some((seg, seed)) = da_fronts_parts(carried) else { return false };
+    if da_fronts_of_segment(seg).is_none() || !usdm_decider::da_whir::verify_fronts(bundle, da_nvars(), &[], seg) {
+        return false;
+    }
+    header.cover_seed_commit == Hash32::ZERO || header.cover_seed_commit == cover_seed_commit_of(seed)
+}
+
+/// ⭐ B6 — the bound on the root memo: a constant, several times the records a node judges.
+pub const DA_ROOT_MEMO: usize = 4096;
+
+fn da_root_memo() -> &'static std::sync::Mutex<(std::collections::HashMap<[u8; 32], Hash32>, std::collections::VecDeque<[u8; 32]>)> {
+    static M: std::sync::OnceLock<std::sync::Mutex<(std::collections::HashMap<[u8; 32], Hash32>, std::collections::VecDeque<[u8; 32]>)>> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new((std::collections::HashMap::new(), std::collections::VecDeque::new())))
+}
+
+fn da_root_memo_get(k: &[u8; 32]) -> Option<Hash32> {
+    da_root_memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.get(k).copied()
+}
+
+/// ⛔ A-F213L — whether [`da_notes_root_of`] of `bytes` is a memo hit now (the runtime warms a miss off its lock first). Decides
+/// nothing about the bytes: the root, wherever it is computed, is the one the comparison reads.
+#[must_use]
+pub fn da_root_memoized(bytes: &[u8]) -> bool {
+    bytes.is_empty() || da_root_memo_get(blake3::hash(bytes).as_bytes()).is_some()
+}
+
+fn da_root_memo_put(k: [u8; 32], r: Hash32) {
+    let mut m = da_root_memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if m.0.insert(k, r).is_none() {
+        m.1.push_back(k);
+    }
+    while m.1.len() > DA_ROOT_MEMO {
+        if let Some(o) = m.1.pop_front() {
+            m.0.remove(&o);
+        }
+    }
+}
+
+/// ⭐ B6 — the producer's bundle for a payload (`usdm_decider::da_whir::prove` over the padded blob); empty for an empty
+/// payload (the idle sentinel root carries none). MEASURED 214 ms, 119,759 B.
+#[must_use]
+pub fn da_bundle_of(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    usdm_decider::da_whir::prove(&da_notes_blob(bytes), &[]).unwrap_or_default()
+}
+
+/// The WHIR arity of the padded blob (a constant of the blob width).
+#[must_use]
+pub fn da_nvars() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| usdm_decider::da_whir::encode(&vec![0u8; DA_LAID_BLOB_BYTES]).0)
+}
+
+/// ⭐ B6 — ADMISSION OF A BLOCK'S BUNDLE against its header root, with NO payload: the idle root carries no bundle; any
+/// other root is the bundle's commitment root at the blob's arity and the bundle's proximity proof verifies (4.1 ms).
+#[must_use]
+pub fn da_bundle_admits(root: &Hash32, bundle: &[u8]) -> bool {
+    if *root == Hash32::hash(&[]) {
+        return bundle.is_empty();
+    }
+    usdm_decider::da_whir::bundle_root(bundle) == Some((da_nvars(), root.0)) && usdm_decider::da_whir::verify(bundle, da_nvars(), &[])
 }
 
 /// The fixed DA blob width of a block's note payload: the 256-slot cover shape. A body wider than this is refused
@@ -562,12 +1766,92 @@ impl BlockHeader {
         b.extend_from_slice(self.cover_seed_commit.as_bytes());
         // §RF-3: the member ledger's ring anchor binds UNCONDITIONALLY too (ZERO when no member ledger, never a skip).
         b.extend_from_slice(self.member_ring_commit.as_bytes());
+        // ⭐ SOLSTICE V2: the block's events digest and its carried span proof bind UNCONDITIONALLY (ZERO only before a fold
+        // proof exists for the block, never a skip).
+        // ⛔⛔ SH5c F22 (2026-11-29; BORROWED: Ethereum appends a header field to the hashed encoding only from its fork on — EIP-1559's
+        // base fee, EIP-4895's withdrawals root — so every pre-fork header keeps the id it was mined with). MEASURED run 8b: the Solstice
+        // binary appended its seventeen fields to EVERY header, so the pre-Solstice genesis hashed to a different id and the handoff refused
+        // the bridge nodes' state as "a foreign chain" (this binary's genesis 00e06a4d… against the checkpoint's 7dc2b320…). The section
+        // enters the id only when a Solstice field is set, behind its own domain tag: a pre-Solstice header (every Solstice field at its
+        // default, `legacy_v76::BlockHeaderV76::up`) hashes exactly as the release that mined it; a header that sets any Solstice field binds
+        // all of them; adding or stripping one changes the id.
+        if !self.solstice_fields_are_default() {
+            let mut sec: Vec<u8> = Vec::with_capacity(256);
+            sec.extend_from_slice(self.solstice_root.as_bytes());
+            sec.extend_from_slice(&self.solstice_pay.to_le_bytes());
+            sec.extend_from_slice(self.solstice_objects.as_bytes());
+            sec.extend_from_slice(&self.solstice_ledger_bind.to_le_bytes());
+            sec.extend_from_slice(self.pair_notes_root.as_bytes()); // ⭐ D6′: the pair lane, unconditionally
+        // ⭐ SC5 (b): the part ios, counted (an empty list is 4 zero bytes, one encoding)
+            sec.extend_from_slice(&(self.solstice_part_ios.len() as u32).to_le_bytes());
+            for io in &self.solstice_part_ios {
+                sec.extend_from_slice(io.as_bytes());
+            }
+        // ⭐ SC8 R6a: the part pair-lane DA roots, counted
+            sec.extend_from_slice(&(self.solstice_part_da_roots.len() as u32).to_le_bytes());
+            for r in &self.solstice_part_da_roots {
+                sec.extend_from_slice(r.as_bytes());
+            }
+        // ⭐ SC8 g3: the part body commitments, counted
+            sec.extend_from_slice(&(self.solstice_part_bodies.len() as u32).to_le_bytes());
+            for r in &self.solstice_part_bodies {
+                sec.extend_from_slice(r.as_bytes());
+            }
+        // ⭐ SC8 R3: the part ledger ios, counted (an empty list is 4 zero bytes, one encoding)
+        // ⭐ SC8b step 4: the parts root and the ledger-tree io, unconditionally (ZERO for a one-part block, one encoding)
+            sec.extend_from_slice(self.solstice_parts_root.as_bytes());
+            sec.extend_from_slice(&self.solstice_parts.to_le_bytes()); // ⭐ SC8b 4e: the part count, stated once
+            sec.extend_from_slice(self.solstice_ledger_tree_io.as_bytes());
+            sec.extend_from_slice(self.solstice_sidecars_root.as_bytes()); // ⭐ SC8b 4e stage 3b: the sidecars root (ZERO at one part)
+            sec.extend_from_slice(&(self.solstice_part_ledger_ios.len() as u32).to_le_bytes());
+            for io in &self.solstice_part_ledger_ios {
+                sec.extend_from_slice(io.as_bytes());
+            }
+            sec.extend_from_slice(&self.solstice_spacing_ms.to_le_bytes()); // ⭐ SC8
+            sec.extend_from_slice(&(self.solstice_part_sidecars.len() as u32).to_le_bytes()); // ⭐ SC8-g1, counted
+            for d in &self.solstice_part_sidecars {
+                sec.extend_from_slice(d.as_bytes());
+            }
+            sec.extend_from_slice(&(self.solstice_part_counts.len() as u32).to_le_bytes()); // ⭐ SC3p, counted
+            for c in &self.solstice_part_counts {
+                sec.extend_from_slice(&c.to_le_bytes());
+            }
+        // ⭐⭐ OBJ-ROOM: tagged and only when set, after the last counted list (the preimage's end is unambiguous)
+            if self.solstice_held != 0 {
+                sec.extend_from_slice(b"HELD");
+                sec.extend_from_slice(&self.solstice_held.to_le_bytes());
+            }
+            b.extend_from_slice(b"MUSD/solstice-header/v1");
+            b.extend_from_slice(&sec);
+        }
         b
     }
 
     /// The block id: blake3 over [`Self::preimage`]. Any tamper changes the id.
     pub fn id(&self) -> BlockId {
         Hash32::hash(&self.preimage())
+    }
+
+    /// Every Solstice header field at its default — the shape of every header the release before Solstice 1.0 mined (F22).
+    #[must_use]
+    pub fn solstice_fields_are_default(&self) -> bool {
+        self.solstice_root == Default::default()
+            && self.solstice_pay == 0
+            && self.solstice_objects == Default::default()
+            && self.solstice_ledger_bind == 0
+            && self.pair_notes_root == Default::default()
+            && self.solstice_part_ios.is_empty()
+            && self.solstice_part_ledger_ios.is_empty()
+            && self.solstice_parts_root == Default::default()
+            && self.solstice_parts == 0
+            && self.solstice_ledger_tree_io == Default::default()
+            && self.solstice_sidecars_root == Default::default()
+            && self.solstice_part_da_roots.is_empty()
+            && self.solstice_part_bodies.is_empty()
+            && self.solstice_spacing_ms == 0
+            && self.solstice_part_sidecars.is_empty()
+            && self.solstice_part_counts.is_empty()
+            && self.solstice_held == 0
     }
 
     /// A header with no parents is the genesis block (the single root of the DAG).
@@ -623,6 +1907,9 @@ fn genesis_block_with_header(header: BlockHeader) -> Block {
         wide_objects: Vec::new(),
         tx_bodies: Vec::new(),
         agg_tables: Vec::new(),
+        solstice_object_items: Vec::new(),
+        solstice_payouts: Vec::new(),
+        pair_notes: Vec::new(),
         oli_tags: Vec::new(),
         account_targets: Vec::new(),
         note_commitments: Vec::new(),
@@ -635,7 +1922,42 @@ fn genesis_block_with_header(header: BlockHeader) -> Block {
         letter_set: Vec::new(),
         tag_evidence: Vec::new(),
         credit_set: Vec::new(),
+        da_bundle: Vec::new(),
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
+        solstice_ledgers: Vec::new(),
     }
+}
+
+/// ⭐ SOLSTICE V2-g + A-F125 — one framed object as the fold reads it: its OWN tags (`chain_object::object_own_nullifiers`) and the
+/// commitments of the notes its carriage credits (`chain_object::carriage_note_refs`'s cms), in carried order. Plain, so every
+/// door binds it to `header.solstice_objects` without the credit key; a door that holds the key checks it equals the carried
+/// objects' own ([`solstice_object_items_of`]).
+/// SAFE AT SCALE: per object its own tags (a constant per class) and its notes (≤ the block's 256 note slots); nothing grows.
+/// AI RESISTANT: (a) the span proof binds the list to the header; (b) its truth against the objects is the key-holding door's
+/// equality check (V2-g2 moves each class's validity into the proof).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObjectItem {
+    pub tags: Vec<[u8; 32]>,
+    pub outputs: Vec<[u8; 32]>,
+}
+
+/// ⭐ A-F125 — THE ONE derivation of a block's object items from its carried objects (framed blobs, carried order): each object
+/// with own tags or credited notes is one item; an object with neither is not an item (it neither spends nor credits). Used by
+/// the producer and by the key-holding door, so an honest block always passes the check every peer applies.
+#[must_use]
+pub fn solstice_object_items_of(objects: &[Vec<u8>]) -> Vec<ObjectItem> {
+    objects
+        .iter()
+        .filter_map(|b| {
+            let tags = crate::chain_object::object_own_nullifiers(b).unwrap_or_default();
+            let outputs: Vec<[u8; 32]> =
+                crate::chain_object::carriage_note_refs(b).unwrap_or_default().into_iter().map(|(cm, _slot)| cm).collect();
+            (!tags.is_empty() || !outputs.is_empty()).then_some(ObjectItem { tags, outputs })
+        })
+        .collect()
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -649,6 +1971,7 @@ pub struct Block {
     /// challenge, verifies `pi`, and checks the PQ-PoUW target ([`crate::pow::verify_block_pow`]). Empty on
     /// genesis (no miner) and on a #29 DSYNC anchor (the tip is certified by the decider proof, not re-mined).
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub pow_proof: Vec<u8>,
     /// ⭐⭐⭐ §BA/§BB — THE BLOCK'S NOTE TRANSITION (witness, NOT in the id — like `pow_proof`): ONE bound
     /// aggregate plus the tuple list it stands over, so a peer holding NONE of this block's transaction
@@ -761,6 +2084,46 @@ pub struct Block {
     /// envelope; none on the hashed block.
     #[serde(skip)]
     pub agg_tables: Vec<Vec<u8>>,
+    /// ⭐ SOLSTICE V2-g — each framed object's OWN tags, in carried order (one list an object): the fold's object items, in
+    /// plain form so every door checks them against `header.solstice_objects` without the credit key, and every node and every
+    /// span proof folds the same items. The tags turn public at the fold anyway (they enter the epoch tree); an object's kind
+    /// and payload stay sealed in the credit set. Bound into the id through the header digest. RIDES THE HASHED BODY (no
+    /// `skip`): it was once written between `agg_tables`' `#[serde(skip)]` and its field, so the skip fell on this list (never
+    /// sent: every peer refused every object-carrying block, `Invalid(CreditSetNotCarriage)`) and `agg_tables` rode twice
+    /// (census S-ATTR-SPLIT, `secure.py census_attr_split`).
+    /// ⛔ A-F125 (lane speed5-b4, 2026-11-24) — AND THE NOTES IT CREDITS: each item is the object's own tags AND the
+    /// commitments of the notes its carriage credits (`chain_object::carriage_note_refs`), so the span fold makes them LEAVES.
+    /// MEASURED why (read `span_fold_ssa::events_of`: "no outputs: an object's value is its own door's", and `node/fold.rs` the
+    /// canon step's leaves = `fold_block_native`'s winners' outputs): since V2-f a record's leaves were its PAYMENTS' outputs
+    /// only, so under the switch no note an object credits (a peg-in's mint, a fill, a miner/prover payout, a SAT reward) had a
+    /// leaf — the note sat in the payload and no spend of it could prove membership. One list, one derivation
+    /// ([`solstice_object_items_of`]) for the producer and every door that holds the credit key.
+    #[serde(default)]
+    pub solstice_object_items: Vec<ObjectItem>,
+    /// ⭐ V8 PROVER MARKET PIECE 3 — the block root's paid merges' payout OPENINGS in level order (`tree_ssa::paid_merges`, one a
+    /// payment), in plain form: the block door recomputes the root's io from them and the statements (`Node::solstice_root_proves`)
+    /// with no credit key, so the root proof binds them (a list moved by a relay refuses the block); the fold applies the sealed
+    /// `Class::ProverPayout` objects only when their openings are exactly this list, in order. Empty: the root names no payout.
+    /// RIDES THE HASHED BODY (no `skip`; census S-ATTR-SPLIT).
+    #[serde(default)]
+    pub solstice_payouts: Vec<[u8; 32]>,
+    /// ⭐ SOLSTICE D6′ (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "D6′") — THE PAIR LANE: `cover::BLOCK_FIXED_PAIR_COUNT` slots of
+    /// `faucet::PAIR_NOTE_BYTES` (cm ‖ enc ‖ vt under a pair secret: repeat payments, change, self and node-sealed notes), the
+    /// REAL pair notes first and every other slot a cover (a canonical-digest front and pseudorandom bytes: a pair note is
+    /// pseudorandom without its pair secret), then the node-only real count and locator tags — the one layout
+    /// `cover::PAIR_LANE_BYTES` (step 3). A wallet is served the slots only. Bound by `header.pair_notes_root`. RIDES THE HASHED
+    /// BODY (no `skip`; census S-ATTR-SPLIT).
+    #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
+    pub pair_notes: Vec<u8>,
+    /// ⭐ SOLSTICE V3 WIDTH D5 — a WIDE block's slot ledgers after its first (`note_transition` is ledger 0): ledger j states the
+    /// rows of the block's j-th 32-payment part over lane slots 256j..256j+255 (`tree_ssa::ledger_parts(n)` ledgers in all, each
+    /// today's slot-ledger circuit), all binding the block's one `output_notes_root`. Empty for a block of ≤ 32 payments (every
+    /// block today). Bound by the ONE root: the block root's ledger slot is the ledger tree over their statements
+    /// (`tree_ssa::ledger_tree_io`), so a list moved by a relay refuses the block at its root check. RIDES THE HASHED BODY (no
+    /// `skip`; census S-ATTR-SPLIT). SCALE: ≤ 7 further ledgers a block (k ≤ 8), one proof each; no term in nodes or height.
+    #[serde(default)]
+    pub solstice_ledgers: Vec<crate::note_transition::NoteTransition>,
     /// ⭐⭐⭐ DB-165 — THE CONSTANT-WIDTH NOTE CARRIER. Exactly
     /// [`crate::cover::BLOCK_NOTE_COMMITMENTS_BYTES`] (256 x 32 = 8,192) on EVERY block, quiet or busy.
     ///
@@ -784,16 +2147,8 @@ pub struct Block {
     /// RELAY); Monero hides no output count either. No major chain hides per-block real output count.
     /// See `docs/DB165-CONSTANT-WIDTH-NOTE-CARRIAGE.md`.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub note_commitments: Vec<u8>,
-    /// ACCOUNT-INDEXED DA targets carried WITH the block: `note_cm(32) ‖ bucket(32) ‖ ek_len(2) ‖ ek` per
-    /// output note.
-    ///
-    /// These reach the producing node on the tx submit, but a VERIFYING node only ever sees the block — so
-    /// without carrying them, every peer folds a different account accumulator and files none of the notes,
-    /// and a wallet on any node but the sender's gets an empty bucket. Measured exactly that way: the
-    /// producer committed a live root while its peer still committed zero. Same lesson as the locator tags —
-    /// anything the account map depends on must ride the block, never a submit-time side channel.
-    #[serde(default)]
     /// ⭐⭐⭐ THE LOCATOR TAGS FOR THIS BLOCK'S OWN NOTES — CARRIED, SO INGEST CANNOT LOSE THEM.
     ///
     /// The third and last carrier in this family, after `account_targets` here and `PqTx::note_clues`. Each
@@ -818,7 +2173,18 @@ pub struct Block {
     /// channel and already written to the DA shard by every node that indexes it. Cover shape, note count and
     /// block width are untouched, and a tag distinguishes no real note from a decoy to anyone without the
     /// locator secret.
+    #[serde(with = "crate::block::byte_field")]
     pub oli_tags: Vec<u8>,
+    /// ACCOUNT-INDEXED DA targets carried WITH the block: `note_cm(32) ‖ bucket(32) ‖ ek_len(2) ‖ ek` per
+    /// output note.
+    ///
+    /// These reach the producing node on the tx submit, but a VERIFYING node only ever sees the block — so
+    /// without carrying them, every peer folds a different account accumulator and files none of the notes,
+    /// and a wallet on any node but the sender's gets an empty bucket. Measured exactly that way: the
+    /// producer committed a live root while its peer still committed zero. Same lesson as the locator tags —
+    /// anything the account map depends on must ride the block, never a submit-time side channel.
+    #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub account_targets: Vec<u8>,
     /// ⭐⭐⭐ THE BLOCK'S UNSPENT-TREE DELETION SET — CARRIED, SO INGEST CAN APPLY ITS SPENDS.
     ///
@@ -878,6 +2244,7 @@ pub struct Block {
     /// transaction, so a block carries at most one per tx slot. A BLOCK-lifetime field: the node folds the
     /// set into validator weight and keeps no block bodies, so it takes no term in height or bond count.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub bond_set: Vec<u8>,
     /// ⭐⭐⭐ §BA — THE BLOCK'S CREDIT SET: THE EVIDENCE FOR EVERY NOTE NO SPEND PUBLISHED.
     ///
@@ -932,6 +2299,7 @@ pub struct Block {
     /// record), and `validate_structural` REFUSES a block whose set holds anything but carriages
     /// (`CreditSetNotCarriage`) or names a note its own carrier does not commit (`CreditObjectWithoutSubject`).
     /// `credit_set_root` binds these bytes; the header layout is unchanged, so the genesis id is too.
+    #[serde(with = "crate::block::byte_field")]
     pub credit_set: Vec<u8>,
     /// ⭐⭐⭐ THE BLOCK'S DIRECTORY SET — CARRIED, SO EVERY NODE RECONSTRUCTS THE SAME @username +
     /// group directory by folding the chain (no per-node disk cache, no gossip-order divergence).
@@ -953,6 +2321,7 @@ pub struct Block {
     /// payment privacy is untouched. cons: f(registrations in ONE block), never f(history); a few KB per
     /// user-created handle IN FLIGHT, consumed at graft into the in-memory directory projection.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub dir_set: Vec<u8>,
     /// ⭐⭐⭐ THE BLOCK'S AMM SET — every confidential-AMM settlement this block carries, bound to the id
         /// ⭐⭐⭐ THE BLOCK'S LETTER SET — the seventh carrier in the family above ([`Self::del_set`],
@@ -972,13 +2341,63 @@ pub struct Block {
     /// 32-byte letter accumulator is the only permanent state this field feeds. Blob-lane storage is governed
     /// by the record layer's EXISTING ladder bound (the same one note records live under), not a new axis.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub letter_set: Vec<u8>,
     /// ⭐ PRIVATE SHARDING §2.2 — one [`crate::nf_evidence::TagEvidence`] for every padded tag, in their order, cover tags too,
     /// so the list's length says nothing about real spends. Postcard. What lets a node decide a spend with no shard of the set.
     /// Dropped with the block's proofs below `WHOLE_KEEP`.
     /// cons: about 300 B per tag today and at most about 1.3 KB at 1e12 tags, in flight and in the proof-carrying window only.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub tag_evidence: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B6 (docs/PERFECT-CHAIN-B6-DA-WHIR-DEEP-AUDIT-20261123.md, layer 5) — THE DATA-AVAILABILITY BUNDLE: the
+    /// WHIR proximity proof (`usdm_decider::da_whir::prove`) that the header's `output_notes_root` commits a codeword of a
+    /// payload of the fixed blob width, so a node that samples a few positions learns the whole payload is recoverable.
+    /// Empty for an empty payload (the idle sentinel root). Not bound into the id: a bundle proves a true statement about
+    /// the header's root whichever block carries it, and a corrupted copy only fails admission (the next copy is asked).
+    /// §9.6: (1) the block's own PoW; (2) `da_whir::verify` at admission and `root == bundle_root`; (3) no value; (4) none
+    /// needed (a statement about the root); (5) one 4.1 ms verify (MEASURED); (6) parity: the root the producer seals is
+    /// the one checked; (7) a constant (+119,759 B MEASURED) a block, no term in nodes or height; (8) (a) a proof.
+    #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
+    pub da_bundle: Vec<u8>,
+    /// ⭐⭐ SOLSTICE SC8 g3 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "SC8 g3 + g5") — THE PARTS THIS BODY CARRIES: empty = every
+    /// part (a whole body: the producer's block, a narrow block, every block while `chain_timing::PARTS_TO_CUSTODIANS` is off);
+    /// otherwise the carried parts, strictly increasing, starting at 0 (every node holds shard 0). The per-part fields then hold
+    /// those parts' slices only, in part order (`padded_tags`, `oli_tags`, `pair_notes`, `solstice_ledgers` for the held parts ≥ 1,
+    /// `tx_bodies` cut by the header's `solstice_part_counts`); the width is the header's ([`parts_of`]). Every reader goes through
+    /// the accessors ([`part_pos`], [`part_tags`], [`part_oli`], [`part_pair`], [`part_ledger`]). Not bound into the id: each carried
+    /// part is checked against its header sidecar at the door, and the parts it does not carry are the root's (R3, R4, R6b).
+    /// FORMAT (inside Solstice). SCALE: ≤ PARTS_CEILING entries, the held ones only.
+    #[serde(default)]
+    pub held_parts: Vec<u32>,
+    /// ⭐⭐ SOLSTICE SC8b — the RECOMBINATION PATH of each part this body carries, by carried position (`held_part_list`): part j's
+    /// steps to the parts' top and the ledger merge's payout (`span_fold_ssa::part_path`), and its slot ledger's path in the ledger
+    /// tree (`span_fold_ssa::ledger_path`). With it a custodian ties the parts it holds to the header's root io holding log₂ k sibling
+    /// ios, never all k. Not bound into the id: a path must recombine to the id-bound root io (a forged one is a sponge second
+    /// preimage). Empty = the header's part ios are the tie (today's form). FORMAT (inside Solstice). SCALE: O(log k) a carried part.
+    #[serde(default)]
+    pub part_paths: Vec<PartPath>,
+    /// ⭐⭐ SOLSTICE SC9-PADS — what each carried part's TIE states beside its slots (by carried position, `held_part_list`): its listed
+/// payout leaves and its real count's commitment (`span_fold_ssa::TiedPart`), bound by the tie io inside the header's root io, so a
+/// moved word refuses the block. It replaced the real counts (`part_reals`, which stated each part's count to every holder: audit
+/// 'SC9 THE BODY STATES THE COUNT'); a tied body carries every one of a part's slots (reals then pads), so no holder reads a count.
+/// Empty = a body made before the pads. FORMAT. SCALE: `tied_leaf_count` + 1 digests a carried part.
+/// (was:) ⭐⭐ SOLSTICE SC9 — the REAL payment counts of the parts this body carries, by carried position (`held_part_list`); empty =
+    /// the header's counts are the real ones (a body made before the padding). Under SC9 the header's counts are SLOTS (every part
+    /// `PART_PAYMENTS`, real payments then the dummy, `tree_ssa::dummy_payment`), so no header states a real count; a holder of a
+    /// part reads its count from its bodies, bound part by part by `BlockHeader::solstice_part_bodies` (`bodies_match_commit`).
+    /// Not bound into the id. FORMAT. SCALE: one u32 a carried part.
+    #[serde(default)]
+    pub part_ties: Vec<PartTieBody>,
+    /// ⭐ PERFECT-CHAIN B6 piece 1 (docs/PERFECT-CHAIN-B6-DA-WHIR-DEEP-AUDIT-20261123.md, layer 8) — THE LEAVES' INPUTS WITHOUT THE
+    /// PAYLOAD: the fronts segment the header root commits and the header seed (`da_fronts_of`), checked at admission
+    /// (`da_fronts_admit`: the bundle's fronts claim, the header's seed commit). A record's 256 leaves are a function of these
+    /// alone (`Node::leaves_of_fronts`), so a node that keeps only its custody of the payload still folds. Like the cover key
+    /// it is derived under, it travels node-to-node in the gossip envelope, never in the hashed block and never on a wallet
+    /// route (it names the real count and the cover cells, which every node already learns from the reals it is sent).
+    #[serde(skip)]
+    pub da_fronts: Vec<u8>,
 }
 
 /// The root of an empty evidence list: a shell or anchor block carries none.
@@ -1043,10 +2462,10 @@ pub fn sidecar_real_len(sidecar: &[u8]) -> usize {
     off
 }
 
-/// Constant target for `oli_tags`: 256 entries × 48 B (`cm(32) || k(16)`) = 12,288 B.
+/// Constant target for `oli_tags`: 256 entries × 80 B (`cm(32) || k(16) || h(32)`, A-F277) = 20,480 B.
 /// Ledger blocks already produce exactly this from `uniform_ledger_filing`; non-ledger blocks
 /// are padded by [`pad_oli_tags_to_constant`].
-pub const OLI_TAGS_PADDED_BYTES: usize = 256 * (32 + crate::oli::K_BYTES); // 12,288
+pub const OLI_TAGS_PADDED_BYTES: usize = 256 * crate::oli::FILING_REC; // 20,480
 
 /// Pad `oli_tags` to [`OLI_TAGS_PADDED_BYTES`] with blake3 XOF bytes keyed from the block's
 /// real output notes, so padding is secret-seeded and indistinguishable from real tag records.
@@ -1071,6 +2490,7 @@ pub fn pad_oli_tags_to_constant(tags: &mut Vec<u8>, real_notes: &[u8]) {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NfBlockProof {
     /// The Gap-3 recursive block carrier (`prove_nullifier_block_carrier_bytes`); empty = none carried.
+    #[serde(with = "crate::block::byte_field")]
     pub carrier: Vec<u8>,
     /// The post-transition nullifier-acc root the carrier binds `header.nullifier_root` → (limb bytes).
     pub post_root: Hash32,
@@ -1082,6 +2502,7 @@ pub struct NfBlockProof {
     /// adopt the transition holding NO tree. Empty = not carried (a node then simply has not adopted this
     /// transition yet — production and gossip are NEVER gated on it, so the chain cannot halt).
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub fold: Vec<u8>,
     /// ⭐⭐⭐ THE PUBLIC INPUT THE FOLD PROOF IS CHECKED AGAINST — CARRIED BY THE BLOCK, NOT LOOKED UP.
     ///
@@ -1133,6 +2554,7 @@ pub struct NfBlockProof {
     /// node — holding a tree or not — checks the committed Merkle root for itself instead of taking
     /// the producer's word for it. Empty = this producer held no tree; never gated on.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub sparse_carrier: Vec<u8>,
     //
     // NOTE — the fold's DIGEST is deliberately NOT carried. It is the running Poseidon absorb over the block's
@@ -1168,6 +2590,24 @@ impl Block {
 }
 
 impl Block {
+    /// ⭐ PERFECT-CHAIN B6 — seal this block's payload: every value a node checks against `output_notes` at admission, over the
+    /// notes as they stand, in ONE step: the header's `output_notes_root` ([`da_notes_root_of`]), the bundle that proves that root
+    /// close to a codeword ([`da_bundle_of`], `da_bundle_admits`), and — under the block's own cover key — the leaves' inputs
+    /// ([`da_fronts_of`], B6 piece 1) and the header's `cover_seed_commit` (a block with a payload). A-F319 (lane speed5-tests
+    /// 2026-12-11): twelve hand-built fixtures resealed the root alone, so their peers refused them `DaBundleInvalid`, then
+    /// `DaFrontsInvalid`, before the door each pin names. The producer and every fixture that replaces the notes call this one
+    /// function. A block with no cover key (none is laid without one) keeps the fronts and seed commit it holds.
+    pub fn seal_output_notes(&mut self) {
+        self.header.output_notes_root = da_notes_root_of(&self.output_notes);
+        self.da_bundle = da_bundle_of(&self.output_notes);
+        if let Some(key) = self.cover_key.as_ref() {
+            self.da_fronts = da_fronts_of(&self.output_notes, key);
+            if !self.output_notes.is_empty() {
+                self.header.cover_seed_commit = cover_seed_commit_of(crate::cover::header_seed(&self.output_notes, key));
+            }
+        }
+    }
+
     /// ⭐ DB-223 — this block's transitions commitment over what it carries now ([`transitions_root_of`]).
     #[must_use]
     pub fn transitions_root(&self) -> Hash32 {
@@ -1178,12 +2618,129 @@ impl Block {
         )
     }
 
+    /// ⭐⭐ SC8b step 4 — SEAL the header's parts root from its five per-part lists (`part_tuple_leaf` per part j:
+    /// the part's subtree io — the header lists the non-empty parts' only, an empty part's is ZERO — its ledger io, DA root, body
+    /// commitment and sidecar, a list that does not name part j giving ZERO). A one-part block seals ZERO for both.
+    /// ⭐ SC8b 4e stage 3b — SEAL the header's sidecars root over a whole body's part sidecar digests (ZERO at one part), and each
+    /// part path's `sidecar_merkle` when the body carries one path a part. Called by the producer when its lanes are laid, before the
+    /// lane roots and the fold read it ([`lane_sidecars`]).
+    pub fn seal_sidecars_root(&mut self) {
+        let k = parts_of(self);
+        if k <= 1 || !is_whole(self) {
+            if k <= 1 {
+                self.header.solstice_sidecars_root = Hash32::ZERO;
+            }
+            return;
+        }
+        let digests = part_sidecars_of(self);
+        self.header.solstice_sidecars_root = parts_root(&digests);
+        self.seal_sidecar_paths(&digests);
+    }
+
+    /// The part paths' `sidecar_merkle` over `digests` — only while they reach the header's sidecars root (a body whose lanes moved
+    /// after the root was sealed gets none, and every door refuses it: never a path to a root the header does not name).
+    fn seal_sidecar_paths(&mut self, digests: &[Hash32]) {
+        if self.part_paths.len() != digests.len() || parts_root(digests) != self.header.solstice_sidecars_root {
+            return;
+        }
+        for (j, pp) in self.part_paths.iter_mut().enumerate() {
+            pp.sidecar_merkle = parts_root_path(digests, j).unwrap_or_default();
+        }
+    }
+
+    /// ⭐⭐ SC8b stage 4 — DROP THE k-SIZED LISTS from a header its parts root and sidecars root now commit (the producer's scratch: its
+    /// own pipeline writes them, `seal_parts_root` reads them into the tuples, and they leave before the id is ground). Counts leave
+    /// only when the padded form derives them. SCALE: the header is then constant in k.
+    pub fn drop_part_lists(&mut self) {
+        if self.header.solstice_parts_root == Hash32::ZERO || self.header.solstice_sidecars_root == Hash32::ZERO {
+            return;
+        }
+        let h = &mut self.header;
+        h.solstice_part_ios = Vec::new();
+        h.solstice_part_ledger_ios = Vec::new();
+        h.solstice_part_da_roots = Vec::new();
+        h.solstice_part_bodies = Vec::new();
+        h.solstice_part_sidecars = Vec::new();
+        if counts_derivable(h) {
+            h.solstice_part_counts = Vec::new();
+        }
+    }
+
+    pub fn seal_parts_root(&mut self) {
+        let k = parts_of(self);
+        if k > 1 && !is_whole(self) {
+            return; // ⭐ SC8b stage 4: a stripped body never reseals (its header's root names parts it does not hold)
+        }
+        if k > 1 && is_whole(self) {
+            let digests = part_sidecars_of(self);
+            self.seal_sidecar_paths(&digests); // ⭐ SC8b 4e stage 3b: paths laid after the lanes reach the sealed sidecars root
+        }
+        if k <= 1 {
+            self.header.solstice_parts_root = Hash32::ZERO;
+            self.header.solstice_ledger_tree_io = Hash32::ZERO;
+            return;
+        }
+        let counts = block_part_counts(&self.header);
+        let get = |v: &[Hash32], j: usize| v.get(j).copied().unwrap_or(Hash32::ZERO);
+        // ⭐ SC8b 4e stage 3b: the sidecars from the whole body itself (its header list may be gone), else the list
+        let sidecars = part_sidecars_of(self);
+        // ⭐ SC8b stage 4: the DA roots from the body's own lanes when the header no longer lists them
+        let da_roots = if self.header.solstice_part_da_roots.is_empty() { part_da_roots_of(self).unwrap_or_default() } else { self.header.solstice_part_da_roots.clone() };
+        let mut nonempty = 0usize;
+        let leaves: Vec<Hash32> = (0..k)
+            .map(|j| {
+                let io = if counts.get(j).copied().unwrap_or(0) > 0 {
+                    let x = get(&self.header.solstice_part_ios, nonempty);
+                    nonempty += 1;
+                    x
+                } else {
+                    Hash32::ZERO
+                };
+                part_tuple_leaf(&io, &get(&self.header.solstice_part_ledger_ios, j), &get(&da_roots, j), &get(&self.header.solstice_part_bodies, j), &get(&sidecars, j))
+            })
+            .collect();
+        self.header.solstice_parts_root = parts_root(&leaves);
+        // ⭐ SC8b step 4c: a whole body's paths (one a part) carry each part's tuple and its Merkle path to the root
+        if self.part_paths.len() == k {
+            let mut nonempty = 0usize;
+            for j in 0..k {
+                let io = if counts.get(j).copied().unwrap_or(0) > 0 {
+                    let x = get(&self.header.solstice_part_ios, nonempty);
+                    nonempty += 1;
+                    x
+                } else {
+                    Hash32::ZERO
+                };
+                let tuple = [io, get(&self.header.solstice_part_ledger_ios, j), get(&da_roots, j), get(&self.header.solstice_part_bodies, j), get(&sidecars, j)];
+                let merkle = parts_root_path(&leaves, j).unwrap_or_default();
+                self.part_paths[j].tuple = tuple;
+                self.part_paths[j].merkle = merkle;
+            }
+        }
+        // (the ledger-tree io is the node's to seal — it needs the prover crate's ledger-tree fold — beside the part ledger ios where
+        // the node lays the roots, `node.rs`'s `solstice_ledger_tree_io` assignment)
+    }
+
     /// ⭐ DB-223 — SEAL the header's transitions commitment over the transitions this block carries. Called by the
     /// producer after the LAST transition is attached and BEFORE the header is ground (the PoW binds it).
     pub fn seal_transitions_root(&mut self) {
         // ⭐ §22c: the note transition commits the spend transactions this block carries beside it, under its cover key
         // (`tx_bodies_commit`), so the root sealed below binds them into the id like every other carried byte.
-        let bodies = carried_commit(self.cover_key.as_ref(), &self.tx_bodies, &self.agg_tables);
+        // ⭐ SC8 g3: a WIDE whole body commits its parts' body commitments (the header's `solstice_part_bodies`) and the tables
+        let bodies = if crate::params::canon_live() && parts_of(self) > 1 && is_whole(self) {
+            match part_bodies_commits(self) {
+                Some(pb) => {
+                    self.header.solstice_part_bodies = pb;
+                    // ⭐ SC8b 4e stage 2: the parts root (over every part's tuple, its body commitment among them) is sealed first,
+                    // and the transition commits IT — one hash for any k — never the per-part list
+                    self.seal_parts_root();
+                    carried_commit_parts(self.cover_key.as_ref(), &[self.header.solstice_parts_root], &self.agg_tables)
+                }
+                None => carried_commit(self.cover_key.as_ref(), &self.tx_bodies, &self.agg_tables),
+            }
+        } else {
+            carried_commit(self.cover_key.as_ref(), &self.tx_bodies, &self.agg_tables)
+        };
         if let Some(nt) = self.note_transition.as_mut() {
             nt.bodies = bodies;
         }
@@ -1196,6 +2753,12 @@ impl Block {
             self.member_transition.as_ref(),
         );
         self.header.transitions_root = root;
+        self.seal_parts_root(); // ⭐ SC8b step 4: after every per-part list is final (the body commitments are laid just above)
+        // ⭐⭐ SC8b stage 4: the k-sized lists leave the header now that its roots and the parts' paths commit them (a later seal of
+        // this body re-derives what it needs: the lanes, the bodies, and the ios its ledger join lays again)
+        if crate::params::canon_live() && parts_of(self) > 1 && is_whole(self) {
+            self.drop_part_lists();
+        }
     }
 
     /// The bytes this block holds in RAM (every variable-width field summed from its real length, plus the
@@ -1220,6 +2783,25 @@ impl Block {
             + self.credit_set.len()
             + self.dir_set.len()
             + self.letter_set.len()
+            // ⛔ SOL-RAM-1 (2026-11-27): the Solstice body fields were missing, so a store of Solstice blocks read small in
+            // `/ram_census` while the process grew ~1 GB a minute — the census must see what a held block actually holds
+            + self.wide_objects.iter().map(Vec::len).sum::<usize>()
+            + self.tx_bodies.iter().map(Vec::len).sum::<usize>()
+            + self.solstice_object_items.iter().map(|o| (o.tags.len() + o.outputs.len()) * 32).sum::<usize>()
+            + self.pair_notes.len()
+            + self.solstice_ledgers.iter().map(|t| t.agg.len() + t.tuples.len()).sum::<usize>()
+            + self
+                .part_paths
+                .iter()
+                .map(|p| {
+                    core::mem::size_of::<PartPath>()
+                        + p.steps.len() * core::mem::size_of::<(Option<[u32; 8]>, bool, [u32; 8])>()
+                        + p.ledger.len() * core::mem::size_of::<(Option<[u32; 8]>, bool)>()
+                        + p.merkle.len() * core::mem::size_of::<Option<Hash32>>()
+                })
+                .sum::<usize>()
+            + self.note_commitments.len()
+            + self.tag_evidence.len()
     }
 
     pub fn id(&self) -> BlockId {
@@ -1236,7 +2818,10 @@ impl Block {
 /// own `id()` shadows `Block::id` and returns the stored value, which is the same value. cons: 32 bytes per held block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdBlock {
-    block: Block,
+    // The holder and its one in-flight checkpoint can share the immutable
+    // proof. A note or table repair detaches the live version first.
+    // Neither the allocation nor the cached ID is part of the wire.
+    block: std::sync::Arc<Block>,
     id: BlockId,
 }
 
@@ -1244,7 +2829,7 @@ impl IdBlock {
     #[must_use]
     pub fn new(block: Block) -> Self {
         let id = block.id();
-        Self { block, id }
+        Self { block: std::sync::Arc::new(block), id }
     }
     /// The id, computed when the block was held.
     #[must_use]
@@ -1257,7 +2842,7 @@ impl IdBlock {
     }
     #[must_use]
     pub fn into_block(self) -> Block {
-        self.block
+        std::sync::Arc::unwrap_or_clone(self.block)
     }
     /// Set the held body's notes: the one change a held block admits. `output_notes` is `#[serde(skip)]` and no part of
     /// the id (the header commits the notes by root, and the caller has checked that root —
@@ -1265,7 +2850,25 @@ impl IdBlock {
     /// O1-INFINITY-REVIEWED: an in-RAM field of a block already held (serde-skipped: never encoded, never on disk);
     /// nothing is written or keyed, and the held set this is called over is bounded by protocol constants.
     pub fn set_output_notes(&mut self, notes: Vec<u8>) {
-        self.block.output_notes = notes;
+        std::sync::Arc::make_mut(&mut self.block).output_notes = notes;
+    }
+    /// Set the held body's aggregate openings tables when the held copy lacks them (ROOT-TABLES, 2026-11-30). Like the notes, the
+    /// tables ride the envelope's tail and are no part of the header the id was computed from (the header binds the root's io, and
+    /// every reader checks the tables against it), so the id is untouched.
+    pub fn set_agg_tables(&mut self, tables: Vec<Vec<u8>>) {
+        std::sync::Arc::make_mut(&mut self.block).agg_tables = tables;
+    }
+}
+
+impl std::borrow::Borrow<Block> for IdBlock {
+    fn borrow(&self) -> &Block {
+        self.block()
+    }
+}
+
+impl serde::Serialize for IdBlock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.block().serialize(serializer)
     }
 }
 
@@ -1281,6 +2884,9 @@ impl From<Block> for IdBlock {
         Self::new(block)
     }
 }
+
+#[cfg(all(test, feature = "pins-core"))]
+mod block_bytes_tests;
 
 #[cfg(all(test, feature = "pins-core"))]
 mod consensus_identity_is_the_live_chains_tests {
@@ -1447,23 +3053,64 @@ pub fn credit_set_iter(
     key: Option<&crate::cover::CoverKey>,
     wide: &[Vec<u8>],
 ) -> Option<Vec<Vec<u8>>> {
-    let frames = credit_set_frames(bytes, key)?;
-    let mut out = Vec::with_capacity(frames.len());
-    for f in frames {
-        match wide_ref_hash(&f) {
-            Some(h) => out.push(wide.iter().find(|w| wide_carriage_hash(w) == h)?.clone()),
-            None => out.push(f),
+    with_credit_set(bytes, key, wide, |frames| frames.iter().map(|f| f.to_vec()).collect())
+}
+
+/// Inspect a complete, opened set in producer order. A missing reference anywhere
+/// prevents the callback from seeing even a prefix. Both the frame index and the
+/// opening belong to this call. No borrowed bytes survive a reorg, restart or join.
+#[must_use]
+pub fn with_credit_set<T>(
+    bytes: &[u8],
+    key: Option<&crate::cover::CoverKey>,
+    wide: &[Vec<u8>],
+    read: impl FnOnce(&[&[u8]]) -> T,
+) -> Option<T> {
+    let (plain, start) = checked_credit_buffer(bytes, key)?;
+    let mut frames = credit_frame_slices(&plain[start..])?;
+    let lookup = wide_lookup(&frames, wide);
+    for frame in &mut frames {
+        if let Some(h) = wide_ref_hash(frame) {
+            *frame = lookup(&h)?.as_slice();
         }
     }
-    Some(out)
+    Some(read(&frames))
+}
+
+/// Index only the names in this one block's bounded frame list. Keep the first match,
+/// as a linear search would. Callers still judge each frame in its original order.
+/// No entry or decision survives a block read, restart, reorg or join.
+pub(crate) fn wide_lookup<'a>(
+    frames: &[impl AsRef<[u8]>],
+    wide: &'a [Vec<u8>],
+) -> impl Fn(&[u8; 32]) -> Option<&'a Vec<u8>> {
+    let mut named = std::collections::BTreeMap::new();
+    if !wide.is_empty() {
+        for name in frames.iter().filter_map(|f| wide_ref_hash(f.as_ref())) {
+            named.insert(name, None);
+        }
+    }
+    let mut missing = named.len();
+    for object in wide {
+        if missing == 0 {
+            break;
+        }
+        if let Some(slot) = named.get_mut(&wide_carriage_hash(object)) {
+            if slot.is_none() {
+                *slot = Some(object);
+                missing -= 1;
+            }
+        }
+    }
+    move |h| named.get(h).copied().flatten()
 }
 
 /// The sealed set's raw FRAMES (inline objects and wide references unresolved) — for a counter or a door that judges
 /// shape only. Every reader that APPLIES or JUDGES objects reads [`credit_set_iter`].
 #[must_use]
 pub fn credit_set_frames(bytes: &[u8], key: Option<&crate::cover::CoverKey>) -> Option<Vec<Vec<u8>>> {
-    let plain = credit_set_open(bytes, key)?;
-    credit_set_iter_plain(&plain)
+    let (plain, start) = checked_credit_buffer(bytes, key)?;
+    credit_set_iter_plain(&plain[start..])
 }
 
 /// §22b — the set opens under `key` and names a wide object `wide` does not hold: the body is INCOMPLETE here (a
@@ -1471,10 +3118,8 @@ pub fn credit_set_frames(bytes: &[u8], key: Option<&crate::cover::CoverKey>) -> 
 #[must_use]
 pub fn credit_set_wide_missing(bytes: &[u8], key: Option<&crate::cover::CoverKey>, wide: &[Vec<u8>]) -> bool {
     credit_set_frames(bytes, key).is_some_and(|frames| {
-        frames
-            .iter()
-            .filter_map(|f| wide_ref_hash(f))
-            .any(|h| !wide.iter().any(|w| wide_carriage_hash(w) == h))
+        let lookup = wide_lookup(&frames, wide);
+        frames.iter().filter_map(|f| wide_ref_hash(f)).any(|h| lookup(&h).is_none())
     })
 }
 
@@ -1492,9 +3137,17 @@ pub const WIDE_REF_MAGIC: [u8; 8] = *b"WIDEREF1";
 /// The reference's whole length.
 pub const WIDE_REF_BYTES: usize = 8 + 32;
 
+#[cfg(test)]
+std::thread_local! {
+    static CREDIT_READ_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CREDIT_OPENINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The hash a wide reference names: its carriage under its own domain.
 #[must_use]
 pub fn wide_carriage_hash(carriage: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    CREDIT_READ_HASHES.with(|n| n.set(n.get() + 1));
     let mut h = blake3::Hasher::new_derive_key("MUSD/credit-wide/v1");
     h.update(carriage);
     *h.finalize().as_bytes()
@@ -1581,6 +3234,62 @@ pub fn tx_bodies_commit(key: Option<&crate::cover::CoverKey>, bodies: &[Vec<u8>]
 /// same keyed BLAKE3 under its own domain over the bodies AND the tables in carried order. Binding the tables into the id
 /// is what makes a relay's flipped table byte a bad COPY (the door re-asks) instead of a block every peer refuses.
 #[must_use]
+/// ⭐⭐ SOLSTICE SC8 g3 — a WIDE block's body commitment: keyed BLAKE3 over its parts' body commitments (`solstice_part_bodies`)
+/// and its tables, under its own domain. The ONE rule the producer's seal, the block door and the compact fill read.
+#[must_use]
+pub fn carried_commit_parts(key: Option<&crate::cover::CoverKey>, parts: &[Hash32], tables: &[Vec<u8>]) -> [u8; 32] {
+    let k = key.copied().unwrap_or([0u8; 32]);
+    let mut h = blake3::Hasher::new_keyed(&k);
+    h.update(b"MUSD/block-part-bodies-and-agg-tables/v1");
+    h.update(&(parts.len() as u64).to_le_bytes());
+    for p in parts {
+        h.update(p.as_bytes());
+    }
+    h.update(&(tables.len() as u64).to_le_bytes());
+    for t in tables {
+        h.update(&(t.len() as u64).to_le_bytes());
+        h.update(t);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// ⭐ SC8 g3 — a WHOLE wide body's per-part body commitments (`tx_bodies_commit` over each part's bodies), `None` when its bodies
+/// do not number the header's counts.
+#[must_use]
+pub fn part_bodies_commits(block: &Block) -> Option<Vec<Hash32>> {
+    (0..parts_of(block)).map(|j| part_body_range(block, j).map(|r| Hash32(tx_bodies_commit(block.cover_key.as_ref(), &block.tx_bodies[r])))).collect()
+}
+
+/// ⭐⭐ SC8 g3 — DOES THIS BODY CARRY THE TRANSACTIONS ITS ID COMMITS? A one-part block: `nt.bodies` over all its bodies (today's rule).
+/// A wide block: `nt.bodies` over the header's part commitments and the tables, one commitment a part, and every CARRIED part's
+/// bodies equal to its own entry — a holder of some parts and a holder of all reach one verdict.
+#[must_use]
+pub fn bodies_match_commit(block: &Block, committed: &[u8; 32]) -> bool {
+    if !(crate::params::canon_live() && parts_of(block) > 1) {
+        return *committed == carried_commit(block.cover_key.as_ref(), &block.tx_bodies, &block.agg_tables);
+    }
+    // ⭐⭐ SC8b 4e stage 2: a body under a parts root commits THE ROOT, and every carried part's bodies equal its body commitment —
+    // the header's entry while the list stands, else its path's tuple proven to the root (never an unproven value)
+    if block.header.solstice_parts_root != Hash32::ZERO {
+        if *committed != carried_commit_parts(block.cover_key.as_ref(), &[block.header.solstice_parts_root], &block.agg_tables) {
+            return false;
+        }
+        let held = held_part_list(block);
+        return held.iter().enumerate().all(|(pos, &j)| {
+            let tuple = proven_tuple(&block.header, j, block.part_paths.get(pos));
+            let Some(want) = part_value(&block.header.solstice_part_bodies, j, 3, tuple.as_ref()) else { return false };
+            part_body_range(block, j).is_some_and(|r| Hash32(tx_bodies_commit(block.cover_key.as_ref(), &block.tx_bodies[r])) == want)
+        });
+    }
+    let pb = &block.header.solstice_part_bodies;
+    if pb.len() != parts_of(block) || *committed != carried_commit_parts(block.cover_key.as_ref(), pb, &block.agg_tables) {
+        return false;
+    }
+    held_part_list(block).into_iter().all(|j| {
+        part_body_range(block, j).is_some_and(|r| Hash32(tx_bodies_commit(block.cover_key.as_ref(), &block.tx_bodies[r])) == pb[j])
+    })
+}
+
 pub fn carried_commit(key: Option<&crate::cover::CoverKey>, bodies: &[Vec<u8>], tables: &[Vec<u8>]) -> [u8; 32] {
     if tables.is_empty() {
         return tx_bodies_commit(key, bodies);
@@ -1598,6 +3307,14 @@ pub fn carried_commit(key: Option<&crate::cover::CoverKey>, bodies: &[Vec<u8>], 
     *h.finalize().as_bytes()
 }
 
+/// Decode a transaction carried beside a block using the same content binding on
+/// the wire and during local reconstruction. Spend verification still judges it.
+#[must_use]
+pub fn decode_tx_body(body: &[u8]) -> Option<crate::mempool::PqTx> {
+    let tx = crate::chain_object::decode_exact::<crate::mempool::PqTx>(body)?;
+    (tx.id == crate::mempool::PqTx::content_id(&tx.blob)).then_some(tx)
+}
+
 /// §22c — keep only the transaction bodies the block NAMES, each once, in `tx_ids` order: a body that does not decode,
 /// whose id is not its own blob's (`PqTx::content_id`), or whose id the block does not list is dropped, never held (a
 /// relay that appended bytes beside a body adds nothing). What a kept body PROVES is the block door's question
@@ -1605,8 +3322,7 @@ pub fn carried_commit(key: Option<&crate::cover::CoverKey>, bodies: &[Vec<u8>], 
 pub fn retain_named_tx_bodies(block: &mut Block) {
     let mut by_id: std::collections::HashMap<Hash32, Vec<u8>> = std::collections::HashMap::new();
     for body in std::mem::take(&mut block.tx_bodies) {
-        let Some(tx) = crate::chain_object::decode_exact::<crate::mempool::PqTx>(&body) else { continue };
-        if tx.id == crate::mempool::PqTx::content_id(&tx.blob) {
+        if let Some(tx) = decode_tx_body(&body) {
             by_id.entry(tx.id).or_insert(body);
         }
     }
@@ -1617,9 +3333,13 @@ pub fn retain_named_tx_bodies(block: &mut Block) {
 /// separate so the producer can measure what it is about to seal, and so no reader ever walks sealed bytes.
 #[must_use]
 pub fn credit_set_iter_plain(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    Some(credit_frame_slices(bytes)?.into_iter().map(<[u8]>::to_vec).collect())
+}
+
+fn credit_frame_slices(bytes: &[u8]) -> Option<Vec<&[u8]>> {
     let real_end = sidecar_real_len(bytes);
     let bytes = &bytes[..real_end];
-    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut out: Vec<&[u8]> = Vec::new();
     let mut off = 0usize;
     while off < bytes.len() {
         if off + 4 > bytes.len() {
@@ -1631,7 +3351,7 @@ pub fn credit_set_iter_plain(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
         if n == 0 || n > bytes.len() - off {
             return None;
         }
-        out.push(bytes[off..off + n].to_vec());
+        out.push(&bytes[off..off + n]);
         off += n;
         if out.len() > crate::cover::BLOCK_FIXED_TX_COUNT {
             return None; // more justifications than the block has slots to carry objects in
@@ -1645,7 +3365,7 @@ pub fn credit_set_iter_plain(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// §POLES: replaces `credit_set.is_empty()` checks now that the field is constant-shape.
 #[inline]
 pub fn credit_set_has_entries(bytes: &[u8], key: Option<&crate::cover::CoverKey>) -> bool {
-    credit_set_open(bytes, key).is_some_and(|p| sidecar_real_len(&p) > 0)
+    credit_set_real_len(bytes, key).is_some_and(|n| n > 0)
 }
 
 /// Whether a block CARRIES a credit set at all (sealed bytes present) — the door-level question, answered with no
@@ -1687,6 +3407,31 @@ pub fn credit_set_present(bytes: &[u8]) -> bool {
 // the frozen consensus corpus is re-recorded (the root now binds the sealed bytes: a hard fork at height 1).
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
 
+/// ⭐ B6 piece 1 — the envelope's fronts field, right after the cover key: one byte (0 none, 1 present) and, when present, the
+/// fixed [`DA_FRONTS_SEGMENT_BYTES`] + 32 bytes of [`da_fronts_of`]. One encoding; any other length is no fronts at all.
+fn envelope_put_fronts(bytes: &mut Vec<u8>, fronts: &[u8]) {
+    if fronts.len() == DA_FRONTS_SEGMENT_BYTES + 32 {
+        bytes.push(1);
+        bytes.extend_from_slice(fronts);
+    } else {
+        bytes.push(0);
+    }
+}
+
+fn envelope_take_fronts(rest: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    match rest.first()? {
+        0 => Some((Vec::new(), &rest[1..])),
+        1 if rest.len() > DA_FRONTS_SEGMENT_BYTES + 32 || rest.len() == 1 + DA_FRONTS_SEGMENT_BYTES + 32 => {
+            let n = 1 + DA_FRONTS_SEGMENT_BYTES + 32;
+            if rest.len() < n {
+                return None;
+            }
+            Some((rest[1..n].to_vec(), &rest[n..]))
+        }
+        _ => None,
+    }
+}
+
 /// ⭐ §22 — THE GOSSIP ENVELOPE: a block as one PEER sends it to another — its wire form followed by its 32-byte cover
 /// key when the sender holds one. The Block's own encoding (`postcard`, what every wallet route, page and explorer
 /// serves) carries NO key (`cover_key` is `#[serde(skip)]`; pinned by `the_wire_carries_no_body_and_no_key`); the key
@@ -1704,24 +3449,55 @@ pub fn credit_set_present(bytes: &[u8]) -> bool {
 /// any of the three is; the audience is the one that already receives the cover key (peers), never a wallet route.
 #[must_use]
 pub fn gossip_encode(block: &Block) -> Vec<u8> {
-    let mut bytes = postcard::to_allocvec(block).unwrap_or_default();
-    if let Some(k) = block.cover_key {
-        bytes.extend_from_slice(&k);
-        if !(block.wide_objects.is_empty() && block.tx_bodies.is_empty() && block.output_notes.is_empty() && block.agg_tables.is_empty()) {
-            // lane agg: the four-part tail only when the block carries openings tables, so every other block keeps today's
-            // three-part bytes (one encoding per block, decided by its own contents)
-            if block.agg_tables.is_empty() {
-                let tail: (&Vec<Vec<u8>>, &Vec<Vec<u8>>, &Vec<u8>) = (&block.wide_objects, &block.tx_bodies, &block.output_notes);
-                bytes.extend_from_slice(&postcard::to_allocvec(&tail).unwrap_or_default());
-            } else {
-                #[allow(clippy::type_complexity)]
-                let tail: (&Vec<Vec<u8>>, &Vec<Vec<u8>>, &Vec<u8>, &Vec<Vec<u8>>) =
-                    (&block.wide_objects, &block.tx_bodies, &block.output_notes, &block.agg_tables);
-                bytes.extend_from_slice(&postcard::to_allocvec(&tail).unwrap_or_default());
-            }
-        }
+    gossip_bytes(block, false)
+}
+
+/// Full and compact envelopes share the exact same projections. Only the transaction
+/// list changes. The producer keeps all its bytes. Serving again after a reorg or a
+/// restart derives the envelope solely from this body, without a per-block cache.
+fn gossip_bytes(original: &Block, compact: bool) -> Vec<u8> {
+    let ledgers_off = ledgers_off_the_wire(original);
+    let block = ledgers_off.as_ref().unwrap_or(original);
+    let parts_off = parts_off_the_wire(block);
+    let block = parts_off.as_ref().unwrap_or(block);
+    // Serde skips output_notes on the body. Only the tail can carry them. Derive
+    // fronts from the original payload even when the selected part lacks it.
+    let Ok(mut bytes) = postcard::to_allocvec(block) else { return Vec::new() };
+    let Some(key) = block.cover_key else { return bytes };
+    bytes.extend_from_slice(&key);
+    envelope_put_fronts(&mut bytes, &fronts_or_derived(original));
+    if compact {
+        let ids: Vec<_> = block.tx_bodies.iter()
+            .filter_map(|b| crate::chain_object::decode_exact::<crate::mempool::PqTx>(b))
+            .map(|tx| tx.id.0)
+            .collect();
+        append_tail(bytes, block, &ids)
+    } else {
+        append_tail(bytes, block, &frame_slices(&block.tx_bodies))
     }
-    bytes
+}
+
+fn frame_slices(frames: &[Vec<u8>]) -> Vec<&serde_bytes::Bytes> {
+    frames.iter().map(|v| serde_bytes::Bytes::new(v)).collect()
+}
+
+fn append_tail<T: Serialize>(bytes: Vec<u8>, block: &Block, transactions: &[T]) -> Vec<u8> {
+    let notes: &[u8] = if crate::params::canon_live() { &[] } else { &block.output_notes };
+    if block.wide_objects.is_empty() && transactions.is_empty() && notes.is_empty() && block.agg_tables.is_empty() {
+        return bytes;
+    }
+    let wide = frame_slices(&block.wide_objects);
+    let notes = serde_bytes::Bytes::new(notes);
+    if block.agg_tables.is_empty() {
+        postcard::to_extend(&(wide, transactions, notes), bytes).unwrap_or_default()
+    } else {
+        let tables = frame_slices(&block.agg_tables);
+        postcard::to_extend(&(wide, transactions, notes, tables), bytes).unwrap_or_default()
+    }
+}
+
+fn into_frames(frames: Vec<serde_bytes::ByteBuf>) -> Vec<Vec<u8>> {
+    frames.into_iter().map(serde_bytes::ByteBuf::into_vec).collect()
 }
 
 /// The envelope tail, in its ONE encoding for the block's contents: the four-part form (wide objects, transactions,
@@ -1729,16 +3505,23 @@ pub fn gossip_encode(block: &Block) -> Vec<u8> {
 /// remainder, an empty tail spelled out, or a four-part form carrying no table is malformed (`None`).
 #[allow(clippy::type_complexity)]
 fn decode_tail<T: serde::de::DeserializeOwned>(tail: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<T>, Vec<u8>, Vec<Vec<u8>>)> {
-    if let Ok(((wide, txs, notes, tables), after)) = postcard::take_from_bytes::<(Vec<Vec<u8>>, Vec<T>, Vec<u8>, Vec<Vec<u8>>)>(tail) {
-        if after.is_empty() && !tables.is_empty() {
-            return Some((wide, txs, notes, tables));
+    // A postcard tuple has no arity prefix. Read its required fields exactly once,
+    // then consume the entire remainder as the one optional, nonempty table list.
+    use serde_bytes::ByteBuf;
+    let ((wide, txs, notes), after) = postcard::take_from_bytes::<(Vec<ByteBuf>, Vec<T>, ByteBuf)>(tail).ok()?;
+    let tables = if after.is_empty() {
+        if wide.is_empty() && txs.is_empty() && notes.is_empty() {
+            return None;
         }
-    }
-    let ((wide, txs, notes), after): ((Vec<Vec<u8>>, Vec<T>, Vec<u8>), &[u8]) = postcard::take_from_bytes(tail).ok()?;
-    if !after.is_empty() || (wide.is_empty() && txs.is_empty() && notes.is_empty()) {
-        return None;
-    }
-    Some((wide, txs, notes, Vec::new()))
+        Vec::new()
+    } else {
+        let tables = crate::chain_object::decode_exact::<Vec<ByteBuf>>(after)?;
+        if tables.is_empty() {
+            return None;
+        }
+        into_frames(tables)
+    };
+    Some((into_frames(wide), txs, notes.into_vec(), tables))
 }
 
 /// The inverse of [`gossip_encode`]: a block (its `cover_key` set when the envelope carried one, else `None`). A
@@ -1751,13 +3534,14 @@ pub fn gossip_decode(bytes: &[u8]) -> Option<Block> {
         n if n < 32 => return None,
         _ => {
             block.cover_key = Some(rest[..32].try_into().ok()?);
-            let tail = &rest[32..];
+            let (fronts, tail) = envelope_take_fronts(&rest[32..])?;
+            block.da_fronts = fronts;
             if !tail.is_empty() {
                 #[allow(clippy::type_complexity)]
-                let (wide, txs, notes, tables) = decode_tail::<Vec<u8>>(tail)?;
+                let (wide, txs, notes, tables) = decode_tail::<serde_bytes::ByteBuf>(tail)?;
                 block.wide_objects = wide;
                 retain_named_wide(&mut block);
-                block.tx_bodies = txs;
+                block.tx_bodies = into_frames(txs);
                 retain_named_tx_bodies(&mut block);
                 block.agg_tables = tables;
                 // §22c: the body, taken only when it IS the body the header commits (a relay's other bytes are dropped)
@@ -1787,27 +3571,7 @@ pub fn gossip_decode(bytes: &[u8]) -> Option<Block> {
 /// cons: the serve decodes each carried body once per answer to read its id (≤ the block's stated spends, ~1 ms each).
 #[must_use]
 pub fn gossip_encode_compact(block: &Block) -> Vec<u8> {
-    let ids: Vec<[u8; 32]> = block
-        .tx_bodies
-        .iter()
-        .filter_map(|b| crate::chain_object::decode_exact::<crate::mempool::PqTx>(b))
-        .map(|tx| tx.id.0)
-        .collect();
-    let mut bytes = postcard::to_allocvec(block).unwrap_or_default();
-    if let Some(k) = block.cover_key {
-        bytes.extend_from_slice(&k);
-        if !(block.wide_objects.is_empty() && ids.is_empty() && block.output_notes.is_empty() && block.agg_tables.is_empty()) {
-            if block.agg_tables.is_empty() {
-                let tail: (&Vec<Vec<u8>>, &Vec<[u8; 32]>, &Vec<u8>) = (&block.wide_objects, &ids, &block.output_notes);
-                bytes.extend_from_slice(&postcard::to_allocvec(&tail).unwrap_or_default());
-            } else {
-                #[allow(clippy::type_complexity)]
-                let tail: (&Vec<Vec<u8>>, &Vec<[u8; 32]>, &Vec<u8>, &Vec<Vec<u8>>) = (&block.wide_objects, &ids, &block.output_notes, &block.agg_tables);
-                bytes.extend_from_slice(&postcard::to_allocvec(&tail).unwrap_or_default());
-            }
-        }
-    }
-    bytes
+    gossip_bytes(block, true)
 }
 
 /// What a compact envelope rebuilt into.
@@ -1838,7 +3602,8 @@ pub fn gossip_decode_compact(bytes: &[u8], pooled: impl Fn(&Hash32) -> Option<Ve
         n if n < 32 => return None,
         _ => {
             block.cover_key = Some(rest[..32].try_into().ok()?);
-            let tail = &rest[32..];
+            let (fronts, tail) = envelope_take_fronts(&rest[32..])?;
+            block.da_fronts = fronts;
             if !tail.is_empty() {
                 #[allow(clippy::type_complexity)]
                 let (wide, ids, notes, tables) = decode_tail::<[u8; 32]>(tail)?;
@@ -1860,10 +3625,10 @@ pub fn gossip_decode_compact(bytes: &[u8], pooled: impl Fn(&Hash32) -> Option<Ve
             }
         }
     }
+    // ⭐ SC8 g3: the one rule (a wide block's by its parts' commitments)
     let committed = block.note_transition.as_ref().map(|nt| nt.bodies);
-    let rebuilt = carried_commit(block.cover_key.as_ref(), &block.tx_bodies, &block.agg_tables);
     match committed {
-        Some(c) if c != rebuilt => Some(CompactFill::Miss),
+        Some(c) if !bodies_match_commit(&block, &c) => Some(CompactFill::Miss),
         _ => Some(CompactFill::Whole(block)),
     }
 }
@@ -1892,15 +3657,18 @@ fn credit_seal_check(key: &crate::cover::CoverKey) -> [u8; CREDIT_SET_CHECK_BYTE
     *h.finalize().as_bytes()
 }
 
-fn credit_seal_mask(bytes: &mut [u8], key: &crate::cover::CoverKey) {
+// Use the full XOF output as the result. Opening needs no second copy of the sealed input.
+// Both directions still visit every byte, including the complete padding.
+fn credit_seal_mask(bytes: &[u8], key: &crate::cover::CoverKey) -> Vec<u8> {
     let mut h = blake3::Hasher::new_keyed(key);
     h.update(CREDIT_SEAL_DOMAIN);
     h.update(b"mask");
     let mut stream = vec![0u8; bytes.len()];
     h.finalize_xof().fill(&mut stream);
-    for (b, m) in bytes.iter_mut().zip(stream) {
-        *b ^= m;
+    for (m, b) in stream.iter_mut().zip(bytes) {
+        *m ^= *b;
     }
+    stream
 }
 
 /// The public key a block WITHOUT notes seals its credit set under — a pure function of its header, so every node
@@ -1952,8 +3720,7 @@ pub fn credit_set_seal(objects: &[Vec<u8>], key: &crate::cover::CoverKey) -> Opt
     plain.extend_from_slice(&frames);
     plain.extend_from_slice(&u32::MAX.to_le_bytes());
     plain.resize(CREDIT_SET_SEALED_BYTES, 0);
-    credit_seal_mask(&mut plain, key);
-    Some(plain)
+    Some(credit_seal_mask(&plain, key))
 }
 
 /// OPEN a sealed credit set: the plaintext FRAMES (sentinel and pad still attached, as [`sidecar_real_len`] expects)
@@ -1962,26 +3729,34 @@ pub fn credit_set_seal(objects: &[Vec<u8>], key: &crate::cover::CoverKey) -> Opt
 /// UNREADABLE (wait for the record lane, or refuse the item), never as empty.
 #[must_use]
 pub fn credit_set_open(bytes: &[u8], key: Option<&crate::cover::CoverKey>) -> Option<Vec<u8>> {
+    let (mut plain, start) = checked_credit_buffer(bytes, key)?;
+    plain.drain(..start);
+    Some(plain)
+}
+
+// Keep the checked prefix in place for readers that only need a slice.
+// Empty blocks have no prefix. Every other accepted buffer has full width.
+fn checked_credit_buffer(bytes: &[u8], key: Option<&crate::cover::CoverKey>) -> Option<(Vec<u8>, usize)> {
     if bytes.is_empty() {
-        return Some(Vec::new());
+        return Some((Vec::new(), 0));
     }
     if bytes.len() != CREDIT_SET_SEALED_BYTES {
         return None;
     }
     let key = key?;
-    let mut plain = bytes.to_vec();
-    credit_seal_mask(&mut plain, key);
+    #[cfg(test)]
+    CREDIT_OPENINGS.with(|n| n.set(n.get() + 1));
+    let plain = credit_seal_mask(bytes, key);
     if plain[..CREDIT_SET_CHECK_BYTES] != credit_seal_check(key) {
         return None;
     }
-    plain.drain(..CREDIT_SET_CHECK_BYTES);
-    Some(plain)
+    Some((plain, CREDIT_SET_CHECK_BYTES))
 }
 
 /// The sealed set's real frame length as a KEY HOLDER reads it (`None` when it cannot be opened).
 #[must_use]
 pub fn credit_set_real_len(bytes: &[u8], key: Option<&crate::cover::CoverKey>) -> Option<usize> {
-    credit_set_open(bytes, key).map(|p| sidecar_real_len(&p))
+    checked_credit_buffer(bytes, key).map(|(plain, start)| sidecar_real_len(&plain[start..]))
 }
 
 /// The header root of a credit set: the SEALED bytes whole (`da_sidecar_root_of(&[])` for none). One function, so

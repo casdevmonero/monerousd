@@ -764,7 +764,7 @@ impl BandDoor {
     pub fn new(lag_cap: usize) -> Self {
         let n = 1usize << usdm_decider::nf_sparse_air::NF_BAND_BITS;
         let band = vec![empty_subtree(usdm_decider::nf_sparse_air::NF_BAND_LEVEL); n];
-        let root = usdm_decider::nf_sparse_air::fold_band(&band).expect("a full band folds");
+        let root = empty_subtree(NF_SPARSE_DEPTH);
         Self {
             band,
             root,
@@ -1254,7 +1254,7 @@ impl BandDoor {
     #[must_use]
     pub fn evidence_root_at(&self, ordinal: u64) -> Option<Digest4> {
         if ordinal == 0 {
-            return Some(RefSparseNf::with_shards(usdm_decider::nf_sparse_air::NF_BAND_BITS, std::iter::empty()).root());
+            return Some(empty_subtree(NF_SPARSE_DEPTH));
         }
         self.band_root_at(ordinal)
     }
@@ -1287,7 +1287,7 @@ impl BandDoor {
     /// JOINING BY WORK: the steps inside `window` of this band's position, for a joiner: root and admitted set of each, idle steps included.
     /// Stops short where this door no longer knows a step's admitted set.
     #[must_use]
-    pub fn join_history(&self, window: u64) -> Vec<(u64, Digest4, Vec<[u8; 32]>)> {
+    pub fn join_history(&self, window: u64) -> Vec<(u64, Digest4, Vec<[u8; 32]>)> { // TAG-SPACE: each step's admitted tags as values, exactly as the journal holds them
         let Some(newest) = self.newest_applied() else { return Vec::new() };
         let from = newest.saturating_sub(window);
         let mut out = Vec::new();
@@ -1308,7 +1308,7 @@ impl BandDoor {
     }
 
     /// JOINING BY WORK: take the steps before this door's position. The caller checked them against the header commits.
-    pub fn install_history(&mut self, steps: &[(u64, Digest4, Vec<[u8; 32]>)]) {
+    pub fn install_history(&mut self, steps: &[(u64, Digest4, Vec<[u8; 32]>)]) { // TAG-SPACE: `join_history`'s admitted tags as values, stored as they came
         let oldest_held = self.ring.front().map(|(o, _)| *o);
         for (o, root, admitted) in steps.iter().rev() {
             if oldest_held.is_none_or(|first| *o < first) {
@@ -1324,7 +1324,7 @@ impl BandDoor {
 
     /// A-F101: every tag the journal's steps admitted, oldest step first (TAG-SPACE: the tags as values). A resume reads it to
     /// carry a view cache written at an earlier step up to the band it restores against (`Node::restore_nf_view`).
-    pub fn journal_admitted(&self) -> impl Iterator<Item = &[u8; 32]> + '_ {
+    pub fn journal_admitted(&self) -> impl Iterator<Item = &[u8; 32]> + '_ { // TAG-SPACE: the tags as values
         self.journal.iter().flat_map(|s| s.admitted.iter())
     }
 
@@ -1994,7 +1994,7 @@ mod lone_fold_cache {
     static MISS_PER_LEVEL: usdm_decider::poseidon2_compress::sim_charge::MissCost =
         usdm_decider::poseidon2_compress::sim_charge::MissCost::new();
 
-    pub fn get_or_compute(key: &[u8; 32], level: usize, f: impl FnOnce() -> Digest4) -> Digest4 {
+    pub fn get_or_compute(key: &[u8; 32], level: usize, f: impl FnOnce() -> Digest4) -> Digest4 { // NOT-A-TAG: a `SparseKey`'s own bytes (its one caller, `fold_lone_leaf`, passes `key.bytes()`: already converted)
         let k = (*key, level as u16);
         let shard = (key[0] as usize ^ key[17] as usize ^ level) % SHARDS;
         let cache = CACHE.get_or_init(|| (0..SHARDS).map(|_| Mutex::new(Gen::default())).collect());
@@ -3171,8 +3171,8 @@ pub fn expand_copath(c: &CompressedCopath) -> Option<Vec<Digest4>> {
     Some(out)
 }
 
-/// The all-empty subtree hash at `level` (level 0 = an empty leaf). Memoized would be O(1); computed here in
-/// O(level) which is fine (the accumulator never calls it on the hot path — copaths carry the siblings).
+/// The all-empty subtree hash at `level` (level 0 = an empty leaf). The fixed table is
+/// rebuilt once per process and never contains a live root or grows with the chain.
 pub fn empty_subtree_pub(level: usize) -> Digest4 {
     empty_subtree(level)
 }
@@ -3312,6 +3312,12 @@ impl RefSparseNfMemo {
 /// hashing. It is NOT count-independent — the consensus state that IS count-independent is the O(1) `SparseNfAcc`
 /// root; the true no-held-tree design (carried witnesses folded against that root) is [[project_trustless_nullifier_o1_design]].
 /// Proven byte-identical to the memo oracle by `leaf_set_tree_is_byte_identical_to_the_memo_oracle`.
+///
+/// ⭐ A-F114 U1 — NO PRODUCTION NODE HOLDS THIS TREE. `params::CANON_LIVE` is a constant, and under it the node's working
+/// tree is `None` (`node/persist.rs`, `sparse_work`), a loaded view is dropped (`persist.rs`, `view`), and the pivot warm
+/// never starts (`drive_nf_pivot_job`). A spend is judged by the canonical tag chain instead (`canon_chain`). What still
+/// builds it: a test thread that turns the switch off (`set_canon_live_for_test`), the band pins, and the empty band root
+/// (`RefSparseNf::with_shards(.., empty)`, a constant). The leaf and branch sizes below are what such a test holds.
 #[derive(Clone)]
 pub struct RefSparseNf {
     /// Occupied (spent) leaves, keyed by `tkey(nf)` (byte-reversed nf) so subtrees are contiguous ranges. O(spent).
@@ -3489,6 +3495,8 @@ impl RefSparseNf {
     /// rest. `shard_bits == 0` (or past `NF_SHARD_BITS_MAX`) is the unsharded tree (`new`).
     #[must_use]
     pub fn with_shards(shard_bits: usize, owned: impl IntoIterator<Item = u32>) -> Self {
+        #[cfg(all(test, feature = "pins-core"))]
+        SHARDED_BUILDS.with(|n| n.set(n.get() + 1));
         // DB-453: the compact tree's band is the PROTOCOL band (level NF_BAND_LEVEL) — below it subtrees compact, above it
         // they fold plainly — so a sharded view keeps exactly that band; any other width is held unsharded.
         if shard_bits != usdm_decider::nf_sparse_air::NF_BAND_BITS {
@@ -3496,17 +3504,11 @@ impl RefSparseNf {
         }
         let n = 1usize << shard_bits;
         let band = vec![empty_subtree(NF_SPARSE_DEPTH - shard_bits); n];
-        // The empty tower, folded ONCE here. Every later band write refreshes only its own path.
-        let mut band_up: Vec<Vec<Digest4>> = Vec::with_capacity(shard_bits);
-        let mut prev = band.clone();
-        for _ in 0..shard_bits {
-            let next: Vec<Digest4> = (0..prev.len())
-                .step_by(2)
-                .map(|i| poseidon_pair(prev[i], prev[i + 1]))
-                .collect();
-            band_up.push(next.clone());
-            prev = next;
-        }
+        // Every node of a fresh level is the same empty subtree. Later writes still
+        // refresh their own paths, so a modified tower never changes this table.
+        let band_up = (1..=shard_bits)
+            .map(|h| vec![empty_subtree(NF_SPARSE_DEPTH - shard_bits + h); n >> h])
+            .collect();
         Self {
             leaves: std::collections::BTreeSet::new(),
             branch: std::collections::HashMap::new(),
@@ -4606,6 +4608,7 @@ impl SparseNfWitness {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NfAbsenceWitness {
     /// The recursive fold proof that `nf` is absent from every block genesis→tip.
+    #[serde(with = "crate::block::byte_field")]
     pub proof: Vec<u8>,
     /// The tip block's PREVIOUS fold acc (the chain's second-to-last A_tip) — a node re-derives + binds it.
     pub tip_prev: crate::spend_frontier::Digest4,
@@ -4664,9 +4667,33 @@ pub fn canon_wrappers(w: &NfAbsenceWitness) -> Vec<CanonAbsence> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CanonAbsence {
     /// `usdm_agg::absence_ssa::AbsProof`, postcard.
+    #[serde(with = "crate::block::byte_field")]
     pub proof: Vec<u8>,
-    /// The canonical tag chain's value the carrier ends at.
+    /// The canonical tag chain's value the carrier ends at (the last closed epoch end the spender's carrier proved).
     pub end: crate::spend_frontier::Digest4,
+    /// ⭐ B1b — the end of the NEWEST record the spender followed (at or after `end`, inside one epoch of it): the open
+    /// epoch's window runs from after `end` to here. `end` itself when the open epoch is empty.
+    #[serde(default)]
+    pub now: crate::spend_frontier::Digest4,
+    /// ⭐ B1b — the window root `R` over those records' leaf roots, as the spender stated it; every node checks it against
+    /// its own (`Node::canon_absence_refusal`), so a stated root can only ever be the chain's.
+    #[serde(default)]
+    pub r: crate::spend_frontier::Digest4,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend STATES: the one its carrier's `end` opens, the one its carrier's tag blocks
+    /// read, and the one it must land in (`Node::canon_absence_refusal`).
+    #[serde(default)]
+    pub epoch: u64,
+    /// ⭐ CERT-SETTLE-CARRY T3 — the spend's WINDOW ANCHOR X0 (a recent block in the past of the block carrying it; all-zero names the
+    /// empty window): the stated `r` is `R* = comp(R, W(X0))` (`span_chain::tail_root_star`), so a note of a grafted, unfolded block is
+    /// spent by the same tail walk as a record's. The door rebuilds W(X0) optimistic in the pool and APPLIED at the fold.
+    #[serde(default)]
+    pub window_of: [u8; 32],
+    /// ⭐⭐ SAT-PRIV step 4 — the LEAF COMMITMENT this wrapper states (a payment's leg A `lc_a`, or its leg B `lc_b'`): a payment carries
+    /// TWO wrappers, leg A's then leg B's, and its published `leaf_commit` is `P(lc_a, lc_b')`
+    /// (`whir_rec_block::payment_leaf_commit`, checked by `spend_evidence::canon_absence_statement`). All-zero on every other
+    /// object's wrapper (its lc is its own leg's).
+    #[serde(default)]
+    pub lc: crate::spend_frontier::Digest4,
 }
 
 /// ⭐⭐⭐ OWNED COVER — a wallet's CONSTANT-WIDTH bundle of maintained witnesses: its real spend PLUS the per-tx
@@ -4802,7 +4829,82 @@ pub fn batch_insert_root(
 }
 
 #[cfg(all(test, feature = "pins-core"))]
+std::thread_local! {
+    static SHARDED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "pins-core"))]
 mod tests {
+
+    #[test]
+    fn absence_columns_match_the_previous_wire_in_bulk() {
+        #[derive(Default)]
+        struct Writes(Vec<usize>);
+        impl postcard::ser_flavors::Flavor for Writes {
+            type Output = Vec<usize>;
+            fn try_push(&mut self, _: u8) -> postcard::Result<()> { Ok(()) }
+            fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+                if bytes.len() >= 127 { self.0.push(bytes.len()); }
+                Ok(())
+            }
+            fn finalize(self) -> postcard::Result<Self::Output> { Ok(self.0) }
+        }
+        for len in [0, 1, 126, 127, 128, 16383, 16384, 65537] {
+            let inner = CanonAbsence {
+                proof: (0..len).map(|i| (i % 251) as u8).collect(), epoch: 801,
+                end: [1; 8], now: [2; 8], r: [3; 8], window_of: [4; 32], lc: [5; 8],
+            };
+            let previous = postcard::to_allocvec(&vec![(
+                &inner.proof, inner.end, inner.now, inner.r, inner.epoch, inner.window_of, inner.lc,
+            )]).unwrap();
+            let wrapper = NfAbsenceWitness {
+                proof: previous.clone(), tips: vec![[6; 32]], tip_prev: [7; 8],
+                tip_bp: [8; 8], tip_td: [9; 8], base_acc: [10; 8],
+            };
+            let old = postcard::to_allocvec(&(
+                &wrapper.proof, wrapper.tip_prev, wrapper.tip_bp, wrapper.tip_td, wrapper.base_acc, &wrapper.tips,
+            )).unwrap();
+            assert_eq!(postcard::to_allocvec(&[&inner][..]).unwrap(), previous);
+            assert_eq!(postcard::to_allocvec(&wrapper).unwrap(), old);
+            assert_eq!(postcard::from_bytes::<NfAbsenceWitness>(&old).unwrap(), wrapper);
+            assert_eq!(canon_wrappers(&wrapper), [inner.clone()]);
+            assert!(postcard::from_bytes::<Vec<CanonAbsence>>(&previous[..previous.len()-1]).is_err());
+            assert!(postcard::from_bytes::<NfAbsenceWitness>(&old[..old.len()-1]).is_err());
+            for mut value in [serde_json::to_value(&inner).unwrap(), serde_json::to_value(&wrapper).unwrap()] {
+                assert!(value["proof"].is_array());
+                value["proof"] = serde_json::json!("invalid");
+                if value.get("end").is_some() {
+                    assert!(serde_json::from_value::<CanonAbsence>(value).is_err());
+                } else {
+                    assert!(serde_json::from_value::<NfAbsenceWitness>(value).is_err());
+                }
+            }
+            if len >= 127 {
+                assert_eq!(postcard::serialize_with_flavor(&inner, Writes::default()).unwrap(), [len]);
+                assert_eq!(postcard::serialize_with_flavor(&wrapper, Writes::default()).unwrap(), [previous.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn genesis_evidence_matches_a_full_band_without_building_a_tree_per_read() {
+        use usdm_decider::nf_sparse_air::{fold_band, NF_BAND_BITS};
+        let view = RefSparseNf::with_shards(NF_BAND_BITS, std::iter::empty());
+        let tower = band_tower(&view.band).expect("a complete band");
+        let expected = fold_band(&view.band).expect("reference fold");
+        assert_eq!(view.band_up, tower[1..]);
+        assert_eq!(view.root(), expected);
+        let door = BandDoor::new(8);
+        assert_eq!(door.band_root(), expected);
+        SHARDED_BUILDS.with(|n| n.set(0));
+        for _ in 0..16 {
+            assert_eq!(door.evidence_root_at(0), Some(expected));
+            assert_eq!(door.evidence_root_at(1), None, "a missing step cannot inherit the empty root");
+        }
+        let builds = SHARDED_BUILDS.with(|n| n.get());
+        eprintln!("[genesis-evidence] 16 reads, {builds} sharded builds");
+        assert_eq!(builds, 0, "reading the genesis digest constructed a working tree");
+    }
 
     /// ⭐ The path update [`super::band_tower_set`] leaves EXACTLY the tower [`super::band_tower`] rebuilds from the moved band,
     /// at every level, after every one of a sequence of moves touching the first and last shard, a repeated shard, and
@@ -7611,8 +7713,11 @@ mod one_fold_walk_tests {
 ///   `R` ITSELF. A lying, truncated or padded stream never reaches it.
 ///
 /// Built OFF the node's lock: the absorb runs at the tree's own rate, not a tick budget's (DB-290 (D)).
-/// O1-FOOTPRINT-REVIEWED: one scratch of the spent set, the same O(spent) the view it becomes already holds, plus the
-/// synced tail (bounded by `Node::SPARSE_PIVOT_TAIL_MAX`); dropped the moment it installs or is abandoned.
+/// O1-FOOTPRINT-REVIEWED: ZERO in every production node: `params::CANON_LIVE` is a constant, and under it
+/// `drive_nf_pivot_job` (node_runtime.rs) drops the warm before it starts, so no release builds this scratch (A-F114 U1).
+/// Only a test thread that turns the switch off (`set_canon_live_for_test`) runs it; there it holds one scratch of
+/// the spent set, the size of the view it becomes, plus the synced tail (bounded by `Node::SPARSE_PIVOT_TAIL_MAX`),
+/// dropped the moment it installs or is abandoned.
 ///
 /// ⭐⭐⭐ DB-426 — THE STREAM NAMES ITS ROOT (Ethereum snap sync: a range request names the state root it is read at, and
 /// a peer that holds that root answers from it). The ask carries the pivot `R`. A server whose CURRENT view stands at or

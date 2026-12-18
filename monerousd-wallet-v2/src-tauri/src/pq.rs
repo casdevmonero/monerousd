@@ -613,6 +613,12 @@ pub fn derive_validator_identity(validator_root: &[u8; 32], index: u32) -> Valid
     ValidatorIdentity { vote_pk: pk.into_bytes().to_vec(), vote_sk: Zeroizing::new(sk.into_bytes().to_vec()) }
 }
 
+/// The seat used for the wallet's own bond, yield and governance. Existing
+/// seats and seed-only recovery always use the original validator index.
+pub(crate) fn bonded_validator(validator_root: &[u8; 32]) -> ValidatorIdentity {
+    derive_validator_identity(validator_root, 0)
+}
+
 /// This wallet's `j`-th ROTATING receive address (v3) — the form handed to a single payer, carrying the
 /// one-time locator `PRF(loc_sk, "recv", j)` AND the owner-minted `(salt, hint)`. Encoded by the NODE's
 /// address module, so a wallet and a node can never disagree on the format.
@@ -780,8 +786,13 @@ pub use usdm_decider::whir_rec_block::USDM_ASSET_TAG;
 /// frontier. Sender and recipient derive the same opening from `ss` and the recipient's public `spk`, so both agree on
 /// the commitment — and only the recipient's `(ask, nk)` spends it (DB-395).
 fn note_cm_asset(spk: &Digest4, ss: &[u8], amt_le: &[u8; 8], asset: [u64; 3]) -> [u8; 32] {
+    note_cm_asset_kind(spk, ss, amt_le, asset, 0)
+}
+
+/// [`note_cm_asset`] at a note kind (NW1-KIND: 0, or `ORDER_KIND` for a bridge coin's order leaf).
+fn note_cm_asset_kind(spk: &Digest4, ss: &[u8], amt_le: &[u8; 8], asset: [u64; 3], kind: u64) -> [u8; 32] {
     let amount = u64::from_le_bytes(*amt_le);
-    crate::pq_spend::note_cm_asset_bytes(amount, asset, usdmd_node::faucet::note_opening(spk, ss))
+    crate::pq_spend::note_cm_asset_kind_bytes(amount, asset, kind, usdmd_node::faucet::note_opening(spk, ss))
 }
 
 // ⭐⭐⭐ WHERE THE ASSET TAG RIDES: `enc[8..32]`, the 24 keystream bytes the amount never used.
@@ -842,22 +853,124 @@ pub fn seal_note_full_asset(
     amount: u64,
     asset: [u64; 3],
 ) -> Option<([u8; PQ_NOTE_BYTES], Digest4)> {
+    seal_note_full_asset_seeded(ek_bytes, spk, amount, asset).map(|(n, o, _)| (n, o))
+}
+
+/// ⭐ U1g' — [`seal_note_full_asset`] that also returns the note's SEED (`note_seed_from_ss(ss)`), which the payer holds as it held
+/// the opening: the note's key word, and the 13-bit bucket a keeper is enrolled with, are the seed's
+/// (`whir_rec_block::seed_key_word` / `seed_bucket`).
+/// ⭐⭐ NW1-KIND (lane eco, 2026-12-06) — [`seal_note_full_asset`] at a note KIND: the coin deposit's note at
+/// `peg::mint_kind_of(ledger)`, a coin claim's at `defi_batch::claim_mint_kind(pays_y)`, an order leaf's burn change at
+/// `ORDER_KIND`. `None` for a kind no door lays (anything but 0 and `ORDER_KIND`).
+pub fn seal_note_full_asset_kind(
+    ek_bytes: &[u8],
+    spk: &Digest4,
+    amount: u64,
+    asset: [u64; 3],
+    kind: u64,
+) -> Option<([u8; PQ_NOTE_BYTES], Digest4)> {
+    seal_note_full_asset_kind_seeded(ek_bytes, spk, amount, asset, kind).map(|(n, o, _)| (n, o))
+}
+
+/// ⭐⭐ NW1-SPLIT (lane eco, 2026-12-07) — [`seal_note_full_asset_kind`] that also returns the note's SEED
+/// (`note_seed_from_ss(ss)`): an order's CHANGE is laid by the order's own proof, which binds `P(P(ask, nk), seed)` (the
+/// owner's spend key and this seed), so the order's builder needs the seed the KEM drew, as the scan recovers it.
+/// Returns `(note, opening, seed)`.
+pub fn seal_note_full_asset_kind_seeded(
+    ek_bytes: &[u8],
+    spk: &Digest4,
+    amount: u64,
+    asset: [u64; 3],
+    kind: u64,
+) -> Option<([u8; PQ_NOTE_BYTES], Digest4, Digest4)> {
+    use fips203::traits::{Encaps as _, SerDes as _};
+    if kind != 0 && kind != usdm_decider::whir_rec_block::ORDER_KIND {
+        return None;
+    }
+    let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(<[u8; 1184]>::try_from(ek_bytes).ok()?).ok()?;
+    let (ss, ct) = ek.try_encaps().ok()?;
+    let ss = ss.into_bytes();
+    let (note, opening) = note_from_encaps_kind(spk, &ss, &ct.into_bytes(), amount, asset, kind);
+    Some((note, opening, note_seed_from_ss(&ss)))
+}
+
+/// ⭐⭐ NW1-KIND — OPEN A BRIDGE COIN'S ORDER LEAF sealed to this wallet: `(amount, seed, coin tag)` when the note's own commitment
+/// opens at kind `ORDER_KIND` under this wallet's keys (the KEM-seed opening every sealed note uses), else `None`. Separate from
+/// [`scan_note_full_asset`] on purpose: an order leaf is never a note a payment, a balance or a slot claim may take (no branch of
+/// the payment row opens it); only the coin's order and its burn do, and those read it here.
+pub fn scan_order_leaf(note: &[u8], dk_bytes: &[u8], spk: &Digest4) -> Option<(u64, Digest4, [u64; 3])> {
+    use fips203::traits::SerDes as _;
+    if note.len() != PQ_NOTE_BYTES {
+        return None;
+    }
+    let dk = fips203::ml_kem_768::DecapsKey::try_from_bytes(<[u8; 2400]>::try_from(dk_bytes).ok()?).ok()?;
+    let ct = fips203::ml_kem_768::CipherText::try_from_bytes(<[u8; 1088]>::try_from(&note[NOTE_CT_OFF..NOTE_CT_END]).ok()?).ok()?;
+    let (ss, _m) = dk.try_decaps_with_message(&ct).ok()?;
+    let ss = ss.into_bytes();
+    if note_kdf(&ss, b"MUSD-note-vt-v1")[0] != note[NOTE_VT_OFF] {
+        return None;
+    }
+    let ks = note_kdf(&ss, b"MUSD-note-enc-v1");
+    let amt: [u8; 8] = core::array::from_fn(|i| note[NOTE_CT_END + i] ^ ks[i]);
+    let asset = asset_from(&note[NOTE_CT_END..NOTE_ENC_END], &ks);
+    (note_cm_asset_kind(spk, &ss, &amt, asset, usdm_decider::whir_rec_block::ORDER_KIND) == note[0..NOTE_CT_OFF])
+        .then(|| (u64::from_le_bytes(amt), note_seed_from_ss(&ss), asset))
+}
+
+pub fn seal_note_full_asset_seeded(
+    ek_bytes: &[u8],
+    spk: &Digest4,
+    amount: u64,
+    asset: [u64; 3],
+) -> Option<([u8; PQ_NOTE_BYTES], Digest4, Digest4)> {
     use fips203::traits::{Encaps as _, SerDes as _};
     let ek =
         fips203::ml_kem_768::EncapsKey::try_from_bytes(<[u8; 1184]>::try_from(ek_bytes).ok()?).ok()?;
     let (ss, ct) = ek.try_encaps().ok()?;
-    Some(note_from_encaps(spk, &ss.into_bytes(), &ct.into_bytes(), amount, asset))
+    let ss = ss.into_bytes();
+    let (note, opening) = note_from_encaps(spk, &ss, &ct.into_bytes(), amount, asset);
+    Some((note, opening, note_seed_from_ss(&ss)))
 }
 
-/// ⭐ goods spec §8 — A PAYMENT THAT SAYS WHICH CHARGE IT PAYS, TO THE PAYEE ALONE. A shop with two open orders of the same
-/// price cannot tell which of them a bare payment is for, since a note arriving is the only signal: one payment would
-/// mark both paid. Borrowed shape: one destination per invoice (Bitcoin BIP21 / BTCPay, Monero integrated addresses). Here
-/// the destination stays the shop's one address and the invoice is named INSIDE the encapsulation: the ML-KEM message is
-/// `r ‖ mark`, 24 fresh random bytes and `mark = blake3_keyed(reference)(r)[..8]`. The payee's decapsulation returns the
-/// message, so the payee (and nobody else) reads which charge the note pays. On the wire the note is any payment's.
-/// DIGITAL-CASH-PRIVACY-REVIEWED: by construction: nothing is added to the note's bytes; the mark sits inside the KEM
-/// message only the recipient's key recovers, and a party that knows the reference still faces 192 unknown bits.
-pub fn seal_note_referenced(ek_bytes: &[u8], spk: &Digest4, amount: u64, reference: &[u8; 16]) -> Option<([u8; PQ_NOTE_BYTES], Digest4)> {
+/// ⭐⭐ U1g' (docs/SOLSTICE-AGGREGATE-DEEP-AUDIT-20261124.md "U1g'") — SEAL A NOTE UNDER A CHOSEN KEY WORD, IN CONSTANT TIME: the note
+/// a DEVICE CLAIM spends must carry the claim's 24-bit key word (gate H), so its seed is drawn here — seven random canonical lanes
+/// and lane 0 laid to `word` (`whir_rec_block::seed_lane_with_key_word`) — and carried in the ML-KEM MESSAGE (`encaps_from_seed`),
+/// which only the recipient's decapsulation recovers; the scanner opens it by its message-seed branch (`scan_note_full_asset`).
+/// Exactly ONE encapsulation, whatever the chain (was ≈ 8,192 re-encapsulations; the stepping form of 933e9bbb is refused).
+/// Returns `(note, opening, seed)`. The seed is secret exactly as a KDF seed is (inside the KEM).
+pub fn seal_note_full_asset_with_key_word(
+    ek_bytes: &[u8],
+    spk: &Digest4,
+    amount: u64,
+    asset: [u64; 3],
+    word: u64,
+) -> Option<([u8; PQ_NOTE_BYTES], Digest4, Digest4)> {
+    use fips203::traits::{Encaps as _, SerDes as _};
+    use rand::RngCore as _;
+    const P: u64 = 0x7f00_0001;
+    let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(<[u8; 1184]>::try_from(ek_bytes).ok()?).ok()?;
+    let mut seed: Digest4 = [0u64; 8];
+    for lane in &mut seed {
+        // a uniform canonical lane by rejection (each draw is accepted with probability ≈ 0.99)
+        *lane = loop {
+            let x = u64::from(rand::rngs::OsRng.next_u32() & 0x7fff_ffff);
+            if x < P {
+                break x;
+            }
+        };
+    }
+    seed[0] = usdm_decider::whir_rec_block::seed_lane_with_key_word(seed[0], word);
+    let seed_m = usdmd_node::spend_frontier::leaf_to_cm_bytes(seed);
+    let (ss, ct) = ek.encaps_from_seed(&seed_m);
+    let (mut note, _kem_opening) = note_from_encaps(spk, &ss.into_bytes(), &ct.into_bytes(), amount, asset);
+    let seed = usdmd_node::spend_frontier::cm_bytes_to_root(&seed_m)?;
+    let opening = usdm_decider::whir_rec_block::owner_opening(spk, &seed);
+    note[0..NOTE_CT_OFF].copy_from_slice(&crate::pq_spend::note_cm_asset_bytes(amount, asset, opening));
+    (usdm_decider::whir_rec_block::seed_key_word(&seed) == word).then_some((note, opening, seed))
+}
+
+/// ⭐ U1g' — [`seal_note_referenced`] that also returns the note's seed (the keeper's bucket and the key word are the seed's).
+pub fn seal_note_referenced_seeded(ek_bytes: &[u8], spk: &Digest4, amount: u64, reference: &[u8; 16]) -> Option<([u8; PQ_NOTE_BYTES], Digest4, Digest4)> {
     use fips203::traits::{Encaps as _, SerDes as _};
     use rand::RngCore as _;
     let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(<[u8; 1184]>::try_from(ek_bytes).ok()?).ok()?;
@@ -866,7 +979,9 @@ pub fn seal_note_referenced(ek_bytes: &[u8], spk: &Digest4, amount: u64, referen
     let mark = reference_mark(reference, &m[..24]);
     m[24..].copy_from_slice(&mark);
     let (ss, ct) = ek.encaps_from_seed(&m);
-    Some(note_from_encaps(spk, &ss.into_bytes(), &ct.into_bytes(), amount, USDM_ASSET_TAG))
+    let ss = ss.into_bytes();
+    let (note, opening) = note_from_encaps(spk, &ss, &ct.into_bytes(), amount, USDM_ASSET_TAG);
+    Some((note, opening, note_seed_from_ss(&ss)))
 }
 
 fn reference_mark(reference: &[u8; 16], r: &[u8]) -> [u8; 8] {
@@ -974,6 +1089,14 @@ pub fn open_vault_note(note: &[u8], dk_bytes: &[u8], out_sk: &[u8; 32]) -> Optio
 /// `o = P(spk, seed(ss))`. Every sealer (a random encapsulation, or a self-note's record-carrying one) builds here, so a
 /// record-carrying note is byte-for-byte the same layout any scanner reads.
 fn note_from_encaps(spk: &Digest4, ss: &[u8; 32], ct: &[u8; 1088], amount: u64, asset: [u64; 3]) -> ([u8; PQ_NOTE_BYTES], Digest4) {
+    note_from_encaps_kind(spk, ss, ct, amount, asset, 0)
+}
+
+/// [`note_from_encaps`] at a note KIND: 0 for every ordinary note, `ORDER_KIND` for a bridge coin's ORDER LEAF (NW1-KIND: what the
+/// coin's deposit and a coin claim lay, `usdmd_node::peg::mint_kind_of` / `defi_batch::claim_mint_kind`). The layout is the one
+/// layout byte for byte (the kind is a lane of the commitment, never a byte of the envelope), so the scanner tells the two
+/// kinds apart only by which commitment the note's own bytes open ([`scan_order_leaf`]).
+fn note_from_encaps_kind(spk: &Digest4, ss: &[u8; 32], ct: &[u8; 1088], amount: u64, asset: [u64; 3], kind: u64) -> ([u8; PQ_NOTE_BYTES], Digest4) {
     let amt = amount.to_le_bytes(); // 8 bytes
     let mut enc = note_kdf(ss, b"MUSD-note-enc-v1"); // pseudorandom cover for the whole 32-byte field
     for i in 0..8 {
@@ -981,7 +1104,7 @@ fn note_from_encaps(spk: &Digest4, ss: &[u8; 32], ct: &[u8; 1088], amount: u64, 
     }
     asset_xor(&mut enc, asset); // and the asset tag rides the 24 that were never used
     let vt = note_kdf(ss, b"MUSD-note-vt-v1")[0];
-    let cm = note_cm_asset(spk, ss, &amt, asset);
+    let cm = note_cm_asset_kind(spk, ss, &amt, asset, kind);
 
     let mut out = [0u8; PQ_NOTE_BYTES];
     out[0..NOTE_CT_OFF].copy_from_slice(&cm);
@@ -1069,12 +1192,32 @@ pub fn seal_self_note_with_record(
     domain: &str,
     j: u64,
 ) -> Option<([u8; PQ_NOTE_BYTES], Digest4)> {
+    seal_self_note_with_record_kind(my_ek, my_spk, amount, asset, 0, out_sk, nf_in, domain, j)
+}
+
+/// ⭐⭐ NW1-KIND-c — [`seal_self_note_with_record`] at a note kind: a coin claim's note is the coin's ORDER LEAF
+/// (`defi_batch::claim_mint_kind`), with the same record a restore reads back ([`open_self_note_record`] opens either kind).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_self_note_with_record_kind(
+    my_ek: &[u8],
+    my_spk: &Digest4,
+    amount: u64,
+    asset: [u64; 3],
+    kind: u64,
+    out_sk: &[u8; 32],
+    nf_in: &[u8; 32],
+    domain: &str,
+    j: u64,
+) -> Option<([u8; PQ_NOTE_BYTES], Digest4)> {
     use fips203::traits::{Encaps as _, SerDes as _};
+    if kind != 0 && kind != usdm_decider::whir_rec_block::ORDER_KIND {
+        return None;
+    }
     let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(<[u8; 1184]>::try_from(my_ek).ok()?).ok()?;
     let pad = self_note_record_pad(out_sk, domain, j, amount, asset);
     let m: [u8; 32] = core::array::from_fn(|i| nf_in[i] ^ pad[i]);
     let (ss, ct) = ek.encaps_from_seed(&m);
-    Some(note_from_encaps(my_spk, &ss.into_bytes(), &ct.into_bytes(), amount, asset))
+    Some(note_from_encaps_kind(my_spk, &ss.into_bytes(), &ct.into_bytes(), amount, asset, kind))
 }
 
 /// ⭐ DB-288 §9 — the transfer door's REMAINDER with its record: [`seal_note_change`]'s rule (the change keeps the
@@ -1126,7 +1269,10 @@ pub fn open_self_note_record(
     let ks = note_kdf(&ss, b"MUSD-note-enc-v1");
     let amt: [u8; 8] = core::array::from_fn(|i| note[NOTE_CT_END + i] ^ ks[i]);
     let asset = asset_from(&note[NOTE_CT_END..NOTE_ENC_END], &ks);
-    if note_cm_asset(my_spk, &ss, &amt, asset) != note[0..NOTE_CT_OFF] {
+    // ⭐⭐ NW1-KIND-c: a coin claim's self-note is an ORDER LEAF; its record opens the same way
+    if note_cm_asset(my_spk, &ss, &amt, asset) != note[0..NOTE_CT_OFF]
+        && note_cm_asset_kind(my_spk, &ss, &amt, asset, usdm_decider::whir_rec_block::ORDER_KIND) != note[0..NOTE_CT_OFF]
+    {
         return None;
     }
     let pad = self_note_record_pad(out_sk, domain, j, u64::from_le_bytes(amt), asset);
@@ -1189,10 +1335,35 @@ pub fn scan_note_full(note: &[u8], dk_bytes: &[u8], spk: &Digest4) -> Option<(u6
 /// in transit recomputes a DIFFERENT commitment and is rejected as not-ours — an attacker cannot
 /// re-denominate someone's note by editing bytes in the envelope.
 pub fn scan_note_full_asset(note: &[u8], dk_bytes: &[u8], spk: &Digest4) -> Option<(u64, Digest4, [u64; 3])> {
+    // ⭐ SOLSTICE D6′ step 3: a 65 B PAIR note opens only at its (pair, index) — the one the locator that found it named
+    // ([`register_pair_opener`]); it has no ciphertext to try any key on, and a pair note located nowhere is tried under nothing.
+    if note.len() == usdmd_node::faucet::PAIR_NOTE_BYTES {
+        let cm: [u8; 32] = note[..32].try_into().ok()?;
+        let (pair, j) = PAIR_OPENERS.lock().unwrap_or_else(|e| e.into_inner()).get(&cm).copied()?;
+        return usdmd_node::faucet::open_pair_note(note, &pair, j, spk);
+    }
     // The caller's own keys first (the base address: change, rewards, every note before per-address keys); then, for the
     // open wallet, the ONE address this note's commitment was located at ([`note_at_address`]). A note located nowhere
     // is tried under nothing else: no address is searched.
     scan_note_under(note, dk_bytes, spk).or_else(|| scan_at_recorded_address(note, spk))
+}
+
+/// ⭐ SOLSTICE D6′ step 3 — the (pair secret, index) each LOCATED pair note opens at, by its commitment: filled where a located
+/// position meets its `(domain, j)` (`oli_quick_restore`), read by [`scan_note_full_asset`], so every scanner of the wallet
+/// opens a pair note through the one function it already calls. Process-local and rebuilt by every locate pass (never
+/// authority: a restored wallet re-locates). O1-FOOTPRINT-REVIEWED: one 72 B entry a note this wallet owns — its own notes.
+/// DIGITAL-CASH-PRIVACY-REVIEWED: wallet-local; nothing is sent anywhere.
+static PAIR_OPENERS: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], ([u8; 32], u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The `(pair, j)` a located pair note committing to `cm` opens at, if this pass located it.
+pub fn pair_opener_of(cm: &[u8; 32]) -> Option<([u8; 32], u64)> {
+    PAIR_OPENERS.lock().unwrap_or_else(|e| e.into_inner()).get(cm).copied()
+}
+
+/// Record that the pair note committing to `cm` opens at `(pair, j)`.
+pub fn register_pair_opener(cm: [u8; 32], pair: [u8; 32], j: u64) {
+    PAIR_OPENERS.lock().unwrap_or_else(|e| e.into_inner()).insert(cm, (pair, j));
 }
 
 /// [`scan_note_full_asset`] under exactly the keys given.
@@ -1545,10 +1716,9 @@ pub fn frontier_copath(leaves: &[[u8; 32]], index: u64) -> Vec<[u8; 32]> {
 // `spend_one_note_to`, through the proven carrier), only its own four tests; under DB-395 every sealer needs the
 // recipient's spend key, and a vestigial sealer with no caller is deleted at source rather than ported.
 
-/// Sign `msg` with the wallet's ML-DSA-65 SPEND key (pure ML-DSA, empty context). Used to AUTHENTICATE a
-/// governance vote: the node verifies the detached signature against `spend_pk`, whose blake3 IS the validator
-/// id `b`, so no party can cast another's vote. The spend secret NEVER leaves the wallet — only the detached
-/// signature + the public verification key go out. None if the stored key is malformed.
+/// Authenticate a merchant charge or directory entry with the wallet's
+/// spending identity. Validator votes use the separate bonded identity.
+/// Returns None for a malformed key.
 pub fn sign_spend(keys: &WalletKeys, msg: &[u8]) -> Option<Vec<u8>> {
     use fips204::traits::{SerDes as _, Signer as _};
     let sk_arr: [u8; fips204::ml_dsa_65::SK_LEN] = keys.spend_sk.as_slice().try_into().ok()?;

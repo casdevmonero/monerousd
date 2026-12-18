@@ -7,7 +7,7 @@ use super::Node;
 
 /// Process-local by design: re-created by every boot (`Node::boot` re-installs the verifiers), or a cache / work buffer
 /// whose loss costs time, never state. (field, reason)
-pub(crate) const VOLATILE: [(&str, &str); 49] = [
+pub const VOLATILE: [(&str, &str); 78] = [
     ("floor_final", "the no-reorg floor: recomputed from the resumed selected chain (monotone from there)"),
     ("work_final", "FINALITY BY WORK: the final block, recomputed from the resumed selected chain (monotone from there)"),
     // IonSwap pools (lane goods 2026-11-12; the restart census read "ion_step_writes: before 8 B → after 7 B" on lane goods6
@@ -63,6 +63,18 @@ pub(crate) const VOLATILE: [(&str, &str); 49] = [
     ("own_publications", "G2 (2026-10-22): the re-send marks on THIS node's own pooled publications — a map over `mempool` ids (VOLATILE, the same reason: the pool is process-local by Bitcoin's shape, and `own_publications_due` drops a mark whose tx left the pool); a vote every node pools made it non-empty at every restart"),
     ("evicted_by_block", "G2 (2026-10-22): the pooled txs a grafted block carried, parked to RETURN to the pool if that block loses the selected chain — the pool's twin (its rows ARE pool entries, VOLATILE above); after a restart the sender re-announces, as for the pool itself; a carried vote put rows here at every restart"),
     ("deferred_votes", "G2b (2026-10-22): the verified carried finality votes THIS node's fold cursor cannot judge yet (a vote at h waits until the cursor reaches h − FINALITY_SEAT_ACTIVATION_DELAY, then `judge_deferred_votes` tallies it) — a function of the chain AND this node's fold position; the tally it feeds, `finality`, IS compared"),
+    ("roster_tally", "FIN-ROSTER-CARRIED (2026-11-25): the carried roster attestations of the last two epochs, as THIS node folded them since its boot — a restart re-certifies from the next epoch; the fold-derived roster judges meanwhile (no wait)"),
+    ("certified_rosters", "FIN-ROSTER-CARRIED (2026-11-25): the rosters the attestations above certified since boot (the last two); the same reason"),
+    ("roster_attested", "FIN-ROSTER-CARRIED (2026-11-25): the last epoch THIS seat attested since boot — a restart re-signs the same digest, counted once"),
+    ("certified_ring", "FIN-CERT-CARRIED (2026-11-25): the carried lock certificates' tags of the last MERGEABLE_DEPTH folded levels — a restart re-folds the window and refills it"),
+    ("certs_pooled", "FIN-CERT-CARRIED (2026-11-25): the statements THIS node pooled a certificate for since boot — a restart may pool one again, the fold files it once"),
+    ("certs_held", "FIN-CERT-DIRECT D4 (2026-11-25): the certificates THIS node assembled and holds until a conflicting spend — a restart assembles again from the locks it asks for"),
+    ("cert_tags", "FIN-CERT-DIRECT D4 (2026-11-25): the index of the held certificates' tags, rebuilt with them"),
+    ("own_lock_wants", "FIN-CERT-DIRECT D2 (2026-11-25): the payments THIS node's own wallet sent and still asks locks for — a restart's wallet re-sends"),
+    ("carried_statements", "FIN-PROMISE-FOLD (2026-11-25): the statements of the payments the canon step folded in the window — a restart re-folds the window and refills it"),
+    ("fin_ahead_certs", "FIN-FOLD-WINDOW look-ahead (2026-11-25): a fold pass's working set of the window above the step, reloaded every chain block"),
+    ("fin_ahead_statements", "FIN-FOLD-WINDOW look-ahead (2026-11-25): the same window's carried statements, reloaded every chain block"),
+    ("cert_out0", "FIN-CERT-LIST (2026-11-25): each verified carried certificate's first output, refilled as the window re-folds"),
     ("fold_landing_blue", "G2b (2026-10-22): the chain-block height of the fold step IN PROGRESS, None between steps (`fold_canonical_records` clears it on every return); a census runs between steps, so it reads None on every node"),
     // G1 (lane b 2026-10-24): the joiner restart census read parked_votes 6.6 MB → 2 B (joiner-restart-revert-ledger.log:
     // 32925) — a full PARKED_VOTES_MAX queue of gossiped votes whose blocks the joiner never held. It is the vote pool's
@@ -117,9 +129,28 @@ pub(crate) const VOLATILE: [(&str, &str); 49] = [
     // aggregated forms is itself not persisted, and the origin of each keeps its own copy and pushes it again after its echo
     // window (`NodeRuntime::own_push_tick`), so a restart loses no payment. Bitcoin: mapOrphanTransactions is not persisted.
     ("agg_held", "the payments this node holds for its own blocks' aggregates: dropped with the pool; their origins re-push them"),
+    ("pad_secrets", "SC9-PADS: the current template's pads' secrets, emptied at every template; the pool is RAM only, so no pad outlives them"),
+    ("pad_weight", "SC9-PADS: the last real tree-form body's weight, re-read from the next real one laid"),
+    ("pad_epoch", "ROOT-OFF-PATH-R1: the open epoch the kept pads were made for; a restart keeps no pad, so it is set again by the next lay_pads"),
+    ("pad_made_ms", "ROOT-OFF-PATH-R1: each kept pad's wall time of making (its age bound); emptied with the pads it times"),
+    ("pad_held", "OBJ-ROOM: the current template's part 0 held slots, set again by the next template's lay_pads"),
+    ("pending_tie_lane", "OBJ-ROOM: the last deferred template's tie-leaf lane inputs, taken into its produce job at once"),
+    ("pad_shape_ring", "SC9-PADS-CLOCK: the recent real sends shapes as laid here, refilled from the next ones laid"),
+    ("pad_statement_ring", "PRIV-L3 PAD-STATEMENT: the recent real sends' stripped statements as laid here, refilled from the next ones laid; until then a pad states the served anchor's held-note statement"),
+    ("hub_locks", "FIN-ASK-HUB: a hub's held member locks for collects; a restarted hub's payers ask the members directly"),
     // §14 THE BUNDLE RELAY — the bundles over held payments: each is a root over members `agg_held` holds, so it goes with them
     // and their origins re-push them (the bundle is re-proved from the leaves of whoever holds them next).
     ("agg_bundles", "the bundles over this node's held payments: dropped with agg_held; their origins re-push the payments"),
+    ("agg_market_jobs", "SOLSTICE L2: the merge jobs this node handed out — leases on bundles that go with agg_held; a worker's late answer is refused NO_JOB"),
+    // ⭐ SOLSTICE V2-h / SC5: a span being gathered or proven is this process's own work in flight (a restart drops it; the next
+    // whole span is gathered again, and any other node's proof of the dropped one is adopted — the cash layer never waits on it)
+    ("span_prover", "V2-h: the span this process is gathering or proving — its own work in flight, re-gathered from the next span"),
+    ("canon_shard_provers", "SC5: each custodied shard's span in flight — its own work, re-gathered from the next span"),
+    ("span_merger", "U1e-d: the span this process is merging — its own work in flight; any node's merged proof is adopted, and a node holding every shard advances natively"),
+    ("subnet_merge", "U1e-h piece 3: the span-merge members this process leads, proven or pulled — its own work in flight; a member a peer asks for is proven again by any custodian of its first shard, and any node's merged root is adopted"),
+    ("take_ring", "U1e-d3b: the held shards' last spans kept to serve a custody taker — rebuilt as spans are adopted; a taker asks another custodian meanwhile"),
+    ("canon_shard_takes", "U1e-d3b: a taken shard's window pull in flight — a restart re-takes the shard from its merged span"),
+    ("fold_step_epoch_payers", "SC9-EPOCH-FEES: one fold step's scratch count, reset at the step's start and taken at its fee split"),
     ("bundle_worker", "whether this process runs a bundle worker: set again by the runtime at every start"),
     ("pending_block_nullifiers", "the in-flight template's padded nullifier set: produce→graft scratch, rebuilt by the next template"),
     ("span_close_landing", "DB-440: a measurement cache of where the certified span close lands — the first landing walk after a boot re-measures it; it decides nothing the walk would not"),
@@ -135,7 +166,7 @@ pub(crate) const VOLATILE: [(&str, &str); 49] = [
 /// — a DIFFERS on a replicated field is a node standing on local truth (DB-401: the order book). An entry naming no `Node`
 /// field, or a field the manifest rules `ChainDerived`, is refused by the completeness pin (`served_fold_count` sat here
 /// as "diagnostic" while `/membership_roots` bounds its walk by it, 2026-10-27).
-pub(crate) const NODE_LOCAL: &[(&str, &str)] = &[
+pub const NODE_LOCAL: &[(&str, &str)] = &[
     // A-F118 (lane speed5r, 2026-11-22): the record index through which THIS node's canonical ring FILE is current — written
     // by its own saver thread after a write succeeded, lowered by a rewind (its doc, `Node::canon_saved_top`); a function of
     // when this node saved, never of the chain (MEASURED replica census main bb4b7d46: 186 vs 180 on two replayers)
@@ -166,6 +197,12 @@ pub(crate) const NODE_LOCAL: &[(&str, &str)] = &[
     ("inflight_tx_ids", "the template THIS node is mining — its own producer scratch until a block carries it"),
     ("agg_held", "the payments pushed to THIS node that it holds for its own blocks — what this node took on, not what the chain holds"),
     ("agg_bundles", "§14: the bundles THIS node proved or took over the payments it holds — its own work in flight, not what the chain holds"),
+    ("agg_market_jobs", "SOLSTICE L2: the merge jobs THIS node handed out — its own leases, not what the chain holds"),
+    ("span_prover", "V2-h: the proving work THIS process runs — a process fact, not what the chain holds"),
+    ("canon_shard_provers", "SC5: the shard proving work THIS process runs — a process fact"),
+    ("span_merger", "U1e-d: the span-merge proving THIS process runs — a process fact"),
+    ("subnet_merge", "U1e-h piece 3: the span-merge members THIS process leads — a process fact, not what the chain holds"),
+    ("take_ring", "U1e-d3b: what THIS node keeps to serve custody takers of the shards it holds — a service, not what the chain holds"),
     ("bundle_worker", "§14: whether THIS process runs a bundle worker — a process fact"),
     ("pending_block_nullifiers", "the padded set of the template THIS node is mining — its own producer scratch"),
     ("span_close_landing", "DB-440: written only by a span-close walk THIS node ran (a jumper's; a node that never jumped never walks)"),
@@ -182,6 +219,18 @@ pub(crate) const NODE_LOCAL: &[(&str, &str)] = &[
     ("reward_recipient", "this node's provisioned reward recipient (per-entity)"),
     ("own_publications", "what THIS node published (its own outbox), not what the chain holds"),
     ("deferred_votes", "G2b (2026-10-22): the carried finality votes THIS node's fold cursor cannot judge yet — the pool's twin on the fold side (process position, like `mempool`); the votes it judges land in `finality`, which IS compared"),
+    ("roster_tally", "FIN-ROSTER-CARRIED (2026-11-25): the carried roster attestations of the last two epochs, as THIS node folded them since its boot — a restart re-certifies from the next epoch; the fold-derived roster judges meanwhile (no wait)"),
+    ("certified_rosters", "FIN-ROSTER-CARRIED (2026-11-25): the rosters the attestations above certified since boot (the last two); the same reason"),
+    ("roster_attested", "FIN-ROSTER-CARRIED (2026-11-25): the last epoch THIS seat attested since boot — a restart re-signs the same digest, counted once"),
+    ("certified_ring", "FIN-CERT-CARRIED (2026-11-25): the carried lock certificates' tags of the last MERGEABLE_DEPTH folded levels — a restart re-folds the window and refills it"),
+    ("certs_pooled", "FIN-CERT-CARRIED (2026-11-25): the statements THIS node pooled a certificate for since boot — a restart may pool one again, the fold files it once"),
+    ("certs_held", "FIN-CERT-DIRECT D4 (2026-11-25): the certificates THIS node assembled and holds until a conflicting spend — a restart assembles again from the locks it asks for"),
+    ("cert_tags", "FIN-CERT-DIRECT D4 (2026-11-25): the index of the held certificates' tags, rebuilt with them"),
+    ("own_lock_wants", "FIN-CERT-DIRECT D2 (2026-11-25): the payments THIS node's own wallet sent and still asks locks for — a restart's wallet re-sends"),
+    ("carried_statements", "FIN-PROMISE-FOLD (2026-11-25): the statements of the payments the canon step folded in the window — a restart re-folds the window and refills it"),
+    ("fin_ahead_certs", "FIN-FOLD-WINDOW look-ahead (2026-11-25): a fold pass's working set of the window above the step, reloaded every chain block"),
+    ("fin_ahead_statements", "FIN-FOLD-WINDOW look-ahead (2026-11-25): the same window's carried statements, reloaded every chain block"),
+    ("cert_out0", "FIN-CERT-LIST (2026-11-25): each verified carried certificate's first output, refilled as the window re-folds"),
     ("fold_landing_blue", "G2b (2026-10-22): the fold step in progress, None between steps on every node"),
     ("parked_votes", "G1 (lane b 2026-10-24): the votes THIS node holds for blocks it has not seen yet — what gossip reached it before the block (arrival order, like `mempool`); the votes the chain carried are tallied into `finality`, which IS compared"),
     ("pooled_votes", "G2 (2026-10-22): the finality votes in THIS node's pool, by (height, voter) — the pool's twin (arrival order, like `mempool`); the votes the chain carried are tallied into `finality`, which IS compared"),
@@ -212,7 +261,7 @@ pub(crate) const NODE_LOCAL: &[(&str, &str)] = &[
 /// takes the order as truth. The replicated-state census compares them as SETS (`multiset_digest`, verdict `SAME-SET`): a
 /// missing, extra or changed item still reads DIFFERS — only the order is forgiven, and only for the reason given here.
 /// Each entry answers: who reads the order, and why arrival order is the right one for them.
-pub(crate) const UNORDERED: &[(&str, &str)] = &[
+pub const UNORDERED: &[(&str, &str)] = &[
     // `unfolded_blocks` (a holding buffer appended in arrival order: the fold walks the DAG's merge sets, the served carry
     // is sorted by (blue score, id) in carry_for, and nf_fold_inputs pages it by position — censusdiff-205229: n0 listed
     // its own height-1 block first, n1 its own) is since 2026-10-22 compared through its STAND-IN, which sorts by id and
@@ -226,7 +275,7 @@ pub(crate) const UNORDERED: &[(&str, &str)] = &[
 /// STATEMENT (`census_field_render_statement`, verdict `SAME-STATEMENT`): every proven fact — block, transition, roots,
 /// counts — must agree exactly; only the randomized proof bytes are left out, and only for the reason given here. Any other
 /// difference still reads DIFFERS. The restart census (one node across its own restart) keeps comparing the exact bytes.
-pub(crate) const BY_STATEMENT: &[(&str, &str)] = &[(
+pub const BY_STATEMENT: &[(&str, &str)] = &[(
     "band_door",
     "its held band-step proofs (applied_proofs, verified, solicited, parked) are WHIR zero-knowledge proofs, randomized per \
      run, and a lapsed owner's step is re-proven by its one deterministic backup (DB-454): two honest nodes may each apply \
@@ -236,7 +285,7 @@ pub(crate) const BY_STATEMENT: &[(&str, &str)] = &[(
 /// DB-402 R2: the fields compared through a stand-in (below) instead of their own `{:?}` — the derived census skips their
 /// digest (`node_field_census(&STOOD_IN)`), so a huge or order-unstable rendering is never computed for nothing. The
 /// completeness pin requires `restart_census_stand_ins()` to name exactly these.
-pub(crate) const STOOD_IN: [&str; 22] = [
+pub const STOOD_IN: [&str; 23] = [
     "relay",
     "peg",
     "directory",
@@ -261,6 +310,9 @@ pub(crate) const STOOD_IN: [&str; 22] = [
     // A-F118: the switch's window by its JUDGED records (`CanonRecent::judge_floor`, the newest CANON_RECENT_RECORDS by index);
     // the serve margin below them is held by a node that replayed and not by a joiner, by design (U2), and no verdict reads it
     "canon_recent",
+    // ⭐ SC2b: each shard chain j ≥ 1 by its end and its JUDGED window (as canon_recent above); its epoch tree is rebuilt from the
+    // window at a resume (as canon_imt)
+    "canon_shards",
     // the texts list (`restart_census_stand_in_texts`) names da_mem LAST; the completeness pin compares the two as one
     // ordered list (f2b4a72 added it at the front here — RED on main since, g2-finality-harness-2-20261022.log:3001)
     "da_mem",
@@ -280,7 +332,7 @@ impl Node {
     /// carried (unfolded or ancestor), nor in the block window the restore re-installs from, nor a v64 shell — each as (score above the
     /// anchor, in the folded floor, in the unfolded buffer).
     #[cfg(test)]
-    pub(crate) fn dag_blocks_a_checkpoint_drops(&self) -> Vec<(i64, bool, bool)> {
+    pub fn dag_blocks_a_checkpoint_drops(&self) -> Vec<(i64, bool, bool)> {
         let dag = self.relay.dag();
         let carry = self.checkpoint_carry();
         let mut kept: std::collections::HashSet<crate::block::BlockId> =
@@ -304,7 +356,7 @@ impl Node {
     /// Test-only triage: the `folded_floor` ids this node holds in neither its DAG nor its block window (the restore keeps a
     /// held floor id only when it holds the block), and the `nf_unfolded_gen` stamps on blocks that are not unfolded.
     #[cfg(test)]
-    pub(crate) fn floor_and_stamp_probe(&self) -> (usize, usize, usize, Vec<(String, Vec<String>)>) {
+    pub fn floor_and_stamp_probe(&self) -> (usize, usize, usize, Vec<(String, Vec<String>)>) {
         let dag = self.relay.dag();
         let unheld = self.folded_floor.iter().filter(|id| dag.get(id).is_none() && !self.block_window.contains(id)).count();
         let unfolded: std::collections::HashSet<crate::block::BlockId> = self.unfolded_blocks.iter().map(|b| b.id()).collect();
@@ -332,7 +384,7 @@ impl Node {
     /// Test-only triage: the byteless ordinal rows of real records (carried since v63 as `coordinate_rows`) and how many rows
     /// the node holds in all.
     #[cfg(test)]
-    pub(crate) fn uncarried_ordinal_rows(&self) -> (usize, usize) {
+    pub fn uncarried_ordinal_rows(&self) -> (usize, usize) {
         let dropped = self
             .da_ord_mem
             .keys()
@@ -350,13 +402,13 @@ impl Node {
     }
 
     /// The unprintable fields compared through what stands for them: each stand-in's canonical digest.
-    pub(crate) fn restart_census_stand_ins(&self) -> Vec<(&'static str, (u64, usize))> {
+    pub fn restart_census_stand_ins(&self) -> Vec<(&'static str, (u64, usize))> {
         self.restart_census_stand_in_texts().into_iter().map(|(n, s)| (n, canonical_debug(&s))).collect()
     }
 
     /// DB-402 R1 triage: field `name` rendered into `out` exactly as the censuses digest it — its stand-in's text when
     /// `STOOD_IN` names it, else its own `{:?}`. `false` when it renders to nothing (no such field, or unprintable).
-    pub(crate) fn census_field_render(&self, name: &str, out: &mut dyn std::fmt::Write) -> bool {
+    pub fn census_field_render(&self, name: &str, out: &mut dyn std::fmt::Write) -> bool {
         if STOOD_IN.contains(&name) {
             return match self.restart_census_stand_in_texts().into_iter().find(|(n, _)| *n == name) {
                 Some((_, s)) => out.write_str(&s).is_ok(),
@@ -368,7 +420,7 @@ impl Node {
 
     /// A [`BY_STATEMENT`] field rendered by statement (its proof bytes cleared) for the replicated-state census; `false`
     /// for a field not on that list.
-    pub(crate) fn census_field_render_statement(&self, name: &str, out: &mut dyn std::fmt::Write) -> bool {
+    pub fn census_field_render_statement(&self, name: &str, out: &mut dyn std::fmt::Write) -> bool {
         match name {
             "band_door" => out.write_str(&self.band_door.statement_view()).is_ok(),
             _ => false,
@@ -473,6 +525,13 @@ impl Node {
             ("canon_recent", d(format!(
                 "{:?}",
                 self.canon_recent.range(self.canon_recent.judge_floor(), crate::canon_chain::CANON_RECENT_RECORDS)
+            ))),
+            ("canon_shards", d(format!(
+                "{:?}",
+                self.canon_shards
+                    .iter()
+                    .map(|(j, s)| (j, s.c, s.recent.as_ref().map(|r| r.range(r.judge_floor(), crate::canon_chain::CANON_RECENT_RECORDS))))
+                    .collect::<Vec<_>>()
             ))),
             ("da_mem", d({
                 let kept: std::collections::BTreeMap<&u64, &(Vec<Vec<u8>>, Vec<u8>, bool, crate::cover::CoverKey)> = self

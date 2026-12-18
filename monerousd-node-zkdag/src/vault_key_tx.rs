@@ -50,13 +50,17 @@ pub enum VaultKeyHeader {
     },
     /// The vault and the replaced key, named by the chain tick it became the key at (`VaultKeyRow::since_tick`).
     Retire { vault: u32, since_tick: u64 },
+    /// ⭐ B4-LANE (Solstice): the threshold key the members of the vault's CURRENT row (named by its `since_tick`) generated together
+    /// for coin ledger `coin` (dealerless FROST, `frost_sol`), recorded once (`PegLedger::vault_coin_key_set`). Appended after
+    /// every earlier variant, so each keeps its tag.
+    CoinKey { vault: u32, since_tick: u64, coin: u32, key: [u8; 32] },
 }
 
 impl VaultKeyHeader {
     #[must_use]
     pub fn vault(&self) -> u32 {
         match self {
-            VaultKeyHeader::Take { vault, .. } | VaultKeyHeader::Retire { vault, .. } => *vault,
+            VaultKeyHeader::Take { vault, .. } | VaultKeyHeader::Retire { vault, .. } | VaultKeyHeader::CoinKey { vault, .. } => *vault,
         }
     }
 }
@@ -92,7 +96,7 @@ impl VaultKey {
     #[must_use]
     pub fn as_pq_tx(&self, stamp_bits: u32) -> crate::mempool::PqTx {
         let blob = self.wire();
-        let mut tx = crate::mempool::PqTx {
+        let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             id: crate::mempool::PqTx::content_id(&blob),
             weight: blob.len() as u32,
@@ -113,6 +117,7 @@ impl VaultKey {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         let mut s = 0u64;
         loop {
@@ -139,6 +144,8 @@ pub fn header_in_bounds(header: &VaultKeyHeader) -> bool {
             !members.is_empty() && members.len() <= MAX_KEY_ATTESTORS && members.windows(2).all(|w| w[0] < w[1]) && xmr_address.len() <= crate::peg::VAULT_KEY_ADDRESS_MAX
         }
         VaultKeyHeader::Retire { .. } => true,
+        // a fixed size; whether the coin and the row exist is the door's (`PegLedger::check_vault_coin_key`)
+        VaultKeyHeader::CoinKey { key, .. } => *key != [0u8; 32],
     }
 }
 
@@ -259,5 +266,25 @@ mod tests {
         assert!(refused(&VaultKey { attestors: Vec::new(), ..m.clone() }), "⛔ a statement nobody signed decoded");
         assert!(refused(&VaultKey { attestors: vec![m.attestors[0].clone(); MAX_KEY_ATTESTORS + 1], ..m.clone() }), "⛔ more signatures than the chain's ceiling decoded");
         assert!(refused(&VaultKey { attestors: vec![MintAttestor { pubkey: Vec::new(), sig: vec![2u8; 4] }], ..m }), "⛔ an attestation with no key decoded");
+    }
+
+    /// ⭐ B4-LANE — the header rule itself, every variant: a coin key of all zeros (no key at all) is refused, any other 32 bytes
+    /// pass the shape (whether the coin and the row exist is the ledger door's); a vault past the chain's range is refused for
+    /// every variant; a take's members one to the ceiling, strictly ascending.
+    // TWO-PARTY-REVIEWED: a shape rule over one header; the second party is the ledger door `PegLedger::check_vault_coin_key`, pinned
+    // across two nodes in `node::vault_pins::b4_row_a_sol_deposit_is_the_reserves_only_at_its_recorded_frost_keys_one_time_account_on_both_nodes`.
+    #[test]
+    fn b4_lane_a_header_is_in_bounds_only_with_a_key_a_vault_in_range_and_ascending_members() {
+        let coin = |vault: u32, key: [u8; 32]| VaultKeyHeader::CoinKey { vault, since_tick: 9, coin: 3, key };
+        assert!(header_in_bounds(&coin(0, [0x5a; 32])), "a coin key in range passes the shape");
+        assert!(!header_in_bounds(&coin(0, [0u8; 32])), "⛔ a coin key of all zeros (no key) passed");
+        assert!(!header_in_bounds(&coin(crate::peg::VAULT_INDEX_MAX + 1, [0x5a; 32])), "⛔ a coin key outside the vault range passed");
+        assert!(header_in_bounds(&VaultKeyHeader::Retire { vault: crate::peg::VAULT_INDEX_MAX, since_tick: 1 }), "the last vault retires");
+        assert!(!header_in_bounds(&VaultKeyHeader::Retire { vault: crate::peg::VAULT_INDEX_MAX + 1, since_tick: 1 }), "⛔ a vault past the range retired");
+        let take = |members: Vec<[u8; 32]>| VaultKeyHeader::Take { vault: 1, members, xmr_address: b"4abc".to_vec() };
+        assert!(header_in_bounds(&take(vec![[1u8; 32], [2u8; 32]])), "ascending members pass");
+        assert!(!header_in_bounds(&take(vec![[2u8; 32], [1u8; 32]])), "⛔ descending members passed");
+        assert!(!header_in_bounds(&take(Vec::new())), "⛔ a take of nobody passed");
+        assert_eq!(coin(7, [1u8; 32]).vault(), 7, "every variant names its vault");
     }
 }

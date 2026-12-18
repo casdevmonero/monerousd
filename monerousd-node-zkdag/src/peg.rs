@@ -35,11 +35,9 @@ use std::collections::HashSet;
 use crate::pqauth::{pubkey_id, PqVerifier};
 use crate::psm::{BondQuorum, MintAttestor};
 
-/// A supported bridge asset (external chain). secp256k1/ed25519 custody lives at the bridge endpoint only.
-pub const ASSETS: [&str; 2] = ["BTC", "XMR"];
 
 // Re-exported from the zero-dep `peg_arith` module so Kani can prove this arithmetic path-included.
-pub use crate::peg_arith::{fee_split, fee_split_at, miner_rate, withdrawal_fee_bps, WITHDRAW_FEE_MIN_BPS, WITHDRAW_FEE_MAX_BPS};
+pub use crate::peg_arith::{cover_shift, fee_split, fee_split_at, miner_rate, withdrawal_fee_bps, COVER_STEP_MAX, COVER_STEP_PCT, WITHDRAW_FEE_MIN_BPS, WITHDRAW_FEE_MAX_BPS};
 
 /// The outcome of a peg operation — only `Ok*` moves value; everything else fails CLOSED (no value moves).
 #[derive(Debug, PartialEq, Eq)]
@@ -126,7 +124,16 @@ pub struct PegLedger {
     contract_state_root: crate::spend_frontier::Digest4,
     // Replay guards — hashes/nullifiers, NOT values (disclose no amount): the burned USDm note nullifiers (no
     // double-burn / double reserve-yield claim) + the confidential-peg-in deposit ids (no double-mint).
+    // `spent_burns` is the OWED book: a burn, a pool gain or a reclaim enters at its fold and leaves at the paying vault's
+    // `Class::ReleaseConfirm` (`release_confirm`, A-F114).
+    // O1-FOOTPRINT-REVIEWED: the releases custody owes and has not yet paid, never every burn ever.
     spent_burns: HashSet<[u8; 32]>,
+    // `confidential_deposit_ids` is the MINTED book. A Bitcoin deposit leaves it at its sweep (`release_confirm`'s
+    // `swept`); a Monero deposit leaves it the same way, at custody's deposit sweep or a key rotation's sweep
+    // (XMR-DEPOSIT-BOOK, docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md: the watcher reads only outputs the wallet still
+    // holds, so a swept deposit reads 0 and never mints again). ETH, SOL and ZEC deposits are named by no sweep yet
+    // (their payout lanes queue releases with no `swept`), so the set still keeps every one of those ever minted:
+    // A-F114's open remainder, each coin owed the same row.
     #[serde(default)]
     confidential_deposit_ids: HashSet<[u8; 32]>,
     // Required over-collateralization (15000 = 150%). A consensus POLICY parameter, not a value.
@@ -150,6 +157,8 @@ pub struct PegLedger {
     // drain the reserve twice ([`crate::node::Node::settle_reserve_release_observed`]). A hash set, not a value — it
     // discloses no amount. Kept distinct from `spent_burns` so the burn (USDm destroyed) and the release (foreign
     // asset paid out under a ≥2/3 PQ cert) are separately, idempotently tracked.
+    // O1-FOOTPRINT-REVIEWED: a subset of the owed book — an entry leaves with its burn at the paying vault's
+    // `Class::ReleaseConfirm` (`release_confirm`, A-F114), so it holds only releases not yet confirmed on this chain.
     #[serde(default)]
     released: HashSet<[u8; 32]>,
     // Per-asset WRAPPED-asset PSMs (the IonSwap bridge): asset_id -> its own confidential PSM (reserve_commit,
@@ -372,6 +381,13 @@ pub struct PegLedger {
     custody_cost_debt: u64,
     #[serde(default)]
     custody_cost_retired: u64,
+    // ⭐ SOLSTICE V8 PROVER MARKET (design §9.7) — THE PROVER POOL: the proving shares (`peg_arith::PROVING_SHARE_ATOMIC` a payment
+    // a carried bundle proved) of every fold step, owed to the bundles' provers and paid out by `Class::ProverPayout` (the pool
+    // covers a payout or nothing moves; nothing is minted). Chain state like the fee pools: journaled (word 31), rewound,
+    // persisted, certified (`PegBrWords` word 25). NO-GROWTH: one u64, forever.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a protocol-wide total of fee USDm; no user's value, no payment count beyond the public one.
+    #[serde(default)]
+    fee_pool_prover: u64,
     #[serde(default)]
     open_decoys: std::collections::BTreeMap<[u8; 32], crate::decoy_tx::OpenDecoy>,
     // ⭐ §BR-4/§BR-7 (2026-10-29) — BORROWING AS STANDARD DEBT UNITS (`debt_units`): each cell's open count (256) and each
@@ -453,6 +469,541 @@ pub struct PegLedger {
     // step's one fee credit (`take_ion_fee_credit`). One step's scratch, like `applied_ids`: never persisted or served.
     #[serde(skip)]
     ion_fee_credit: u64,
+    // ⭐ B4-LANE (Solstice, 2026-11-28) — EACH KEY ROW'S THRESHOLD KEY ON A CHAIN WHOSE KEY CANNOT BE DERIVED: for vault `v` and the
+    // key row named by its `since_tick`, the coins whose vault key the row's members generated together (dealerless FROST,
+    // `frost_sol`), as `(coin ledger kind, the 32-byte group key)`. Bitcoin's leaf and Ether's CREATE2 vault are functions of the row
+    // and are never stored; a FROST key is random, so the chain holds it ONCE, here, written by the key-take fold of the coin's
+    // `Class::VaultCoinKey` object, journaled and rewound like `vault_keys`, retired with its row.
+    // NO-GROWTH: per vault, at most `VAULT_KEYS_ALIVE_MAX` rows of at most one key a coin — the order of the seat map.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a custody vault's public key on a public chain (the reserve's own address); no user or amount.
+    #[serde(default)]
+    vault_coin_keys: std::collections::BTreeMap<(u32, u64), Vec<(u32, [u8; 32])>>,
+    // ⭐⭐ BRIDGE-COVER COVER-SYSTEM (lane eco, 2026-12-06; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md) — WHICH VAULTS' LATEST STATE IS
+    // PROVEN COVERED: vault → the fee payout period (`miner_quarter_next − 1`) in which its two bridge ledgers' minted total was last
+    // proven at most its authority, by a `Class::VaultCover` object or by a vault-signed deposit's own ride (the same statement). A
+    // deposit the whole set signed for the vault (a take or a cancel that raised its bridge totals with no ride) removes its entry
+    // (its state is no longer known covered); the quarter roll judges the quarter from these marks and clears them all
+    // (`PegLedger::cover_roll`). A function of the canonical fold, journaled and rewound like `vault_parts`, persisted, carried
+    // and bound (`PegBrWords::vault_covered`).
+    // NO-GROWTH: at most one entry per vault that proved in the open quarter (cleared at every roll); nothing per deposit,
+    // user or block.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: vault indexes and a period; no total, user, note or amount.
+    #[serde(default)]
+    vault_covered: std::collections::BTreeMap<u32, u64>,
+    // ⭐⭐ BRIDGE-COVER COVER-PENDULUM — how many payout periods in a row closed SHORT (a vault holding value whose latest state was
+    // not proven covered in it), at most `peg_arith::COVER_STEP_MAX`; 0 once one closes held. The fee credit moves
+    // `cover_shift` of each fee from the surplus buffer's share to the bonders' while it stands. Word 32 of the journal; carried
+    // as word 26 of `PegBrWords::words`. One u64. DIGITAL-CASH-PRIVACY-REVIEWED: one public count per chain.
+    #[serde(default)]
+    cover_short: u64,
+}
+
+/// ⭐⭐ SH5c FOR THE LEDGER (B4-LANE, 2026-11-28) — THE PRE-SOLSTICE `PegLedger`, FROZEN: the layout schema-76 snapshots carry, copied
+/// verbatim from the release before Solstice 1.0, so the Solstice release reads a node's own state at the handoff and migrates it once
+/// (`legacy_v76::migrate_snapshot`, `From<PegLedgerV76> for PegLedger`). Never written: only read. A field the Solstice release adds to
+/// `PegLedger` is added there and given its empty value in the conversion; this copy never changes.
+#[allow(dead_code)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PegLedgerV76 {
+    /// O1-FOOTPRINT-REVIEWED: bounded by BLOCK_FIXED_TX_COUNT — the one-time ids ONE block's objects
+    /// inserted (deposit 0 / burn 1 / release 2 / liquidated 3), drained by the node after every apply so an
+    /// adopt can forget the ids of blocks the certified chain abandoned (§DD interim; §DD-b moves these ids
+    /// into the nullifier slots). Never persisted, never served.
+    #[serde(skip)]
+    applied_ids: Vec<([u8; 32], u8)>,
+    // #75 — the peg's ENTIRE state is COMMITMENT-ONLY. There is NO supply counter, NO reserve total, NO surplus
+    // meter, NO per-unit reward index anywhere — supply is ABSENT by design ([[feedback_no_counters_no_plaintext_transparency]]).
+    // The reserve total and the circulating total live ONLY as value-hiding Poseidon commitments (opaque 4-limb
+    // digests): a node/operator/adversary reading ANY surface learns ZERO value/supply/total. Each op (peg-in,
+    // peg-out, reserve-yield claim) advances the pair via a WHIR-bound carrier proof over HIDDEN amounts; the node
+    // VERIFIES + swaps the digest, never computing a value.
+    reserve_commit: crate::spend_frontier::Digest4,
+    minted_commit: crate::spend_frontier::Digest4,
+    /// ⭐ §BR-12 L1 — THE CONTRACT-STATE ROOT (`crate::contract_state`): one word, the whole of what the node holds about
+    /// every deployed contract. A fold-written word like the pools, so it rides the ledger's image (a rewind restores it),
+    /// the checkpoint and the certified bundle (`PegBrWords`), and the field censuses, with no new carriage of its own.
+    /// A ledger written before the word existed decodes to the EMPTY tree's root (the chain had no contracts).
+    #[serde(default = "contract_state_empty_root")]
+    contract_state_root: crate::spend_frontier::Digest4,
+    // Replay guards — hashes/nullifiers, NOT values (disclose no amount): the burned USDm note nullifiers (no
+    // double-burn / double reserve-yield claim) + the confidential-peg-in deposit ids (no double-mint).
+    spent_burns_v76: HashSet<[u8; 32]>,
+    #[serde(default)]
+    confidential_deposit_ids_v76: HashSet<[u8; 32]>,
+    // Required over-collateralization (15000 = 150%). A consensus POLICY parameter, not a value.
+    ratio_bps: u32,
+    // Reserve-yield rate in bps (e.g. 500 = 5% per epoch). A governance POLICY parameter (an interest rate), not a
+    // value/supply — the `stake·rate` bound each staker's confidential self-minted yield is proven against
+    // in-circuit ([`crate::peg::PegLedger::verify_reserve_yield_claim`], usdm_decider::…::verify_yield_mint_carrier).
+    #[serde(default)]
+    yield_rate_bps: u32,
+    // The REDEEM (peg-out) solvency floor in bps (10000 = 100%). A governance POLICY parameter, DISTINCT from
+    // `ratio_bps` (the 15000/150% MINT over-collateralization): a deposit must always over-collateralize to 150% on
+    // the way IN, but a Sell may draw the reserve buffer DOWN to this floor on the way OUT — with the withdraw fee
+    // rising as backing falls (disincentivizing the drain; the fee stays in the reserve, replenishing the buffer).
+    // A redemption whose post-state would fall below it is UNPROVABLE (the peg-out carrier's ratio constraint fails),
+    // so every USDm always stays redeemable for exactly $1 of reserve — 100% is the true-solvency line and no holder
+    // ever loses principal. Below 100% stays hard-blocked (genuine insolvency). Governance-tunable at runtime.
+    #[serde(default = "default_redeem_floor_bps")]
+    redeem_floor_bps: u32,
+    // Reserve RELEASES already authorized (the withdrawal's foreign-settlement leg). A burned USDm nullifier
+    // authorizes AT MOST ONE foreign reserve release: this set makes the release single-use so one burn can never
+    // drain the reserve twice ([`crate::node::Node::settle_reserve_release_observed`]). A hash set, not a value — it
+    // discloses no amount. Kept distinct from `spent_burns` so the burn (USDm destroyed) and the release (foreign
+    // asset paid out under a ≥2/3 PQ cert) are separately, idempotently tracked.
+    #[serde(default)]
+    released_v76: HashSet<[u8; 32]>,
+    // Per-asset WRAPPED-asset PSMs (the IonSwap bridge): asset_id -> its own confidential PSM (reserve_commit,
+    // minted_commit, ratio_bps). Each wrapped asset (wBTC/wETH/wDAI) is an INDEPENDENT PSM reusing the SAME bond-weighted multisig tally
+    // custody + WHIR solvency carrier as USDm, but minting the wrapped token instead of USDm. A STABLECOIN registers
+    // at ratio 10000 (100%, 1:1 — exempt from the 150% volatility buffer); a VOLATILE asset at 15000 (150%). Bounded
+    // by the governance-registered asset set (O(1), like `bond_locked`), NOT O(notes). Commitment-only — no per-asset
+    // supply/reserve counter, ever ([[project_ionswap_wrapped_asset_bridge]] [[feedback_no_counters_no_plaintext_transparency]]).
+    #[serde(default)]
+    wrapped_assets: std::collections::BTreeMap<u32, WrappedAsset>,
+    // ── LIQUIDATION (the collateral re-mark door) ────────────────────────────────────────────────────────────
+    // The RESERVE HIGH-WATER MARK commitment: an opaque digest of the largest reserve total this ledger has been
+    // able to prove was actually DEPOSITED-AND-NOT-YET-RELEASED. It is advanced by (and only by) the non-liquidation
+    // value paths — a peg-in raises it with the deposit, a peg-out lowers it with the release, both by simply
+    // tracking `new_reserve_commit` (see [`PegLedger::apply_confidential_peg_in`]). The LIQUIDATION door may
+    // re-mark the committed reserve anywhere in `[0, HWM]` but can NEVER commit to more collateral than was
+    // really deposited — that ge256 constraint is what makes an UP-MARK-then-mint inflation attack UNPROVABLE
+    // (§9.6 Q3). A commitment, not a value: it discloses no amount.
+    #[serde(default)]
+    reserve_hwm_commit: crate::spend_frontier::Digest4,
+    // Positions CLOSED by the liquidation door — the per-position replay set (§9.6 Q4's set, kept DISTINCT from
+    // `spent_burns` so a liquidation key can never be mistaken for a real USDm burn by
+    // [`PegLedger::is_burned`]/`authorize_reserve_release`). Hashes, not values.
+    // O1-FOOTPRINT-REVIEWED: EMPTY from the network upgrade on (read 2026-11-22, lane speed5): every writer inserts only behind
+    // `!crate::params::canon_live()` — a liquidation close (checked against the PSM's state, `liquidation_close_id_now`), a
+    // theft booking (the theft counter and the already-slashed offenders, `book_theft_chained`), a theft repayment (the state
+    // its `repay_id` names, `repay_theft_confidential`) and the bundle adopt (`adopt_one_time_ids`); the fold's undo journal
+    // only puts back what one step took. Kept as a field so a ledger encoded before the upgrade still decodes.
+    #[serde(default)]
+    liquidated: HashSet<[u8; 32]>,
+    // ⭐ LIQUIDATION SPEC §10 — each PSM's STABILITY POOL as committed words `(T, P, S)` and its public epoch. Absent ⇒ the
+    // deterministic genesis words (`PoolWords::genesis`). Bounded by the registered PSM set (like `wrapped_assets`), never
+    // by deposits: a deposit's snapshot lives in its RECEIPT's key, not here. Carried in the certified bundle.
+    #[serde(default)]
+    pools: std::collections::BTreeMap<u32, PoolWords>,
+    // LIQUIDATION §10 — the CLOSING `(P, S)` words of every closed pool epoch, keyed `(asset, epoch)`: a receipt of a closed
+    // epoch withdraws against them (Liquity's epoch shape, spec §9.3). One entry per CLOSE, and a close needs a liquidation
+    // that drains the pool's product below 2^64 — an economic event, never a function of height, blocks or notes.
+    // O1-INFINITY-REVIEWED: bounded by the number of pool closes (each one a full-drain liquidation), 2 digests + 12 B each;
+    // the spec's accepted con (§9.3 "one committed pair per closed epoch"). Rides the certified bundle inside `pool_census`.
+    #[serde(default)]
+    pool_closes: std::collections::BTreeMap<(u32, u64), PoolWords>,
+    // ⛔⛔⛔ DB-124 — WHAT ONE EXTERNAL ATOMIC UNIT IS WORTH, per asset, as the bonded set last attested it.
+    // Set ONLY by `mark_price_attested` (a block-carried `Class::PriceMark`), never from a socket: the mark
+    // decides how much USDm may be issued against a deposit, so a node that took it from an RPC would be
+    // minting against a number the chain never set — the identical argument `wrapped_assets` carries for
+    // `ratio_bps`. `#[serde(default)]` so an older snapshot loads with NO marks, which is the fail-closed
+    // state: `priced_value` returns None and the mint refuses until the chain sets one.
+    // NO-GROWTH: one entry per REGISTERED asset — a governance-scale set with no term in height, blocks,
+    // notes or spends, exactly like `wrapped_assets` beside it. Prices are chain-public by definition (every
+    // node must agree on them to agree on solvency); no amount, owner or key is in here.
+    #[serde(default)]
+    price_marks: std::collections::BTreeMap<u32, crate::price_mark_tx::PriceMark>,
+    // ⛔⛔⛔ THE RETENTION ENDOWMENT — the pool that pays miners to keep note data, and the ONLY source
+    // of a miner reward on a zero-issuance chain. A COMMITMENT, never a cleartext balance: notes are
+    // cover-padded to a constant 256 per block so an observer cannot count the real ones, and a public
+    // pool balance rising by `real_count x fee` would re-publish that count by arithmetic. Opened only
+    // by the doors that move it, which prove `economics::payout_is_funded` in-circuit exactly as the
+    // 150% rule is proven. Genesis is a commitment to ZERO — the chain starts owing nothing and holding
+    // nothing, and every atomic unit in here arrived from a fee somebody paid.
+    // NO-GROWTH: one digest, forever. No term in height, notes or spends.
+    #[serde(default)]
+    retention_endowment_commit: crate::spend_frontier::Digest4,
+    // ⭐ SATOSHI (docs/SATOSHI-NATIVE-TOKEN.md) — the base units of SAT issued so far. The ONE public counter here, and it
+    // counts nothing private: every SAT reward's amount is a public function of public consensus data (the schedule at the
+    // carrying block's parent key), so this total is what any observer computes from the chain anyway; it reveals no USDm
+    // amount, supply or reserve. It lives in the ledger because the ledger is what the objects fold journals, rewinds,
+    // persists and certifies — the cap must hold across a reorg, a restart and a jump exactly like every peg word.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a public schedule's running sum; no value, identity, linkage or owner.
+    // NO-GROWTH: one u64, forever.
+    #[serde(default)]
+    sat_issued: u64,
+    // ⭐ SATOSHI §10.8 / §10.12 — THE PENDULUM'S SNAPSHOT OF THE LAST CLOSED EPOCH: `(epoch + 1, bonders' share in bps)`, taken
+    // at epoch `e`'s CLOSE (the first fold step of `e + 1`, before its objects) from the ELIGIBLE custody aggregate of `e` and
+    // `sat_issued` (§10.11 H1: weight never at risk through `e` moves nothing), so the rate the yield index adds is one number.
+    // In the ledger because the ledger is what the objects fold journals, rewinds, persists and certifies — a rewind across an
+    // epoch boundary restores the previous snapshot exactly. Public by construction (a function of public figures).
+    // DIGITAL-CASH-PRIVACY-REVIEWED: two public numbers derived from public consensus state; no value, identity or owner.
+    // NO-GROWTH: one u64 + one u32, overwritten per epoch, never a history.
+    /// The snapshot's epoch PLUS ONE (0 = no snapshot yet), so epoch 0 is snapshotted like every other.
+    #[serde(default)]
+    pendulum_epoch_next: u64,
+    #[serde(default)]
+    pendulum_share_bps: u32,
+    // ⭐ §BR-14 (2026-10-28) — THE CHAIN'S FEE POOLS: every applied USDm spend's flat network fee (and every applied burn's),
+    // split 40 % stakers · 25 % SAT bonders · 25 % surplus buffer · 10 % miner pool (`fee_split`, the remainder to the
+    // surplus buffer so the four sum exactly). Chain state, a pure function of the folded chain (Ethereum's STF shape):
+    // journaled, rewound, persisted and certified with every other word here, SERVED TO NOBODY — no RPC, record or block
+    // field carries them. A node already verifies every spend it relays and tells a ledger's spend rows from its cover by
+    // the block's key, so these totals tell a node nothing it does not hold; no observer outside the node set ever sees
+    // them. §BR-3 and §BR-11 spend them. NO-GROWTH: four u64, forever.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: node-internal chain state, never on a wire or a route.
+    #[serde(default)]
+    fee_pool_stakers: u64,
+    #[serde(default)]
+    fee_pool_bonders: u64,
+    #[serde(default)]
+    fee_pool_surplus: u64,
+    #[serde(default)]
+    fee_pool_miner: u64,
+    // ⭐ §BR-11 (2026-10-28) — THE MINER POOL'S QUARTER: the payout quarter + 1 (0 = none yet), the per-block rate it pays, the
+    // miner share credited during it, and the fold ordinal its first step took (so the closing step counts the quarter's
+    // blocks as an ordinal span — nothing counted per block). Chain state like the pools: journaled, rewound, persisted,
+    // certified; served to nobody. NO-GROWTH: four u64, forever.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: node-internal chain state, never on a wire or a route.
+    #[serde(default)]
+    miner_quarter_next: u64,
+    #[serde(default)]
+    miner_rate: u64,
+    #[serde(default)]
+    miner_accrual: u64,
+    #[serde(default)]
+    miner_quarter_start: u64,
+    // ⭐ §BR-3 17.6 (2026-10-29) — THE BONDERS' YIELD INDEX: Y = Σ over closed quarters of (the bonders' pool credit of the
+    // quarter × 2⁶⁴ / the total custody weight at its close) — USDm-atomic per SAT-atomic of weight, 64 fractional bits, as
+    // two u64 words (lo, hi). Every unit of custody weight (own or delegated) earns `w·ΔY / 2⁶⁴`; a delegation's note names
+    // the Y it last settled at, a seat keeps its own. `bonder_accrual` is the bonders' share credited in the open quarter (a
+    // quarter that closes on zero weight carries it). Journaled, rewound, persisted, certified like the pools; served to
+    // nobody. NO-GROWTH: three u64, forever.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: node-internal chain state, never on a wire or a route.
+    #[serde(default)]
+    bond_yield_lo: u64,
+    #[serde(default)]
+    bond_yield_hi: u64,
+    #[serde(default)]
+    bonder_accrual: u64,
+    // ⭐ §BR-13 (2026-10-29) — 1 once the canonical SAT set-aside has applied (it applies exactly once, ever). Journaled,
+    // rewound, persisted, certified like the pools. NO-GROWTH: one u64.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: node-internal chain state; whether the set-aside exists is public by its bytes anyway.
+    #[serde(default)]
+    set_aside_applied: u64,
+    // ⭐ §BR-10 (2026-10-29) — the signalled-deployment ledger (`deployment::DeploymentLedger`): the open window's counts and
+    // every deployment's state, a function of the canonical fold. Empty and still at genesis (no deployment exists). Journaled,
+    // rewound, persisted, certified like the pools. NO-GROWTH: one counter per deployment + one validator set per open window.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: public block versions and public validator signals only.
+    #[serde(default)]
+    deployments: crate::deployment::DeploymentLedger,
+    // ⭐ §BR-10 (2026-10-29) — each release builder's LATEST attestation (`release_attestation_tx`), keyed by builder id.
+    // Bounded by the builder set compiled into the release. Informational chain state; journaled, persisted, certified.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: public builder signatures over public release hashes.
+    #[serde(default)]
+    release_attestations: std::collections::BTreeMap<[u8; 32], crate::release_attestation_tx::ReleaseAttestationTx>,
+    // ⭐ §BR-3 17.6, the stakers' half (2026-10-29) — the committed TOTAL the stakers' pool has paid out as stake rewards
+    // (`solvency_commit_256(paid, blind)`), advanced by each stake claim's supply step, which proves `paid ≤ the pool's
+    // public inflow` (`fee_pools().stakers`): the reward comes from fees already out of circulation, never from a new mint.
+    // The custodians hold the opening (their sealed reward legs advance it). NO-GROWTH: one digest.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a commitment; no reward amount is ever public.
+    #[serde(default = "genesis_stake_paid_commit")]
+    stake_paid_commit: crate::spend_frontier::Digest4,
+    // ⭐ §BR-3 17.6 (stakers' half) — THE STAKE EPOCH'S POOL SNAPSHOT: the stakers' pool inflow (`fee_pool_stakers`) as it
+    // stood when the first folded block of stake epoch `stakers_snap_epoch_next − 1` began its step (before that block's own
+    // objects and fees). Every claim of that epoch is bounded by it, so the bound is one figure every node derives from the
+    // canonical fold, and NO wire field carries the pool (the pools are served to nobody — the stake header names only its
+    // public epoch). Monotone: a later-folded block of an earlier epoch never moves it back. NO-GROWTH: two u64, overwritten.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: node-internal chain state like the pools it copies, never on a wire or a route.
+    #[serde(default)]
+    stakers_snap_epoch_next: u64,
+    #[serde(default)]
+    stakers_snap_pool: u64,
+    // ⭐ §BR-4 (2026-10-29) — EACH ASSET'S PRICE HISTORY: the 7-day TWAP and the 30-day low over the certified marks
+    // (`price_history`), folded when a later-epoch mark supersedes the standing one (so arrival order inside an epoch never
+    // enters it). Bounded by the registered-asset set; 43 words per asset. Journaled, persisted, carried (`PegBrWords`).
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a function of the public certified marks only.
+    #[serde(default)]
+    price_history: std::collections::BTreeMap<u32, crate::price_history::PriceHistory>,
+    // ⭐ §BR-9a (2026-10-29) — THE EPOCH-KEY LEDGER (`epoch_deal_tx::EpochKeyLedger`): the hourly epochs [current, current
+    // + 26], each with the custody roster snapshotted when its dealing hour opened, its summed public key and its dealers'
+    // records — a function of the canonical fold (`Class::EpochKeyDeal` applies, the first fold step of each epoch prunes and
+    // opens). Journaled, persisted, carried (`PegBrWords`). NO-GROWTH: at most 27 epochs (≈ 6 KB of key + 32 B per roster
+    // member per dealer each). DIGITAL-CASH-PRIVACY-REVIEWED: lattice public keys, the public custody set and hash
+    // commitments; no epoch secret and no share is ever chain state.
+    #[serde(default)]
+    epoch_keys: crate::epoch_deal_tx::EpochKeyLedger,
+    // ⭐ §19.4 (lane defi, 2026-11-01) — THE EPOCH ANCHORS: (fold ordinal, chain-time slot, spend-frontier root) at the first fold
+    // step of each later [`EPOCH_ANCHOR_MS`] slot of the chain clock, the newest [`EPOCH_ANCHORS_KEPT`] of them — the roots a cash-out CLAIM's member leg may anchor
+    // to, so a claim proven hours before its batch still verifies at the batch (the anchor ring reaches only
+    // `merge_depth_cap` steps). A function of the canonical fold (pushed at the step, cut back on a rewind), persisted and
+    // carried + bound (`PegBrWords`), so a node that adopted a bundle judges a claim exactly as one that folded every step.
+    // Sound for any age: the note set only grows, and spent-ness is the nullifier set's. NO-GROWTH: ≤ 158 × 80 B ≈ 12.6 KB.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: public spine roots every node computes; no note, owner or amount.
+    #[serde(default)]
+    epoch_anchors: std::collections::VecDeque<(u64, u64, crate::spend_frontier::Digest4)>,
+    // ⭐ §BR-3 17.5 (2026-10-29) — LAYERED REPAYMENT OF A CUSTODY THEFT (docs/BR-3-17-5-LAYERED-REPAYMENT-SPEC-20261029.md):
+    // the repayment pot (the offenders' slashed SAT, sold at the floor — never destroyed), the stolen sats not yet booked by a
+    // repayment, the USDm the pot's sales still owe the supply (layer 1 booked, not yet retired), and the loss shared by every
+    // holder (layer 4) with its event count. Chain state like the pools: journaled, rewound, persisted, carried; a function
+    // of the public theft objects and repayments. NO-GROWTH: five u64, forever.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a theft's loss is a public Bitcoin transaction and bonds are public; no holder's value.
+    #[serde(default)]
+    repayment_sat_pot: u64,
+    #[serde(default)]
+    theft_loss_open_sats: u64,
+    #[serde(default)]
+    repayment_owed_atomic: u64,
+    #[serde(default)]
+    haircut_remainder_atomic: u64,
+    #[serde(default)]
+    haircut_events: u64,
+    // ⭐ §BR-8 B8-a (2026-10-29) — CONDITIONAL DECOYS (`decoy_tx`): the decoy epoch + 1, the surplus-buffer credit of the current
+    // epoch, the budget this epoch may spend (`DECOY_FEE_SHARE_BPS` of the previous epoch's credit), what it spent, and the open
+    // decoy obligations (bounded by `DECOY_OPEN_MAX` + one batch). Chain state like the pools: journaled, rewound, persisted,
+    // carried. NO-GROWTH: four u64 and a bounded map.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: custody's own public decoy outputs and the protocol's own surplus; no user's value.
+    #[serde(default)]
+    decoy_epoch_next: u64,
+    #[serde(default)]
+    decoy_credit: u64,
+    #[serde(default)]
+    decoy_budget: u64,
+    #[serde(default)]
+    decoy_spent: u64,
+    // ⭐ SAFE AT SCALE, stage three (spec §3f R6, 2026-11-11) — WHO PAYS A RE-KEY: `custody_cost_debt` is what the bonders
+    // owe for the foreign fees their custody paid to move its own coins (USDm atomic, raised by every booked
+    // `Class::ReserveCost` at the chain's own price), paid down FIRST out of the bonders' share of every fee before any
+    // of it reaches their pool; `custody_cost_retired` is the running total so paid (supply retired: the fee was burned
+    // from its payer's note and is credited to nobody). Never a reserve, a pool or a user's note. Journaled, rewound,
+    // persisted, carried. NO-GROWTH: two u64, forever.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: custody's own public foreign fees (public on their own chains); no user's value.
+    #[serde(default)]
+    custody_cost_debt: u64,
+    #[serde(default)]
+    custody_cost_retired: u64,
+    // ⛔ SH5c (2026-11-29): `fee_pool_prover` is Solstice's own field (the provers market); the release before Solstice never wrote
+    // it, and postcard is positional, so a frozen copy that carried it could not decode one real schema-76 checkpoint (the upgrade
+    // rehearsal's handoff, run 6). It starts at 0 at the handoff (`up()`).
+    #[serde(default)]
+    open_decoys: std::collections::BTreeMap<[u8; 32], crate::decoy_tx::OpenDecoy>,
+    // ⭐ §BR-4/§BR-7 (2026-10-29) — BORROWING AS STANDARD DEBT UNITS (`debt_units`): each cell's open count (256) and each
+    // band's epoch (64) — a unit's note binds its own day and band epoch, so no per-unit row exists anywhere. Chain state:
+    // journaled, rewound, persisted, carried. NO-GROWTH: 2.5 KB constant.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: counts of IDENTICAL units (public by design, §10.1); no owner, no position (a position's
+    // units open one per object at sealed random delays).
+    #[serde(default)]
+    unit_book: crate::debt_units::UnitBook,
+    // ⭐ §BR-15 §18.8 (lane defi, 2026-11-02) — THE DeFi BOOK (`defi_batch::DefiBook`): the custody roster the pool is shared
+    // among, each custodian's pool commitment, the open batch and its orders, the last tick. A function of the canonical fold
+    // (`Class::DefiOrder/DefiSettle/DefiExpire` apply), journaled, rewound, persisted, carried. NO-GROWTH: the open batch's
+    // orders only (cleared every batch) and one commitment per custodian. DIGITAL-CASH-PRIVACY-REVIEWED: hash commitments to
+    // shares and to burned amounts, a public tick; never an amount, a share or a depth.
+    #[serde(default)]
+    defi_book: Vec<crate::defi_batch::DefiBookV76>,
+    // ⭐ SAFE AT SCALE, stage three (spec §3f R1, R4; lane vaults 2026-11-11) — THE CUSTODY KEY RECORD: for each vault, the
+    // member sets whose keys hold its coins — its current key (the deposit address) and the replaced keys still alive
+    // ([`VaultKeyRow`]). A function of the canonical fold (`Class::VaultKey` apply), journaled, rewound, persisted,
+    // carried. It is what "no key outlives its bond" is read from: a leaver's collateral returns only when no row names it.
+    // NO-GROWTH: per VAULT, at most `VAULT_KEYS_ALIVE_MAX` rows of at most sixteen ids and one bounded address — the order
+    // of the seat map; nothing per deposit, per coin or per block.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: custodian ids and a custody address — public chain structure (the validator set and
+    // the reserve's own address); no user, amount, note or deposit.
+    #[serde(default)]
+    vault_keys: std::collections::BTreeMap<u32, Vec<VaultKeyRow>>,
+    // ⭐ SAFE AT SCALE, stage three (spec §3g.1; lane vaults 2026-11-12) — THE PARTS AT REST: for each GIVING vault, the
+    // part a carve took out of its ledgers and the vault it is for ([`VaultPart`]), until that vault takes it or the
+    // giver takes it back. A function of the canonical fold (`Class::VaultRebalance` apply), journaled, rewound,
+    // persisted, carried. While a vault has one, it carries nothing on its own word (`vault_ride_holds`).
+    // NO-GROWTH: at most one per VAULT, of at most four legs of two pairs — the order of the seat map; nothing per
+    // deposit, per coin or per block.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: vault indexes, a block score and commitments; no total, user, note or address.
+    #[serde(default)]
+    vault_parts: std::collections::BTreeMap<u32, VaultPart>,
+    // ⭐ A-F31 (lane goods, 2026-11-11) — THE TOKEN REGISTRY: every created token's and NFT's descriptor, folded into one
+    // append-only accumulator (a count and at most `dsol::MMR_MAX_PEAKS` peaks). A creation's fold appends its descriptor
+    // (`Class::AssetCreate`); a mint proves its asset is in it.
+    // WHAT WAS WRONG: it was a field of the node beside this ledger, written by the fold and restored by NO rewind. A
+    // reorg that re-folded a creation's step appended the same descriptor again, so a node that saw the reorg held two
+    // leaves where a node that did not held one: two registry roots on one chain, and the creator's honest mint (its
+    // path built against one leaf) refused at its fold on the node that reorged (MEASURED 2026-11-11, in process,
+    // `rogue_role_pins::a_creation_laid_by_a_rogue_naming_a_victim_creator_gives_the_rogue_no_issuance_on_the_peer` RED
+    // at its control: the honest mint's note in 0 records).
+    // THE RULE: state a fold-applied object writes lives in THIS ledger, whose undo is exhaustive by construction
+    // (`undo_to` destructures every field), so it is journaled per step, rewound, unwound on a refused fold, restored by
+    // the supply turnstile, and carried by a checkpoint's undo chain, with every other ledger word.
+    // `#[serde(skip)]`: the snapshot and the certified bundle already carry it as count + peaks beside the ledger
+    // (`NodeSnapshot::dsol_registry_*`, bound into `sync_binding`); one carried encoding, unchanged.
+    // NO-GROWTH: a u128 and at most 128 peaks of 36 B, at any number of assets. BORROWED: Ethereum's state as a function
+    // of the chain (a reorg re-executes from the fork point against the pre-state); Bitcoin's undo data per block.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: digests of public asset descriptors; no holder, amount or note.
+    #[serde(skip)]
+    dsol_tokens: crate::dsol::DsolRegistry,
+    // ⭐ IONSWAP POOLS (lane goods, 2026-11-11; `ion_pool_tx`) — THE PENDING ORDERS and THE LAYER WORD.
+    // `ion_pending`: every pool order the fold applied (its inputs burned) that no settlement has paid yet, in the fold's
+    // own order. A settlement takes EVERY pending order of its pool at or before its stated step, so what a batch is can
+    // be recomputed by every node and no former can leave an order out. `ion_usdm_held`: the USDm the pool layer took in
+    // less what it paid out; a settlement that would take it below zero is refused, so a fault in the pool arithmetic is
+    // bounded by what the layer holds and never reaches a cash note (BORROWED: Zcash's turnstile between value pools).
+    // A pool's own state is NOT here: it is a leaf of `contract_state_root`, so this ledger holds 32 bytes for all pools.
+    // Journaled, rewound, persisted, carried and bound (`PegBrWords`). NO-GROWTH: at most `ion_pool_tx::ION_PENDING_MAX`
+    // orders of about 1.4 KB (orders in flight, each with the sealed part of its payout notes; an order past the bound is
+    // refused with nothing burned) and one u64: about 350 KB at the very most, a few KB in ordinary use.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: an order's public words (kind, sizes, floor, a one-time payout key, a locator clue);
+    // no note, wallet or owner is named, and the payout key is used once.
+    #[serde(default)]
+    ion_pending: Vec<crate::ion_pool_tx::IonPending>,
+    #[serde(default)]
+    ion_usdm_held: u64,
+    // `ion_pools`: HOW MANY POOLS EXIST (a pool's first settlement inserts its leaf and adds one; nothing ever removes a
+    // pool). The chain keeps a pool's row as a leaf of `contract_state_root`, and a leaf does not say whether it is a
+    // pool's; this count is what lets a node that took the tree's leaves from peers know it holds EVERY pool's row
+    // (`Node::ion_cache_is_current`): a peer that served true leaves and withheld rows leaves the count short.
+    // Journaled, rewound, persisted, carried and bound with the two words above. One u64.
+    #[serde(default)]
+    ion_pools: u64,
+    // The USDm fee part a settlement applied in the step being folded owes the fee pools; drained by the fold into the
+    // step's one fee credit (`take_ion_fee_credit`). One step's scratch, like `applied_ids`: never persisted or served.
+    #[serde(skip)]
+    ion_fee_credit: u64,
+}
+
+impl PegLedgerV76 {
+    /// The deployment ledger this state carries (the handoff reads whether Solstice 1.0 is active before it migrates).
+    pub fn deployments(&self) -> &crate::deployment::DeploymentLedger {
+        &self.deployments
+    }
+
+    /// The same, writable: the handoff pin marks Solstice active on real pre-Solstice bytes.
+    pub fn deployments_mut(&mut self) -> &mut crate::deployment::DeploymentLedger {
+        &mut self.deployments
+    }
+}
+
+/// ⭐⭐ SH5c FOR THE §BR WORDS (A-F156, 2026-11-29) — THE PRE-SOLSTICE `PegBrWords`, FROZEN: 25 ledger words (no prover pool),
+/// every other field as the release before Solstice 1.0 wrote it. A schema-76 checkpoint carries this inside `SyncStateV76`
+/// and `NullifierSnapshotV76` (`peg_br`); postcard is positional, so the 26-word Solstice shape read one word too many there
+/// and the whole checkpoint "matched no known layout" (run 7 of the bridge proof, both nodes). Never written: only read.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PegBrWordsV76 {
+    pub words: [u64; 25],
+    #[serde(default = "contract_state_empty_root")]
+    pub contract_state_root: crate::spend_frontier::Digest4,
+    pub stake_paid_commit: crate::spend_frontier::Digest4,
+    pub deployments: crate::deployment::DeploymentLedger,
+    pub release_attestations: Vec<([u8; 32], crate::release_attestation_tx::ReleaseAttestationTx)>,
+    pub price_history: Vec<(u32, crate::price_history::PriceHistory)>,
+    #[serde(default)]
+    pub epoch_keys: crate::epoch_deal_tx::EpochKeyLedger,
+    #[serde(default)]
+    pub open_decoys: Vec<([u8; 32], crate::decoy_tx::OpenDecoy)>,
+    #[serde(default)]
+    pub unit_book: crate::debt_units::UnitBook,
+    #[serde(default)]
+    pub defi_book: Vec<crate::defi_batch::DefiBookV76>,
+    #[serde(default)]
+    pub epoch_anchors: Vec<(u64, u64, crate::spend_frontier::Digest4)>,
+    #[serde(default)]
+    pub vault_keys: Vec<(u32, Vec<VaultKeyRow>)>,
+    #[serde(default)]
+    pub vault_parts: Vec<(u32, VaultPart)>,
+    #[serde(default)]
+    pub ion: (Vec<crate::ion_pool_tx::IonPending>, u64, u64),
+}
+
+impl From<PegBrWordsV76> for PegBrWords {
+    /// The 25 words carried in place; word 25, the prover pool, starts at 0 (nothing accrued before the handoff, as
+    /// `From<PegLedgerV76>` sets `fee_pool_prover`). Every other field moves as it was.
+    fn from(o: PegBrWordsV76) -> Self {
+        let mut words = [0u64; 27];
+        words[..25].copy_from_slice(&o.words);
+        PegBrWords {
+            words,
+            contract_state_root: o.contract_state_root,
+            stake_paid_commit: o.stake_paid_commit,
+            deployments: o.deployments,
+            release_attestations: o.release_attestations,
+            price_history: o.price_history,
+            epoch_keys: o.epoch_keys,
+            open_decoys: o.open_decoys,
+            unit_book: o.unit_book,
+            defi_book: o.defi_book.into_iter().map(Into::into).collect(),
+            epoch_anchors: o.epoch_anchors,
+            vault_keys: o.vault_keys,
+            vault_parts: o.vault_parts,
+            ion: o.ion,
+            // ⭐ B4-LANE: no coin key was taken before Solstice; ⭐⭐ BRIDGE-COVER: no cover was proven before Solstice
+            vault_coin_keys: Vec::new(),
+            vault_covered: Vec::new(),
+        }
+    }
+}
+
+impl From<PegLedgerV76> for PegLedger {
+    /// Every field carried as it was; the Solstice fields start empty (`..` below names each one).
+    fn from(o: PegLedgerV76) -> Self {
+        PegLedger {
+            applied_ids: o.applied_ids,
+            reserve_commit: o.reserve_commit,
+            minted_commit: o.minted_commit,
+            contract_state_root: o.contract_state_root,
+            spent_burns: o.spent_burns_v76,
+            confidential_deposit_ids: o.confidential_deposit_ids_v76,
+            ratio_bps: o.ratio_bps,
+            yield_rate_bps: o.yield_rate_bps,
+            redeem_floor_bps: o.redeem_floor_bps,
+            released: o.released_v76,
+            wrapped_assets: o.wrapped_assets,
+            reserve_hwm_commit: o.reserve_hwm_commit,
+            liquidated: o.liquidated,
+            pools: o.pools,
+            pool_closes: o.pool_closes,
+            price_marks: o.price_marks,
+            retention_endowment_commit: o.retention_endowment_commit,
+            sat_issued: o.sat_issued,
+            pendulum_epoch_next: o.pendulum_epoch_next,
+            pendulum_share_bps: o.pendulum_share_bps,
+            fee_pool_stakers: o.fee_pool_stakers,
+            fee_pool_bonders: o.fee_pool_bonders,
+            fee_pool_surplus: o.fee_pool_surplus,
+            fee_pool_miner: o.fee_pool_miner,
+            miner_quarter_next: o.miner_quarter_next,
+            miner_rate: o.miner_rate,
+            miner_accrual: o.miner_accrual,
+            miner_quarter_start: o.miner_quarter_start,
+            bond_yield_lo: o.bond_yield_lo,
+            bond_yield_hi: o.bond_yield_hi,
+            bonder_accrual: o.bonder_accrual,
+            set_aside_applied: o.set_aside_applied,
+            deployments: o.deployments,
+            release_attestations: o.release_attestations,
+            stake_paid_commit: o.stake_paid_commit,
+            stakers_snap_epoch_next: o.stakers_snap_epoch_next,
+            stakers_snap_pool: o.stakers_snap_pool,
+            price_history: o.price_history,
+            epoch_keys: o.epoch_keys,
+            epoch_anchors: o.epoch_anchors,
+            repayment_sat_pot: o.repayment_sat_pot,
+            theft_loss_open_sats: o.theft_loss_open_sats,
+            repayment_owed_atomic: o.repayment_owed_atomic,
+            haircut_remainder_atomic: o.haircut_remainder_atomic,
+            haircut_events: o.haircut_events,
+            decoy_epoch_next: o.decoy_epoch_next,
+            decoy_credit: o.decoy_credit,
+            decoy_budget: o.decoy_budget,
+            decoy_spent: o.decoy_spent,
+            custody_cost_debt: o.custody_cost_debt,
+            custody_cost_retired: o.custody_cost_retired,
+            fee_pool_prover: 0, // SH5c: the pre-Solstice layout has no provers pool; nothing accrued before the handoff
+            open_decoys: o.open_decoys,
+            unit_book: o.unit_book,
+            defi_book: o.defi_book.into_iter().map(Into::into).collect(),
+            vault_keys: o.vault_keys,
+            vault_parts: o.vault_parts,
+            dsol_tokens: o.dsol_tokens,
+            ion_pending: o.ion_pending,
+            ion_usdm_held: o.ion_usdm_held,
+            ion_pools: o.ion_pools,
+            ion_fee_credit: o.ion_fee_credit,
+            // ⭐ B4-LANE: no coin key was taken before Solstice
+            vault_coin_keys: Default::default(),
+            // ⭐ BRIDGE-COVER: no cover was proven before Solstice, and no period has closed short
+            vault_covered: Default::default(),
+            cover_short: 0,
+        }
+    }
 }
 
 /// ⭐ §BR — THE §BR LEDGER WORDS THE CERTIFIED BUNDLE CARRIES (`PegLedger::br_census` / `adopt_certified_br`), bound into
@@ -466,8 +1017,9 @@ pub struct PegBrWords {
     /// `[stakers, bonders, surplus, miner pools, miner quarter next, miner rate, miner accrual, miner quarter start, bond
     /// yield lo, bond yield hi, bonder accrual, set-aside applied, stakers' snapshot epoch + 1, stakers' snapshot pool, §BR-3
     /// 17.5 repayment pot, open theft loss, repayment owed, haircut remainder, haircut events, §BR-8 decoy epoch + 1, decoy
-    /// epoch credit, decoy budget, decoy budget spent, custody cost debt, custody cost retired]`.
-    pub words: [u64; 25],
+    /// epoch credit, decoy budget, decoy budget spent, custody cost debt, custody cost retired, ⭐ SOLSTICE the prover pool,
+    /// ⭐⭐ BRIDGE-COVER the short-period count]`.
+    pub words: [u64; 27],
     /// §BR-12 L1: the contract-state root (an empty tree's root for a bundle written before the word existed).
     #[serde(default = "contract_state_empty_root")]
     pub contract_state_root: crate::spend_frontier::Digest4,
@@ -501,6 +1053,14 @@ pub struct PegBrWords {
     /// `ion_pools`). A joiner without the first two would refuse every settlement its peers apply.
     #[serde(default)]
     pub ion: (Vec<crate::ion_pool_tx::IonPending>, u64, u64),
+    /// ⭐ B4-LANE / A-F234: the coin key record, by (vault, key row) (`PegLedger::vault_coin_keys`). A joiner without it
+    /// records a second key its peers refuse as a replay, and its FROST lane deals a key for a coin already keyed.
+    #[serde(default)]
+    pub vault_coin_keys: Vec<((u32, u64), Vec<(u32, [u8; 32])>)>,
+    /// ⭐⭐ BRIDGE-COVER COVER-SYSTEM: the open period each vault last proved its cover in (`PegLedger::vault_covered`). A
+    /// joiner without it would judge the period short that its peers judge held, and split every later fee differently.
+    #[serde(default)]
+    pub vault_covered: Vec<(u32, u64)>,
 }
 
 /// The root of the contract-state tree with no contract in it — what every ledger starts from.
@@ -630,6 +1190,13 @@ pub fn unprice_fixtures_for_test() {
 
 #[cfg(test)]
 impl PegLedger {
+    /// TEST — how many deposits the minted book holds (`confidential_deposit_ids`: a deposit is in it from its mint to its sweep,
+    /// A-F114), for a quick proof to see a swept deposit leave it on every node.
+    #[cfg(test)]
+    pub fn minted_deposit_count_for_test(&self) -> usize {
+        self.confidential_deposit_ids.len()
+    }
+
     /// TEST — stand this ledger on a price mark for `asset_id` directly (a pin that seats its custodians by fixture has
     /// no quorum to run the real quote door with; the door has its own pins).
     pub fn set_price_mark_for_test(&mut self, asset_id: u32, price: u128, epoch_id: u64) {
@@ -697,6 +1264,99 @@ pub struct PegUndo {
     /// IonSwap pools: the pending orders, the layer word and the pool count before the step (only when the step moved one).
     #[serde(default)]
     ion: Option<(Vec<crate::ion_pool_tx::IonPending>, u64, u64)>,
+    /// ⭐ B4-LANE: the coin key record's before-entries, by (vault, row).
+    #[serde(default)]
+    vault_coin_keys: Vec<((u32, u64), Option<Vec<(u32, [u8; 32])>>)>,
+    /// ⭐⭐ BRIDGE-COVER COVER-SYSTEM: the cover marks' before-entries, by vault.
+    #[serde(default)]
+    vault_covered: Vec<(u32, Option<u64>)>,
+}
+
+/// ⭐⭐ SH5c FOR THE FOLD JOURNAL (B4-LANE, 2026-11-28) — THE PRE-SOLSTICE `PegUndo`, FROZEN, so a schema-76 checkpoint's fold record
+/// (its journal, and the finality and pending-fold marks after it) still decodes at the handoff (`persist::PegCarry` reads it through
+/// `PegCarryV76` when the current layout does not match). Never written: only read.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PegUndoV76 {
+    /// `(field, before)` for each commitment the step moved: 0 reserve, 1 minted, 2 reserve high-water mark, 3 retention endowment.
+    digests: Vec<(u8, crate::spend_frontier::Digest4)>,
+    /// `(field, before)` for each word the step moved: 0 ratio, 1 yield rate, 2 redeem floor, 3 SAT issued, 4 pendulum
+    /// epoch, 5 pendulum share, 6–9 the §BR-14 fee pools (stakers, bonders, surplus, miner), 10–13 the §BR-11 miner quarter
+    /// (quarter + 1, rate, accrual, start ordinal).
+    words: Vec<(u8, u64)>,
+    /// `(field, ids to put back, ids to take out)` for each id set the step moved: 0 spent burns, 1 confidential deposit
+    /// ids, 2 released, 3 liquidated. Sorted, so one undo has one encoding.
+    sets: Vec<(u8, Vec<[u8; 32]>, Vec<[u8; 32]>)>,
+    wrapped_assets: Vec<(u32, Option<WrappedAsset>)>,
+    pools: Vec<(u32, Option<PoolWords>)>,
+    pool_closes: Vec<((u32, u64), Option<PoolWords>)>,
+    price_marks: Vec<(u32, Option<crate::price_mark_tx::PriceMark>)>,
+    /// §BR-10: the deployment ledger's before-image, when the step moved it.
+    #[serde(default)]
+    deployments: Option<crate::deployment::DeploymentLedger>,
+    /// §BR-10: the release-attestation registry's before-entries.
+    #[serde(default)]
+    release_attestations: Vec<([u8; 32], Option<crate::release_attestation_tx::ReleaseAttestationTx>)>,
+    /// §BR-4: the price histories' before-entries.
+    #[serde(default)]
+    price_history: Vec<(u32, Option<crate::price_history::PriceHistory>)>,
+    /// §BR-9a: the epoch-key ledger's before-image, when the step moved it.
+    #[serde(default)]
+    epoch_keys: Option<crate::epoch_deal_tx::EpochKeyLedger>,
+    /// §19.4: the epoch anchors' before-image, when the step moved them.
+    #[serde(default)]
+    epoch_anchors: Option<std::collections::VecDeque<(u64, u64, crate::spend_frontier::Digest4)>>,
+    /// §BR-8: the open decoys' before-entries.
+    #[serde(default)]
+    open_decoys: Vec<([u8; 32], Option<crate::decoy_tx::OpenDecoy>)>,
+    /// §BR-4/§BR-7: the unit book before the step (only when it moved).
+    #[serde(default)]
+    unit_book: Option<crate::debt_units::UnitBook>,
+    /// §BR-15: the DeFi book before the step (only when it moved).
+    #[serde(default)]
+    defi_book: Option<Vec<crate::defi_batch::DefiBookV76>>,
+    /// SAFE AT SCALE, stage three: the custody key record's before-entries, by vault.
+    #[serde(default)]
+    vault_keys: Vec<(u32, Option<Vec<VaultKeyRow>>)>,
+    /// SAFE AT SCALE, stage three: the parts at rest before the step, by giving vault.
+    #[serde(default)]
+    vault_parts: Vec<(u32, Option<VaultPart>)>,
+    /// A-F31: the token registry before the step (only when a creation registered in it), as its count and peaks.
+    #[serde(default)]
+    dsol_tokens: Option<(u128, Vec<(u32, [u8; 32])>)>,
+    /// IonSwap pools: the pending orders, the layer word and the pool count before the step (only when the step moved one).
+    #[serde(default)]
+    ion: Option<(Vec<crate::ion_pool_tx::IonPending>, u64, u64)>,
+}
+
+impl From<PegUndoV76> for PegUndo {
+    fn from(o: PegUndoV76) -> Self {
+        PegUndo {
+            digests: o.digests,
+            words: o.words,
+            sets: o.sets,
+            wrapped_assets: o.wrapped_assets,
+            pools: o.pools,
+            pool_closes: o.pool_closes,
+            price_marks: o.price_marks,
+            deployments: o.deployments,
+            release_attestations: o.release_attestations,
+            price_history: o.price_history,
+            epoch_keys: o.epoch_keys,
+            epoch_anchors: o.epoch_anchors,
+            open_decoys: o.open_decoys,
+            unit_book: o.unit_book,
+            defi_book: o.defi_book.map(|v| v.into_iter().map(Into::into).collect()),
+            vault_keys: o.vault_keys,
+            vault_parts: o.vault_parts,
+            dsol_tokens: o.dsol_tokens,
+            ion: o.ion,
+            // ⭐ B4-LANE: no coin key moved before Solstice
+            vault_coin_keys: Vec::new(),
+            // ⭐ BRIDGE-COVER: no cover mark moved before Solstice
+            vault_covered: Vec::new(),
+        }
+    }
 }
 
 impl PegUndo {
@@ -722,6 +1382,8 @@ impl PegUndo {
             && self.vault_parts.is_empty()
             && self.dsol_tokens.is_none()
             && self.ion.is_none()
+            && self.vault_coin_keys.is_empty()
+            && self.vault_covered.is_empty()
     }
 }
 
@@ -773,7 +1435,7 @@ impl PegWord {
             3 => Some(Self::SatIssued(w)),
             4 => Some(Self::PendulumEpoch(w)),
             5 => narrow.map(Self::PendulumShare),
-            6..=30 => Some(Self::FeePool(field, w)), // 29, 30: the custody cost words (SAFE AT SCALE §3f R6)
+            6..=32 => Some(Self::FeePool(field, w)), // 29, 30: the custody cost words (SAFE AT SCALE §3f R6); 31 the prover pool, 32 the cover word (A-F233)
             _ => None,
         }
     }
@@ -846,10 +1508,14 @@ impl PegLedger {
             decoy_spent,
             custody_cost_debt,
             custody_cost_retired,
+            fee_pool_prover,
             open_decoys,
             unit_book,
             defi_book,
             vault_keys,
+            vault_coin_keys,
+            vault_covered,
+            cover_short,
             vault_parts,
             dsol_tokens,
             ion_pending,
@@ -903,6 +1569,8 @@ impl PegLedger {
             (28, *decoy_spent, self.decoy_spent),
             (29, *custody_cost_debt, self.custody_cost_debt),
             (30, *custody_cost_retired, self.custody_cost_retired),
+            (31, *fee_pool_prover, self.fee_pool_prover),
+            (32, *cover_short, self.cover_short),
         ] {
             if b != a {
                 u.words.push((field, b));
@@ -935,6 +1603,8 @@ impl PegLedger {
         u.unit_book = (unit_book != &self.unit_book).then(|| unit_book.clone());
         u.defi_book = (defi_book != &self.defi_book).then(|| defi_book.clone());
         u.vault_keys = map_undo(vault_keys, &self.vault_keys);
+        u.vault_coin_keys = map_undo(vault_coin_keys, &self.vault_coin_keys);
+        u.vault_covered = map_undo(vault_covered, &self.vault_covered);
         u.vault_parts = map_undo(vault_parts, &self.vault_parts);
         // A-F31: the registry is append-only, so a different count is a different registry
         u.dsol_tokens = (dsol_tokens.count() != self.dsol_tokens.count()).then(|| dsol_tokens.parts());
@@ -1014,7 +1684,9 @@ impl PegLedger {
                     27 => self.decoy_budget = v,
                     28 => self.decoy_spent = v,
                     29 => self.custody_cost_debt = v,
-                    _ => self.custody_cost_retired = v, // 30
+                    30 => self.custody_cost_retired = v,
+                    31 => self.fee_pool_prover = v,
+                    _ => self.cover_short = v, // 32, BRIDGE-COVER
                 },
             }
         }
@@ -1037,6 +1709,8 @@ impl PegLedger {
         map_apply(&mut self.price_history, &u.price_history);
         map_apply(&mut self.open_decoys, &u.open_decoys);
         map_apply(&mut self.vault_keys, &u.vault_keys);
+        map_apply(&mut self.vault_coin_keys, &u.vault_coin_keys);
+        map_apply(&mut self.vault_covered, &u.vault_covered);
         map_apply(&mut self.vault_parts, &u.vault_parts);
         if let Some(b) = &u.unit_book {
             self.unit_book = b.clone();
@@ -1168,12 +1842,29 @@ pub fn wrapped_mint_confidential_msg(
 /// cons: none — one hash, no field added to the statement; the clue rides the object once (`omr::Clue::BYTES`, the
 /// same bytes the note's own OLI record already carried in the tx sidecar), and the (bucket 32 + ek 1,184 + len 2) B
 /// account target it replaces leaves the transaction.
+/// ⭐⭐ v3 MINT-CLAIM (A-F216 + A-F201 part 2, lane o1, 2026-12-02; FORMAT, Solstice): the recipient also commits to the
+/// mint's SLOT TAG (`PegInHeader::slot_tag`, `WrappedMintHeader::slot_tag`) — the device-slot claim `N_d` of an install that
+/// has not decided its slot, or a fresh random canonical digest of one that has — so the quorum signs it with the owner and
+/// a relay can neither strip nor swap it. The tag is an own `OneTime` tag of the object (`chain_object::object_own_nullifiers`):
+/// the window admits one record carrying it, so a mint is its installer's slot claim exactly as a self-claim is
+/// (docs/SLOT-WAIT-DEEP-AUDIT-20261202.md, Part 2 DECIDED MINT-CLAIM).
+/// cons: 32 B more hashed; a v2 signature completes no v3 object (the key moved), so a mint in flight across the upgrade is
+/// proposed again.
 #[must_use]
-pub fn peg_in_recipient(deposit_id: &[u8; 32], owner_clue: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("MUSD/peg-in/recipient/v2");
+pub fn peg_in_recipient(deposit_id: &[u8; 32], owner_clue: &[u8], slot_tag: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/peg-in/recipient/v3");
     h.update(deposit_id);
     h.update(&crate::oli::owner_clue_digest(owner_clue));
+    h.update(slot_tag);
     *h.finalize().as_bytes()
+}
+
+/// ⭐⭐ MINT-CLAIM — is `slot_tag` a tag a mint may carry: the byte form of a CANONICAL digest (every lane below the field's
+/// modulus, `spend_frontier::cm_bytes_to_root`), which is the form a slot claim's `N_d` has. A decided install's random tag is
+/// drawn in the same form, so no observer tells the two apart; any other 32 bytes are refused at every door that decodes a mint.
+#[must_use]
+pub fn mint_slot_tag_is_canonical(slot_tag: &[u8; 32]) -> bool {
+    crate::spend_frontier::cm_bytes_to_root(slot_tag).is_some()
 }
 
 /// ⭐ F-LEG FOR A DEPOSIT (finding A-F18's class, the mint half; 2026-11-11) — WHAT THE QUORUM SIGNS IN THE RECIPIENT'S
@@ -1262,6 +1953,15 @@ pub fn redeem_commit(redeem_to: &[u8], pay_after: u64, r_blind: &crate::spend_fr
     *h.finalize().as_bytes()
 }
 
+/// ⭐ A-F244 — the one release key a bridge deposit owes ([`PegLedger::authorize_deposit_release`]): a domain-separated hash of
+/// the deposit id, so it is never a USDm nullifier and every node derives the same one from the public deposit id.
+#[must_use]
+pub fn deposit_release_key(deposit_id: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/bridge-deposit/release-key/v1");
+    h.update(deposit_id);
+    *h.finalize().as_bytes()
+}
+
 /// §BR-1: the furthest a redeem's sealed `pay_after` (chain-time ms, `Node::chain_time_ms`) may lie past the chain clock —
 /// 24 hours (spec §3.4's cap). A longer delay is a request the executor and every attestor refuse; a shorter one is the
 /// user's own draw. It was 172,800 blocks, "24 hours of 500 ms blocks": 24 DAYS at the real rate (about 5 a minute).
@@ -1304,7 +2004,7 @@ pub fn peg_out_burn_commit(burn: u128, leg_blind: &crate::spend_frontier::Digest
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn peg_out_proofs_for_test(
     peg: &PegLedger,
-    openings: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+    openings: &CoverOpenings,
     mover: u32,
     release: u128,
     burn: u64,
@@ -1316,7 +2016,7 @@ pub fn peg_out_proofs_for_test(
     crate::spend_frontier::Digest4,
     [u8; 32],
     (crate::spend_frontier::Digest4, crate::spend_frontier::Digest4),
-    [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+    CoverOpenings,
 )> {
     peg_out_proofs_for_test_at(0, peg, openings, mover, release, burn, leg_blind, redeem_commit)
 }
@@ -1327,7 +2027,7 @@ pub fn peg_out_proofs_for_test(
 pub fn peg_out_proofs_for_test_at(
     vault: u32,
     peg: &PegLedger,
-    openings: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+    openings: &CoverOpenings,
     mover: u32,
     release: u128,
     burn: u64,
@@ -1339,7 +2039,7 @@ pub fn peg_out_proofs_for_test_at(
     crate::spend_frontier::Digest4,
     [u8; 32],
     (crate::spend_frontier::Digest4, crate::spend_frontier::Digest4),
-    [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+    CoverOpenings,
 )> {
     use usdm_decider::poseidon2_compress::lanes_of;
     use usdm_decider::whir_rec_block as wr;
@@ -1356,7 +2056,7 @@ pub fn peg_out_proofs_for_test_at(
         out1_value: 1_000,
         out1_opening: lanes_of(&[0x15B, 3, 3, 3]),
     };
-    let (burn_carrier, cms, nf, lc, bc) = wr::prove_burn_validity_committed_bytes(&w, &peg_out_burn_blind(leg_blind))?;
+    let (burn_carrier, cms, nf, lc, bc) = wr::prove_burn_validity_committed_bytes(&w, &peg_out_burn_blind(leg_blind), 0)?;
     if bc != peg_out_burn_commit(u128::from(burn), leg_blind) {
         return None;
     }
@@ -1384,12 +2084,34 @@ pub fn ledger_at_for_test(
     rb: crate::spend_frontier::Digest4,
     minted: u128,
     mb: crate::spend_frontier::Digest4,
-) -> (PegLedger, [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2]) {
+) -> (PegLedger, [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); BRIDGE_SLOTS]) {
     let mut peg = PegLedger::genesis(ratio_bps);
     let (r, m) = PegLedger::commits_of_opening(reserve, rb, minted, mb);
     peg.initialize_solvency_commitments(r, m);
-    let (xr, xm) = psm_genesis_blinds(XMR_PEG_ASSET_ID);
-    (peg, [(reserve, rb, minted, mb), (0, xr, 0, xm)])
+    let openings = core::array::from_fn(|i| {
+        if i == 0 {
+            (reserve, rb, minted, mb)
+        } else {
+            let (xr, xm) = psm_genesis_blinds(BRIDGE_LEDGERS[i]);
+            (0, xr, 0, xm)
+        }
+    });
+    (peg, openings)
+}
+
+/// TEST — vault `vault`'s openings of every bridge slot: `first` for Bitcoin's and Monero's (slots 0 and 1, what a pin moves),
+/// every other slot at its genesis opening (USDM-ANY-COIN: a slot nothing moved opens its public genesis pair).
+#[cfg(test)]
+#[must_use]
+pub fn slots_with(vault: u32, first: [LedgerOpening; 2]) -> CoverOpenings {
+    core::array::from_fn(|i| {
+        if i < 2 {
+            first[i]
+        } else {
+            let (r, m) = psm_genesis_blinds(bridge_ledgers_of(vault)[i]);
+            (0, r, 0, m)
+        }
+    })
 }
 
 pub fn peg_out_confidential_msg(
@@ -1488,20 +2210,205 @@ pub fn peg_out_confidential_msg(
 /// is not in that map).
 pub const NATIVE_PEG_ASSET_ID: u32 = 0;
 
-/// ⭐ THE MONERO PEG'S ASSET ID (`ASSETS[1]`) — Monero's OWN ledger: a PSM of its own whose reserve counts PICONERO, priced
+/// ⭐ THE MONERO PEG'S ASSET ID (`bridge_assets::COINS`' XMR row's `psm_ledger`) — Monero's OWN ledger: a PSM of its own whose reserve counts PICONERO, priced
 /// by the XMR mark (the onion price relays quote it as `price_relay::XMR_ASSET_ID`, this same id), minting and redeeming
 /// USDm exactly like the native ledger does for satoshis. BORROWED: THORChain's per-asset pools — one pool per external
 /// asset, each valued by its own price, none ever counting another's units. Born at genesis on every node
 /// ([`PegLedger::genesis`]); its ratio is retuned only by the attested registration door.
 pub const XMR_PEG_ASSET_ID: u32 = 1;
 
-/// ⭐ §19.5b — the bridge ledgers a peg's cover moves together, in the ONE order every carrier, header and door uses.
-pub const BRIDGE_LEDGERS: [u32; 2] = [NATIVE_PEG_ASSET_ID, XMR_PEG_ASSET_ID];
+/// ⭐ USDM-ANY-COIN (lane claude-bridge, 2026-12-13; owner: "allow ether, sol and zcash to be swapped to usdm directly" and "Adding
+/// coins as assets that can swap into usdm should be easy ... simple like adding more supported assets") — Ether's USDm ledger: a
+/// PSM of its own counting gwei, priced by the ETH mark, minting at the ratio every volatile coin mints at (150 %).
+pub const ETH_PEG_ASSET_ID: u32 = 7;
+/// SOL's USDm ledger (lamports, priced by the SOL mark).
+pub const SOL_PEG_ASSET_ID: u32 = 8;
+/// Zcash's USDm ledger (zatoshis, priced by the ZEC mark).
+pub const ZEC_PEG_ASSET_ID: u32 = 9;
+/// The cover's slots no coin fills yet: real ledgers from genesis (the cover moves every slot on every peg), unpriced, so they
+/// back nothing and only ever prove the zero transition. A future coin takes the next one by a `bridge_assets::COINS` row.
+pub const RESERVED_PEG_ASSET_IDS: [u32; 3] = [10, 11, 12];
+
+/// A cover slot no coin fills: a reserved id NO row's `psm_ledger` has taken. The ONE test every reader that skips the empty slots
+/// uses (the relays' price list, the table pin), so a coin added on a reserved id is priced and checked like the others the moment
+/// its row lands (Codex REVIEW of b6bf5bdaf: a sixth row on 10 built but `priced_asset_ids` still skipped 10, so its mark was
+/// never asked).
+#[must_use]
+pub fn is_unassigned_slot(id: u32) -> bool {
+    RESERVED_PEG_ASSET_IDS.contains(&id) && crate::bridge_assets::by_psm_ledger(id).is_none()
+}
+
+/// ⭐ A-F319 (DB-122 F6, per coin) — IS NEW ISSUANCE ON `asset_id` HELD by this node's own view of that coin's reserve? The ledger's
+/// ROW decides whose observation counts: Bitcoin's source for Bitcoin's ledgers, the Monero custody wallet for Monero's, and for
+/// every other coin the hold its own payout lane reported under the row's coin ledger (`coin_holds`). WAS: everything not
+/// Monero read the Bitcoin source, so an Ether, SOL or Zcash reserve seen short held nothing (fail-open) while a short Bitcoin
+/// reserve held all three. UNKNOWN IS NOT ENOUGH (Codex REVIEW c93230550e0d4505): a coin whose lane has not reported a whole
+/// verdict since this node started (`coin_holds` is empty after a restart) is HELD — its new issuance waits for its own
+/// observation — and never borrows another coin's. Redemptions are not gated here at all. A ledger no row funds reads the
+/// Bitcoin flag, as before.
+#[must_use]
+pub fn solvency_hold_of(asset_id: u32, btc_hold: bool, xmr_hold: bool, coin_holds: &std::collections::BTreeMap<u32, bool>) -> bool {
+    use crate::bridge_assets::AddressKind;
+    let asset = ledger_asset_checked(asset_id).unwrap_or(asset_id);
+    let row = crate::bridge_assets::by_psm_ledger(asset).or_else(|| crate::bridge_assets::COINS.iter().find(|c| c.coin_ledger == asset));
+    match row.map(|c| (c.address_kind, c.coin_ledger)) {
+        Some((AddressKind::Monero, _)) => xmr_hold,
+        Some((AddressKind::NativeRest, _)) | None => btc_hold,
+        Some((_, coin)) => coin_holds.get(&coin).copied().unwrap_or(true),
+    }
+}
+
+/// A-F319: the ONE shortfall rule every coin's lane reports by (Bitcoin's own, `btc_payout`): the reserve the ledgers commit to is
+/// more than what this node's own source sees plus `in_flight`: fees the vault already paid that the chain has not yet taken out
+/// of the reserve (Bitcoin's judged reserve costs). A payout is never in flight: the chain takes a burn's release out of the
+/// reserve when it applies the burn, before any payout. A zero reserve is never short.
+#[must_use]
+pub fn reserve_short(reserve: u128, seen: u128, in_flight: u128) -> bool {
+    reserve > 0 && seen.saturating_add(in_flight) < reserve
+}
+
+/// ⭐ USDM-ANY-COIN — THE PRICE-MARK ID an asset's dollars are read under: a bridge coin's USDm ledger reads its row's
+/// `price_mark` (Ether's ledger 7 reads the relays' `ETH` mark), and every other id — Bitcoin's 0 and Monero's 1 (their rows
+/// name themselves), SAT, a priced-only coin, a reserved slot — reads its own. The ONE map every mark read goes through
+/// (`twap7`, `low30`, `price_mark_for`, the stale-mark hold, the liquidation rule), so no reader prices a ledger by another id.
+#[must_use]
+pub fn price_mark_id(asset_id: u32) -> u32 {
+    crate::bridge_assets::by_psm_ledger(asset_id).map_or(asset_id, |c| c.price_mark)
+}
+/// How many bridge (USDm) ledgers exist and every peg's cover moves: the decider's cover width (`COVER_SLOTS`).
+pub const BRIDGE_SLOTS: usize = usdm_decider::confidential_solvency::COVER_SLOTS;
+/// Every bridge slot's opening `(reserve, reserve blind, minted, minted blind)`, in [`BRIDGE_LEDGERS`] order.
+pub type CoverOpenings = [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); BRIDGE_SLOTS];
+/// Every bridge slot's commitment pair `(reserve, minted)`, in [`BRIDGE_LEDGERS`] order.
+pub type CoverPosts = [(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); BRIDGE_SLOTS];
+
+/// ⭐ §19.5b + USDM-ANY-COIN — the bridge ledgers a peg's cover moves together, in the ONE order every carrier, header and door
+/// uses: the coins' USDm ledgers in `bridge_assets::COINS` order, then the reserved slots no row has taken. DERIVED from the table
+/// (Codex REVIEW 2026-12-13: two lists kept by hand), so a coin that mints USDm is ONE row: its `psm_ledger` names the next reserved
+/// id and this list, the cover's slot order, the genesis ledgers and the custody kinds follow. Evaluated at compile time: a table
+/// that does not fill the cover exactly (too many USDm rows, a ledger named twice) does not build.
+pub const BRIDGE_LEDGERS: [u32; BRIDGE_SLOTS] = bridge_ledgers_of_table();
+
+const fn bridge_ledgers_of_table() -> [u32; BRIDGE_SLOTS] {
+    let coins = crate::bridge_assets::COINS;
+    let mut out = [u32::MAX; BRIDGE_SLOTS];
+    let mut n = 0;
+    let mut i = 0;
+    while i < coins.len() {
+        if let Some(id) = coins[i].psm_ledger {
+            let mut j = 0;
+            while j < n {
+                assert!(out[j] != id, "two coin rows name one USDm ledger");
+                j += 1;
+            }
+            assert!(n < BRIDGE_SLOTS, "more coins mint USDm than the cover has slots");
+            out[n] = id;
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut r = 0;
+    while r < RESERVED_PEG_ASSET_IDS.len() {
+        let id = RESERVED_PEG_ASSET_IDS[r];
+        let mut taken = false;
+        let mut j = 0;
+        while j < n {
+            taken |= out[j] == id;
+            j += 1;
+        }
+        if !taken {
+            assert!(n < BRIDGE_SLOTS, "the reserved slots overflow the cover");
+            out[n] = id;
+            n += 1;
+        }
+        r += 1;
+    }
+    assert!(n == BRIDGE_SLOTS, "the coin rows and the reserved slots do not fill the cover");
+    out
+}
 /// ⭐ §18.14 — THE COIN LEDGERS the direct SAT pools trade: one atom on the chain per satoshi or piconero in custody, no price read and no stablecoin backing. A deposit mints
 /// one through the wrapped door under the bridge's own checks; a burn pays it out on its own chain. A chain with no launch position registers neither.
 pub const COIN_BTC_ASSET_ID: u32 = 2;
 pub const COIN_XMR_ASSET_ID: u32 = 3;
-pub const COIN_LEDGERS: [u32; 2] = [COIN_BTC_ASSET_ID, COIN_XMR_ASSET_ID];
+/// ⭐ B3 (Solstice): Ether's coin ledger, one atom per gwei: holding it as a coin costs no collateral. (USDM-ANY-COIN, owner 2026-12-13:
+/// Ether also mints USDm at 150 % on its own bridge ledger, [`ETH_PEG_ASSET_ID`]; was B3-ROW's "no USDm ledger".)
+pub const COIN_ETH_ASSET_ID: u32 = 4;
+/// ⭐ B4-ROW (Solstice): SOL's coin ledger, one atom per lamport, held as a coin and traded through its SAT pool. (USDM-ANY-COIN: SOL
+/// also mints USDm on [`SOL_PEG_ASSET_ID`], priced by its SOL mark.)
+pub const COIN_SOL_ASSET_ID: u32 = 5;
+/// ⭐ B5-ROW (Solstice): Zcash's coin ledger, one atom per zatoshi, held as a coin and traded through its SAT pool (the relays' ZEC mark,
+/// `ZEC_PRICE_ASSET_ID`, gives its dollars). (USDM-ANY-COIN: Zcash also mints USDm on [`ZEC_PEG_ASSET_ID`] at that mark.)
+pub const COIN_ZEC_ASSET_ID: u32 = 6;
+/// Every coin's coin ledger, in `bridge_assets::COINS` row order — DERIVED from the table (Codex REVIEW a33e54480baac354: still a
+/// hand list), so a coin is one row here too. A ledger two rows name, or one that is also a bridge ledger, does not build
+/// (`custody_kinds_of`).
+pub const COIN_LEDGERS: [u32; crate::bridge_assets::COINS.len()] = coin_ledgers_of_table();
+
+const fn coin_ledgers_of_table() -> [u32; crate::bridge_assets::COINS.len()] {
+    let coins = crate::bridge_assets::COINS;
+    let mut out = [0u32; crate::bridge_assets::COINS.len()];
+    let mut i = 0;
+    while i < coins.len() {
+        out[i] = coins[i].coin_ledger;
+        i += 1;
+    }
+    out
+}
+
+/// ⭐⭐ NW1-KIND-a (lane eco, 2026-12-06; docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md "NW1 REFUTED AND REDECIDED") —
+/// THE KIND OF THE NOTE A WRAPPED-DOOR MINT LAYS ON `asset_id`, the ONE rule every door reads (the RPC's intake, the custodian
+/// before it signs, the producer before it publishes, the block's apply, the request check, the wallet's prover). A coin ledger's
+/// mint (`PegLedger::is_coin_ledger`: Bitcoin, Monero, Ether, SOL, Zcash, a vault's own coin ledger too) lays an ORDER LEAF, a note of
+/// kind `ORDER_KIND` (2^23): no branch of the payment row opens it (`vault_tests::nw1_kind_an_order_leaf_is_opened_by_no_branch_of_
+/// the_payment_row`), so a bridge coin never circulates as a wrapped note on this chain — it is held on its own chain, and on this
+/// chain it is only an order to swap or to withdraw (the order circuit, NW1-KIND-b; the burn, NW1-KIND-d). Every other wrapped
+/// ledger lays a plain note (kind 0), as before.
+/// WHAT IT DOES TO THE CHAIN AFTER A YEAR: nothing accumulates (a pure function of a constant table); every node reads the same
+/// table, so no two disagree; a coin added to `COIN_LEDGERS` lays order leaves from the release that adds it.
+/// AI RESISTANCE: (a) — the kind is a lane of the note's own commitment, welded by the committed mint gate's AIR and bound as its
+/// public input; a carrier proven at the other kind is refused (`nw1_kind_a_coin_mint_lays_an_order_leaf_and_verifies_only_at_its_
+/// kind`), so a lying requester gains a refusal and nothing else.
+#[must_use]
+pub fn mint_kind_of(asset_id: u32) -> u64 {
+    if PegLedger::is_coin_ledger(asset_id) { usdm_decider::whir_rec_block::ORDER_KIND } else { 0 }
+}
+
+/// ⭐⭐ NW1-KIND-a — THE ONE VERIFY OF A WRAPPED-DOOR MINT: the carrier proves the note `cm` opens to the committed delta, in the
+/// asset `asset_id` names, at the kind [`mint_kind_of`] gives it. Every door calls this and nothing else, so no door can verify a
+/// coin's mint at the plain kind (the class: one of N doors left on the old rule, §9.5).
+#[must_use]
+pub fn verify_wrapped_mint(
+    carrier: &[u8],
+    cm: crate::spend_frontier::Digest4,
+    asset_id: u32,
+    delta_commit: crate::spend_frontier::Digest4,
+) -> bool {
+    usdm_decider::whir_rec_block::verify_asset_mint_validity_committed_bytes(
+        carrier,
+        cm,
+        usdm_decider::whir_rec_block::wrapped_asset_tag_u32(asset_id),
+        mint_kind_of(asset_id),
+        delta_commit,
+    )
+}
+
+/// ⭐⭐ NW1-KIND-a — THE ONE PROVE OF A WRAPPED-DOOR MINT (the wallet's and the signer's): [`verify_wrapped_mint`]'s other half,
+/// at the same kind. Returns (carrier, note commitment, delta commitment).
+#[must_use]
+pub fn prove_wrapped_mint(
+    value: u64,
+    asset_id: u32,
+    sk: &crate::spend_frontier::Digest4,
+    d_blind: &crate::spend_frontier::Digest4,
+) -> Option<(Vec<u8>, crate::spend_frontier::Digest4, crate::spend_frontier::Digest4)> {
+    usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(
+        value,
+        usdm_decider::whir_rec_block::wrapped_asset_tag_u32(asset_id),
+        mint_kind_of(asset_id),
+        sk,
+        d_blind,
+    )
+}
 /// A coin ledger's ratio: one for one, exempt from the volatile buffer because nothing it mints is a dollar.
 pub const COIN_RATIO_BPS: u32 = 10_000;
 
@@ -1589,7 +2496,42 @@ pub fn ledger_asset_checked(id: u32) -> Option<u32> {
 /// A kind is under 256: a vault's ledger id carries it in eight bits ([`vault_ledger`]). Pinned in
 /// `the_custody_ledger_kinds_are_the_bridge_and_coin_ledgers_ascending_and_fit_a_vault_ledger_id`.
 /// SAFE AT SCALE: a constant per CHAIN (one entry per bridged coin), never per node, user or height.
-pub const CUSTODY_LEDGER_KINDS: &[u32] = &[NATIVE_PEG_ASSET_ID, XMR_PEG_ASSET_ID, COIN_BTC_ASSET_ID, COIN_XMR_ASSET_ID];
+pub const CUSTODY_LEDGER_KINDS: &[u32] = &CUSTODY_KINDS;
+/// USDM-ANY-COIN: DERIVED, never kept by hand — every bridge (USDm) slot, filled or reserved, and every coin ledger, ascending; a
+/// ledger in both lists does not build.
+const CUSTODY_KINDS: [u32; BRIDGE_SLOTS + COIN_LEDGERS.len()] = custody_kinds_of(BRIDGE_LEDGERS, COIN_LEDGERS);
+
+const fn custody_kinds_of(bridge: [u32; BRIDGE_SLOTS], coins: [u32; COIN_LEDGERS.len()]) -> [u32; BRIDGE_SLOTS + COIN_LEDGERS.len()] {
+    let mut out = [0u32; BRIDGE_SLOTS + COIN_LEDGERS.len()];
+    let mut i = 0;
+    while i < bridge.len() {
+        out[i] = bridge[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < coins.len() {
+        out[bridge.len() + j] = coins[j];
+        j += 1;
+    }
+    // insertion sort, refusing a ledger named twice
+    let mut a = 1;
+    while a < out.len() {
+        let mut b = a;
+        while b > 0 && out[b - 1] > out[b] {
+            let t = out[b - 1];
+            out[b - 1] = out[b];
+            out[b] = t;
+            b -= 1;
+        }
+        a += 1;
+    }
+    let mut k = 1;
+    while k < out.len() {
+        assert!(out[k - 1] != out[k], "a ledger is named twice among the bridge and coin ledgers");
+        k += 1;
+    }
+    out
+}
 
 /// ⭐ ONE LEDGER KIND OF A VAULT MERGE (`Class::VaultMerge`): the asset the ledger counts (a [`CUSTODY_LEDGER_KINDS`]
 /// entry), the RECEIVING ledger's pair after, and the two sum proofs — `into.reserve + from.reserve = post.reserve` and
@@ -1723,6 +2665,17 @@ pub const VAULT_KEYS_ALIVE_MAX: usize = 4;
 /// The longest Monero address the record keeps (a standard address is 95 characters, an integrated one 106).
 pub const VAULT_KEY_ADDRESS_MAX: usize = 128;
 
+/// ⭐ B4-LANE / A-F234 — is `keys` one key row's coin key record in its one shape: each coin a ledger the bridge knows
+/// (`bridge_assets::by_coin_ledger`), each key nonzero, no coin twice? What `vault_coin_key_set` itself admits, and so what a
+/// carried record must satisfy before a joiner installs it. O1-FOOTPRINT-REVIEWED: no coin twice bounds a row by the bridge's
+/// coin list.
+#[must_use]
+pub fn coin_key_row_shaped(keys: &[(u32, [u8; 32])]) -> bool {
+    !keys.is_empty()
+        && keys.iter().all(|(c, k)| crate::bridge_assets::by_coin_ledger(*c).is_some() && *k != [0u8; 32])
+        && keys.iter().enumerate().all(|(i, (c, _))| keys[..i].iter().all(|(d, _)| d != c))
+}
+
 /// Is `rows` a vault's key record in its one shape: at most the alive bound, each row's members sorted with no id twice
 /// and none empty, each address inside its bound, rows in the order they became the key, and at most one current key —
 /// the last? What a carried record must satisfy before a node installs it.
@@ -1744,10 +2697,10 @@ pub fn vault_key_rows_shaped(rows: &[VaultKeyRow]) -> bool {
         && rows.windows(2).all(|w| w[0].mixed_tick <= w[1].mixed_tick)
 }
 
-/// The two bridge ledgers a peg of vault `vault` moves together, in [`BRIDGE_LEDGERS`] order.
+/// Every bridge ledger a peg of vault `vault` moves together, in [`BRIDGE_LEDGERS`] order.
 #[must_use]
-pub fn bridge_ledgers_of(vault: u32) -> [u32; 2] {
-    [vault_ledger(vault, NATIVE_PEG_ASSET_ID), vault_ledger(vault, XMR_PEG_ASSET_ID)]
+pub fn bridge_ledgers_of(vault: u32) -> [u32; BRIDGE_SLOTS] {
+    core::array::from_fn(|i| vault_ledger(vault, BRIDGE_LEDGERS[i]))
 }
 
 /// ⭐ WHAT A PEG OBJECT SAYS ABOUT THE VAULT IT RIDES — the bytes of the deposit's old `bond_backstop` field, which has
@@ -1822,7 +2775,7 @@ pub const VAULT_COVER_BLIND: crate::spend_frontier::Digest4 =
 pub struct CoverBlob {
     /// O1-FOOTPRINT-REVIEWED: bounded by `SolvencyProof::MAX_PROOF_BYTES` in `decode`.
     pub carrier: Vec<u8>,
-    pub posts: [(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2],
+    pub posts: CoverPosts,
 }
 
 impl CoverBlob {
@@ -2143,6 +3096,17 @@ pub fn one_time_id_nf(kind: u8, key: &[u8; 32]) -> [u8; 32] {
 
 /// The `applied_ids` / [`one_time_id_nf`] kind of a deposit (native or wrapped).
 pub const ONE_TIME_DEPOSIT: u8 = 0;
+
+/// ⛔ A-F355 — THE ONE-TIME IDS A COIN NOTE'S MINT (`Class::WrappedMint`) RETIRES AT THE FOLD: its per-asset key AND the deposit's
+/// own id, the one a USDm mint (`Class::PegIn`) and a unit's base (`Class::UnitOpen`) retire. The ledger's rule is one foreign
+/// deposit pays once across every asset ([`PegLedger::wrapped_deposit_minted`]), and the fold must hold it alone: the ledger's set
+/// drops an id at its sweep (A-F114) and a joiner adopts only the recent ring, and a refused mint leaves its block grafted. With
+/// the per-asset key alone, a node holding the id refused the other door's mint of one deposit while a node without it minted it
+/// again, so the coin ledger's digests split between them.
+#[must_use]
+pub fn wrapped_mint_one_time_nfs(asset_id: u32, deposit_id: &[u8; 32]) -> [[u8; 32]; 2] {
+    [one_time_id_nf(ONE_TIME_DEPOSIT, &wrapped_deposit_key(asset_id, deposit_id)), one_time_id_nf(ONE_TIME_DEPOSIT, deposit_id)]
+}
 /// The `applied_ids` / [`one_time_id_nf`] kind of a liquidation close.
 pub const ONE_TIME_LIQUIDATION: u8 = 3;
 /// DB-388 (rogue-role census, AssetCreate × replay, 2026-10-04): the one-time id of an ASSET CREATION — its own derived
@@ -2158,6 +3122,9 @@ pub const ONE_TIME_DECOY_RETURN: u8 = 7;
 /// SAFE AT SCALE: the one-time id of a reserve cost — its ledger and the foreign transaction whose fee it books
 /// ([`PegLedger::reserve_cost_key`]); 8 and 9 are the contract layer's (`dsol_deploy_tx`, `dsol_fee_update_tx`).
 pub const ONE_TIME_RESERVE_COST: u8 = 10;
+/// A-F114 / A-F187: the one-time id of a payout's release — its ledger and the foreign transaction that paid
+/// (`release_confirm_tx::ReleaseConfirmTx::one_time_id`); 11 is the pools' (`ion_pool_tx::ONE_TIME_ION_SETTLE`).
+pub const ONE_TIME_RELEASE_CONFIRM: u8 = 12;
 
 pub fn liquidation_key(epoch_id: u64, asset_id: u32, position_id: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -2278,6 +3245,35 @@ pub fn threshold_ok(
     tally_attestors(quorum, verifier, attestors, &|_| msg.to_vec()).is_some_and(|t| t.met)
 }
 
+/// ⭐ A-F362 — DO `attestors` OVER `msg` HOLD TWO THIRDS OF KEY `row` IN BOTH MEASURES A MOVE OF ITS COINS IS SIGNED BY? Its SLOTS
+/// (`btc_tx::custody_slots` of the weights its leaf records: the Bitcoin leaf's k, the Ether signer set's threshold, the FROST
+/// threshold of SOL and Zcash; equal weights for a row with no leaf, as the slots then are) and its MEMBERS (the Monero multisig's
+/// ⌈2n/3⌉, `xmr_custody::threshold`, which is [`crate::quorum_math::two_thirds_met`] of the count). Counted over the row's own
+/// members, seated now or not: a set that signed the row's move and a set that holds two thirds of it here share a third of
+/// the row in that measure, more than its faulty part. Fail-closed on a member's signature that does not verify, as
+/// [`tally_attestors`]; a repeat or a key outside the row adds nothing and costs no verify (bounded work: the row's members).
+#[must_use]
+pub fn row_two_thirds(row: &VaultKeyRow, verifier: &dyn PqVerifier, msg: &[u8], attestors: &[MintAttestor]) -> bool {
+    let weights: Vec<u128> = if row.btc.members.len() == row.members.len() { row.btc.members.iter().map(|m| m.1).collect() } else { vec![0; row.members.len()] };
+    let Some((slots, _)) = crate::btc_tx::custody_slots(&weights) else { return false };
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let (mut signed_slots, mut signed_members) = (0u128, 0u128);
+    for a in attestors {
+        let id = pubkey_id(&a.pubkey);
+        let Ok(i) = row.members.binary_search(&id) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        if !verifier.verify(&a.pubkey, msg, &a.sig) {
+            return false;
+        }
+        signed_slots = signed_slots.saturating_add(u128::from(slots.get(i).copied().unwrap_or(0)));
+        signed_members = signed_members.saturating_add(1);
+    }
+    let all_slots = slots.iter().fold(0u128, |t, s| t.saturating_add(u128::from(*s)));
+    crate::quorum_math::two_thirds_met(signed_slots, all_slots) && crate::quorum_math::two_thirds_met(signed_members, row.members.len() as u128)
+}
+
 /// FUNDS-LOSS-IMPOSSIBLE bond backstop — the WELL-KNOWN (non-secret) blind for committing the consensus-known total
 /// bonded weight, so the mint gate can prove `bond ≥ 2× reserve` against it. The bond total is already
 /// consensus-known via the ≥2/3 threshold tally, so committing it under a non-secret blind reveals nothing new; the
@@ -2372,12 +3368,16 @@ impl PoolWords {
     #[must_use]
     pub fn genesis() -> Self {
         use usdm_decider::confidential_solvency::solvency_commit_256;
-        PoolWords {
+        // The three public constants are identical across assets and forks.
+        // Keep one immutable value per process. Every ledger takes a copy,
+        // and no later opening or epoch can enter the initializer.
+        static GENESIS: std::sync::OnceLock<PoolWords> = std::sync::OnceLock::new();
+        *GENESIS.get_or_init(|| PoolWords {
             t: solvency_commit_256([0; 4], GENESIS_POOL_T_BLIND),
             p: solvency_commit_256(POOL_P_SCALE, GENESIS_POOL_P_BLIND),
             s: solvency_commit_256([0; 4], GENESIS_POOL_S_BLIND),
             epoch: 0,
-        }
+        })
     }
 }
 
@@ -2439,10 +3439,14 @@ impl PegLedger {
             decoy_spent: 0,
             custody_cost_debt: 0,
             custody_cost_retired: 0,
+            fee_pool_prover: 0,
             open_decoys: std::collections::BTreeMap::new(),
             unit_book: crate::debt_units::UnitBook::default(),
             defi_book: crate::defi_launch::genesis_books(),
             vault_keys: std::collections::BTreeMap::new(),
+            vault_coin_keys: std::collections::BTreeMap::new(),
+            vault_covered: std::collections::BTreeMap::new(),
+            cover_short: 0,
             vault_parts: std::collections::BTreeMap::new(),
             dsol_tokens: crate::dsol::DsolRegistry::new(),
             ion_pending: Vec::new(),
@@ -2579,6 +3583,39 @@ impl PegLedger {
     /// ⭐ §BR-14 — CREDIT `fee` (atomic USDm) to the pools by [`fee_split`]. All four move or none: `false` (nothing moved)
     /// only if a pool would pass `u64::MAX` (1.8e11 USDm — unreachable; refused rather than wrapped, so no credit is
     /// ever lost or invented silently). Called once per fold step with that step's applied fee payers.
+    /// ⭐ SOLSTICE V8 PROVER MARKET — credit the prover pool with a fold step's proving shares (`peg_arith::proving_split`), refused
+    /// (`false`, nothing credited) only past the u64 bound. Inside the journaled step (word 31): a rewind restores it.
+    /// AI RESISTANT: (b) arithmetic every node runs on the step's public applied count.
+    #[must_use]
+    pub fn credit_prover_pool(&mut self, amount: u64) -> bool {
+        match self.fee_pool_prover.checked_add(amount) {
+            Some(v) => {
+                self.fee_pool_prover = v;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// ⭐ V8 prover market piece 3 — pay one paid merge's payout from the prover pool: `false` (nothing moves) when the pool holds
+    /// less. Mints nothing: the pool holds only the proving shares the fold carved from fees.
+    #[must_use]
+    pub fn pay_prover_payout(&mut self, amount: u64) -> bool {
+        match self.fee_pool_prover.checked_sub(amount) {
+            Some(left) => {
+                self.fee_pool_prover = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The prover pool's balance (the proving shares owed to bundle provers, not yet paid out).
+    #[must_use]
+    pub fn prover_pool(&self) -> u64 {
+        self.fee_pool_prover
+    }
+
     #[must_use]
     pub fn credit_fee_pools(&mut self, fee: u64) -> bool {
         self.credit_fee_pools_at(fee, 0)
@@ -2604,6 +3641,10 @@ impl PegLedger {
     #[must_use]
     pub fn credit_fee_pools_capped(&mut self, fee: u64, era: u64, surplus_cap: u64) -> bool {
         let (st, bo, su, mi) = fee_split_at(fee, era);
+        // ⭐⭐ BRIDGE-COVER COVER-PENDULUM: while the cover has been short, part of the buffer's share goes to the bonders
+        // (`cover_shift`: at most the buffer's share, so the four still sum to `fee`; nothing minted, no payer pays more)
+        let m = cover_shift(fee, su, self.cover_short);
+        let (bo, su) = (bo + m, su - m);
         let pays = bo.min(self.custody_cost_debt);
         let Some(retired) = self.custody_cost_retired.checked_add(pays) else {
             return false;
@@ -2923,6 +3964,8 @@ impl PegLedger {
                 self.decoy_spent,
                 self.custody_cost_debt,
                 self.custody_cost_retired,
+                self.fee_pool_prover,
+                self.cover_short,
             ],
             contract_state_root: self.contract_state_root,
             stake_paid_commit: self.stake_paid_commit,
@@ -2937,6 +3980,8 @@ impl PegLedger {
             vault_keys: self.vault_keys.iter().map(|(k, v)| (*k, v.clone())).collect(),
             vault_parts: self.vault_parts.iter().map(|(k, v)| (*k, v.clone())).collect(),
             ion: (self.ion_pending.clone(), self.ion_usdm_held, self.ion_pools),
+            vault_coin_keys: self.vault_coin_keys.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            vault_covered: self.vault_covered.iter().map(|(k, v)| (*k, *v)).collect(),
         }
     }
 
@@ -2944,6 +3989,7 @@ impl PegLedger {
     /// standing mark while no epoch has closed. `None` while the chain has never priced it.
     #[must_use]
     pub fn twap7(&self, asset_id: u32) -> Option<u128> {
+        let asset_id = price_mark_id(asset_id);
         self.price_history
             .get(&asset_id)
             .and_then(crate::price_history::PriceHistory::twap7)
@@ -2955,6 +4001,7 @@ impl PegLedger {
     /// lower. `None` while the chain has never priced it.
     #[must_use]
     pub fn low30(&self, asset_id: u32) -> Option<u128> {
+        let asset_id = price_mark_id(asset_id);
         let hist = self.price_history.get(&asset_id).and_then(crate::price_history::PriceHistory::low30);
         let mark = self.price_marks.get(&asset_id).map(|m| m.price);
         match (hist, mark) {
@@ -3005,6 +4052,8 @@ impl PegLedger {
             self.decoy_spent,
             self.custody_cost_debt,
             self.custody_cost_retired,
+            self.fee_pool_prover,
+            self.cover_short,
         ] = w.words;
         self.contract_state_root = w.contract_state_root;
         self.stake_paid_commit = w.stake_paid_commit;
@@ -3034,6 +4083,18 @@ impl PegLedger {
             self.ion_usdm_held = w.ion.1;
             self.ion_pools = w.ion.2;
         }
+        // ⭐ B4-LANE / A-F234: the coin key record, only rows in the record's own shape (a coin ledger the bridge knows, a
+        // nonzero key, one key a coin), and only for a key row the adopted key record holds
+        self.vault_coin_keys = w
+            .vault_coin_keys
+            .iter()
+            .filter(|((vault, since), keys)| {
+                coin_key_row_shaped(keys) && self.vault_keys.get(vault).is_some_and(|rows| rows.iter().any(|r| r.since_tick == *since))
+            })
+            .cloned()
+            .collect();
+        // ⭐⭐ BRIDGE-COVER: the cover marks, only for a vault index an id can carry (a mark names a period, any u64)
+        self.vault_covered = w.vault_covered.iter().filter(|(v, _)| *v <= VAULT_INDEX_MAX).copied().collect();
     }
 
     /// ⭐ §19.4 — the epoch anchors (fold ordinal, chain-time slot, spend-frontier root), oldest first.
@@ -3245,6 +4306,39 @@ impl PegLedger {
             )
     }
 
+    /// ⭐ A-F354 — every ledger that counts `asset_id`, in every vault: its own id (vault 0; Bitcoin's USDm ledger is the top-level
+    /// pair, `psm_commits`) and each composite a vault has moved (`vault_ledger`; one not yet moved stands on its own genesis pair).
+    fn asset_ledgers(&self, asset_id: u32) -> impl Iterator<Item = u32> + '_ {
+        let vaults = self.wrapped_assets.keys().copied().filter(move |id| *id & VAULT_LEDGER_BIT != 0 && ledger_asset(*id) == asset_id);
+        std::iter::once(asset_id).chain(vaults)
+    }
+
+    /// ⭐ A-F354 — whether NOTHING WAS EVER MINTED on asset `asset_id` in ANY vault: each of its ledgers' minted commitment is still
+    /// the genesis zero under that ledger's own genesis blind. Every mint and every burn re-blinds it, so this holds only while no
+    /// USDm of that asset ever existed, and with it no burn of it. `false` for a ledger the chain never registered.
+    /// CHAIN-OBJECT: a read of chain state every node holds alike; it moves nothing.
+    #[must_use]
+    pub fn asset_never_minted(&self, asset_id: u32) -> bool {
+        let zero = usdm_decider::confidential_solvency::u256_from_u64(0);
+        let at_genesis = |id: u32| self.psm_commits(id).is_some_and(|(_, m, _)| m == usdm_decider::confidential_solvency::solvency_commit_256(zero, psm_genesis_blinds(id).1));
+        self.psm_commits(asset_id).is_some() && self.asset_ledgers(asset_id).all(at_genesis)
+    }
+
+    /// ⭐ A-F354 — asset `asset_id`'s minted commitments in every vault, folded into `h` in ledger order: they change at every mint
+    /// and every burn of it and at nothing a payout lane misses, so a coin lane that kept their fold after taking in a tick's burns
+    /// knows, after a restart, whether a burn may have been applied whose event it never took in (`node_files::SettleFloor::watch`).
+    /// CHAIN-OBJECT: a read of chain state every node holds alike; it moves nothing.
+    pub fn asset_minted_mark(&self, asset_id: u32, h: &mut blake3::Hasher) {
+        for id in self.asset_ledgers(asset_id) {
+            if let Some((_, minted, _)) = self.psm_commits(id) {
+                h.update(&id.to_le_bytes());
+                minted.iter().for_each(|lane| {
+                    h.update(&lane.to_le_bytes());
+                });
+            }
+        }
+    }
+
     pub fn genesis(ratio_bps: u32) -> Self {
         let mut l = Self::new(ratio_bps);
         let zero = usdm_decider::confidential_solvency::u256_from_u64(0);
@@ -3262,7 +4356,11 @@ impl PegLedger {
         l.reserve_hwm_commit = l.reserve_commit;
         // ⭐ Monero's own ledger exists from height 0 on every node (all forks at height 1, TESTNET == PRODUCTION): a
         // Monero deposit mints only here, priced by the XMR mark, and a Monero cash-out redeems only from here.
-        l.register_wrapped_asset(XMR_PEG_ASSET_ID, ratio_bps);
+        // USDM-ANY-COIN: so does every other bridge slot — Ether's, SOL's, Zcash's and the reserved ones — each minting only once
+        // its own mark prices it (an unpriced ledger backs nothing and proves only the cover's zero transition)
+        for id in BRIDGE_LEDGERS.into_iter().skip(1) {
+            l.register_wrapped_asset(id, ratio_bps);
+        }
         l
     }
 
@@ -3611,6 +4709,24 @@ impl PegLedger {
         self.defi_book.get(pair as usize)
     }
 
+    /// ⭐ B3-POOL — OPEN EVERY PAIR THIS CHAIN DOES NOT HOLD YET, EMPTY, at the Solstice handoff (`legacy_v76::migrate_snapshot`): a
+    /// chain whose state carries only the launch's pools gains the later pairs exactly as a chain born under this release holds them
+    /// (`defi_launch::genesis_books`): beside pair 0's open book (its roster and Earn window counters), at the rule's middle tick, or shut
+    /// on a chain whose pools never opened. One element of the books' list a pair; no layout changes. Returns how many it opened.
+    pub fn open_missing_pairs(&mut self) -> usize {
+        let mut opened = 0;
+        while self.defi_book.len() < usize::from(crate::defi_batch::PAIRS) {
+            let pair = self.defi_book.len() as u8;
+            let book = match self.defi_book.first() {
+                Some(b0) if b0.is_open() => crate::defi_batch::empty_book(pair, b0, crate::defi_clear::rule_tick(1, 1)),
+                _ => crate::defi_batch::DefiBook { pair, ..crate::defi_batch::DefiBook::default() },
+            };
+            self.defi_book.push(book);
+            opened += 1;
+        }
+        opened
+    }
+
     /// §BR-15: a pair's book, for the fold's applies only (`defi_batch::apply_chain_defi`).
     pub fn defi_book_mut(&mut self, pair: u8) -> Option<&mut crate::defi_batch::DefiBook> {
         self.defi_book.get_mut(pair as usize)
@@ -3729,7 +4845,7 @@ impl PegLedger {
 
     /// The mark this node stands on for an asset, or None if the chain has never set one.
     pub fn price_mark_for(&self, asset_id: u32) -> Option<crate::price_mark_tx::PriceMark> {
-        self.price_marks.get(&asset_id).copied()
+        self.price_marks.get(&price_mark_id(asset_id)).copied()
     }
 
     /// ⭐ §BR-1 / §19.4 / §19.5 item 1 — THE ONE RELEASE RULE every peg-out door reads (the proposer, each attesting
@@ -3752,7 +4868,7 @@ impl PegLedger {
         if !u64::try_from(burn_atomic).is_ok_and(crate::peg_pool::is_usd_denom) {
             return None;
         }
-        self.release_sats_for_burn(Self::peg_out_asset_for(redeem_to), burn_atomic).filter(|r| *r > 0 && u64::try_from(*r).is_ok())
+        self.release_sats_for_burn(Self::peg_out_asset_for(redeem_to)?, burn_atomic).filter(|r| *r > 0 && u64::try_from(*r).is_ok())
     }
 
 
@@ -3761,7 +4877,7 @@ impl PegLedger {
     #[must_use]
     pub fn is_bridge_ledger(asset_id: u32) -> bool {
         // SAFE AT SCALE: a vault's own bridge ledger (`vault_ledger`) is one too — judged by the asset it counts
-        matches!(ledger_asset_checked(asset_id), Some(NATIVE_PEG_ASSET_ID | XMR_PEG_ASSET_ID))
+        ledger_asset_checked(asset_id).is_some_and(|a| BRIDGE_LEDGERS.contains(&a)) // USDM-ANY-COIN: every bridge slot
     }
 
     /// Is `asset_id` a §18.14 coin ledger?
@@ -3795,8 +4911,41 @@ impl PegLedger {
             return false;
         }
         ledger_asset_checked(asset_id)
-            .and_then(|a| self.price_marks.get(&a))
+            .and_then(|a| self.price_marks.get(&price_mark_id(a)))
             .is_some_and(|m| m.epoch_id.saturating_add(1) < current_epoch)
+    }
+
+    /// ⛔ A-F225 (lane eco, 2026-12-06, docs/FOUNDER-FREE-VAULT-DEEP-AUDIT-20261206.md item 13) — IS A MINT OF `mint` AGAINST
+    /// `deposit_atomic` ON LEDGER `ledger` COVERED WHILE ITS CHAIN MARK IS STALE? True iff `own_quote` (the custodian's own relay
+    /// quote, fresh by the agreement rule its signed quotes use, in the mark's units) is present and the deposit, valued at the
+    /// LOWER of that quote and the price the mint is valued at ([`Self::reference_price`], the 7-day average every door reads),
+    /// covers the mint at the ledger's ratio: DB-124's own inequality ([`Self::mint_is_covered_by_priced_deposit`]) at a price no
+    /// higher than either. A-F69's hold guards a FALL past the ratio's margin while the bonded quorum stopped pricing; a custodian
+    /// that finds the mint covered at its own fresh observation AND at the chain's valuation knows the reserve backs it at the
+    /// ledger's ratio now, so it may attest. A missing or zero quote, an unpriced ledger, a malformed id, or a mint one atom past
+    /// the cover: false, and the hold stands exactly as before.
+    /// REVISED (11:3x, before any run): the first shape (03d5c0be0) compared the quote with the average alone, so a mint waited
+    /// whenever spot stood under its 7-day average however over-backed the deposit. MEASURED that hour on the live origin
+    /// (`/price_marks`, epoch 2994287): Bitcoin $46,759 against a reference of $54,402 — every stale-mark mint on the live chain
+    /// would have waited, a legitimate movement held by a price wiggle (pillar 7). Judging the cover holds exactly the mints the
+    /// custodian's own price shows under-covered.
+    /// WHY (MEASURED in code, item 7): a price mark clears only past two thirds of the WHOLE bonded weight (`mark_tally_clears`),
+    /// so on a one-bond launch a dark founding seat stops every mark, and two price epochs later every mint, its founder-free
+    /// twin's included, is refused at a stale price, though the twin's own two thirds may sign its deposits.
+    /// SOUND: a node-local attestation rule beside DB-122 F6, never a door rule; the door still values the mint at the chain's
+    /// average and still needs two thirds of the signing set, and this test is strictly stronger than the door's, so it never
+    /// signs what the door refuses. A lying custodian gains nothing it could not already sign: a mint on a vault's own word is
+    /// bounded by that vault's authority (`vault_ride_holds`). No mark moves: liquidations and redemptions read the chain's marks.
+    /// AI RESISTANT: (b) code enforced by each honest custodian, the same class as A-F69's hold. SCALE: three reads a mint.
+    #[must_use]
+    pub fn stale_mark_mint_covered(&self, ledger: u32, own_quote: Option<u128>, deposit_atomic: u128, mint: u128) -> bool {
+        let (Some(valued_at), Some(quote), Some(ratio)) =
+            (self.reference_price(ledger).filter(|p| *p > 0), own_quote.filter(|q| *q > 0), self.required_ratio_bps(ledger))
+        else {
+            return false;
+        };
+        let priced = deposit_atomic.saturating_mul(quote.min(valued_at)) / crate::liquidation::PRICE_SCALE;
+        priced.saturating_mul(10_000) >= mint.saturating_mul(u128::from(ratio))
     }
 
     /// Does a mint on `asset_id` take its coin from a deposit address the custody script must control: a bridge ledger's, or a coin ledger's?
@@ -3811,8 +4960,9 @@ impl PegLedger {
         matches!(ledger_asset_checked(asset_id), Some(NATIVE_PEG_ASSET_ID | COIN_BTC_ASSET_ID))
     }
 
-    /// ⛔ THE UNIT CLASS: does a deposit at `reserve_address` belong on ledger `asset_id`? A Monero address only on Monero's
-    /// ledger, any other address only on the native one; a ledger the bridge does not fund is not judged here.
+    /// ⛔ THE UNIT CLASS: does a deposit at `reserve_address` belong on ledger `asset_id`? Only on its own coin's ledgers — the
+    /// coin ledger of the row that claims the address, or that row's USDm ledger (an Ether address on 4 or 7, never Bitcoin's 0);
+    /// a ledger the bridge does not fund is not judged here.
     #[must_use]
     pub fn deposit_unit_matches(asset_id: u32, reserve_address: &str) -> bool {
         // ⭐ THE TABLE DECIDES WHICH COIN AN ADDRESS IS (audit BRIDGE-ETH-WIRING E3): the row that claims the address names both of
@@ -3823,27 +4973,33 @@ impl PegLedger {
         if Self::is_coin_ledger(asset_id) {
             return asset == coin.coin_ledger;
         }
-        !Self::is_bridge_ledger(asset_id) || asset == coin.psm_ledger
+        !Self::is_bridge_ledger(asset_id) || coin.psm_ledger == Some(asset)
     }
 
-    /// ⭐ §19.5b — the bridge ledger a deposit at `reserve_address` mints on: Monero's own for a Monero address, the native one
-    /// otherwise. The ONE spelling every custodian reads from its SEALED leg (the public request and proposal name asset 0 for
-    /// both, so no relaying node learns which coin is coming in).
+    /// ⭐ §19.5b — the bridge ledger a deposit at `reserve_address` mints on: the USDm ledger of the coin whose row claims the
+    /// address (Bitcoin 0, Monero 1, and since USDM-ANY-COIN Ether 7, SOL 8, Zcash 9). The ONE spelling every custodian reads from
+    /// its SEALED leg (the public request and proposal name asset 0 for every coin, so no relaying node learns which is coming in).
     #[must_use]
-    pub fn bridge_ledger_of(reserve_address: &str) -> u32 {
-        // the table decides (E3): the coin that claims the address, its stablecoin ledger
+    pub fn bridge_ledger_of(reserve_address: &str) -> Option<u32> {
+        // the table decides (E3): the coin that claims the address, its stablecoin ledger; `None` only for a coin whose row has none
         crate::bridge_assets::by_address(reserve_address).psm_ledger
     }
 
     /// The ledger a cash-out to `redeem_to` pays from: Monero's own for a Monero destination, the native one otherwise.
     #[must_use]
-    pub fn peg_out_asset_for(redeem_to: &str) -> u32 {
+    pub fn peg_out_asset_for(redeem_to: &str) -> Option<u32> {
         if let Some(coin) = crate::cashout_ticket::coin_ledger_of(redeem_to) {
-            return coin;
+            return Some(coin);
         }
-        // a Monero cash-out TICKET (not an address) names its own ledger; an address is the table's (audit BRIDGE-ETH-WIRING E3)
-        if redeem_to.starts_with(crate::cashout_ticket::KIND_XMR) || redeem_to == crate::cashout_ticket::KIND_COIN_XMR {
-            return XMR_PEG_ASSET_ID;
+        // a USDm cash-out TICKET (not an address) names its row, and the row its ledger (USDM-ANY-COIN: `ticket:eth` is Ether's,
+        // never Bitcoin's); an address is the table's (audit BRIDGE-ETH-WIRING E3); `None` for a coin with no USDm ledger
+        if let Some(ledger) = crate::cashout_ticket::usdm_ledger_of(redeem_to) {
+            return Some(ledger);
+        }
+        // ⛔ FAIL CLOSED (Codex REVIEW 2026-12-13): a ticket kind no row names is no address either — `by_address` would read it
+        // as the native row (what no other row claims) and price it on Bitcoin's ledger
+        if redeem_to.starts_with(crate::cashout_ticket::KIND_PREFIX) {
+            return None;
         }
         crate::bridge_assets::by_address(redeem_to).psm_ledger
     }
@@ -4348,7 +5504,7 @@ impl PegLedger {
         delta_commit: crate::spend_frontier::Digest4,
         unit: Option<&crate::debt_units::UnitTerms>,
     ) -> Option<u32> {
-        [NATIVE_PEG_ASSET_ID, XMR_PEG_ASSET_ID].into_iter().find(|id| {
+        BRIDGE_LEDGERS.into_iter().find(|id| {
             let Some((reserve, minted, _)) = self.psm_commits(*id) else { return false };
             let Some(backing) = self.mint_backing_for(*id, unit) else { return false };
             usdm_decider::confidential_solvency::verify_peg_in_carrier_delta(
@@ -4752,11 +5908,11 @@ impl PegLedger {
     pub fn openings_after_cover(
         peg_in: bool,
         mover: u32,
-        openings: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+        openings: &CoverOpenings,
         a: u128,
         b: u128,
         leg_blind: &crate::spend_frontier::Digest4,
-    ) -> [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2] {
+    ) -> CoverOpenings {
         Self::openings_after_cover_at(0, peg_in, mover, openings, a, b, leg_blind)
     }
 
@@ -4769,11 +5925,11 @@ impl PegLedger {
         vault: u32,
         peg_in: bool,
         mover: u32,
-        openings: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+        openings: &CoverOpenings,
         a: u128,
         b: u128,
         leg_blind: &crate::spend_frontier::Digest4,
-    ) -> [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2] {
+    ) -> CoverOpenings {
         let ledgers = bridge_ledgers_of(vault);
         core::array::from_fn(|i| {
             let (rv, rb, mv, mb) = openings[i];
@@ -4790,16 +5946,18 @@ impl PegLedger {
     /// ⭐⭐ §19.5b — THE ONE PAIR a peg's header, its signed statement and its proposal carry: each lane the Poseidon pair of
     /// the two bridge ledgers' post commitments (reserve lane, minted lane). It binds all four without naming which moved.
     #[must_use]
-    pub fn cover_header_pair(posts: &[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]) -> (crate::spend_frontier::Digest4, crate::spend_frontier::Digest4) {
-        (
-            usdm_decider::whir_rec_block::poseidon_pair(posts[0].0, posts[1].0),
-            usdm_decider::whir_rec_block::poseidon_pair(posts[0].1, posts[1].1),
-        )
+    /// USDM-ANY-COIN: over every slot, a fixed-length chain of Poseidon pairs in [`BRIDGE_LEDGERS`] order
+    /// (`pair(…pair(pair(p0, p1), p2)…, p7)`), so it still binds every post commitment without naming which moved.
+    pub fn cover_header_pair(posts: &CoverPosts) -> (crate::spend_frontier::Digest4, crate::spend_frontier::Digest4) {
+        let chain = |lane: &dyn Fn(&(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4)) -> crate::spend_frontier::Digest4| {
+            posts.iter().skip(1).fold(lane(&posts[0]), |h, p| usdm_decider::whir_rec_block::poseidon_pair(h, lane(p)))
+        };
+        (chain(&|p| p.0), chain(&|p| p.1))
     }
 
     /// The post pairs of every bridge ledger after the openings move as `after` says.
     #[must_use]
-    pub fn cover_posts(after: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2]) -> [(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2] {
+    pub fn cover_posts(after: &CoverOpenings) -> CoverPosts {
         core::array::from_fn(|i| Self::commits_of_opening(after[i].0, after[i].1, after[i].2, after[i].3))
     }
 
@@ -4808,7 +5966,7 @@ impl PegLedger {
     /// native ledger only), a peg-out at the redeem floor. A ledger the chain has never priced backs nothing, so it cannot be
     /// the mover; its zero leg is checked at a unit-price placeholder (any backing admits a zero transition).
     #[must_use]
-    pub fn cover_backings(&self, peg_in: bool, unit: Option<&crate::debt_units::UnitTerms>) -> Option<[usdm_decider::confidential_solvency::Backing; 2]> {
+    pub fn cover_backings(&self, peg_in: bool, unit: Option<&crate::debt_units::UnitTerms>) -> Option<[usdm_decider::confidential_solvency::Backing; BRIDGE_SLOTS]> {
         let floor = u64::from(self.redeem_floor_bps);
         let of = |id: u32| -> Option<usdm_decider::confidential_solvency::Backing> {
             if peg_in {
@@ -4817,25 +5975,32 @@ impl PegLedger {
                 self.backing(id, floor)
             }
         };
+        // the native ledger is always priced (a cover with no native price is refused, as before); every other slot — Monero's,
+        // a USDM-ANY-COIN coin's, a reserved one — backs at its own price, or proves its zero leg at the unit-price placeholder
         let native = of(NATIVE_PEG_ASSET_ID)?;
-        let xmr = match of(XMR_PEG_ASSET_ID) {
-            Some(b) => b,
-            None => usdm_decider::confidential_solvency::Backing::at_unit_price(floor),
-        };
-        Some([native, xmr])
+        Some(core::array::from_fn(|i| {
+            if i == 0 {
+                native
+            } else {
+                of(BRIDGE_LEDGERS[i]).unwrap_or_else(|| usdm_decider::confidential_solvency::Backing::at_unit_price(floor))
+            }
+        }))
     }
 
     /// The bridge ledgers' CURRENT pairs, in [`BRIDGE_LEDGERS`] order.
-    fn cover_currents(&self) -> Option<[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]> {
+    fn cover_currents(&self) -> Option<CoverPosts> {
         self.cover_currents_at(0)
     }
 
     /// The CURRENT pairs of vault `vault`'s two bridge ledgers ([`bridge_ledgers_of`]).
-    fn cover_currents_at(&self, vault: u32) -> Option<[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]> {
-        let [native, xmr] = bridge_ledgers_of(vault);
-        let n = self.psm_commits(native)?;
-        let x = self.psm_commits(xmr)?;
-        Some([(n.0, n.1), (x.0, x.1)])
+    fn cover_currents_at(&self, vault: u32) -> Option<CoverPosts> {
+        let ids = bridge_ledgers_of(vault);
+        let mut out: CoverPosts = Default::default();
+        for (slot, id) in out.iter_mut().zip(ids) {
+            let c = self.psm_commits(id)?;
+            *slot = (c.0, c.1);
+        }
+        Some(out)
     }
 
     /// ⭐⭐ §19.5b — THE CUSTODIAN'S COVER PROVE: a peg on `mover` from this custodian's openings of BOTH bridge ledgers. Returns
@@ -4848,13 +6013,13 @@ impl PegLedger {
         &self,
         peg_in: bool,
         mover: u32,
-        openings: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+        openings: &CoverOpenings,
         a: u128,
         b: u128,
         leg_blind: &crate::spend_frontier::Digest4,
         delta_blind: &crate::spend_frontier::Digest4,
         unit: Option<&crate::debt_units::UnitTerms>,
-    ) -> Option<(Vec<u8>, crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2])> {
+    ) -> Option<(Vec<u8>, crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, CoverOpenings)> {
         self.orchestrate_cover_at(0, peg_in, mover, openings, a, b, leg_blind, delta_blind, unit)
     }
 
@@ -4866,13 +6031,13 @@ impl PegLedger {
         vault: u32,
         peg_in: bool,
         mover: u32,
-        openings: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+        openings: &CoverOpenings,
         a: u128,
         b: u128,
         leg_blind: &crate::spend_frontier::Digest4,
         delta_blind: &crate::spend_frontier::Digest4,
         unit: Option<&crate::debt_units::UnitTerms>,
-    ) -> Option<(Vec<u8>, crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2])> {
+    ) -> Option<(Vec<u8>, crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, CoverOpenings)> {
         use usdm_decider::confidential_solvency as cs;
         if !BRIDGE_LEDGERS.contains(&mover) {
             return None;
@@ -4884,14 +6049,14 @@ impl PegLedger {
             self.backing(mover, u64::from(self.redeem_floor_bps))?;
         }
         let currents = self.cover_currents_at(vault)?;
-        for i in 0..2 {
+        for i in 0..BRIDGE_SLOTS {
             if Self::commits_of_opening(openings[i].0, openings[i].1, openings[i].2, openings[i].3) != currents[i] {
                 return None;
             }
         }
         let after = Self::openings_after_cover_at(vault, peg_in, mover, openings, a, b, leg_blind);
         let backings = self.cover_backings(peg_in, unit)?;
-        let legs: [cs::CoverLeg; 2] = core::array::from_fn(|i| {
+        let legs: [cs::CoverLeg; BRIDGE_SLOTS] = core::array::from_fn(|i| {
             let moves = BRIDGE_LEDGERS[i] == mover;
             cs::CoverLeg {
                 reserve: u256_from_u128(openings[i].0),
@@ -4907,7 +6072,7 @@ impl PegLedger {
         });
         let kind = if peg_in { cs::CoverKind::PegIn } else { cs::CoverKind::PegOut };
         let (carrier, commits) = cs::prove_cover_carrier(kind, &legs, *delta_blind)?;
-        let posts: [(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2] =
+        let posts: CoverPosts =
             core::array::from_fn(|i| (commits.legs[i].new_reserve_commit, commits.legs[i].new_minted_commit));
         if posts != Self::cover_posts(&after) {
             return None;
@@ -4932,7 +6097,7 @@ impl PegLedger {
         header: (crate::spend_frontier::Digest4, crate::spend_frontier::Digest4),
         delta_commit: crate::spend_frontier::Digest4,
         unit: Option<&crate::debt_units::UnitTerms>,
-    ) -> Option<[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]> {
+    ) -> Option<CoverPosts> {
         self.verify_cover_at(0, peg_in, blob_bytes, header, delta_commit, unit)
     }
 
@@ -4948,7 +6113,7 @@ impl PegLedger {
         header: (crate::spend_frontier::Digest4, crate::spend_frontier::Digest4),
         delta_commit: crate::spend_frontier::Digest4,
         unit: Option<&crate::debt_units::UnitTerms>,
-    ) -> Option<[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]> {
+    ) -> Option<CoverPosts> {
         use usdm_decider::confidential_solvency as cs;
         let blob = CoverBlob::decode(blob_bytes)?;
         if Self::cover_header_pair(&blob.posts) != header {
@@ -4970,12 +6135,12 @@ impl PegLedger {
     }
 
     /// ⭐ §19.5b — advance BOTH bridge ledgers to a verified cover's post pairs (each with its high-water mark, the one apply).
-    fn apply_cover(&mut self, posts: &[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]) {
+    fn apply_cover(&mut self, posts: &CoverPosts) {
         self.apply_cover_at(0, posts);
     }
 
     /// [`Self::apply_cover`] for vault `vault`'s bridge ledgers (a higher vault's pair is born at its first apply).
-    fn apply_cover_at(&mut self, vault: u32, posts: &[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]) {
+    fn apply_cover_at(&mut self, vault: u32, posts: &CoverPosts) {
         for (i, id) in bridge_ledgers_of(vault).iter().enumerate() {
             self.apply_psm_transition(*id, posts[i].0, posts[i].1);
         }
@@ -5139,9 +6304,29 @@ impl PegLedger {
         // signed by the whole bonded set exactly as every deposit was (`vault_signed`).
         // §19.5b: BOTH bridge ledgers of the deposit's vault advance to the cover's post pairs (no ledger is named)
         self.apply_cover_at(ride.vault, &posts);
+        // ⭐⭐ BRIDGE-COVER: a deposit on the vault's own word proved its totals under its authority (the door's
+        // `vault_ride_holds`); one the whole set signed proved nothing, so the vault proves its cover again this quarter
+        self.cover_mark(ride.vault, ride.by_vault());
         self.confidential_deposit_ids.insert(deposit_id);
         self.applied_ids.push((deposit_id, 0));
+        self.authorize_deposit_release(&deposit_id);
         PegOutcome::ConfidentialMinted
+    }
+
+    /// ⭐ A-F244 — EVERY BRIDGE DEPOSIT THE CHAIN TAKES OWES ONE RELEASE, real or empty. A bridge `PegIn` names no ledger and no
+    /// amount in public (§19.5b), and a reclaim is that same object minting zero, so every node authorizes the deposit's one
+    /// release key ([`deposit_release_key`]) on every bridge `PegIn` — the pool gain's shape ([`Self::authorize_pool_gain_release`]).
+    /// A custodian books a payout under it only from its OWN sealed leg (a refund leg, `peg_attest::open_refund`); every other
+    /// key is named with no payout in the custody's next `ReleaseConfirm`, which takes it out of `spent_burns`
+    /// ([`Self::release_confirm`]). So a reader learns no more from a reclaim than from a mint, `spent_burns` holds a key only
+    /// until the batch that confirms it (a constant per deposit in flight, never per deposit ever), and a refund is paid at
+    /// most once: a released key is no longer pending, so a re-fold books nothing (`release_pending`).
+    /// docs/XMR-DEPOSIT-RECLAIM-DEEP-AUDIT-20261207.md §5b.
+    pub fn authorize_deposit_release(&mut self, deposit_id: &[u8; 32]) {
+        let key = deposit_release_key(deposit_id);
+        if self.spent_burns.insert(key) {
+            self.applied_ids.push((key, 1));
+        }
     }
 
     /// ⭐ THE CHECKS ALONE, MUTATING NOTHING — the executor's door (`Node::peg_in_confidential`), which
@@ -5214,30 +6399,81 @@ impl PegLedger {
     /// valued at the chain's own price for slashed bond ([`Self::repayment_sat_floor`]: the lower of SAT's 7-day average
     /// and its 30-day low, at the repayment haircut). So whatever a vault's quorum signed for alone, its slashed bonds
     /// repay by the valuation the repayment ladder itself uses. Half of the figure while the chain keeps coin ledgers
-    /// (the other half bounds them, [`Self::vault_authority_coin`]). `None` while SAT is unpriced: a vault's word alone
+    /// (the other half bounds them together, [`Self::vault_coin_bound_holds`]). `None` while SAT is unpriced: a vault's word alone
     /// then carries nothing, and every deposit is signed by the whole bonded set, as before vaults.
-    /// cons: a vault's unused coin authority cannot back a USDm deposit (the split is fixed; one weighted-sum proof would
-    /// share it and is not built). A deposit past the figure is not refused: the whole set signs it.
+    /// The split between the USDm half and the coin half is fixed; a deposit past the figure is not refused: the whole set signs it.
+    /// ⭐⭐ BRIDGE-COVER COVER-VAULT (lane o1, 2026-12-02; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md): the figure is the repayment value
+    /// DIVIDED BY THE COVER MULTIPLE M ([`Self::vault_cover_value`]), so whatever a vault signs alone is covered M× (≥ 2×) by its own
+    /// slashable bonds, not 1×. MEASURED why: the bridge's 2× rule (`validator::required_bond_floor`) reads `Node::bridge_tvl()` = 0 on
+    /// every path and enforces nothing; this figure was the only bound, at 1×.
     #[must_use]
     pub fn vault_authority_usdm(&self, forfeit_sat: u128) -> Option<u128> {
-        let whole = forfeit_sat.checked_mul(self.repayment_sat_floor()?)? / crate::liquidation::PRICE_SCALE;
+        let whole = self.vault_cover_value(forfeit_sat)?;
         let coins = COIN_LEDGERS.iter().any(|c| self.wrapped_assets.contains_key(c));
         Some(if coins { whole / 2 } else { whole })
     }
 
-    /// [`Self::vault_authority_usdm`] for ONE coin ledger of a vault, in the coin's own atoms: a quarter of the vault's
-    /// figure, at the coin's reference price (Bitcoin's or Monero's 7-day average). `None` while SAT or the coin is
-    /// unpriced, or for an id that is not a coin ledger.
+    /// ⭐⭐ BRIDGE-COVER — the ONE base both halves of a vault's figure read: `forfeit_sat` valued at [`Self::repayment_sat_floor`], divided
+    /// by the cover multiple M ([`cover_multiple_bps`] over SAT's 7-day average and 30-day low). `None` while SAT is unpriced (fail
+    /// closed: the whole set signs). SCALE: two products a call. AI RESISTANT (b): arithmetic over the chain's own price ledger.
     #[must_use]
-    pub fn vault_authority_coin(&self, coin: u32, forfeit_sat: u128) -> Option<u128> {
-        let underlying = match ledger_asset_checked(coin)? {
-            COIN_BTC_ASSET_ID => NATIVE_PEG_ASSET_ID,
-            COIN_XMR_ASSET_ID => XMR_PEG_ASSET_ID,
-            _ => return None,
-        };
-        let price = self.twap7(underlying).filter(|p| *p > 0)?;
-        let quarter = forfeit_sat.checked_mul(self.repayment_sat_floor()?)? / crate::liquidation::PRICE_SCALE / 4;
-        Some(quarter.checked_mul(crate::liquidation::PRICE_SCALE)? / price)
+    pub fn vault_cover_value(&self, forfeit_sat: u128) -> Option<u128> {
+        let repay = forfeit_sat.checked_mul(self.repayment_sat_floor()?)? / crate::liquidation::PRICE_SCALE;
+        let m = self.cover_multiple_bps_now()?;
+        Some(repay.checked_mul(10_000)? / m)
+    }
+
+    /// ⭐⭐ BRIDGE-COVER COVER-M — this ledger's cover multiple now, in basis points (20,000 = 2×): [`cover_multiple_bps`] over SAT's
+    /// 7-day average and 30-day low. `None` while SAT is unpriced.
+    #[must_use]
+    pub fn cover_multiple_bps_now(&self) -> Option<u128> {
+        cover_multiple_bps(self.twap7(SAT_PRICE_ASSET_ID)?, self.low30(SAT_PRICE_ASSET_ID)?)
+    }
+
+    /// ⭐⭐ B3-AUTH — A VAULT'S COIN LEDGERS UNDER ONE SHARED BOUND, the other half of [`Self::vault_authority_usdm`]'s figure: each
+    /// coin ledger's minted total valued at its coin's reference price ([`Self::coin_reference_price`]), added, at most the vault's
+    /// coin half. A coin that holds nothing takes no room, so a coin joining the table shrinks no other coin's room. The equal share
+    /// it replaces gave each coin a fixed slice: a quarter of the figure with two coins, and a sixth with four, whatever the others
+    /// held. `minted` is (coin ledger id, minted atoms), from the custodian's own openings. Returns `None` while SAT is unpriced, while
+    /// a coin that holds anything is unpriced (what it stands behind is then not known, so the whole set signs), or for an id that is
+    /// no coin ledger.
+    /// BORROWED: a weighted collateral sum against one limit, as a margin account values every asset it holds at its own price.
+    /// SCALE: one product a coin ledger (the table's size), whatever the vaults, the deposits and the height.
+    /// AI RESISTANT: (b) arithmetic over public prices. As of this tree it bounds nothing alone: every coin deposit is signed by two
+    /// thirds of the whole bonded set (`wrapped_mint_signed`), because coin ledgers carry no ride. A coin ride's proof is checked
+    /// against this sum.
+    #[must_use]
+    pub fn vault_coin_bound_holds(&self, forfeit_sat: u128, minted: &[(u32, u128)]) -> Option<bool> {
+        // ⭐⭐ BRIDGE-COVER: the same M-divided base as the USDm half (`vault_cover_value`)
+        let whole = self.vault_cover_value(forfeit_sat)?;
+        let half = whole / 2;
+        let mut stood: u128 = 0;
+        for (coin, atoms) in minted {
+            if !Self::is_coin_ledger(*coin) {
+                return None;
+            }
+            if *atoms == 0 {
+                continue;
+            }
+            let price = self.coin_reference_price(*coin)?;
+            // A fractional liability still consumes one atomic unit of cover.
+            // Round each contribution upward before summing across currencies.
+            let cost = atoms.checked_mul(price)?.div_ceil(crate::liquidation::PRICE_SCALE);
+            stood = stood.checked_add(cost)?;
+        }
+        Some(stood <= half)
+    }
+
+    /// Value a native liability at the higher of its latest mark and
+    /// closed seven-day average. A missing or zero input cannot price it.
+    /// This rule does not set the USDm mint or redemption rate.
+    #[must_use]
+    pub fn coin_reference_price(&self, coin: u32) -> Option<u128> {
+        // USDM-ANY-COIN: the coin's row names its mark, the same one its USDm ledger reads
+        let row = crate::bridge_assets::by_coin_ledger(ledger_asset_checked(coin)?)?;
+        let latest = self.price_mark_for(row.price_mark)?.price;
+        let average = self.twap7(row.price_mark)?;
+        (latest > 0 && average > 0).then_some(latest.max(average))
     }
 
     /// The public commitment a bound proof stands on: `amount` under [`VAULT_COVER_BLIND`], recomputed by every node.
@@ -5249,11 +6485,47 @@ impl PegLedger {
     /// The blind of a ride's one-object sum commitment: derived from the two ledgers' post minted blinds (secret to the
     /// vault's custodians, fresh at each peg), so every custodian of the vault forms the same ride from its own openings.
     #[must_use]
-    pub fn vault_sum_blind(mb_blind: &crate::spend_frontier::Digest4, mx_blind: &crate::spend_frontier::Digest4) -> crate::spend_frontier::Digest4 {
-        let mut h = blake3::Hasher::new_derive_key("USDMD-VAULT-SUM-BLIND-v1");
-        h.update(&crate::spend_frontier::digest_to_lane_bytes(mb_blind));
-        h.update(&crate::spend_frontier::digest_to_lane_bytes(mx_blind));
+    /// USDM-ANY-COIN: derived from EVERY bridge slot's minted blind, in slot order (v2: v1 read the first two).
+    pub fn vault_sum_blind(after: &CoverOpenings) -> crate::spend_frontier::Digest4 {
+        let mut h = blake3::Hasher::new_derive_key("USDMD-VAULT-SUM-BLIND-v2");
+        for slot in after {
+            h.update(&crate::spend_frontier::digest_to_lane_bytes(&slot.3));
+        }
         crate::spend_frontier::cm_bytes_to_leaf(h.finalize().as_bytes())
+    }
+
+    /// The USDm a vault stands behind after a mint: every bridge slot's minted total added; `None` past 128 bits.
+    pub fn vault_stood(after: &CoverOpenings) -> Option<u128> {
+        after.iter().try_fold(0u128, |acc, slot| acc.checked_add(slot.2))
+    }
+
+    /// ⭐ WHY A VAULT FORMS NO RIDE NOW — the ONE rule [`Self::prove_vault_ride`] reads before it proves (lane eco, 2026-12-07): `None`
+    /// when nothing stands in the way, else the cause as a fixed sentence, which carries no amount, blind or member (the cover lane
+    /// says it once; the vault's two totals stay the custodian's own). MEASURED why: lap12_d's bridge-cover read vault 0 uncovered for
+    /// 64 fold steps while node 0 logged "the cover did not prove from this custodian's openings" 233 times, and no run could tell
+    /// an unpriced SAT from a vault past its authority from a part at rest. CACHE-ONLY: arithmetic over the chain's own price ledger
+    /// and the custodian's openings; it decides nothing the door does not decide again.
+    #[must_use]
+    pub fn vault_ride_blocker(
+        &self,
+        vault: u32,
+        forfeit_sat: u128,
+        after: &CoverOpenings,
+    ) -> Option<&'static str> {
+        let Some(authority) = self.vault_authority_usdm(forfeit_sat) else {
+            return Some("SAT has no 7-day average or 30-day low on this chain yet, so no vault has an authority: the whole bonded set signs its deposits and the quarter closes short");
+        };
+        let Some(stood) = Self::vault_stood(after) else {
+            return Some("the vault's bridge ledgers do not add inside 128 bits");
+        };
+        // past its authority, or with a part at rest in its slot (spec §3g.1; `vault_ride_holds` refuses it): the whole set signs
+        if stood > authority {
+            return Some("the vault stands behind more USDm than its bond's authority at the price now: the whole bonded set signs its deposits and the quarter closes short");
+        }
+        if self.vault_parts.contains_key(&vault) {
+            return Some("a part of the vault rests in its slot (spec §3g.1): its totals understate what it holds, so the whole bonded set signs its deposits");
+        }
+        None
     }
 
     /// ⭐ THE CUSTODIAN'S RIDE PROVE: from its openings of vault `vault`'s two bridge ledgers AFTER a mint (`after`, in
@@ -5265,17 +6537,19 @@ impl PegLedger {
         &self,
         vault: u32,
         forfeit_sat: u128,
-        after: &[(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2],
+        after: &CoverOpenings,
     ) -> Option<VaultRide> {
         use usdm_decider::confidential_solvency as cs;
-        let authority = self.vault_authority_usdm(forfeit_sat)?;
-        let stood = after[0].2.checked_add(after[1].2)?;
-        // past its authority, or with a part at rest in its slot (spec §3g.1; `vault_ride_holds` refuses it): the whole set signs
-        if stood > authority || self.vault_parts.contains_key(&vault) {
+        if self.vault_ride_blocker(vault, forfeit_sat, after).is_some() {
             return None;
         }
-        let s_blind = Self::vault_sum_blind(&after[0].3, &after[1].3);
-        let (sum, commits) = cs::prove_transition_carrier(u256_from_u128(after[0].2), u256_from_u128(after[1].2), &[after[0].3, after[1].3, s_blind], cs::TransitionDomain::VaultSum)?;
+        let authority = self.vault_authority_usdm(forfeit_sat)?;
+        let stood = Self::vault_stood(after)?;
+        let s_blind = Self::vault_sum_blind(after);
+        let (sum, commits) = cs::prove_vault_sum_carrier(
+            &core::array::from_fn(|i| u256_from_u128(after[i].2)),
+            &core::array::from_fn(|k| if k < BRIDGE_SLOTS { after[k].3 } else { s_blind }),
+        )?;
         let zero = cs::u256_from_u64(0);
         let (bound, _) = cs::prove_peg_in_carrier(
             u256_from_u128(authority),
@@ -5288,7 +6562,7 @@ impl PegLedger {
             s_blind,
             cs::Backing::at_unit_price(10_000),
         )?;
-        Some(VaultRide { vault, sum_commit: commits[2], sum, bound })
+        Some(VaultRide { vault, sum_commit: commits[BRIDGE_SLOTS], sum, bound })
     }
 
     /// ⭐ THE DOOR'S RIDE VERIFY: `ride`'s two proofs against the post pairs the cover just proved for the vault's bridge
@@ -5297,7 +6571,7 @@ impl PegLedger {
     /// on the reserve side, the sum on the minted side). Fail closed on an unpriced SAT, another vault's totals, a sum that
     /// leaves a ledger out, or a figure past the authority.
     #[must_use]
-    fn vault_ride_holds(&self, ride: &VaultRide, forfeit_sat: u128, posts: &[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]) -> bool {
+    fn vault_ride_holds(&self, ride: &VaultRide, forfeit_sat: u128, posts: &CoverPosts) -> bool {
         use usdm_decider::confidential_solvency as cs;
         // ⭐ spec §3g.1: A VAULT WITH A PART AT REST CARRIES NOTHING ON ITS OWN WORD. The part's coins are under its key
         // until they are sent and its ledgers no longer count them, so its two totals understate what it holds: its
@@ -5308,7 +6582,10 @@ impl PegLedger {
             return false;
         }
         let Some(authority) = self.vault_authority_usdm(forfeit_sat) else { return false };
-        if !cs::verify_transition_carrier(&ride.sum, &[posts[0].1, posts[1].1, ride.sum_commit], cs::TransitionDomain::VaultSum) {
+        // USDM-ANY-COIN: the sum opens to EVERY slot's post minted total added — a vault cannot leave a coin's ledger out
+        let terms: [crate::spend_frontier::Digest4; BRIDGE_SLOTS + 1] =
+            core::array::from_fn(|k| if k < BRIDGE_SLOTS { posts[k].1 } else { ride.sum_commit });
+        if !cs::verify_vault_sum_carrier(&ride.sum, &terms) {
             return false;
         }
         let cover = Self::vault_cover_commit(authority);
@@ -5330,14 +6607,19 @@ impl PegLedger {
     /// verify (pinned, `safe_at_scale_a_vault_signs_a_deposit_alone…`). A persuasive message gains nothing: nothing a
     /// proposal says is signed unless the signer re-derives it.
     fn vault_signed(ride_vault: u32, by_vault: bool, quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, msg: &[u8], attestors: &[MintAttestor]) -> Result<Option<u128>, PegOutcome> {
-        if ride_vault >= quorum.vault_count() {
+        if !quorum.has_vault(ride_vault) {
             return Err(PegOutcome::BadRequest); // no such vault on this chain
         }
         if by_vault {
             let Some((own, forfeit)) = quorum.vault(ride_vault) else { return Err(PegOutcome::BadRequest) };
             // a vault under half strength never carries a deposit on its own word: a seat fills one custodian at a time,
-            // so a young or thinned vault can be one machine — its "two thirds" would be a person, not a committee
-            if own.members.len() < crate::custody_vaults::VAULT_MIN {
+            // so a young or thinned vault can be one machine — its "two thirds" would be a person, not a committee.
+            // ⭐ A-F224: a LIVE founder-free twin carries its deposits on its own word at any size. Its purpose is to take
+            // deposits while its parent's heavy member is dark, when the whole set's two thirds cannot be reached (they all
+            // include that member), and what its word may carry is held to its own members' forfeit exactly as any vault's
+            // (`vault_ride_holds` over its own authority): on a launch the founding seat alone carried every deposit on its
+            // own word from block 1, so a twin of the later bonds is no weaker than the launch it grows out of.
+            if own.members.len() < crate::custody_vaults::VAULT_MIN && !quorum.twin_live(ride_vault) {
                 return Err(PegOutcome::BadRequest);
             }
             return if threshold_ok(&own, verifier, msg, attestors) { Ok(Some(forfeit)) } else { Err(PegOutcome::InsufficientThreshold) };
@@ -5348,7 +6630,8 @@ impl PegLedger {
         // With more than one vault, the whole set's signers outside the vault are WITNESSES: each saw the deposit and
         // judged its priced cover, and none holds the vault's openings. The vault's own two thirds are the signers who
         // re-derived the pair the object moves the vault's ledgers to — so they are required beside the whole set's.
-        if quorum.vault_count() > 1 {
+        // A-F224: a twin's own members hold its openings on a one-vault chain too (`own_signers_needed`).
+        if quorum.own_signers_needed(ride_vault) {
             let Some((own, _)) = quorum.vault(ride_vault) else { return Err(PegOutcome::BadRequest) };
             if !threshold_ok(&own, verifier, msg, attestors) {
                 return Err(PegOutcome::InsufficientThreshold);
@@ -5363,7 +6646,7 @@ impl PegLedger {
     /// vault, two thirds of that vault's own). Any other registered asset is minted by its own attested door under the
     /// whole set, as it was. On a one-vault chain both are the one tally they always were.
     /// cons: a coin deposit on a chain of more than one vault is always signed by the whole set — the coin ledgers have no
-    /// ride yet ([`Self::vault_authority_coin`] is their bound; the object has no field to carry its proof).
+    /// ride yet ([`Self::vault_coin_bound_holds`] is their shared bound; the object has no field to carry its proof).
     fn wrapped_mint_signed(asset_id: u32, quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, msg: &[u8], attestors: &[MintAttestor]) -> bool {
         if Self::is_custody_funded(asset_id) {
             Self::vault_signed(ledger_vault(asset_id), false, quorum, verifier, msg, attestors).is_ok()
@@ -5381,6 +6664,21 @@ impl PegLedger {
     pub fn vault_pair(&self, vault: u32, asset: u32) -> Option<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4)> {
         self.ledger_ratio_bps(asset)?;
         self.psm_commits(vault_ledger(vault, asset)).map(|(r, m, _)| (r, m))
+    }
+
+    /// USDM-ANY-COIN: vault `vault`'s pair on EVERY bridge slot, in [`BRIDGE_LEDGERS`] order — `moved(asset)` where an object
+    /// carries that ledger's post pair, else the chain's own. `None` when any slot has neither (the ONE spelling the ride
+    /// doors read, so no door counts fewer ledgers than another).
+    fn vault_pairs_with(
+        &self,
+        vault: u32,
+        moved: impl Fn(u32) -> Option<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4)>,
+    ) -> Option<CoverPosts> {
+        let mut out: CoverPosts = Default::default();
+        for (slot, asset) in out.iter_mut().zip(BRIDGE_LEDGERS) {
+            *slot = moved(asset).or_else(|| self.vault_pair(vault, asset))?;
+        }
+        Some(out)
     }
 
     /// The pair vault `vault`'s ledger of `asset` is born on: zero under the genesis blinds of its own id.
@@ -5403,6 +6701,168 @@ impl PegLedger {
     #[must_use]
     pub fn vault_ledger_moved(&self, vault: u32, asset: u32) -> bool {
         self.vault_pair(vault, asset).is_some_and(|p| Some(p) != Self::vault_genesis_pair(vault, asset))
+    }
+
+    // ── ⭐⭐ BRIDGE-COVER COVER-SYSTEM (lane eco, 2026-12-06; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md) — EVERY VAULT THAT
+    //    STANDS BEHIND USDm PROVES, ONCE A PAYOUT QUARTER, THAT ITS BONDS COVER IT; A QUARTER IN WHICH ONE DID NOT IS SHORT,
+    //    AND EACH SHORT QUARTER MOVES MORE OF THE BUFFER'S FEE SHARE TO THE BONDERS UNTIL THE COVER HOLDS AGAIN. ──────────
+    // WHY: the 2× bond-to-TVL rule (`validator::required_bond_floor`) reads `Node::bridge_tvl()`, which is 0 on every path,
+    // and a total of hidden ledgers cannot be read by anyone: what the chain CAN check is a proof, over a vault's own
+    // pairs, that its two bridge totals stand under its public authority (`vault_ride_holds`, the ride a vault's own
+    // deposits already carry, at the multiple M of COVER-M). So the cover is a PROOF, never a read total.
+    // WHAT IT DOES TO THE CHAIN AFTER A YEAR: one mark a vault (`vault_covered`, cleared at every quarter roll, so it never
+    // holds more than the vaults that proved in the open quarter) and one word (`cover_short`, at most `COVER_STEP_MAX`).
+    // Nothing accumulates with height or with deposits; a reorg un-does both through the journal (words 32 and the map);
+    // a joiner adopts both from the certified bundle (`PegBrWords`). What can disagree: nothing — both are functions of
+    // the folded objects and the quarter rolls every node folds alike.
+    // BORROWED: THORChain's incentive pendulum (income shifts toward bonders while bond is short of what it secures),
+    // driven by a proof every node checks in place of a public pool depth.
+    // AI RESISTANT: the mark is (a) — a proof against the ledger's current pairs at the authority priced now; the shift is
+    // (b) — arithmetic over public words. A lying prover cannot mark a vault whose totals pass its authority (the bound
+    // proof fails); a persuasive message moves nothing (no signature is read).
+
+    /// The open payout quarter (the cover period), or `None` before the first quarter opened.
+    #[must_use]
+    pub fn cover_period_open(&self) -> Option<u64> {
+        self.miner_quarter_next.checked_sub(1)
+    }
+
+    /// The open quarter vault `vault` last proved its cover in, if it proved it in the open one; `None` otherwise.
+    #[must_use]
+    pub fn vault_covered(&self, vault: u32) -> Option<u64> {
+        self.vault_covered.get(&vault).copied().filter(|p| Some(*p) == self.cover_period_open())
+    }
+
+    /// How many quarters in a row closed with a vault's cover unproven (0 while the cover holds), at most `COVER_STEP_MAX`.
+    #[must_use]
+    pub fn cover_short(&self) -> u64 {
+        self.cover_short
+    }
+
+    /// The vaults that stand behind USDm: every vault one of whose two BRIDGE ledgers stands off its genesis pair. A vault
+    /// that holds only coin ledgers is not here (its coin ledgers carry no ride; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md
+    /// names that half as open). SCALE: one look a registered ledger (two a vault), once a quarter.
+    #[must_use]
+    pub fn vaults_holding(&self) -> std::collections::BTreeSet<u32> {
+        self.moved_vaults(&BRIDGE_LEDGERS)
+    }
+
+    /// The bonder's view covers all custody, including a moved coin ledger
+    /// with no corresponding USDm position. Rebuild from current commitments
+    /// on every read, including after a restart or a change of chain.
+    #[must_use]
+    pub fn vaults_requiring_cover(&self) -> std::collections::BTreeSet<u32> {
+        self.moved_vaults(CUSTODY_LEDGER_KINDS)
+    }
+
+    /// Check the actual ledger set used by vault_pairs_with. A custody registration
+    /// alone cannot extend the set of pairs committed by the quarterly statement.
+    #[must_use]
+    pub fn quarterly_statement_includes(asset: u32) -> bool {
+        Self::is_bridge_ledger(asset)
+    }
+
+    /// A quarterly mark can speak only for the pairs verified in the
+    /// statement. A mixed vault cannot borrow a USDm mark for a native pair.
+    /// This report never grants minting authority or changes fee allocation.
+    #[must_use]
+    pub fn custody_covered(&self, vault: u32) -> Option<u64> {
+        let period = self.vault_covered(vault)?;
+        if !self.vault_ledgers_moved(vault) || CUSTODY_LEDGER_KINDS.iter().any(|id| {
+            !Self::quarterly_statement_includes(*id) && self.vault_ledger_moved(vault, *id)
+        }) {
+            return None;
+        }
+        Some(period)
+    }
+
+    fn moved_vaults(&self, kinds: &[u32]) -> std::collections::BTreeSet<u32> {
+        let mut held: std::collections::BTreeSet<u32> = self
+            .wrapped_assets
+            .keys()
+            .filter(|id| **id & VAULT_LEDGER_BIT != 0 && kinds.contains(&ledger_asset(**id)))
+            .map(|id| ledger_vault(*id))
+            .collect();
+        held.insert(0);
+        held.retain(|v| kinds.iter().any(|a| self.vault_ledger_moved(*v, *a)));
+        held
+    }
+
+    /// A vault's bridge totals just moved: `proven` (its own ride was verified against the pairs it now stands on) marks
+    /// it covered for the open quarter; otherwise its mark is gone (the whole set signed, so nothing showed the new
+    /// totals under its authority) and the vault proves its cover again before the quarter closes.
+    fn cover_mark(&mut self, vault: u32, proven: bool) {
+        match (proven, self.cover_period_open()) {
+            (true, Some(open)) => {
+                self.vault_covered.insert(vault, open);
+            }
+            _ => {
+                self.vault_covered.remove(&vault);
+            }
+        }
+    }
+
+    /// ⭐⭐ BRIDGE-COVER — JUDGE THE CLOSING QUARTER at the first fold step of `quarter` (the same step that rolls the miner
+    /// quarter; call it BEFORE [`Self::miner_quarter_roll`]): the quarter HELD when every vault that stands behind USDm
+    /// proved its cover in it, and `cover_short` returns to 0; otherwise it rises by one, at most `COVER_STEP_MAX`. The
+    /// marks are then cleared: the next quarter is proven afresh, at the price it closes on. The first roll opens the first
+    /// quarter and judges nothing. Returns whether anything moved (the caller journals the step before calling).
+    /// SCALE: one look a vault, once a quarter. While SAT is unpriced no vault can prove its cover (its authority is
+    /// unknown), so those quarters are short: an unknown cover is not a proven one.
+    pub fn cover_roll(&mut self, quarter: u64) -> bool {
+        if !self.miner_quarter_rolls(quarter) {
+            return false;
+        }
+        let Some(open) = self.cover_period_open() else { return false };
+        let short = self.vaults_holding().into_iter().any(|v| self.vault_covered.get(&v) != Some(&open));
+        let next = if short { self.cover_short.saturating_add(1).min(COVER_STEP_MAX) } else { 0 };
+        let moved = next != self.cover_short || !self.vault_covered.is_empty();
+        self.cover_short = next;
+        self.vault_covered.clear();
+        moved
+    }
+
+    /// ⭐⭐ BRIDGE-COVER — THE COVER DOOR, the checks alone (the executor's and the mempool's). `ride` proves vault
+    /// `ride.vault`'s two bridge totals, as the chain holds them NOW, stand under its authority (its members' forfeit at
+    /// the multiple M, `vault_authority_usdm`), for the open quarter `period`.
+    /// §9.6: (1) PoW — the carrying block's. (2) the object's own proofs: the ride's sum and bound carriers, verified here
+    /// against the vault's CURRENT pairs and the authority priced now; no signature (the statement is a proof, and anyone
+    /// holding the openings may make it: a vault's own custodians). (3) value — none moves: the door sets a mark. (4)
+    /// replay — one mark a vault a quarter (`Replay` once marked), and `period` must be the open quarter. (5) work — two
+    /// carrier verifies, one object a vault a quarter. (6) parity with the deposit's own-word ride: the same
+    /// `vault_ride_holds`, the same part-at-rest refusal. (7) SCALE — one object a vault a quarter: bytes and work grow
+    /// with the vaults (one per 16 bonded), never with deposits or height. (8) AI RESISTANT — (a) only.
+    #[must_use]
+    pub fn check_vault_cover(&self, ride: &VaultRide, period: u64, quorum: &dyn BondQuorum) -> PegOutcome {
+        if self.cover_period_open() != Some(period) || !ride.by_vault() {
+            return PegOutcome::BadRequest;
+        }
+        if self.vault_covered.get(&ride.vault) == Some(&period) {
+            return PegOutcome::Replay;
+        }
+        if !quorum.has_vault(ride.vault) || !self.vaults_holding().contains(&ride.vault) {
+            return PegOutcome::BadRequest; // no such vault, or one that stands behind nothing (it cannot be short)
+        }
+        let Some((_, forfeit)) = quorum.vault(ride.vault) else { return PegOutcome::BadRequest };
+        let Some(pairs) = self.vault_pairs_with(ride.vault, |_| None) else {
+            return PegOutcome::BadRequest;
+        };
+        if !self.vault_ride_holds(ride, forfeit, &pairs) {
+            return PegOutcome::Underbonded;
+        }
+        PegOutcome::ConfidentialPublished
+    }
+
+    /// ⭐⭐ BRIDGE-COVER — THE COVER, applied (the block's fold): [`Self::check_vault_cover`], then the vault is marked covered
+    /// for the open quarter. A rejection moves nothing.
+    /// CHAIN-OBJECT: the `Class::VaultCover` object the block carries.
+    pub fn vault_cover(&mut self, ride: &VaultRide, period: u64, quorum: &dyn BondQuorum) -> PegOutcome {
+        let verdict = self.check_vault_cover(ride, period, quorum);
+        if !matches!(verdict, PegOutcome::ConfidentialPublished) {
+            return verdict;
+        }
+        self.cover_mark(ride.vault, true);
+        PegOutcome::ConfidentialMinted
     }
 
     /// ⭐ THE RELEASE — what the RETIRING vault's custodians sign for a merge (and, when no bound proof rides, two thirds
@@ -5604,11 +7064,15 @@ impl PegLedger {
     /// a bound proof or nothing (one encoding).
     #[allow(clippy::type_complexity)]
     fn vault_merge_shape(&self, from: u32, into: u32, legs: &[MergeLeg], ride_bytes: &[u8], quorum: &dyn BondQuorum) -> Result<(crate::psm::VaultQuorum, crate::psm::VaultQuorum, u128, VaultRide), PegOutcome> {
-        if from == into || !Self::merge_legs_in_order(legs) || quorum.vault_count() <= 1 || from >= quorum.vault_count() || into >= quorum.vault_count() {
+        // ⭐ A-F224: a founder-free twin merges only into its OWN parent (its fold-back, at any size), nothing merges into a
+        // twin, and a one-vault chain merges nothing but its twin back into vault 0.
+        let twin_fold = crate::custody_vaults::twin_parent(from) == Some(into);
+        let twin_misfit = crate::custody_vaults::twin_parent(into).is_some() || (crate::custody_vaults::twin_parent(from).is_some() && !twin_fold);
+        if from == into || !Self::merge_legs_in_order(legs) || (quorum.vault_count() <= 1 && !twin_fold) || twin_misfit || !quorum.has_vault(from) || !quorum.has_vault(into) {
             return Err(PegOutcome::BadRequest);
         }
         let (Some((from_q, _)), Some((into_q, into_forfeit))) = (quorum.vault(from), quorum.vault(into)) else { return Err(PegOutcome::BadRequest) };
-        if from_q.members.is_empty() || from_q.members.len() > crate::custody_vaults::VAULT_MIN || into_q.members.is_empty() {
+        if from_q.members.is_empty() || (from_q.members.len() > crate::custody_vaults::VAULT_MIN && !twin_fold) || into_q.members.is_empty() {
             return Err(PegOutcome::BadRequest); // a vault past half strength keeps its own ledgers; an empty vault signs nothing
         }
         if !self.vault_ledgers_moved(from) {
@@ -5639,13 +7103,10 @@ impl PegLedger {
             if ride.vault != into || legs.iter().any(|l| !BRIDGE_LEDGERS.contains(&l.asset)) {
                 return PegOutcome::BadRequest;
             }
-            let (Some(n), Some(x)) = (
-                leg_of(BRIDGE_LEDGERS[0]).map(|l| l.post).or_else(|| self.vault_pair(into, BRIDGE_LEDGERS[0])),
-                leg_of(BRIDGE_LEDGERS[1]).map(|l| l.post).or_else(|| self.vault_pair(into, BRIDGE_LEDGERS[1])),
-            ) else {
+            let Some(pairs) = self.vault_pairs_with(into, |a| leg_of(a).map(|l| l.post)) else {
                 return PegOutcome::BadRequest;
             };
-            if !self.vault_ride_holds(ride, into_forfeit, &[n, x]) {
+            if !self.vault_ride_holds(ride, into_forfeit, &pairs) {
                 return PegOutcome::BadRequest;
             }
         }
@@ -5716,6 +7177,12 @@ impl PegLedger {
                 }
             }
         }
+        // ⭐⭐ BRIDGE-COVER: the retiring vault stands behind nothing now; the receiver's bridge totals rose — proven under its
+        // authority only when its own ride rode
+        self.vault_covered.remove(&from);
+        if legs.iter().any(|l| BRIDGE_LEDGERS.contains(&l.asset)) {
+            self.cover_mark(into, VaultRide::decode(ride_bytes).is_some_and(|r| r.by_vault()));
+        }
         PegOutcome::ConfidentialMinted
     }
 
@@ -5747,6 +7214,29 @@ impl PegLedger {
     #[must_use]
     pub fn vault_part(&self, from: u32) -> Option<&VaultPart> {
         self.vault_parts.get(&from)
+    }
+
+    /// ⭐ A-F362 — THE KEY THAT SIGNS VAULT `from`'s PART'S MOVE: the vault's key current at the carve (the latest row made its key
+    /// at or before the slot's `opened_tick`). Every coin lane gives a move of the part a fresh signature only while this row is
+    /// still the vault's current key (`Node::rebalance_move_open`), and only with its coins (Bitcoin's inputs under its leaf). The
+    /// cancel counts two thirds of THIS row in both measures its coins are signed by ([`row_two_thirds`]), whoever holds a seat
+    /// now, and the row is not retired while the slot is open ([`Self::vault_part_holds_row`]), so its members stay bonded (R4)
+    /// and answer for the cancel. `None` when the vault had no key at the carve: then no coin of the part can move at all.
+    #[must_use]
+    pub fn vault_part_row(&self, from: u32) -> Option<&VaultKeyRow> {
+        let slot = self.vault_parts.get(&from)?;
+        self.vault_keys(from).iter().filter(|k| k.since_tick <= slot.opened_tick).max_by_key(|k| k.since_tick)
+    }
+
+    /// ⭐ A-F362 — DOES AN OPEN SLOT STILL NEED KEY `(vault, since_tick)`? The giving vault's key that signs its part's move
+    /// ([`Self::vault_part_row`]: its members answer for the cancel), and every key of a receiving vault alive at or after the slot
+    /// opened (its consent named one, and a move signed in time may still pay it after the receiver takes a new key: its lanes
+    /// look for the part under that key). Such a key is not retired until the slot closes.
+    /// O1-INFINITY-REVIEWED: at most one slot per vault, and each vault's few live keys; nothing grows with history.
+    #[must_use]
+    pub fn vault_part_holds_row(&self, vault: u32, since_tick: u64) -> bool {
+        self.vault_part_row(vault).is_some_and(|r| r.since_tick == since_tick)
+            || self.vault_parts.values().any(|p| p.into == vault && self.vault_keys(vault).iter().any(|k| k.since_tick == since_tick && k.replaced_tick.is_none_or(|t| t >= p.opened_tick)))
     }
 
     /// Every part at rest, as `(giving vault, part)` — what a custody lane walks to find the parts FOR its own vault.
@@ -5920,17 +7410,18 @@ impl PegLedger {
     ///     bound for ever, though several could each take an eighth. Each round leaves a vault seven eighths of what it
     ///     held (ln 2 / ln (8/7) ≈ 5.2 rounds a doubling of the excess); it stays past its bound only while no vault of
     ///     eight has room for an eighth of it (model invariant I8).
-    /// `[(reserve, minted); 2]` in [`BRIDGE_LEDGERS`] order. Coin ledgers are not moved by this rule (they have their
-    /// own bound, [`Self::vault_authority_coin`], and no ride): named in the spec as not built.
+    /// `[(reserve, minted); 2]` in [`BRIDGE_LEDGERS`] order. Coin ledgers are not moved by this rule: they carry no
+    /// ride, and every coin deposit is signed by two thirds of the whole bonded set (`wrapped_mint_signed`), so no vault's
+    /// coin share stands past a bound of its own ([`Self::vault_coin_bound_holds`] is the sum a coin ride's proof would meet).
     #[must_use]
-    pub fn rebalance_part_due(open: &[LedgerOpening; 2], authority: u128) -> Option<[(u128, u128); 2]> {
-        let stood = open[0].2.checked_add(open[1].2)?;
-        if stood <= authority {
+    pub fn rebalance_part_due(open: &CoverOpenings, authority: u128) -> Option<[(u128, u128); BRIDGE_SLOTS]> {
+        // USDM-ANY-COIN: every bridge slot, the stood figure the ride's own (`vault_stood`)
+        if Self::vault_stood(open)? <= authority {
             return None;
         }
         let k = Self::REBALANCE_PART_SHIFT;
-        let part = [(open[0].0 >> k, open[0].2 >> k), (open[1].0 >> k, open[1].2 >> k)];
-        (part != [(0, 0), (0, 0)]).then_some(part)
+        let part: [(u128, u128); BRIDGE_SLOTS] = core::array::from_fn(|i| (open[i].0 >> k, open[i].2 >> k));
+        part.iter().any(|p| *p != (0, 0)).then_some(part)
     }
 
     /// Is each part, read from its opening and the giver's opening as the carve left it (`(part, from_post)` per ledger
@@ -6006,7 +7497,18 @@ impl PegLedger {
     /// vaults' own bonds; making it (a) needs a product statement in the decider, named in the spec as the upgrade.
     pub fn check_vault_carve(&self, from: u32, into: u32, legs: &[RebalanceLeg], quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, sigs: &[MintAttestor]) -> PegOutcome {
         use usdm_decider::confidential_solvency as cs;
-        if from == into || !Self::rebalance_legs_in_order(legs) || quorum.vault_count() <= 1 || from >= quorum.vault_count() || into >= quorum.vault_count() {
+        // ⭐ A-F224: a founder-free twin and its own parent rebalance between themselves (the twin's overflow out; the twin
+        // filled to its bound only while it is LIVE), on a one-vault chain too; a twin moves nothing with any other vault.
+        let twin_pair = crate::custody_vaults::twin_parent(from) == Some(into) || crate::custody_vaults::twin_parent(into) == Some(from);
+        let touches_twin = crate::custody_vaults::twin_parent(from).is_some() || crate::custody_vaults::twin_parent(into).is_some();
+        if from == into
+            || !Self::rebalance_legs_in_order(legs)
+            || (quorum.vault_count() <= 1 && !twin_pair)
+            || (touches_twin && !twin_pair)
+            || (crate::custody_vaults::twin_parent(into).is_some() && !quorum.twin_live(into))
+            || !quorum.has_vault(from)
+            || !quorum.has_vault(into)
+        {
             return PegOutcome::BadRequest;
         }
         let (Some((from_q, _)), Some((into_q, _))) = (quorum.vault(from), quorum.vault(into)) else { return PegOutcome::BadRequest };
@@ -6091,7 +7593,7 @@ impl PegLedger {
     pub fn check_vault_take(&self, from: u32, legs: &[RebalanceLeg], ride_bytes: &[u8], quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, sigs: &[MintAttestor]) -> PegOutcome {
         let Some(slot) = self.vault_parts.get(&from) else { return PegOutcome::Replay }; // no part at rest: taken or cancelled
         let into = slot.into;
-        if into >= quorum.vault_count() {
+        if !quorum.has_vault(into) {
             return PegOutcome::BadRequest; // the vault it was for is gone: the giver's cancel is what remains
         }
         let Some((into_q, into_forfeit)) = quorum.vault(into) else { return PegOutcome::BadRequest };
@@ -6109,12 +7611,18 @@ impl PegLedger {
         if ride.by_vault() {
             // the receiver alone: at least half strength, bridge ledgers only (a coin ledger has no ride), and its two
             // bridge totals AFTER inside its authority
-            if ride.vault != into || into_q.members.len() < crate::custody_vaults::VAULT_MIN || legs.iter().any(|l| !BRIDGE_LEDGERS.contains(&l.asset)) {
+            // ⭐ A-F224: a LIVE founder-free twin carries its bound proof on its own word at any size (the mint door's rule,
+            // `check_peg_in`): it exists exactly because its parent's heavy member may be gone
+            if ride.vault != into
+                || (into_q.members.len() < crate::custody_vaults::VAULT_MIN && !quorum.twin_live(into))
+                || legs.iter().any(|l| !BRIDGE_LEDGERS.contains(&l.asset))
+            {
                 return PegOutcome::BadRequest;
             }
-            let after = |asset: u32| legs.iter().find(|l| l.asset == asset).map(|l| l.post).or_else(|| self.vault_pair(into, asset));
-            let (Some(n), Some(x)) = (after(BRIDGE_LEDGERS[0]), after(BRIDGE_LEDGERS[1])) else { return PegOutcome::BadRequest };
-            if !self.vault_ride_holds(&ride, into_forfeit, &[n, x]) {
+            let Some(pairs) = self.vault_pairs_with(into, |a| legs.iter().find(|l| l.asset == a).map(|l| l.post)) else {
+                return PegOutcome::BadRequest;
+            };
+            if !self.vault_ride_holds(&ride, into_forfeit, &pairs) {
                 return PegOutcome::BadRequest;
             }
         } else if !threshold_ok(quorum, verifier, &msg, sigs) {
@@ -6138,6 +7646,10 @@ impl PegLedger {
         for leg in legs {
             self.apply_psm_transition(vault_ledger(slot.into, leg.asset), leg.post.0, leg.post.1);
         }
+        // ⭐⭐ BRIDGE-COVER: the receiver's bridge totals rose — proven under its authority only when its own ride rode
+        if legs.iter().any(|l| BRIDGE_LEDGERS.contains(&l.asset)) {
+            self.cover_mark(slot.into, VaultRide::decode(ride_bytes).is_some_and(|r| r.by_vault()));
+        }
         PegOutcome::ConfidentialMinted
     }
 
@@ -6159,11 +7671,20 @@ impl PegLedger {
         if tick < slot.opened_tick.saturating_add(window) {
             return PegOutcome::BadRequest; // the receiver's day is not over
         }
-        let Some((from_q, _)) = quorum.vault(from).filter(|_| from < quorum.vault_count()) else { return PegOutcome::BadRequest };
+        let Some((from_q, _)) = quorum.vault(from).filter(|_| quorum.has_vault(from)) else { return PegOutcome::BadRequest };
         if from_q.members.is_empty() {
             return PegOutcome::BadRequest;
         }
-        if !threshold_ok(&from_q, verifier, &self.vault_cancel_msg(from, &Self::rebalance_posts(legs)), sigs) {
+        let msg = self.vault_cancel_msg(from, &Self::rebalance_posts(legs));
+        if !threshold_ok(&from_q, verifier, &msg, sigs) {
+            return PegOutcome::InsufficientThreshold;
+        }
+        // ⭐ A-F362: and two thirds of the key that signs the part's move, in slots and in members, seated now or not. Its move signers
+        // keep their locks while the slot is open, so two thirds of one row on each side would need a member on both, and none signs
+        // both. Counted on the seats alone, members who signed a move could leave and newcomers who never saw it fill two thirds; and
+        // in bond weight alone, the six light members of nine sign a Monero move (two thirds of the members) while the three heavy
+        // ones hold two thirds of the weight.
+        if !self.vault_part_row(from).is_none_or(|r| row_two_thirds(r, verifier, &msg, sigs)) {
             return PegOutcome::InsufficientThreshold;
         }
         if !self.vault_part_added_holds(slot, from, legs) {
@@ -6184,6 +7705,10 @@ impl PegLedger {
         self.vault_parts.remove(&from);
         for leg in legs {
             self.apply_psm_transition(vault_ledger(from, leg.asset), leg.post.0, leg.post.1);
+        }
+        // ⭐⭐ BRIDGE-COVER: the giver's bridge totals rose again with no ride, so it proves its cover again this quarter
+        if legs.iter().any(|l| BRIDGE_LEDGERS.contains(&l.asset)) {
+            self.cover_mark(from, false);
         }
         PegOutcome::ConfidentialMinted
     }
@@ -6388,6 +7913,63 @@ impl PegLedger {
         PegOutcome::ConfidentialMinted
     }
 
+    /// ⭐ B4-LANE — THE THRESHOLD KEY OF COIN `coin` FOR VAULT `vault`'S KEY ROW `since_tick`, when the chain recorded one.
+    #[must_use]
+    pub fn vault_coin_key(&self, vault: u32, since_tick: u64, coin: u32) -> Option<[u8; 32]> {
+        self.vault_coin_keys.get(&(vault, since_tick))?.iter().find(|(c, _)| *c == coin).map(|(_, k)| *k)
+    }
+
+    /// ⭐ B4-LANE — WHAT A ROW'S MEMBERS SIGN TO RECORD A COIN'S THRESHOLD KEY: the vault, the row (its `since_tick`), the coin ledger
+    /// kind, the 32-byte group key their own key generation produced, and the key record's pre-state (`vault_keys_digest`), so a
+    /// signature names exactly one key for exactly this record.
+    #[must_use]
+    pub fn vault_coin_key_msg(&self, vault: u32, since_tick: u64, coin: u32, key: &[u8; 32]) -> Vec<u8> {
+        let mut m = crate::pqauth::node_statement(b"musdm.peg.vault-coin-key.v1");
+        m.extend_from_slice(&vault.to_le_bytes());
+        m.extend_from_slice(&since_tick.to_le_bytes());
+        m.extend_from_slice(&coin.to_le_bytes());
+        m.extend_from_slice(key);
+        m.extend_from_slice(&self.vault_keys_digest(vault));
+        m
+    }
+
+    /// ⭐ B4-LANE — THE DOOR FOR A COIN KEY (`vault_key_tx::VaultKeyHeader::CoinKey`), judged against THIS node's seats and record:
+    /// the row is the vault's CURRENT key and its members are the vault's seats now (the set that ran the generation), the coin is a
+    /// coin ledger the table lists, no key is recorded for that coin on that row (a second is a Replay: one key per row and coin,
+    /// for ever), the key is not the zero point's encoding, and two thirds of the vault's bond signed the same key.
+    /// §9.6: (3) no value moves (a key names where a coin is held; deposits still need the watcher and the deposit door); (4) a
+    /// replay is refused by the record itself; (5) one tally; (7) one key a coin a row, at most `VAULT_KEYS_ALIVE_MAX` rows a vault;
+    /// (8) (c) a threshold of keys: a key a minority generated, or one handed to the signers, is not two thirds of bond.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_vault_coin_key(&self, vault: u32, since_tick: u64, coin: u32, key: &[u8; 32], quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, attestors: &[MintAttestor]) -> PegOutcome {
+        let Some((vq, _)) = quorum.vault(vault) else { return PegOutcome::BadRequest };
+        let Some(row) = self.vault_key_current(vault).filter(|k| k.since_tick == since_tick) else { return PegOutcome::BadRequest };
+        let mut seated: Vec<[u8; 32]> = vq.members.iter().map(|(id, _)| *id).collect();
+        seated.sort_unstable();
+        if row.members != seated || crate::bridge_assets::by_coin_ledger(coin).is_none() || *key == [0u8; 32] {
+            return PegOutcome::BadRequest;
+        }
+        if self.vault_coin_key(vault, since_tick, coin).is_some() {
+            return PegOutcome::Replay;
+        }
+        if !threshold_ok(&vq, verifier, &self.vault_coin_key_msg(vault, since_tick, coin, key), attestors) {
+            return PegOutcome::InsufficientThreshold;
+        }
+        PegOutcome::ConfidentialPublished
+    }
+
+    /// ⭐ B4-LANE — RECORD A COIN KEY at the fold of the block that carries it. A rejection moves nothing.
+    /// CHAIN-OBJECT: the `Class::VaultKey` object (its `CoinKey` header) the block carries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vault_coin_key_set(&mut self, vault: u32, since_tick: u64, coin: u32, key: &[u8; 32], quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, attestors: &[MintAttestor]) -> PegOutcome {
+        let verdict = self.check_vault_coin_key(vault, since_tick, coin, key, quorum, verifier, attestors);
+        if !matches!(verdict, PegOutcome::ConfidentialPublished) {
+            return verdict;
+        }
+        self.vault_coin_keys.entry((vault, since_tick)).or_default().push((coin, *key));
+        PegOutcome::ConfidentialMinted
+    }
+
     /// ⭐ R5 (spec §3f.2) — WHEN VAULT `vault` LAST MIXED, in chain ticks; 0 when it never did (or holds no key).
     #[must_use]
     pub fn vault_mixed_tick(&self, vault: u32) -> u64 {
@@ -6426,6 +8008,10 @@ impl PegLedger {
         if tick < k.replaced_tick.unwrap_or(u64::MAX).saturating_add(window_ticks) {
             return PegOutcome::BadRequest; // its handed-out addresses may still be paid
         }
+        // ⭐ A-F362: a key an open slot still needs (its members answer for the part's cancel, or the part may still be paid to it)
+        if self.vault_part_holds_row(vault, since_tick) {
+            return PegOutcome::BadRequest;
+        }
         if !threshold_ok(&vq, verifier, &self.vault_key_retire_msg(vault, since_tick), attestors) {
             return PegOutcome::InsufficientThreshold;
         }
@@ -6441,6 +8027,8 @@ impl PegLedger {
         if !matches!(verdict, PegOutcome::ConfidentialPublished) {
             return verdict;
         }
+        // B4-LANE: a retired row's coin keys leave with it (no key outlives the row that names its members)
+        self.vault_coin_keys.remove(&(vault, since_tick));
         if let Some(keys) = self.vault_keys.get_mut(&vault) {
             if let Some(i) = keys.iter().position(|k| k.since_tick == since_tick && k.replaced_tick.is_some()) {
                 keys.remove(i);
@@ -6461,14 +8049,62 @@ impl PegLedger {
     /// reserve small enough that an ordinary sweep fee is more than a hundredth of it can still book that fee.
     #[must_use]
     pub fn reserve_cost_floor(ledger: u32) -> Option<u64> {
-        match ledger_asset_checked(ledger)? {
-            NATIVE_PEG_ASSET_ID => Some(100_000),
-            XMR_PEG_ASSET_ID => Some(10_000_000_000),
-            _ => None,
-        }
+        // USDM-ANY-COIN: the coin's row decides (Bitcoin 100,000 sats and Monero 0.01 XMR, unchanged), for its USDm ledger and,
+        // A-F356, its coin ledger; a reserved slot backs nothing, so it books no reserve cost
+        Self::reserve_cost_row(ledger).map(|c| c.reserve_cost_floor)
     }
     /// Past the floor, one cost is at most one part in this many of the reserve it leaves.
     pub const RESERVE_COST_DIVISOR: u128 = 100;
+
+    /// ⛔ A-F356 — THE COIN whose custody a ledger's reserve costs are paid from: the row of a bridge coin's USDm ledger or of its
+    /// coin ledger, both held in the coin's atoms by the same vault. `None` for any other ledger (a reserved slot, SAT): it
+    /// books no reserve cost.
+    #[must_use]
+    pub fn reserve_cost_row(ledger: u32) -> Option<&'static crate::bridge_assets::BridgeCoin> {
+        let asset = ledger_asset_checked(ledger)?;
+        crate::bridge_assets::by_psm_ledger(asset).or_else(|| crate::bridge_assets::by_coin_ledger(asset))
+    }
+
+    /// ⛔ A-F356 — THE LEDGER A FOREIGN MOVE'S ONE-TIME ID IS KEYED UNDER: the coin's USDm ledger in the same vault, for its coin
+    /// ledger and for itself, so one move's fee is booked once whichever of the coin's two ledgers books it. Any other ledger
+    /// keys itself, and a USDm ledger keys the bytes every cost was keyed under before.
+    #[must_use]
+    pub fn reserve_cost_once_ledger(ledger: u32) -> u32 {
+        match Self::reserve_cost_row(ledger).and_then(|c| c.psm_ledger) {
+            Some(psm) => vault_ledger(ledger_vault(ledger), psm),
+            None => ledger,
+        }
+    }
+
+    /// ⛔ A-F356 — DOES A RESERVE OF `reserve` ON `ledger` TAKE A FOREIGN FEE OF `cost`: what the cost door and the custodian's
+    /// prove accept ([`Self::check_reserve_cost`], [`Self::prove_reserve_cost_from`]): a ledger that books costs, a fee above
+    /// zero that the reserve covers, and past the coin's floor at least [`Self::RESERVE_COST_DIVISOR`] times the fee left.
+    #[must_use]
+    pub fn reserve_cost_fits(ledger: u32, reserve: u128, cost: u64) -> bool {
+        let (Some(floor), Some(left)) = (Self::reserve_cost_floor(ledger), reserve.checked_sub(u128::from(cost))) else { return false };
+        cost > 0 && (cost <= floor || u128::from(cost).checked_mul(Self::RESERVE_COST_DIVISOR).is_some_and(|cap| left >= cap))
+    }
+
+    /// ⛔ A-F356 — DOES A BOOKED COST OF LEDGER ASSET `asset` BECOME THE BONDERS' DEBT (R6)? A USDm ledger's does: the debt's
+    /// repayment retires USDm, which restores exactly that ledger's ratio. A coin ledger's does not: it books a fee only from
+    /// the coins it holds above its notes ([`Self::reserve_cost_keeps_par`]), money no note claims, so nothing is owed back.
+    /// Retiring USDm would never reach the coin notes anyway. Decided here by the ledger's kind, never by whether a price
+    /// happens to stand under its id.
+    #[must_use]
+    pub fn reserve_cost_raises_debt(asset: u32) -> bool {
+        crate::bridge_assets::by_coin_ledger(asset).is_none()
+    }
+
+    /// ⛔ A-F356 v3 — DOES A COST OF `cost` ON LEDGER ASSET `asset`, OPENED AT `open`, LEAVE EVERY NOTE BACKED? R6: a custody
+    /// cost is never paid by a reserve, a pool or a user's note (Codex REVIEW 39255546d2ea67ba, 7e73ce2f2's finding). A coin
+    /// ledger's notes are claims on the coin at [`COIN_RATIO_BPS`], so its cost comes only out of the coins above them: what
+    /// is left must still back every note at that ratio. A USDm ledger's cost is bounded by its over-collateral and repaid by
+    /// the bonders' debt, so it is not this rule's to refuse.
+    #[must_use]
+    pub fn reserve_cost_keeps_par(asset: u32, open: (u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4), cost: u64) -> bool {
+        crate::bridge_assets::by_coin_ledger(asset).is_none()
+            || open.0.checked_sub(u128::from(cost)).and_then(|left| left.checked_mul(10_000)).zip(open.2.checked_mul(u128::from(COIN_RATIO_BPS))).is_some_and(|(left, owed)| left >= owed)
+    }
 
     /// The public blind a cost's amount is committed under (a public amount: every node recomputes the commitment).
     pub const RESERVE_COST_BLIND: crate::spend_frontier::Digest4 = usdm_decider::poseidon2_compress::lanes_of_const(&[0x7573_646d_7273_7663, 0x636f_7374_5f62_6c64]);
@@ -6479,12 +8115,13 @@ impl PegLedger {
         usdm_decider::confidential_solvency::solvency_commit_256(u256_from_u128(amount), Self::RESERVE_COST_BLIND)
     }
 
-    /// The one-time id a cost retires: its ledger and the foreign transaction whose fee it books — the spent set
-    /// refuses a second object for the same foreign transaction (`chain_object::object_own_nullifiers`).
+    /// The one-time id a cost retires: its coin's USDm ledger ([`Self::reserve_cost_once_ledger`], A-F356) and the foreign
+    /// transaction whose fee it books — the spent set refuses a second object for the same foreign transaction on either of
+    /// the coin's two ledgers (`chain_object::object_own_nullifiers`).
     #[must_use]
     pub fn reserve_cost_key(ledger: u32, txid: &[u8; 32]) -> [u8; 32] {
         let mut h = blake3::Hasher::new_derive_key("MonerousD reserve cost v1");
-        h.update(&ledger.to_le_bytes());
+        h.update(&Self::reserve_cost_once_ledger(ledger).to_le_bytes());
         h.update(txid);
         *h.finalize().as_bytes()
     }
@@ -6552,7 +8189,8 @@ impl PegLedger {
     ) -> Option<(crate::spend_frontier::Digest4, Vec<u8>, Vec<u8>, (u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4))> {
         use usdm_decider::confidential_solvency as cs;
         let floor = Self::reserve_cost_floor(ledger)?;
-        if cost == 0 {
+        // ⛔ A-F356 v3: never a cost a coin ledger's notes would pay
+        if cost == 0 || !Self::reserve_cost_keeps_par(ledger_asset_checked(ledger)?, open, cost) {
             return None;
         }
         let after = Self::opening_after_reserve_cost(open, cost, txid)?;
@@ -6659,10 +8297,10 @@ impl PegLedger {
     /// than one vault, the vault's own beside them.
     #[must_use]
     pub fn signer_ids_suffice(quorum: &dyn BondQuorum, vault: u32, alone: bool, burn: bool, ids: &[[u8; 32]]) -> bool {
-        if vault >= quorum.vault_count() {
+        if !quorum.has_vault(vault) {
             return false;
         }
-        if quorum.vault_count() <= 1 {
+        if !quorum.own_signers_needed(vault) {
             return quorum_weight_met(quorum, ids);
         }
         let own = quorum.vault(vault).is_some_and(|(q, _)| quorum_weight_met(&q, ids));
@@ -6688,7 +8326,7 @@ impl PegLedger {
         verifier: &dyn PqVerifier,
         attestors: &[MintAttestor],
         unit: Option<&crate::debt_units::UnitTerms>,
-    ) -> Result<[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2], PegOutcome> {
+    ) -> Result<CoverPosts, PegOutcome> {
         if self.confidential_deposit_ids.contains(&deposit_id) {
             return Err(PegOutcome::Replay); // this deposit already minted — never twice
         }
@@ -6742,6 +8380,8 @@ impl PegLedger {
         quorum: &dyn BondQuorum,
         verifier: &dyn PqVerifier,
         attestors: &[MintAttestor],
+        // ⭐ B4: the epoch the burn's spend states
+        tag_epoch: u64,
     ) -> PegOutcome {
         let verdict = self.check_peg_out_psm(
             usdm_nullifier,
@@ -6756,6 +8396,7 @@ impl PegLedger {
             quorum,
             verifier,
             attestors,
+            tag_epoch,
         );
         let posts = match verdict {
             Ok(p) => p,
@@ -6794,8 +8435,10 @@ impl PegLedger {
         quorum: &dyn BondQuorum,
         verifier: &dyn PqVerifier,
         attestors: &[MintAttestor],
+        // ⭐ B4: the epoch the burn's spend states
+        tag_epoch: u64,
     ) -> PegOutcome {
-        match self.check_peg_out_psm(usdm_nullifier, carrier_bytes, new_reserve_commit, new_minted_commit, redeem_commit, proposal_nonce, leaf_commit, change_owner, change_cm, quorum, verifier, attestors) {
+        match self.check_peg_out_psm(usdm_nullifier, carrier_bytes, new_reserve_commit, new_minted_commit, redeem_commit, proposal_nonce, leaf_commit, change_owner, change_cm, quorum, verifier, attestors, tag_epoch) {
             Ok(_) => PegOutcome::ConfidentialPublished,
             Err(o) => o,
         }
@@ -6884,10 +8527,12 @@ impl PegLedger {
     }
 
     pub fn burn_signed(vault: u32, quorum: &dyn BondQuorum, verifier: &dyn PqVerifier, msg: &[u8], attestors: &[MintAttestor]) -> bool {
-        if vault >= quorum.vault_count() {
+        // CHAIN-OBJECT: the burn object the block carries; this tallies its signatures against the chain-derived validator set
+        if !quorum.has_vault(vault) {
             return false;
         }
-        if quorum.vault_count() <= 1 {
+        // A-F224: a twin's burn is its own two thirds' (it pays from its own ledgers), on a one-vault chain too
+        if !quorum.own_signers_needed(vault) {
             return threshold_ok(quorum, verifier, msg, attestors);
         }
         quorum.vault(vault).is_some_and(|(own, _)| threshold_ok(&own, verifier, msg, attestors))
@@ -6910,7 +8555,9 @@ impl PegLedger {
         quorum: &dyn BondQuorum,
         verifier: &dyn PqVerifier,
         attestors: &[MintAttestor],
-    ) -> Result<Option<[(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4); 2]>, PegOutcome> {
+            // ⭐ B4: the epoch the burn's spend states (the object header's `tag_epoch`)
+        tag_epoch: u64,
+    ) -> Result<Option<CoverPosts>, PegOutcome> {
         if self.spent_burns.contains(&usdm_nullifier) {
             return Err(PegOutcome::Replay); // this USDm note already burned — never twice
         }
@@ -6936,7 +8583,7 @@ impl PegLedger {
         // ⭐ B15: the object's proofs — the committed burn destroys exactly what the burn-bound solvency carrier retires
         // CHAIN-OBJECT: the `Class::PegOut` object the block carries — this is that object's verify (it mutates nothing;
         // the apply follows it in `peg_out_confidential`, at the fold of the block that carries the object)
-        if !proofs.burn_verifies(&usdm_nullifier, leaf_commit, change_cm) {
+        if !proofs.burn_verifies(&usdm_nullifier, leaf_commit, change_cm, tag_epoch) {
             return Err(PegOutcome::BadRequest); // not a burn of the signed note into the signed change, of the committed amount
         }
         // §19.5b: the two-ledger cover (no drain on either ledger, retiring exactly this burn), or reject
@@ -7265,7 +8912,7 @@ impl PegLedger {
         let ratio = self.ledger_ratio_bps(asset_id)?;
         // a vault's ledger is liquidated under its ASSET's mark and guard
         let asset_id = ledger_asset_checked(asset_id)?;
-        let mark = self.price_marks.get(&asset_id)?.price;
+        let mark = self.price_marks.get(&price_mark_id(asset_id))?.price;
         // §BR-4 (spec §1 item 7): a liquidation step uses the 10-minute mark, REFUSED while it strays more than
         // LIQ_TWAP_BAND_BPS from the 7-day average UNLESS the move has persisted for the guard's hour (`mark_guard`) — one
         // epoch's outlier cannot trigger a cascade; a real crash is liquidated one hour after it crosses the band. Before any
@@ -7597,6 +9244,23 @@ mod tests {
     use crate::pqauth::MlDsaVerifier;
     use crate::validator::ValidatorSet;
 
+    #[test]
+    fn public_genesis_pool_words_are_independent_copies() {
+        use usdm_decider::confidential_solvency::solvency_commit_256;
+        let expected = PoolWords {
+            t: solvency_commit_256([0; 4], GENESIS_POOL_T_BLIND),
+            p: solvency_commit_256(POOL_P_SCALE, GENESIS_POOL_P_BLIND),
+            s: solvency_commit_256([0; 4], GENESIS_POOL_S_BLIND),
+            epoch: 0,
+        };
+        let mut first = PoolWords::genesis();
+        assert_eq!(first, expected);
+        first.epoch += 1;
+        first.t[0] ^= 1;
+        assert_ne!(first, PoolWords::genesis());
+        assert_eq!(PoolWords::genesis(), expected);
+    }
+
     // #75 brick 3d: the node's CONFIDENTIAL peg-in verify gate — the node VERIFIES a WHIR-BOUND peg-in carrier
     // over HIDDEN 256-bit amounts (never recomputing supply), against ITS OWN persisted commitments. A valid
     // 150% mint verifies + advances the digest; a proof for a DIFFERENT claimed new state rejects; an over-mint
@@ -7642,6 +9306,94 @@ mod tests {
             "over-mint is UNPROVABLE — the confidential gate is fail-closed"
         );
         let _ = cs::u256_from_u64(0);
+    }
+
+    /// ⭐ USDM-ANY-COIN (owner 2026-12-13: "allow ether, sol and zcash to be swapped to usdm directly"; "simple like adding more
+    /// supported assets") — EVERY ROW OF THE COIN TABLE WITH A USDm LEDGER MINTS AT 150 % ON ITS OWN SLOT, read from the table and
+    /// nothing else: Ether, SOL and Zcash are among them; a deposit on each proves the one cover over all eight slots, a PEER that
+    /// holds only the chain's pairs verifies and applies it, only that coin's slot moved (every other slot's opening is what it
+    /// was), the mover's ledger is priced by its own row's mark, and one atom of over-mint is unprovable on every one of them.
+    /// TWO-PARTY-REVIEWED: the custodian proves from its openings; the peer is a separate ledger that never saw them and decides
+    /// from the blob and the chain's pairs alone — what every node's fold does.
+    #[test]
+    fn usdm_any_coin_every_usdm_row_mints_at_150_percent_on_its_own_slot_and_a_peer_applies_it() {
+        let usdm_rows: Vec<&crate::bridge_assets::BridgeCoin> = crate::bridge_assets::COINS.iter().filter(|c| c.psm_ledger.is_some()).collect();
+        let tickers: Vec<&str> = usdm_rows.iter().map(|c| c.ticker).collect();
+        for want in ["BTC", "XMR", "ETH", "SOL", "ZEC"] {
+            assert!(tickers.contains(&want), "⛔ {want} does not mint USDm directly (USDm rows: {tickers:?})");
+        }
+        let l = usdm_decider::poseidon2_compress::lanes_of;
+        for row in usdm_rows {
+            let id = row.psm_ledger.expect("filtered");
+            let slot = BRIDGE_LEDGERS.iter().position(|x| *x == id).expect("⛔ a USDm row's ledger has no cover slot");
+            assert_eq!(price_mark_id(id), row.price_mark, "{}: its ledger is priced by its row's mark", row.ticker);
+            let (custodian, openings) = super::ledger_at_for_test(15_000, 0, l(&[1, 2, 3, 4]), 0, l(&[5, 6, 7, 8]));
+            let mut peer = custodian.clone();
+            let d = l(&[40, slot as u64, 1, 1]);
+            let started = std::time::Instant::now();
+            let (blob, hr, hm, after) = custodian
+                .orchestrate_cover(true, id, &openings, 1_500, 1_000, &d, &d, None)
+                .unwrap_or_else(|| panic!("⛔ {}: a 150 % deposit on its own ledger did not prove", row.ticker));
+            let posts = peer
+                .verify_cover(true, &blob, (hr, hm), PegLedger::mint_delta_commit(1_000, d), None)
+                .unwrap_or_else(|| panic!("⛔ {}: the peer refused an honest cover", row.ticker));
+            peer.apply_cover(&posts);
+            for (j, (o, a)) in openings.iter().zip(after.iter()).enumerate() {
+                if j == slot {
+                    assert_eq!((a.0, a.2), (1_500, 1_000), "{}: its slot holds the deposit and the mint", row.ticker);
+                } else {
+                    assert_eq!((a.0, a.2), (o.0, o.2), "⛔ {}: slot {j} moved on another coin's deposit", row.ticker);
+                }
+                assert_eq!(peer.psm_commits(BRIDGE_LEDGERS[j]).map(|c| (c.0, c.1)), Some(posts[j]), "{}: the peer stands on slot {j}'s post pair", row.ticker);
+                assert_eq!(PegLedger::commits_of_opening(a.0, a.1, a.2, a.3), posts[j], "{}: the custodian's opening of slot {j} opens it", row.ticker);
+            }
+            assert!(
+                custodian.orchestrate_cover(true, id, &openings, 1_500, 1_001, &d, &d, None).is_none(),
+                "⛔ {}: one atom of USDm past 150 % proved",
+                row.ticker
+            );
+            eprintln!("[usdm-any-coin] {} mints on slot {slot} (ledger {id}): {} B cover, {} ms", row.ticker, blob.len(), started.elapsed().as_millis());
+        }
+    }
+
+    /// ⭐ USDM-ANY-COIN ROUTING (Codex REFUTE 2026-12-13): the kind a USDm cash-out seals is its destination row's, and custody's
+    /// one release decider (`peg_out_release`, read by propose, attest and the request act) prices it at THAT coin's mark on
+    /// THAT coin's ledger. Before: every non-Monero USDm burn sealed `ticket:btc`, so a $10 cash-out to an Ether address was
+    /// priced as Bitcoin. Each coin is marked at a different price here, so a burn priced on any other coin's mark is caught.
+    #[test]
+    fn usdm_any_coin_a_usdm_cash_out_is_priced_at_its_own_coins_mark_never_bitcoins() {
+        let (custodians, vs) = quorum();
+        let mut peg = PegLedger::genesis(15_000);
+        let s = crate::liquidation::PRICE_SCALE;
+        // a different price per coin (USD per atom × PRICE_SCALE); each row's mark is keyed at its row's `price_mark`
+        let marks: [(&str, u128); 5] = [("BTC", 60_000 * s), ("XMR", 15_000), ("ETH", 3_000 * s), ("SOL", 150 * s), ("ZEC", 40 * s)];
+        for (t, price) in marks {
+            let row = crate::bridge_assets::by_ticker(t).expect("a USDm row");
+            let quotes: Vec<crate::price_mark_tx::PriceQuote> = custodians
+                .iter()
+                .map(|c| {
+                    let a = c.attest(&PegLedger::price_mark_msg(1, row.price_mark, price));
+                    crate::price_mark_tx::PriceQuote { price, pubkey: a.pubkey, sig: a.sig }
+                })
+                .collect();
+            assert_eq!(peg.mark_price_attested(1, row.price_mark, &quotes, &vs, &MlDsaVerifier), PegOutcome::PriceMarked(price), "{t} marked");
+        }
+        let burn = u128::from(crate::peg_pool::USD_DENOMS[1]);
+        for (t, price) in marks {
+            let row = crate::bridge_assets::by_ticker(t).expect("a USDm row");
+            let slot = crate::cashout_ticket::request_slot(row);
+            let want = burn * s / price;
+            assert!(want > 0, "{t}: the rung buys some atoms");
+            assert_eq!(peg.peg_out_release(burn, &slot), Some(want), "⛔ {t}'s USDm cash-out ({slot}) is not priced at {t}'s own mark");
+            for (other, p) in marks.iter().filter(|(o, _)| *o != t) {
+                assert_ne!(Some(burn * s / p), Some(want), "CALIBRATION: {t} and {other} are marked apart");
+            }
+        }
+        assert_ne!(
+            peg.peg_out_release(burn, crate::cashout_ticket::KIND_ETH),
+            peg.peg_out_release(burn, crate::cashout_ticket::KIND_BTC),
+            "⛔ a USDm cash-out owed in Ether released Bitcoin's amount"
+        );
     }
 
     // CUSTODIAN ORCHESTRATION — the node builds the confidential mint/redeem carrier FROM ITS OWN OPENING (the
@@ -7712,7 +9464,7 @@ mod tests {
             "REDEEM floor defaults to 100% — the true-solvency line"
         );
         let (xr, xm) = psm_genesis_blinds(XMR_PEG_ASSET_ID);
-        let o0 = [(0u128, GENESIS_PEG_RESERVE_BLIND, 0u128, GENESIS_PEG_MINTED_BLIND), (0u128, xr, 0u128, xm)];
+        let o0 = super::slots_with(0, [(0u128, GENESIS_PEG_RESERVE_BLIND, 0u128, GENESIS_PEG_MINTED_BLIND), (0u128, xr, 0u128, xm)]);
         let d0 = usdm_decider::poseidon2_compress::lanes_of(&[0xd0, 0, 0, 3]);
         let (carrier, new_rc, new_mc, o1) = peg
             .orchestrate_cover(true, NATIVE_PEG_ASSET_ID, &o0, 3_000, 2_000, &d0, &d0, None)
@@ -7982,7 +9734,7 @@ mod tests {
                 &[0xb7u8; 32], &[0u8; 32], out_lc, &[0u8; 32], &out_cm,
                 &vs,
                 &MlDsaVerifier,
-                &out_att
+                &out_att, 0
             ),
             PegOutcome::ConfidentialRedeemed
         ));
@@ -8061,10 +9813,21 @@ mod tests {
         let rule = f.a.liquidation_rule(NATIVE_PEG_ASSET_ID).expect("the PSM has a rule at the chain's mark");
         let plan = plan_liquidation(&f.open, &rule).expect("CALIBRATION: the PSM is due at this mark and the pool covers it");
         let [retired_commit, seized_commit, new_reserve_commit, new_minted_commit, new_pool_t, new_pool_p, new_pool_s] = plan.commits(&f.open);
+        // FIXTURE-DEFECT (lane o1, 2026-11-30): this built the close with an arbitrary id (`[id; 32]`, epoch 1), which the
+        // door has refused as `Replay` since A-F114 went live (b23ffff5, 2026-11-22: under `canon_live` a close is valid
+        // only with THE id of the PSM's state now, `liquidation_close_id_now`, the id `Node::due_liquidation` builds
+        // with). MEASURED 2026-11-30 on main 075a941f and on the upgrade branch: all five pins that build here answered
+        // `Replay` at their first apply, so no unit pin proved a liquidation under the live rule. The fixture builds what
+        // the production trigger builds; the legacy arm keeps the caller's id. No assertion is changed.
+        let (position_id, epoch_id) = if crate::params::canon_live() {
+            f.a.liquidation_close_id_now(NATIVE_PEG_ASSET_ID).expect("CALIBRATION: a marked PSM has a close id")
+        } else {
+            ([id; 32], 1)
+        };
         let h = crate::liquidation_tx::LiquidationHeader {
-            epoch_id: 1,
+            epoch_id,
             asset_id: NATIVE_PEG_ASSET_ID,
-            position_id: [id; 32],
+            position_id,
             retired_commit,
             seized_commit,
             new_reserve_commit,
@@ -8173,6 +9936,11 @@ mod tests {
         // a SECOND close (fresh id, fresh signatures over the ADVANCED state) of legs proven against the OLD state
         let mut again = h;
         again.position_id = [0xC9; 32];
+        if crate::params::canon_live() {
+            // the fresh id a second close of the ADVANCED state carries under the live rule (see `build_v2`): with any
+            // other id the door answers `Replay` before it reads a leg, and this case is about the legs
+            (again.position_id, again.epoch_id) = f.a.liquidation_close_id_now(NATIVE_PEG_ASSET_ID).expect("a close id");
+        }
         let again_att = attest(&f.custodians, &f.a.liquidation_attest_msg(&again).expect("msg"));
         let after = (f.a.reserve_commit(), f.a.minted_commit(), f.a.pool_census());
         assert_eq!(f.a.liquidate_confidential(&again, &legs, &vs, &MlDsaVerifier, &again_att), PegOutcome::BadRequest, "⛔ seized twice");
@@ -8230,7 +9998,7 @@ mod tests {
     // Every pin here has TWO parties: the custodian's ledger A, which proves, and a peer's ledger B, built on its own, which
     // verifies and applies the same bytes. Every assertion of a transition is on what B holds.
 
-    type Opening2 = [(u128, crate::spend_frontier::Digest4, u128, crate::spend_frontier::Digest4); 2];
+    type Opening2 = CoverOpenings;
 
     /// `n` custodians bonded 5,000 each (all active from height 0, so seniority is id order), on a genesis ledger where SAT
     /// is marked at two USDm atomic per SAT atomic: a repayment floor of one for one after the haircut.
@@ -8272,9 +10040,11 @@ mod tests {
 
     /// What a vault's custodian holds before anything moved its bridge ledgers: zero under each ledger's own genesis blinds.
     fn vault_genesis_openings(v: u32) -> Opening2 {
-        let l = bridge_ledgers_of(v);
-        let ((br, bm), (xr, xm)) = (psm_genesis_blinds(l[0]), psm_genesis_blinds(l[1]));
-        [(0, br, 0, bm), (0, xr, 0, xm)]
+        // USDM-ANY-COIN: every bridge slot
+        bridge_ledgers_of(v).map(|id| {
+            let (r, m) = psm_genesis_blinds(id);
+            (0, r, 0, m)
+        })
     }
 
     fn sign_all(who: &[&Custodian], msg: &[u8]) -> Vec<MintAttestor> {
@@ -8300,7 +10070,8 @@ mod tests {
         // party A: the custodian's ledger (it proves). party B: a peer's, built on its own (it verifies and applies).
         let a = PegLedger::genesis(15_000);
         let mut b = PegLedger::genesis(15_000);
-        for bad in [VAULT_LEDGER_BIT, VAULT_LEDGER_BIT | 1, VAULT_LEDGER_BIT | (1 << 8) | 4, VAULT_LEDGER_BIT | (1 << 8) | 0xff] {
+        // (kind 4 is Ether's coin ledger, a custody kind since B3: the stray kind is 13, which no ledger names)
+        for bad in [VAULT_LEDGER_BIT, VAULT_LEDGER_BIT | 1, VAULT_LEDGER_BIT | (1 << 8) | 13, VAULT_LEDGER_BIT | (1 << 8) | 0xff] {
             assert!(!is_vault_ledger(bad) && ledger_asset_checked(bad).is_none(), "⛔ {bad:#x} read as a ledger");
             assert!(!PegLedger::is_bridge_ledger(bad) && !PegLedger::is_coin_ledger(bad) && b.psm_commits(bad).is_none() && b.reference_price(bad).is_none(), "⛔ a malformed composite has a class, a pair or a price");
         }
@@ -8358,6 +10129,153 @@ mod tests {
     /// the authority, signed by two thirds of the whole set. The burn mirror: the paying vault's own quorum carries its
     /// burn; another vault's does not; the burn cannot be re-pointed at another vault's ledgers; and a vault that took
     /// nothing in proves no release.
+    /// ⭐ B3-AUTH PIN — A VAULT'S COINS SHARE ONE BOUND: with every price one for one (the fixture), vault 1's figure is 26,667 and its
+    /// coin half 13,333. Bitcoin alone may stand behind 13,000 (the equal share it replaces allowed 3,333 with four coin ledgers); a coin
+    /// that holds nothing takes no room, so adding SOL at zero changes nothing; Bitcoin and Monero together past the half do not hold;
+    /// an id that is no coin ledger is refused. LYING: a coin that holds something with no price is NOT "holds" (unknown).
+    /// TWO-PARTY-REVIEWED: a pure function of the ledger's public prices and the custodian's own openings; it bounds no door alone
+    /// (coin deposits are signed by the whole set), so its cross-node claim is the coin ride's when one is built.
+    #[test]
+    fn b3_auth_a_vaults_coins_share_one_bound_and_a_new_coin_shrinks_none() {
+        let (custodians, vs_a, mut a) = vault_fixture(24);
+        let _ = custodians;
+        // the coin ledgers on the chain, as a chain that launched its pools holds them from its first block (node/persist.rs: the
+        // fixture registered none, so the precondition read the whole figure — 13,333 — and this pin was red on base f4259d365)
+        for id in COIN_LEDGERS {
+            a.register_wrapped_asset(id, COIN_RATIO_BPS);
+        }
+        let (_, forfeit1) = crate::psm::BondQuorum::vault(&vs_a, 1).expect("vault 1 exists");
+        let unpriced = a.clone();
+        for row in crate::bridge_assets::COINS {
+            a.set_price_mark_for_test(row.price_mark, crate::liquidation::PRICE_SCALE, 1);
+        }
+        // RULE CHANGED (BRIDGE-COVER COVER-VAULT, lane o1 2026-12-02): both halves read the repayment value ÷ M (M = 2× at the fixture's
+        // flat prices): 26,667 → 13,333 covered → a USDm half of 6,666 and a coin half of 6,666
+        assert_eq!(a.vault_authority_usdm(forfeit1), Some(13_333 / 2), "PRECONDITION: the USDm half, with coin ledgers on the chain");
+        assert_eq!(a.vault_coin_bound_holds(forfeit1, &[(COIN_BTC_ASSET_ID, 6_600)]), Some(true), "Bitcoin alone may use the whole coin half");
+        assert_eq!(a.vault_coin_bound_holds(forfeit1, &[(COIN_BTC_ASSET_ID, 6_600), (COIN_SOL_ASSET_ID, 0), (COIN_ETH_ASSET_ID, 0)]), Some(true), "⛔ a coin holding nothing took room");
+        assert_eq!(a.vault_coin_bound_holds(forfeit1, &[(COIN_BTC_ASSET_ID, 5_000), (COIN_XMR_ASSET_ID, 1_667)]), Some(false), "⛔ two coins past the half held");
+        assert_eq!(a.vault_coin_bound_holds(forfeit1, &[(COIN_BTC_ASSET_ID, 5_000), (COIN_XMR_ASSET_ID, 1_666)]), Some(true), "two coins exactly at the half hold");
+        assert_eq!(a.vault_coin_bound_holds(forfeit1, &[(NATIVE_PEG_ASSET_ID, 0)]), None);
+        assert_eq!(a.vault_coin_bound_holds(forfeit1, &[(NATIVE_PEG_ASSET_ID, 1)]), None, "⛔ a USDm ledger read as a coin");
+        let mut fractional = a.clone();
+        let row = crate::bridge_assets::by_coin_ledger(COIN_BTC_ASSET_ID).expect("Bitcoin row");
+        let price = crate::liquidation::PRICE_SCALE + 1;
+        fractional.set_price_mark_for_test(row.price_mark, price, 1);
+        assert_eq!(fractional.coin_reference_price(row.coin_ledger), Some(price));
+        assert_eq!(fractional.vault_coin_bound_holds(forfeit1, &[(row.coin_ledger, 6_665)]), Some(true));
+        assert_eq!(fractional.vault_coin_bound_holds(forfeit1, &[(row.coin_ledger, 6_666)]), Some(false),
+            "even the last fractional unit of liability must fit");
+        unprice_fixtures_for_test();
+        assert_eq!(unpriced.vault_coin_bound_holds(forfeit1, &[(COIN_BTC_ASSET_ID, 1)]), None, "⛔ an unpriced chain's coins read as holding");
+    }
+
+    #[test]
+    fn native_liability_uses_the_higher_live_or_closed_price_for_every_coin() {
+        for row in crate::bridge_assets::COINS {
+            let mut peg = PegLedger::new(15_000);
+            assert!(peg.price_history.entry(row.price_mark).or_default().fold(1, 20_000));
+            assert_eq!(peg.coin_reference_price(row.coin_ledger), None);
+            for (mark, expected) in [(30_000, Some(30_000)), (10_000, Some(20_000)), (0, None)] {
+                peg.set_price_mark_for_test(row.price_mark, mark, 2);
+                assert_eq!(peg.coin_reference_price(row.coin_ledger), expected);
+            }
+        }
+    }
+
+    /// ⭐ A-F224 — ONE BOND AT LAUNCH, ORIGIN DARK: A LIVE FOUNDER-FREE TWIN CARRIES A DEPOSIT ON ITS OWN WORD, AND A TWIN
+    /// THAT IS NOT LIVE DOES NOT. Three custodians, the founding bond heavy (100,000 beside 5,000 and 5,000): the seated vault
+    /// is all three, its twin the two others. On the peer B: the twin's two members sign its deposit under its own ride →
+    /// published, with the founder's signature nowhere; one of them alone → under two thirds; the founder alone → it is no
+    /// member of the twin. Once the others carry two thirds (three equal bonds, no heavy member) the twin is not live and the
+    /// same signers and ride are refused as a vault under half strength.
+    #[test]
+    fn twin_a_live_founder_free_twin_carries_a_deposit_on_its_own_word_and_a_twin_not_live_does_not() {
+        let l = usdm_decider::poseidon2_compress::lanes_of;
+        crate::custody_vaults::TEST_CUT_LIVE.with(|c| c.set(true));
+        let custodians: Vec<Custodian> = (0..3u64)
+            .map(|i| {
+                let mut seed = [0x7au8; 32];
+                seed[..8].copy_from_slice(&i.to_le_bytes());
+                Custodian::generate(&seed)
+            })
+            .collect();
+        let party = |bonds: &[u128]| {
+            let mut vs = ValidatorSet::new();
+            for (c, w) in custodians.iter().zip(bonds) {
+                vs.admit(c.id(), *w, 0).unwrap();
+            }
+            vs.import_custody_seats(custodians.iter().enumerate().map(|(i, c)| (c.id(), i as u64)).collect());
+            let mut peg = PegLedger::genesis(15_000);
+            peg.price_marks.insert(SAT_PRICE_ASSET_ID, crate::price_mark_tx::PriceMark { price: 2 * crate::liquidation::PRICE_SCALE, epoch_id: 1 });
+            (vs, peg)
+        };
+        let twin = crate::custody_vaults::twin_index(0).expect("vault 0 has a twin index");
+        let (vs, b) = party(&[100_000, 5_000, 5_000]);
+        let (vs_a, a) = party(&[100_000, 5_000, 5_000]);
+        assert_eq!(vs.custody_vaults().iter().map(Vec::len).collect::<Vec<_>>(), vec![3], "PRECONDITION: one seated vault of three");
+        assert!(crate::psm::BondQuorum::twin_live(&vs, twin) && crate::psm::BondQuorum::has_vault(&vs, twin), "the founder is heavy: the twin is live and a vault");
+        let (tq, forfeit) = crate::psm::BondQuorum::vault(&vs_a, twin).expect("the live twin is a vault");
+        let (founder, m1, m2) = (&custodians[0], &custodians[1], &custodians[2]);
+        assert!(tq.members.iter().all(|(id, _)| *id != founder.id()) && tq.members.len() == 2, "the twin is the two members without the founder");
+
+        let d = l(&[0x7b, 1, 1, 1]);
+        let (blob, hr, hm, after) = a.orchestrate_cover_at(twin, true, NATIVE_PEG_ASSET_ID, &vault_genesis_openings(twin), 1_500, 1_000, &d, &d, None).expect("the twin's deposit proves");
+        let delta = PegLedger::mint_delta_commit(1_000, d);
+        let (did, rcpt, nonce) = ([0x7cu8; 32], [0x7du8; 32], [0x7eu8; 32]);
+        let msg = peg_in_confidential_msg(&did, &hr, &hm, &delta, &rcpt, &nonce);
+        let ride = a.prove_vault_ride(twin, forfeit, &after).expect("inside the twin's own authority the ride proves").encode();
+        let check = |peer: &PegLedger, vs: &ValidatorSet, att: &[MintAttestor]| peer.check_peg_in_confidential_riding(&ride, did, &blob, hr, hm, delta, rcpt, nonce, vs, &MlDsaVerifier, att, None);
+        assert!(matches!(check(&b, &vs, &sign_all(&[m1, m2], &msg)), PegOutcome::ConfidentialPublished), "⛔ the founder is dark and the twin's own two members could not carry its deposit");
+        assert!(matches!(check(&b, &vs, &sign_all(&[m1], &msg)), PegOutcome::InsufficientThreshold), "⛔ one of the twin's two carried a deposit");
+        assert!(matches!(check(&b, &vs, &sign_all(&[founder], &msg)), PegOutcome::InsufficientThreshold), "⛔ the founder, no member of the twin, carried the twin's deposit");
+
+        let (vs_even, b_even) = party(&[5_000, 5_000, 5_000]);
+        assert!(!crate::psm::BondQuorum::twin_live(&vs_even, twin), "PRECONDITION: three equal bonds hold no heavy member");
+        assert!(
+            matches!(check(&b_even, &vs_even, &sign_all(&[m1, m2, founder], &msg)), PegOutcome::BadRequest),
+            "⛔ a twin that is not live carried a deposit on its own word: a vault under half strength signed alone"
+        );
+    }
+
+    /// ⭐⭐ BRIDGE-COVER COVER-M (lane o1, 2026-12-02; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md) — THE COVER MULTIPLE IS 2× AT A CALM
+    /// PRICE AND RISES WITH SAT'S OWN 30-DAY DRAWDOWN, never below 2× nor above 4×; an unpriced SAT has none (fail closed).
+    #[test]
+    fn bridge_cover_the_multiple_is_two_at_calm_and_rises_with_sats_drawdown() {
+        assert_eq!(cover_multiple_bps(1_000, 1_000), Some(20_000), "calm: 2×");
+        assert_eq!(cover_multiple_bps(1_000, 1_200), Some(20_000), "a 30-day low above the average is no drawdown: 2×");
+        assert_eq!(cover_multiple_bps(1_000, 750), Some(26_667), "a 25 % drawdown: 2 / 0.75, rounded up");
+        assert_eq!(cover_multiple_bps(1_000, 500), Some(40_000), "a 50 % drawdown: 4×");
+        assert_eq!(cover_multiple_bps(1_000, 100), Some(40_000), "a 90 % drawdown is capped at the 4× the multiple answers for");
+        assert_eq!(cover_multiple_bps(0, 0), None, "⛔ an unpriced SAT read as a multiple");
+        let mut last = 0;
+        for low in (0..=1_000u128).rev().step_by(50) {
+            let m = cover_multiple_bps(1_000, low).expect("priced");
+            assert!(m >= last && (20_000..=40_000).contains(&m), "⛔ the multiple fell as the drawdown deepened ({low}: {m})");
+            last = m;
+        }
+    }
+
+    /// ⛔⛔ BRIDGE-COVER COVER-VAULT — A VAULT SIGNS ALONE ONLY WHAT ITS SLASHED BONDS COVER AT LEAST 2×. Seen RED on the code before it
+    /// (908f878a7: the figure was the whole repayment value, 1× cover). With coin ledgers on the chain the USDm half and the coin half
+    /// together may stand behind at most the repayment value ÷ M; at the fixture's flat prices M = 2, so a vault's whole figure times two
+    /// (the two halves) times two (M) is within its repayment value. And a SAT drawdown SHRINKS what a vault signs alone.
+    /// TWO-PARTY-REVIEWED: a pure function of the ledger's public prices; every node computes the same figure, and the two-party claim
+    /// (a deposit past it is refused alone and accepted by the whole set) is `safe_at_scale_…` below on this same figure.
+    #[test]
+    fn bridge_cover_a_vault_signs_alone_only_half_its_repayment_value_at_a_calm_price() {
+        let (custodians, vs_a, a) = vault_fixture(24);
+        let _ = custodians;
+        let (_, forfeit1) = crate::psm::BondQuorum::vault(&vs_a, 1).expect("vault 1 exists");
+        let repay = forfeit1 * a.repayment_sat_floor().expect("priced") / crate::liquidation::PRICE_SCALE;
+        // the vault's WHOLE figure: its USDm figure, plus the equal coin half while the chain keeps coin ledgers
+        let coins = COIN_LEDGERS.iter().any(|c| a.wrapped_assets.contains_key(c));
+        let usdm = a.vault_authority_usdm(forfeit1).expect("priced");
+        let whole = if coins { usdm * 2 } else { usdm };
+        assert!(whole * 2 <= repay + 2, "⛔⛔ a vault signs alone more than half its repayment value: {whole} (coins {coins}) vs {repay} (1× cover)");
+        assert!(whole * 2 + 4 >= repay, "CALIBRATION: the figure is the repayment value ÷ 2, not smaller ({whole} vs {repay})");
+    }
+
     #[test]
     fn safe_at_scale_a_vault_signs_a_deposit_alone_only_within_what_its_bonds_repay() {
         use usdm_decider::confidential_solvency as cs;
@@ -8370,7 +10288,9 @@ mod tests {
         let (v0, v1) = (vault_members(&custodians, &vs, 0), vault_members(&custodians, &vs, 1));
         let (_, forfeit1) = crate::psm::BondQuorum::vault(&vs_a, 1).expect("vault 1 exists");
         assert_eq!(forfeit1, 26_667, "eight bonds of 5,000: two thirds of the vault's weight, rounded up, is its cheapest signing set");
-        assert_eq!(a.vault_authority_usdm(forfeit1), Some(26_667), "…valued at the repayment floor (one for one here)");
+        // RULE CHANGED (BRIDGE-COVER COVER-VAULT, lane o1 2026-12-02): the figure is the repayment value ÷ the cover multiple M; the
+        // fixture's prices are flat (7-day average = 30-day low), so M = 2× and 26,667 of repayment value stands behind 13,333 alone
+        assert_eq!(a.vault_authority_usdm(forfeit1), Some(13_333), "…valued at the repayment floor (one for one here), ÷ M = 2× at a calm price");
 
         let d = l(&[0x52, 1, 1, 1]);
         let open1 = vault_genesis_openings(1);
@@ -8415,6 +10335,18 @@ mod tests {
         let d2 = l(&[0x53, 1, 1, 1]);
         let (blob2, hr2, hm2, after2) = a.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &open1, 45_000, 30_000, &d2, &d2, None).expect("the deposit itself is fully backed and proves");
         assert!(a.prove_vault_ride(1, forfeit1, &after2).is_none(), "CALIBRATION: past its authority a vault forms no ride");
+        // ⭐ THE ONE RULE BOTH READ NAMES ITS CAUSE (lane eco, 2026-12-07; `vault_ride_blocker`, which the cover lane says once): nothing
+        // within the authority; the authority past it; an unpriced SAT as itself; a part at rest as itself
+        assert_eq!(a.vault_ride_blocker(1, forfeit1, &after), None, "within its authority nothing stands in the ride's way");
+        assert!(a.vault_ride_blocker(1, forfeit1, &after2).is_some_and(|w| w.contains("more USDm than its bond's authority")), "past its authority the cause is named");
+        let mut a_unpriced = a.clone();
+        a_unpriced.price_marks.remove(&SAT_PRICE_ASSET_ID);
+        assert!(a_unpriced.vault_ride_blocker(1, forfeit1, &after).is_some_and(|w| w.contains("SAT has no 7-day average")), "an unpriced SAT is named as itself");
+        assert!(a_unpriced.prove_vault_ride(1, forfeit1, &after).is_none(), "…and forms no ride, inside the authority it had");
+        let mut a_part = a.clone();
+        a_part.vault_parts.insert(1, VaultPart { into: 0, opened_tick: 0, legs: Vec::new() });
+        assert!(a_part.vault_ride_blocker(1, forfeit1, &after).is_some_and(|w| w.contains("rests in its slot")), "a part at rest is named as itself");
+        assert!(a_part.prove_vault_ride(1, forfeit1, &after).is_none(), "…and forms no ride");
         let delta2 = PegLedger::mint_delta_commit(30_000, d2);
         let did2 = [0x64u8; 32];
         let msg2 = peg_in_confidential_msg(&did2, &hr2, &hm2, &delta2, &rcpt, &nonce);
@@ -8422,14 +10354,18 @@ mod tests {
         let own6b = sign_all(&v1[..6], &msg2);
         assert!(matches!(check2(&b, &ride_bytes, &own6b), PegOutcome::BadRequest), "⛔ LYING PROVER: a ride proven for a smaller deposit carried a larger one");
         let u = |v: u128| super::u256_from_u128(v);
-        let s_blind = PegLedger::vault_sum_blind(&after2[0].3, &after2[1].3);
-        let (sum2, c2) = cs::prove_transition_carrier(u(after2[0].2), u(after2[1].2), &[after2[0].3, after2[1].3, s_blind], cs::TransitionDomain::VaultSum).expect("the honest sum proves");
+        let s_blind = PegLedger::vault_sum_blind(&after2);
+        let (sum2, c2) = cs::prove_vault_sum_carrier(
+            &core::array::from_fn(|i| u(after2[i].2)),
+            &core::array::from_fn(|k| if k < BRIDGE_SLOTS { after2[k].3 } else { s_blind }),
+        )
+        .expect("the honest sum proves");
         let (bound_lie, _) = cs::prove_peg_in_carrier(u(40_000), u(30_000), u(0), u(0), VAULT_COVER_BLIND, s_blind, VAULT_COVER_BLIND, s_blind, cs::Backing::at_unit_price(10_000))
             .expect("a bound against an authority the prover made up proves");
-        let lie = VaultRide { vault: 1, sum_commit: c2[2], sum: sum2, bound: bound_lie };
+        let lie = VaultRide { vault: 1, sum_commit: c2[BRIDGE_SLOTS], sum: sum2, bound: bound_lie };
         assert!(matches!(check2(&b, &lie.encode(), &own6b), PegOutcome::BadRequest), "⛔ LYING PROVER: a bound against a made-up authority carried the deposit");
         assert!(
-            cs::prove_peg_in_carrier(u(26_667), u(30_000), u(0), u(0), VAULT_COVER_BLIND, s_blind, VAULT_COVER_BLIND, s_blind, cs::Backing::at_unit_price(10_000)).is_none(),
+            cs::prove_peg_in_carrier(u(13_333), u(30_000), u(0), u(0), VAULT_COVER_BLIND, s_blind, VAULT_COVER_BLIND, s_blind, cs::Backing::at_unit_price(10_000)).is_none(),
             "⛔ the bound proved for a sum past the vault's real authority"
         );
         assert!(matches!(check2(&b, &VaultRide::of(1).encode(), &sign_all(&whole12, &msg2)), PegOutcome::ConfidentialPublished), "⛔ a deposit past a vault's authority was REFUSED: two thirds of the whole set signed it");
@@ -8469,6 +10405,9 @@ mod tests {
         assert_eq!((b.reserve_commit(), b.minted_commit()), b_v0_before, "⛔ vault 1's deposit moved vault 0 on the peer");
         assert!(b.deposit_minted(&did), "the peer holds the deposit as minted");
         assert!(matches!(b.peg_in_confidential(did, &blob, hr, hm, delta, rcpt, nonce, &ride_bytes, &vs, &MlDsaVerifier, &own6), PegOutcome::Replay), "the deposit mints once");
+        // ⭐ A-F244: the applied bridge deposit owes its one release key on both parties alike
+        let key = deposit_release_key(&did);
+        assert!(a.release_pending(&key) && b.release_pending(&key), "⛔ A-F244: an applied bridge deposit authorized no release key");
 
         // THE BURN MIRROR, proven on A, judged and applied on B
         let leg = l(&[0xb8, 1, 1, 1]);
@@ -8476,7 +10415,7 @@ mod tests {
         let (out_bytes, nf, out_lc, out_cm, (orc, omc), _) =
             super::peg_out_proofs_for_test_at(1, &a, &after, NATIVE_PEG_ASSET_ID, 200, 200, &leg, &rc).expect("vault 1 redeems from its own ledgers");
         let out_msg = peg_out_confidential_msg(&nf, &orc, &omc, &rc, &[0u8; 32], &out_lc, &[0u8; 32], &out_cm);
-        let burn = |peer: &PegLedger, bytes: &[u8], att: &[MintAttestor]| peer.check_peg_out_confidential(nf, bytes, orc, omc, &rc, &[0u8; 32], out_lc, &[0u8; 32], &out_cm, &vs, &MlDsaVerifier, att);
+        let burn = |peer: &PegLedger, bytes: &[u8], att: &[MintAttestor]| peer.check_peg_out_confidential(nf, bytes, orc, omc, &rc, &[0u8; 32], out_lc, &[0u8; 32], &out_cm, &vs, &MlDsaVerifier, att, 0);
         let burn6 = sign_all(&v1[..6], &out_msg);
         assert!(matches!(burn(&b, &out_bytes, &burn6), PegOutcome::ConfidentialPublished), "CALIBRATION: the paying vault's own quorum carries its burn");
         assert!(matches!(burn(&b, &out_bytes, &sign_all(&v1[..5], &out_msg)), PegOutcome::InsufficientThreshold), "⛔ under two thirds of the paying vault carried a burn");
@@ -8497,10 +10436,188 @@ mod tests {
             "⛔ a vault that took nothing in proved a release"
         );
         let out_posts = CoverBlob::decode(&crate::peg_out_tx::PegOutProofs::decode(&out_bytes).expect("proofs").solvency).expect("a cover").posts;
-        assert!(matches!(b.peg_out_confidential(nf, &out_bytes, orc, omc, &rc, &[0u8; 32], out_lc, &[0u8; 32], &out_cm, &vs, &MlDsaVerifier, &burn6), PegOutcome::ConfidentialRedeemed), "the peer applies vault 1's burn");
+        assert!(matches!(b.peg_out_confidential(nf, &out_bytes, orc, omc, &rc, &[0u8; 32], out_lc, &[0u8; 32], &out_cm, &vs, &MlDsaVerifier, &burn6, 0), PegOutcome::ConfidentialRedeemed), "the peer applies vault 1's burn");
         assert_eq!(b.psm_commits(vault_ledger(1, NATIVE_PEG_ASSET_ID)).map(|c| (c.0, c.1)), Some(out_posts[0]), "the peer holds vault 1's Bitcoin ledger reduced");
         assert_eq!((b.reserve_commit(), b.minted_commit()), b_v0_before, "⛔ vault 1's burn moved vault 0 on the peer");
         assert!(b.burn_redeemed(&nf), "the peer holds the burn as redeemed");
+    }
+
+    /// ⭐⭐ BRIDGE-COVER COVER-SYSTEM + COVER-PENDULUM (docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md) — every vault that stands
+    /// behind USDm proves, once a payout quarter, that its two bridge totals stand under its authority (its forfeit at the
+    /// multiple M); a quarter in which one did not closes SHORT, and each short quarter moves 5 more points of every fee
+    /// from the buffer's share to the bonders'. Party A (a custodian of vault 1) proves; party B (its own validator set and
+    /// ledger) judges and applies; a joiner adopts B's words from the certified bundle.
+    /// TWO-PARTY-REVIEWED: A and B are two parties with their own sets and ledgers; C adopts by the bundle alone.
+    /// LYING PROVER: a ride proven at a higher SAT price, or over pairs the vault no longer stands on, marks nothing.
+    #[test]
+    fn bridge_cover_a_vault_proves_its_cover_each_quarter_and_a_short_quarter_pays_the_buffers_share_to_bonders() {
+        let l = usdm_decider::poseidon2_compress::lanes_of;
+        let (custodians, vs_a, mut a) = vault_fixture(24);
+        let (vs, mut b) = vault_party(&custodians);
+        let (v0, v1) = (vault_members(&custodians, &vs, 0), vault_members(&custodians, &vs, 1));
+        let (_, forfeit1) = crate::psm::BondQuorum::vault(&vs_a, 1).expect("vault 1 exists");
+        // the fold's quarter step, as the node runs it: judge the closing quarter, then roll the payout quarter
+        let roll = |p: &mut PegLedger, q: u64, ord: u64| {
+            let judged = p.cover_roll(q);
+            assert!(p.miner_quarter_roll(q, ord), "CALIBRATION: quarter {q} rolls");
+            judged
+        };
+        assert_eq!(b.cover_period_open(), None, "no quarter is open on a new chain");
+        assert!(!roll(&mut a, 0, 1) && !roll(&mut b, 0, 1), "the first roll opens the first quarter and judges nothing");
+        assert_eq!(b.cover_period_open(), Some(0));
+        assert!(b.vaults_holding().is_empty(), "CALIBRATION: a genesis chain stands behind nothing");
+
+        // QUARTER 0 — vault 1 takes a deposit on its own word: its ride proved its totals under its authority
+        let (rcpt, nonce) = ([0x73u8; 32], [0x74u8; 32]);
+        let d = l(&[0x71, 1, 1, 1]);
+        let (blob, hr, hm, after) = a.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &vault_genesis_openings(1), 1_500, 1_000, &d, &d, None).expect("the deposit proves");
+        let delta = PegLedger::mint_delta_commit(1_000, d);
+        let did = [0x72u8; 32];
+        let msg = peg_in_confidential_msg(&did, &hr, &hm, &delta, &rcpt, &nonce);
+        let ride = a.prove_vault_ride(1, forfeit1, &after).expect("within its authority the ride proves").encode();
+        let own6 = sign_all(&v1[..6], &msg);
+        assert!(matches!(a.peg_in_confidential(did, &blob, hr, hm, delta, rcpt, nonce, &ride, &vs_a, &MlDsaVerifier, &own6), PegOutcome::ConfidentialMinted));
+        assert!(matches!(b.peg_in_confidential(did, &blob, hr, hm, delta, rcpt, nonce, &ride, &vs, &MlDsaVerifier, &own6), PegOutcome::ConfidentialMinted));
+        assert_eq!(b.vaults_holding().into_iter().collect::<Vec<_>>(), vec![1], "vault 1 now stands behind USDm, vault 0 behind nothing");
+        assert_eq!(b.vault_covered(1), Some(0), "⛔ a deposit on the vault's own word did not mark its cover proven");
+
+        // quarter 0 closes HELD; the marks are cleared for the next
+        assert!(roll(&mut b, 1, 10), "the roll moved the marks");
+        roll(&mut a, 1, 10);
+        assert_eq!(b.cover_short(), 0, "⛔ a quarter every holding vault proved closed short");
+        assert_eq!(b.vault_covered(1), None, "the next quarter is proven afresh, at the price it closes on");
+
+        // QUARTER 1 — nobody proves: it closes SHORT
+        let before_roll = b.clone();
+        assert!(roll(&mut b, 2, 20));
+        roll(&mut a, 2, 20);
+        assert_eq!(b.cover_short(), 1, "⛔ a quarter in which a holding vault proved nothing did not close short");
+        // the journal un-does the roll (word 32 and the marks), as a reorg below it does
+        let undo = b.undo_to(&before_roll);
+        assert!(!undo.is_empty(), "CALIBRATION: the roll moved the ledger");
+        let mut back = b.clone();
+        assert!(back.apply_undo(&undo), "⛔ the journal refused the cover word (a restarted node keeps no journal)");
+        assert!(back.undo_to(&before_roll).is_empty(), "⛔ a rewound roll left the cover state moved");
+
+        // THE PENDULUM: one short quarter moves 5 points of a fee from the buffer's share to the bonders'; the four still sum to it
+        let credit = |p: &PegLedger| {
+            let mut f = p.clone();
+            let w0 = (f.fee_pool_stakers, f.fee_pool_bonders, f.fee_pool_surplus, f.fee_pool_miner);
+            assert!(f.credit_fee_pools_capped(10_000, 0, u64::MAX), "the fee credits");
+            (f.fee_pool_stakers - w0.0, f.fee_pool_bonders - w0.1, f.fee_pool_surplus - w0.2, f.fee_pool_miner - w0.3)
+        };
+        assert_eq!(credit(&before_roll), (4_000, 2_500, 2_500, 1_000), "CALIBRATION: a held cover splits 40/25/25/10");
+        assert_eq!(credit(&b), (4_000, 3_000, 2_000, 1_000), "⛔ a short quarter did not move 5 % of the fee to the bonders");
+
+        // QUARTER 2 — the cover object (`Class::VaultCover`): the vault's ride over the pairs it stands on, at the price now
+        let cover = VaultRide::decode(&a.prove_vault_ride(1, forfeit1, &after).expect("the vault still stands inside its authority").encode()).expect("a ride");
+        assert!(matches!(b.check_vault_cover(&cover, 1, &vs), PegOutcome::BadRequest), "⛔ a cover for a closed quarter was taken");
+        assert!(matches!(b.check_vault_cover(&VaultRide::of(1), 2, &vs), PegOutcome::BadRequest), "⛔ a cover with no proofs was taken");
+        let mut on0 = cover.clone();
+        on0.vault = 0;
+        assert!(matches!(b.check_vault_cover(&on0, 2, &vs), PegOutcome::BadRequest), "⛔ a cover for a vault that stands behind nothing was taken");
+        let mut on9 = cover.clone();
+        on9.vault = 9;
+        assert!(matches!(b.check_vault_cover(&on9, 2, &vs), PegOutcome::BadRequest), "⛔ a cover for a vault the set does not have was taken");
+        let mut fallen = b.clone();
+        fallen.price_marks.insert(SAT_PRICE_ASSET_ID, crate::price_mark_tx::PriceMark { price: 2 * crate::liquidation::PRICE_SCALE / 100, epoch_id: 2 });
+        assert!(fallen.prove_vault_ride(1, forfeit1, &after).is_none(), "CALIBRATION: after SAT falls a hundredfold the vault stands past its authority");
+        assert!(
+            matches!(fallen.check_vault_cover(&cover, 2, &vs), PegOutcome::Underbonded),
+            "⛔ LYING PROVER: a ride proven at yesterday's SAT price marked a vault covered after SAT fell"
+        );
+        let mut unpriced = b.clone();
+        unpriced.price_marks.remove(&SAT_PRICE_ASSET_ID);
+        assert!(!matches!(unpriced.check_vault_cover(&cover, 2, &vs), PegOutcome::ConfidentialPublished), "⛔ an unpriced SAT proved a cover");
+        assert!(matches!(b.vault_cover(&cover, 2, &vs), PegOutcome::ConfidentialMinted), "the vault's ride over its pairs marks it covered");
+        assert_eq!(b.vault_covered(1), Some(2));
+        assert!(matches!(b.vault_cover(&cover, 2, &vs), PegOutcome::Replay), "one cover a vault a quarter");
+
+        // …then a deposit the WHOLE SET signs for vault 1 in the same quarter: nothing showed its new totals under its authority
+        let d2 = l(&[0x75, 1, 1, 1]);
+        let (blob2, hr2, hm2, after2) = a.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &after, 150, 100, &d2, &d2, None).expect("the second deposit proves");
+        let delta2 = PegLedger::mint_delta_commit(100, d2);
+        let did2 = [0x76u8; 32];
+        let msg2 = peg_in_confidential_msg(&did2, &hr2, &hm2, &delta2, &rcpt, &nonce);
+        let whole: Vec<&Custodian> = v1[..6].iter().chain(v0[..10].iter()).copied().collect();
+        let sigs2 = sign_all(&whole, &msg2);
+        let whole_ride = VaultRide::of(1).encode();
+        assert!(matches!(a.peg_in_confidential(did2, &blob2, hr2, hm2, delta2, rcpt, nonce, &whole_ride, &vs_a, &MlDsaVerifier, &sigs2), PegOutcome::ConfidentialMinted));
+        assert!(matches!(b.peg_in_confidential(did2, &blob2, hr2, hm2, delta2, rcpt, nonce, &whole_ride, &vs, &MlDsaVerifier, &sigs2), PegOutcome::ConfidentialMinted));
+        assert_eq!(b.vault_covered(1), None, "⛔ a deposit the whole set signed left the vault marked covered");
+        assert!(
+            !matches!(b.check_vault_cover(&cover, 2, &vs), PegOutcome::ConfidentialPublished),
+            "⛔ LYING PROVER: a ride over the pairs before the deposit marked the vault covered"
+        );
+        assert!(roll(&mut b, 3, 30));
+        roll(&mut a, 3, 30);
+        assert_eq!(b.cover_short(), 2, "⛔ a quarter whose last move was unproven closed held");
+        assert_eq!(credit(&b), (4_000, 3_500, 1_500, 1_000), "two short quarters move 10 points");
+
+        // QUARTER 3 — the vault proves over the pairs it stands on now; a joiner by the bundle holds the same words
+        let cover3 = VaultRide::decode(&a.prove_vault_ride(1, forfeit1, &after2).expect("1,100 is inside the vault's authority").encode()).expect("a ride");
+        assert!(matches!(b.vault_cover(&cover3, 3, &vs), PegOutcome::ConfidentialMinted), "the cover over the new pairs marks it");
+        let (_, mut c) = vault_party(&custodians);
+        c.adopt_certified_br(&b.br_census());
+        assert_eq!((c.cover_short(), c.vault_covered.clone()), (b.cover_short(), b.vault_covered.clone()), "⛔ a joiner by the bundle holds other cover words than its peers");
+        let mut unmarked = b.br_census();
+        unmarked.vault_covered.clear();
+        assert_ne!(b.br_census().digest(), unmarked.digest(), "⛔ the bundle's digest does not bind the cover marks");
+        let mut uncounted = b.br_census();
+        uncounted.words[26] = 0;
+        assert_ne!(b.br_census().digest(), uncounted.digest(), "⛔ the bundle's digest does not bind the short count");
+        assert!(roll(&mut b, 4, 40));
+        assert_eq!(b.cover_short(), 0, "⛔ a quarter the vault proved closed short");
+        assert_eq!(credit(&b), (4_000, 2_500, 2_500, 1_000), "a held quarter returns the split to 40/25/25/10");
+
+        // THE CAP: the count stops at five short quarters (the buffer's whole share)
+        for q in 5..14 {
+            roll(&mut b, q, q * 10);
+        }
+        assert_eq!(b.cover_short(), COVER_STEP_MAX, "the count stops at the cap");
+        assert_eq!(credit(&b), (4_000, 5_000, 0, 1_000), "at the cap the buffer's whole share goes to the bonders");
+    }
+
+    /// ⛔ A-F234 (lane eco, 2026-12-06) — A NODE THAT JOINS BY THE CERTIFIED BUNDLE HOLDS THE COIN KEYS ITS PEERS HOLD (the SOL and
+    /// ZEC group keys, B4-LANE), so it refuses a second key as a replay as they do and its FROST lane deals no key for a coin already
+    /// keyed. A carried row out of the record's own shape (a coin the bridge does not know, a zero key, a coin twice, a row the key
+    /// record does not hold) is not installed.
+    /// TWO-PARTY-REVIEWED: the record is A's; the joiner J holds only what the bundle carries.
+    #[test]
+    fn af234_a_bundle_joiner_holds_the_coin_keys_its_peers_hold() {
+        let mut a = PegLedger::genesis(15_000);
+        let id = [0x31u8; 32];
+        let row = VaultKeyRow {
+            members: vec![id],
+            btc: VaultBtcKey { leaf: [0x32u8; 32], members: vec![(id, 5_000)] },
+            xmr_address: b"4AdUndXHHZ6cfufTMvppY6JwXNouMBzSkbLYfpAV5Usx3skxNgYeYTRj5UzqtReoS44qo9mtmXCqY45DJ852K5Jv2684Rge".to_vec(),
+            since_tick: 7,
+            replaced_tick: None,
+            mixed_tick: 0,
+        };
+        assert!(vault_key_rows_shaped(std::slice::from_ref(&row)), "CALIBRATION: the fixture's key row holds the record's shape");
+        a.vault_keys.insert(0, vec![row]);
+        a.vault_coin_keys.insert((0, 7), vec![(COIN_SOL_ASSET_ID, [0x39u8; 32])]);
+        let mut j = PegLedger::genesis(15_000);
+        j.adopt_certified_br(&a.br_census());
+        assert_eq!(j.vault_keys(0).len(), 1, "CALIBRATION: the joiner holds the key row");
+        assert_eq!(j.vault_coin_key(0, 7, COIN_SOL_ASSET_ID), Some([0x39u8; 32]), "⛔ A-F234: a joiner by the bundle holds no coin key its peers hold");
+        for (why, bad) in [
+            ("a coin the bridge does not know", vec![(999u32, [0x39u8; 32])]),
+            ("a zero key", vec![(COIN_SOL_ASSET_ID, [0u8; 32])]),
+            ("a coin twice", vec![(COIN_SOL_ASSET_ID, [0x39u8; 32]), (COIN_SOL_ASSET_ID, [0x38u8; 32])]),
+        ] {
+            let mut w = a.br_census();
+            w.vault_coin_keys = vec![((0, 7), bad)];
+            let mut k = PegLedger::genesis(15_000);
+            k.adopt_certified_br(&w);
+            assert!(k.vault_coin_keys.is_empty(), "⛔ a carried coin key row with {why} was installed");
+        }
+        let mut w = a.br_census();
+        w.vault_coin_keys = vec![((0, 8), vec![(COIN_SOL_ASSET_ID, [0x39u8; 32])])];
+        let mut k = PegLedger::genesis(15_000);
+        k.adopt_certified_br(&w);
+        assert!(k.vault_coin_keys.is_empty(), "⛔ a coin key for a key row the record does not hold was installed");
     }
 
     /// ⛔ THE CUT IS LIVE (`custody_vaults::CUT_LIVE`, spec §3e.4 and §3g), AND THIS PIN IS WHAT SAYS SO: on a chain as it
@@ -8542,7 +10659,7 @@ mod tests {
         let b = PegLedger::genesis(15_000);
         let a = PegLedger::genesis(15_000);
         let d = usdm_decider::poseidon2_compress::lanes_of(&[0x55, 1, 1, 1]);
-        let open1 = [(0, psm_genesis_blinds(vault_ledger(1, 0)).0, 0, psm_genesis_blinds(vault_ledger(1, 0)).1), (0, psm_genesis_blinds(vault_ledger(1, 1)).0, 0, psm_genesis_blinds(vault_ledger(1, 1)).1)];
+        let open1 = super::slots_with(1, [(0, psm_genesis_blinds(vault_ledger(1, 0)).0, 0, psm_genesis_blinds(vault_ledger(1, 0)).1), (0, psm_genesis_blinds(vault_ledger(1, 1)).0, 0, psm_genesis_blinds(vault_ledger(1, 1)).1)]);
         let (blob, hr, hm, _) = a.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &open1, 1_500, 1_000, &d, &d, None).expect("a cover on vault 1's ledgers proves");
         let delta = PegLedger::mint_delta_commit(1_000, d);
         let (did, rcpt, nonce) = ([0x81u8; 32], [0x82u8; 32], [0x83u8; 32]);
@@ -8629,7 +10746,10 @@ mod tests {
             );
         }
         assert_eq!(rows[0].4, 0, "one vault: the object carries no ride, as before vaults");
-        assert_eq!(rows[1].4, rows[2].4, "⛔ the ride's size changed between 17 and 160 custodians");
+        // a carrier is postcard bytes, so each field element is a varint and two honest proofs of one shape differ by a few bytes
+        // (MEASURED 2026-12-13, USDM-ANY-COIN's eight-slot sum: 366,561 B at 17 custodians, 366,559 B at 160); growing with the
+        // bonded set would add a proof or a signature — kilobytes — so the ride holds to its shape within 64 bytes of varint slack
+        assert!(rows[1].4.abs_diff(rows[2].4) <= 64, "⛔ the ride's size changed between 17 and 160 custodians: {} B against {} B", rows[1].4, rows[2].4);
     }
 
     /// THE ONE LIST of custody-funded ledger kinds is the bridge ledgers then the coin ledgers, ascending, each small
@@ -8639,8 +10759,13 @@ mod tests {
     // parties in `safe_at_scale_a_vault_at_half_strength_merges_into_another_and_nothing_is_created`.
     #[test]
     fn the_custody_ledger_kinds_are_the_bridge_and_coin_ledgers_ascending_and_fit_a_vault_ledger_id() {
-        let both: Vec<u32> = BRIDGE_LEDGERS.iter().chain(COIN_LEDGERS.iter()).copied().collect();
-        assert_eq!(CUSTODY_LEDGER_KINDS, both.as_slice(), "⛔ the vault lifecycle's list is not the bridge ledgers then the coin ledgers");
+        // USDM-ANY-COIN: the bridge ledgers and the coin ledgers, together, ascending (Ether's, SOL's and Zcash's USDm ledgers and
+        // the reserved slots, 7…12, sit above the coin ledgers 2…6); the bridge kinds keep `BRIDGE_LEDGERS`' own order in it
+        let mut both: Vec<u32> = BRIDGE_LEDGERS.iter().chain(COIN_LEDGERS.iter()).copied().collect();
+        both.sort_unstable();
+        assert_eq!(CUSTODY_LEDGER_KINDS, both.as_slice(), "⛔ the vault lifecycle's list is not the bridge and coin ledgers");
+        let bridge_in_kinds: Vec<u32> = CUSTODY_LEDGER_KINDS.iter().copied().filter(|k| BRIDGE_LEDGERS.contains(k)).collect();
+        assert_eq!(bridge_in_kinds, BRIDGE_LEDGERS.to_vec(), "⛔ walking the kinds visits the bridge slots out of slot order");
         assert!(CUSTODY_LEDGER_KINDS.windows(2).all(|w| w[0] < w[1]), "⛔ the list is not strictly ascending: a merge's legs would have two orders");
         for a in CUSTODY_LEDGER_KINDS {
             assert!(*a < 256, "⛔ a ledger kind does not fit the eight bits a vault's ledger id gives it");
@@ -8692,16 +10817,18 @@ mod tests {
         let v1_before = (pair(&b, 1, NATIVE_PEG_ASSET_ID), pair(&b, 1, XMR_PEG_ASSET_ID));
 
         // THE MERGE OF VAULT 2 INTO VAULT 0, proven on A from both vaults' openings
-        let leg = |p: &PegLedger, i: usize| p.prove_vault_merge_leg(2, 0, CUSTODY_LEDGER_KINDS[i], after0[i], after2[i]).expect("a holder of both openings proves the sum");
-        let ((l0, m0), (l1, m1)) = (leg(&a, 0), leg(&a, 1));
-        let (p0, p1) = (l0.post, l1.post);
+        // USDM-ANY-COIN: a deposit moves (re-blinds) EVERY bridge slot, so the merge carries one leg per slot, in slot order
+        let leg = |p: &PegLedger, i: usize| p.prove_vault_merge_leg(2, 0, BRIDGE_LEDGERS[i], after0[i], after2[i]).expect("a holder of both openings proves the sum");
+        let built: Vec<(MergeLeg, LedgerOpening)> = (0..BRIDGE_SLOTS).map(|i| leg(&a, i)).collect();
+        let m0 = built[0].1;
+        let (p0, p1) = (built[0].0.post, built[1].0.post);
         assert!(a.prove_vault_merge_leg(2, 0, NATIVE_PEG_ASSET_ID, after0[0], vault_genesis_openings(2)[0]).is_none(), "⛔ an opening that does not open the retiring vault's pair proved a merge");
-        // one leg per ledger kind the retiring vault moved (a deposit moves both bridge ledgers), in ascending asset order
-        let legs = vec![l0, l1];
+        // one leg per ledger kind the retiring vault moved (a deposit moves every bridge ledger), in ascending asset order
+        let legs: Vec<MergeLeg> = built.iter().map(|(l, _)| l.clone()).collect();
         // the two statements: the retiring vault's RELEASE (chain facts alone) and the receiving vault's ACCEPTANCE
         let (rel, msg) = (a.vault_merge_release_msg(2, 0), a.vault_merge_msg(2, 0, &legs));
         assert_eq!((rel.clone(), msg.clone()), (b.vault_merge_release_msg(2, 0), b.vault_merge_msg(2, 0, &legs)), "each party derives both statements from its own chain's pairs");
-        let merged: Opening2 = [m0, m1];
+        let merged: Opening2 = core::array::from_fn(|i| built[i].1);
         assert_eq!((merged[0].0, merged[0].2, merged[1].2), (after0[0].0 + after2[0].0, after0[0].2 + after2[0].2, after0[1].2 + after2[1].2), "the merged openings are the totals added");
         let (_, forfeit0) = vs_a.vault(0).expect("vault 0 exists");
         let ride = a.prove_vault_ride(0, forfeit0, &merged).expect("after the merge vault 0 stands inside its authority, so its bound proves").encode();
@@ -8734,7 +10861,7 @@ mod tests {
         assert!(matches!(check(&b, &vs, 2, 0, &legs[..1], &[], &whole, &one_leg), PegOutcome::BadRequest), "⛔ a merge that left a moved ledger behind was taken");
         let twice = vec![legs[0].clone(), legs[0].clone()];
         assert!(matches!(check(&b, &vs, 2, 0, &twice, &[], &whole, &sign_all(&v0[..11], &b.vault_merge_msg(2, 0, &twice))), PegOutcome::BadRequest), "⛔ one ledger kind was merged twice in one object");
-        let reversed = vec![legs[1].clone(), legs[0].clone()];
+        let reversed: Vec<MergeLeg> = legs.iter().rev().cloned().collect();
         assert!(matches!(check(&b, &vs, 2, 0, &reversed, &[], &whole, &sign_all(&v0[..11], &b.vault_merge_msg(2, 0, &reversed))), PegOutcome::BadRequest), "⛔ a second encoding of the same merge (its legs reversed) was taken");
         let mut stray = legs.clone();
         stray.push(MergeLeg { asset: COIN_BTC_ASSET_ID, ..legs[0].clone() });
@@ -8780,10 +10907,10 @@ mod tests {
         assert!(matches!(b.vault_merge(2, 0, &legs,&ride, &vs, &MlDsaVerifier, &from6, &into11), PegOutcome::ConfidentialMinted), "the peer applies the merge");
         assert_eq!((pair(&b, 0, NATIVE_PEG_ASSET_ID), pair(&b, 0, XMR_PEG_ASSET_ID)), (p0, p1), "the peer holds vault 0 on the stated pairs");
         assert_eq!((pair(&b, 0, NATIVE_PEG_ASSET_ID), pair(&b, 0, XMR_PEG_ASSET_ID)), (pair(&a, 0, NATIVE_PEG_ASSET_ID), pair(&a, 0, XMR_PEG_ASSET_ID)), "both parties hold the same pairs");
-        assert_eq!(PegLedger::cover_posts(&merged), [p0, p1], "…which the merged openings (the totals added) open: nothing created, nothing lost");
+        assert_eq!(PegLedger::cover_posts(&merged), core::array::from_fn(|i| legs[i].post), "…which the merged openings (the totals added) open: nothing created, nothing lost");
         assert!(!b.vault_ledgers_moved(2), "the peer holds vault 2 back on its genesis pairs");
         assert_eq!(Some(pair(&b, 2, NATIVE_PEG_ASSET_ID)), PegLedger::vault_genesis_pair(2, NATIVE_PEG_ASSET_ID));
-        assert_eq!(b.wrapped_asset_census().len(), census_before - 2, "the retired vault's two ledgers left the registry the snapshot and the bundle carry");
+        assert_eq!(b.wrapped_asset_census().len() + BRIDGE_SLOTS, census_before, "the retired vault's bridge ledgers left the registry the snapshot and the bundle carry");
         assert_eq!((pair(&b, 1, NATIVE_PEG_ASSET_ID), pair(&b, 1, XMR_PEG_ASSET_ID)), v1_before, "⛔ the merge moved a third vault on the peer");
         assert!(matches!(b.vault_merge(2, 0, &legs,&ride, &vs, &MlDsaVerifier, &from6, &into11), PegOutcome::Replay), "the same merge again is a replay: the retiring vault holds nothing");
         assert!(b.orchestrate_cover_at(0, true, NATIVE_PEG_ASSET_ID, &merged, 1_500, 1_000, &l(&[0x58, 1, 1, 1]), &l(&[0x58, 1, 1, 1]), None).is_some(), "vault 0's next deposit proves from the merged openings against the peer's state");
@@ -8796,12 +10923,13 @@ mod tests {
         assert_eq!(vs.custody_vaults().iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 16, 8], "eight left vault 0: every other vault's members are who they were");
         assert_eq!(vs.custody_merge_target(0), Some(1));
         let open1 = vault_genesis_openings(1);
-        let leg0 = |i: usize| a.prove_vault_merge_leg(0, 1, CUSTODY_LEDGER_KINDS[i], open1[i], merged[i]).expect("the sum proves");
-        let ((k0, n0), (k1, n1)) = (leg0(0), leg0(1));
-        let (q0, q1) = (k0.post, k1.post);
-        let legs01 = vec![k0, k1];
+        let leg0 = |i: usize| a.prove_vault_merge_leg(0, 1, BRIDGE_LEDGERS[i], open1[i], merged[i]).expect("the sum proves");
+        let built01: Vec<(MergeLeg, LedgerOpening)> = (0..BRIDGE_SLOTS).map(leg0).collect();
+        let (q0, q1) = (built01[0].0.post, built01[1].0.post);
+        let (n0, n1) = (built01[0].1, built01[1].1);
+        let legs01: Vec<MergeLeg> = built01.iter().map(|(l, _)| l.clone()).collect();
         let (_, forfeit1) = vs_a.vault(1).expect("vault 1 exists");
-        let ride01 = a.prove_vault_ride(1, forfeit1, &[n0, n1]).expect("vault 1's bound after the merge proves").encode();
+        let ride01 = a.prove_vault_ride(1, forfeit1, &core::array::from_fn(|i| built01[i].1)).expect("vault 1's bound after the merge proves").encode();
         let (rel01, acc01) = (sign_all(&v0[..6], &b.vault_merge_release_msg(0, 1)), sign_all(&v1[..11], &b.vault_merge_msg(0, 1, &legs01)));
         assert!(matches!(b.vault_merge(0, 1, &legs01, &ride01, &vs, &MlDsaVerifier, &rel01, &acc01), PegOutcome::ConfidentialMinted), "the peer applies vault 0's merge into vault 1");
         assert!(b.reserve_is_zero() && !b.vault_ledgers_moved(0), "the peer holds the chain's own native words back on their genesis pair");
@@ -8854,7 +10982,13 @@ mod tests {
         let dom = cs::TransitionDomain::VaultRebalance;
         // a ride vault 0 proves BEFORE the carve, over its two pairs then — it holds then
         let pre_ride = VaultRide::decode(&a.prove_vault_ride(0, forfeit0, &after0).expect("vault 0 stands inside its authority").encode()).expect("a ride");
-        let posts0 = [commits(after0[0]), commits(after0[1])];
+        let posts0 = PegLedger::cover_posts(&after0);
+        // USDM-ANY-COIN: an opening set with slot 0 replaced (a carve or take moves the Bitcoin ledger; every other slot is as it stood)
+        let with0 = |base: &CoverOpenings, o: LedgerOpening| -> CoverOpenings {
+            let mut s = *base;
+            s[0] = o;
+            s
+        };
         assert!(b.vault_ride_holds(&pre_ride, forfeit0, &posts0), "CALIBRATION: vault 0's own word carries its deposits");
 
         // ── THE CARVE: half of vault 0's Bitcoin bridge ledger for vault 1, proven on A from its own opening ──
@@ -8912,7 +11046,7 @@ mod tests {
         assert_eq!(a.vault_part(0), Some(&slot), "both parties hold one slot");
         assert!(matches!(carve(&b, 0, 1, &legs, &from11), PegOutcome::Replay), "⛔ a second part was carved out of a vault with one at rest");
         assert!(!b.vault_ride_holds(&pre_ride, forfeit0, &posts0), "⛔ a vault with a part at rest still carried a deposit on its own word");
-        assert!(a.prove_vault_ride(0, forfeit0, &[from_after, after0[1]]).is_none(), "⛔ a vault with a part at rest proved a ride");
+        assert!(a.prove_vault_ride(0, forfeit0, &with0(&after0, from_after)).is_none(), "⛔ a vault with a part at rest proved a ride");
 
         // ── THE TAKE by vault 1, from its own opening and the part it was handed ──
         let (tleg, into_after) = a.prove_vault_part_added_leg(0, 1, NATIVE_PEG_ASSET_ID, open1[0], part).expect("a receiving custodian proves its take");
@@ -8924,7 +11058,7 @@ mod tests {
         let take_msg = b.vault_take_msg(0, &tposts);
         assert_eq!(take_msg, a.vault_take_msg(0, &tposts), "each party derives the take from its own chain's slot and pairs");
         let into11 = sign_all(&v1[..11], &take_msg);
-        let ride = a.prove_vault_ride(1, forfeit1, &[into_after, open1[1]]).expect("after the take vault 1 stands inside its authority").encode();
+        let ride = a.prove_vault_ride(1, forfeit1, &with0(&open1, into_after)).expect("after the take vault 1 stands inside its authority").encode();
         let take = |peer: &PegLedger, from: u32, legs: &[RebalanceLeg], ride: &[u8], sigs: &[MintAttestor]| peer.check_vault_take(from, legs, ride, &vs, &MlDsaVerifier, sigs);
         assert!(matches!(take(&b, 0, &tlegs, &ride, &into11), PegOutcome::ConfidentialPublished), "CALIBRATION: two thirds of the receiver take the part under its bound after");
         assert!(matches!(take(&b, 0, &tlegs, &ride, &sign_all(&v0[..11], &take_msg)), PegOutcome::InsufficientThreshold), "⛔ the giving vault took its own part into another vault");
@@ -8960,10 +11094,10 @@ mod tests {
         assert_eq!((from_after.0 + into_after.0, from_after.2 + into_after.2), (3_000, 2_000), "⛔ the two ledgers no longer add to what the deposit made: nothing created, nothing lost");
         assert_eq!((pair(&b, 1, XMR_PEG_ASSET_ID), pair(&b, 0, XMR_PEG_ASSET_ID), pair(&b, 2, NATIVE_PEG_ASSET_ID)), (v1_xmr, v0_xmr, v2_native), "⛔ the move touched a ledger it does not name");
         assert!(matches!(b.vault_take(0, &tlegs, &ride, &vs, &MlDsaVerifier, &into11), PegOutcome::Replay), "⛔ REPLAY: the same take added the part again");
-        assert!(a.prove_vault_ride(0, forfeit0, &[from_after, after0[1]]).is_some(), "the giver's own word carries its deposits again once its slot closed");
+        assert!(a.prove_vault_ride(0, forfeit0, &with0(&after0, from_after)).is_some(), "the giver's own word carries its deposits again once its slot closed");
         let dd = l(&[0x5c, 1, 1, 1]);
-        assert!(b.orchestrate_cover_at(0, true, NATIVE_PEG_ASSET_ID, &[from_after, after0[1]], 1_500, 1_000, &dd, &dd, None).is_some(), "the giver's next deposit proves from its opening after");
-        assert!(b.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &[into_after, open1[1]], 1_500, 1_000, &dd, &dd, None).is_some(), "…and the receiver's from its own");
+        assert!(b.orchestrate_cover_at(0, true, NATIVE_PEG_ASSET_ID, &with0(&after0, from_after), 1_500, 1_000, &dd, &dd, None).is_some(), "the giver's next deposit proves from its opening after");
+        assert!(b.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &with0(&open1, into_after), 1_500, 1_000, &dd, &dd, None).is_some(), "…and the receiver's from its own");
 
         // ── THE CANCEL of a second carve: a quarter of what vault 0 holds now, for vault 2, which never takes it ──
         let (leg2, part2, after2) = a.prove_vault_carve_leg(0, NATIVE_PEG_ASSET_ID, from_after, (1_500 >> 2, 1_000 >> 2)).expect("the second carve proves");
@@ -9022,16 +11156,36 @@ mod tests {
     #[test]
     fn a_vault_past_its_bound_owes_an_eighth_of_both_words_each_round_and_the_receiver_holds_a_part_to_exactly_that() {
         let l = usdm_decider::poseidon2_compress::lanes_of;
-        let open = |r0: u128, m0: u128, r1: u128, m1: u128| -> [LedgerOpening; 2] { [(r0, l(&[1, 1, 1, 1]), m0, l(&[2, 1, 1, 1])), (r1, l(&[3, 1, 1, 1]), m1, l(&[4, 1, 1, 1]))] };
-        let due = |o: &[LedgerOpening; 2], authority: u128| PegLedger::rebalance_part_due(o, authority);
+        // USDM-ANY-COIN: every bridge slot; the first two named, the rest empty unless a case fills them
+        let open = |r0: u128, m0: u128, r1: u128, m1: u128| -> CoverOpenings {
+            core::array::from_fn(|i| match i {
+                0 => (r0, l(&[1, 1, 1, 1]), m0, l(&[2, 1, 1, 1])),
+                1 => (r1, l(&[3, 1, 1, 1]), m1, l(&[4, 1, 1, 1])),
+                _ => (0, l(&[5, i as u64, 1, 1]), 0, l(&[6, i as u64, 1, 1])),
+            })
+        };
+        let due = |o: &CoverOpenings, authority: u128| PegLedger::rebalance_part_due(o, authority);
+        let parts = |p0: (u128, u128), p1: (u128, u128)| -> Option<[(u128, u128); BRIDGE_SLOTS]> {
+            Some(core::array::from_fn(|i| match i {
+                0 => p0,
+                1 => p1,
+                _ => (0, 0),
+            }))
+        };
         let one = open(3_000, 2_000, 0, 0);
         assert_eq!(due(&one, 2_000), None, "a vault at its authority owes nothing");
         assert_eq!(due(&one, 5_000), None, "…nor one far inside it");
-        assert_eq!(due(&one, 1_800), Some([(375, 250), (0, 0)]), "2,000 against 1,800: an eighth (250) leaves 1,750");
-        assert_eq!(due(&one, 1_200), Some([(375, 250), (0, 0)]), "⛔ 2,000 against 1,200: an eighth, not the half the first rule owed");
-        assert_eq!(due(&one, 1), Some([(375, 250), (0, 0)]), "far past its bound, still an eighth a round");
+        assert_eq!(due(&one, 1_800), parts((375, 250), (0, 0)), "2,000 against 1,800: an eighth (250) leaves 1,750");
+        assert_eq!(due(&one, 1_200), parts((375, 250), (0, 0)), "⛔ 2,000 against 1,200: an eighth, not the half the first rule owed");
+        assert_eq!(due(&one, 1), parts((375, 250), (0, 0)), "far past its bound, still an eighth a round");
         let two = open(3_000, 2_000, 800, 400);
-        assert_eq!(due(&two, 2_200), Some([(375, 250), (100, 50)]), "⛔ both ledgers give an eighth of each word");
+        assert_eq!(due(&two, 2_200), parts((375, 250), (100, 50)), "⛔ both ledgers give an eighth of each word");
+        // ⭐ USDM-ANY-COIN: USDm minted against Ether counts toward the bound like Bitcoin's, and the ETH slot gives its eighth
+        let mut eth = open(3_000, 2_000, 0, 0);
+        eth[2].0 = 1_600;
+        eth[2].2 = 800;
+        assert_eq!(due(&eth, 2_400).map(|p| p[2]), Some((200, 100)), "⛔ USDm minted on the Ether slot was left out of the vault's bound");
+        assert_eq!(due(&eth, 2_800), None, "2,800 of Bitcoin and Ether USDm stands at its authority");
         // ROUNDS: a vault at twice its bound lands inside in ⌈ln 2 / ln (8/7)⌉ = 6 eighths
         let mut r = open(4_000, 2_000, 0, 0);
         let mut rounds = 0;
@@ -9248,6 +11402,25 @@ mod tests {
         assert_eq!((r.stakers, r.bonders, r.surplus, r.miner), (b.stakers, b.bonders, b.surplus, b.miner));
     }
 
+    /// ⛔⛔ A-F233 — AN UNDO THAT MOVED THE PROVER POOL APPLIES AND RESTORES IT. `undo_to` journals the prover pool as word 31
+    /// (SOLSTICE V8); a build whose word table stopped at 30 refused every such undo (`apply_undo` false), so a restarted node
+    /// rebuilt no objects journal from its carry (`Node::peg_journal_from_carry`) once any carried step had credited a proving
+    /// share — every step whose payments a bundle proved — and a reorg below its resume point marked its spine stale.
+    /// TWO-PARTY-REVIEWED: a pure function of one ledger's own before and after images; the restart that reads it rebuilds its
+    /// journal from this same undo, and no peer is party to it.
+    #[test]
+    fn af233_an_undo_that_moved_the_prover_pool_applies_and_restores_it() {
+        let before = PegLedger::new(15_000);
+        let mut after = before.clone();
+        assert!(after.credit_prover_pool(1_500), "PRECONDITION: one proving share credited");
+        assert!(after.credit_fee_pools_capped(400, 0, u64::MAX), "PRECONDITION: the same step's protocol fee credited");
+        let undo = after.undo_to(&before);
+        assert!(!undo.is_empty(), "CALIBRATION: the step moved the ledger");
+        assert!(after.apply_undo(&undo), "⛔ A-F233: the journal refused the prover pool's word (a restart keeps no journal)");
+        assert_eq!(after.fee_pool_prover, 0, "⛔ a rewind did not restore the prover pool");
+        assert!(after.undo_to(&before).is_empty(), "⛔ the undone ledger differs from the one before the step");
+    }
+
     /// ⛔⛔ A-F31 — THE TOKEN REGISTRY IS UNDONE WITH ITS STEP. A step that registers a creation carries the registry's
     /// before-image in its undo; applying the undo restores it exactly, and the undo survives its persisted encoding (a
     /// checkpoint's journal). CALIBRATION: a step that registers nothing carries no registry image.
@@ -9285,6 +11458,67 @@ mod tests {
         let mut untouched = after.clone();
         assert!(!untouched.apply_undo(&bad), "⛔ A-F31: a registry image that does not describe its count was applied");
         assert_eq!(untouched.dsol_tokens().parts(), after.dsol_tokens().parts(), "⛔ a refused undo changed the registry");
+    }
+
+    /// ⭐ A-F244 — A RECLAIM IS A ZERO COVER: the custodians' proposal for a deposit coming back moves the bridge ledgers by
+    /// (0, 0) under the refund-bound blind, the cover proves, the ledger door applies it as it applies any mint (a reader of
+    /// the object cannot tell the two apart), its release key is authorized, and the same deposit again is a REPLAY.
+    #[test]
+    fn af244_a_reclaim_is_a_zero_cover_the_ledger_door_applies_like_any_mint() {
+        let (custodians, vs) = quorum();
+        let (r_blind, m_blind) = (usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4]), usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]));
+        let (mut peg, openings) = super::ledger_at_for_test(15_000, 3_000, r_blind, 2_000, m_blind);
+        let d_blind = crate::peg_attest::refund_bound_blind(&[0x44u8; 32], "a-monero-subaddress");
+        let (bytes, rc, mc, _) = peg
+            .orchestrate_cover(true, NATIVE_PEG_ASSET_ID, &openings, 0, 0, &d_blind, &d_blind, None)
+            .expect("⛔ A-F244: a reclaim's zero cover did not prove — the custodians could never propose it");
+        let delta = PegLedger::mint_delta_commit(0, d_blind);
+        let posts = CoverBlob::decode(&bytes).expect("a cover blob").posts;
+        let (did, rcpt, nonce) = ([0x64u8; 32], [9u8; 32], [0x5eu8; 32]);
+        let att = attest(&custodians, &peg_in_confidential_msg(&did, &rc, &mc, &delta, &rcpt, &nonce));
+        assert!(
+            matches!(peg.peg_in_confidential(did, &bytes, rc, mc, delta, rcpt, nonce, &[], &vs, &MlDsaVerifier, &att), PegOutcome::ConfidentialMinted),
+            "⛔ A-F244: the ledger door refused a reclaim's zero cover"
+        );
+        assert_eq!((peg.reserve_commit(), peg.minted_commit()), posts[0], "the ledger stepped by the zero delta, as any mint steps");
+        assert!(peg.release_pending(&deposit_release_key(&did)), "⛔ A-F244: the reclaim's apply authorized no release key");
+        assert!(matches!(peg.peg_in_confidential(did, &bytes, rc, mc, delta, rcpt, nonce, &[], &vs, &MlDsaVerifier, &att), PegOutcome::Replay), "⛔ one deposit reclaimed twice");
+    }
+
+    /// ⭐ A-F244 — A DEPOSIT'S RELEASE KEY IS OWED FROM ITS APPLY UNTIL ONE RELEASE CONFIRMS IT, ON BOTH PARTIES ALIKE: the key
+    /// is the deposit id's own hash (never the id, never a nullifier); authorizing it twice adds nothing; two thirds of the
+    /// vault confirming it takes it out of the owed book on both (so `spent_burns` holds it only until its batch); the same
+    /// release again is REFUSED (a refund is paid at most once); a key no deposit owes is refused.
+    #[test]
+    fn af244_a_deposit_release_key_is_owed_until_one_release_confirms_it() {
+        let (custodians, _vs_a, mut a) = vault_fixture(24);
+        let (vs, mut b) = vault_party(&custodians);
+        let v1 = vault_members(&custodians, &vs, 1);
+        let ledger = vault_ledger(1, NATIVE_PEG_ASSET_ID);
+        let dep = [0x61u8; 32];
+        let key = deposit_release_key(&dep);
+        assert_ne!(key, dep, "the key is the id's hash, never the id");
+        assert_ne!(deposit_release_key(&[0x62u8; 32]), key, "one key per deposit");
+        let before = (a.spent_burn_count_for_audit(), b.spent_burn_count_for_audit());
+        for p in [&mut a, &mut b] {
+            assert!(!p.release_pending(&key), "PRECONDITION: no key before the deposit applies");
+            p.authorize_deposit_release(&dep);
+            p.authorize_deposit_release(&dep);
+            assert!(p.release_pending(&key), "the applied deposit owes its release");
+        }
+        assert_eq!((a.spent_burn_count_for_audit(), b.spent_burn_count_for_audit()), (before.0 + 1, before.1 + 1), "one key per deposit, however often it is authorized");
+        let txid = [0x73u8; 32];
+        let msg = crate::release_confirm_tx::release_statement(ledger, &txid, &[key], &[]);
+        let own6 = sign_all(&v1[..6], &msg);
+        for p in [&mut a, &mut b] {
+            assert_eq!(p.release_confirm(ledger, &[key], &[], &msg, &vs, &MlDsaVerifier, &own6), PegOutcome::ConfidentialRedeemed, "two thirds of the vault confirm the deposit's release");
+            assert!(!p.release_pending(&key), "⛔ a confirmed release left the key owed");
+            assert_eq!(p.release_confirm(ledger, &[key], &[], &msg, &vs, &MlDsaVerifier, &own6), PegOutcome::Replay, "⛔ REPLAY: one deposit's release confirmed twice");
+        }
+        assert_eq!((a.spent_burn_count_for_audit(), b.spent_burn_count_for_audit()), before, "the owed book holds the key only until its release");
+        let stranger = deposit_release_key(&[0x63u8; 32]);
+        let smsg = crate::release_confirm_tx::release_statement(ledger, &txid, &[stranger], &[]);
+        assert_eq!(b.release_confirm(ledger, &[stranger], &[], &smsg, &vs, &MlDsaVerifier, &sign_all(&v1[..6], &smsg)), PegOutcome::Replay, "⛔ a release of a key no deposit owes");
     }
 
     /// ⛔⛔ A-F114 — A PAYOUT'S RELEASE TAKES OWED BURNS OUT OF THE OWED BOOK, ON BOTH PARTIES ALIKE, AND ONLY ONCE
@@ -9407,7 +11641,8 @@ mod tests {
         // the proof pointed at another vault's ledger, under that vault's quorum
         let on0 = sign_all(&v0[..11], &b.reserve_cost_msg(NATIVE_PEG_ASSET_ID, 300, &txid, &post));
         assert!(matches!(check(&b, NATIVE_PEG_ASSET_ID, 300, post, &sum, &bound, &on0), PegOutcome::BadRequest), "⛔ vault 1's proof lowered vault 0's reserve");
-        for not_a_bridge_ledger in [COIN_BTC_ASSET_ID, vault_ledger(1, COIN_BTC_ASSET_ID), 7] {
+        // (USDM-ANY-COIN: 7 is Ether's bridge ledger now; 13 is no ledger)
+        for not_a_bridge_ledger in [COIN_BTC_ASSET_ID, vault_ledger(1, COIN_BTC_ASSET_ID), 13] {
             assert!(matches!(check(&b, not_a_bridge_ledger, 300, post, &sum, &bound, &own6), PegOutcome::BadRequest), "⛔ ledger {not_a_bridge_ledger:#x} booked a custody cost");
         }
 
@@ -9434,7 +11669,7 @@ mod tests {
         assert_eq!(PegLedger::commits_of_opening(after.0, after.1, after.2, after.3), pair(&b, ledger), "the advanced opening (the reserve less 300) opens the peer's pair");
         assert_eq!(pair(&b, NATIVE_PEG_ASSET_ID), pair(&PegLedger::genesis(15_000), NATIVE_PEG_ASSET_ID), "⛔ vault 1's cost moved vault 0 on the peer");
         let d2 = l(&[0x5b, 1, 1, 1]);
-        assert!(b.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &[after, after1[1]], 1_500, 1_000, &d2, &d2, None).is_some(), "the vault's next deposit proves from the advanced opening against the peer's state");
+        assert!(b.orchestrate_cover_at(1, true, NATIVE_PEG_ASSET_ID, &{ let mut s = after1; s[0] = after; s }, 1_500, 1_000, &d2, &d2, None).is_some(), "the vault's next deposit proves from the advanced opening against the peer's state");
         // REPLAY: the statement names the pair the apply moved
         assert!(!matches!(b.reserve_cost(ledger, 300, &txid, post, &sum, &bound, &vs, &MlDsaVerifier, &own6), PegOutcome::ConfidentialRedeemed), "⛔ REPLAY: one foreign fee was booked twice");
         assert_eq!(pair(&b, ledger), (post, before.1), "the replay moved nothing on the peer");
@@ -9540,8 +11775,13 @@ mod tests {
         for to in [xmr_addr.as_str(), crate::cashout_ticket::KIND_XMR] {
             assert_eq!(peg.peg_out_release(usdm_100, to), Some(666_666_666_666), "$100 to {to} releases 0.6667 XMR in piconero");
         }
-        assert_eq!(PegLedger::peg_out_asset_for(&xmr_addr), XMR_PEG_ASSET_ID);
-        assert_eq!(PegLedger::peg_out_asset_for("tb1qexampleexampleexampleexampleexample0"), NATIVE_PEG_ASSET_ID);
+        assert_eq!(PegLedger::peg_out_asset_for(&xmr_addr), Some(XMR_PEG_ASSET_ID));
+        assert_eq!(PegLedger::peg_out_asset_for("tb1qexampleexampleexampleexampleexample0"), Some(NATIVE_PEG_ASSET_ID));
+        // ⭐ USDM-ANY-COIN (owner 2026-12-13; was B3-ROW's "no USDm ledger"): a USDm cash-out or mint naming an Ethereum address is
+        // Ether's own USDm ledger — never Bitcoin's
+        assert_eq!(PegLedger::peg_out_asset_for("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"), Some(ETH_PEG_ASSET_ID));
+        assert_eq!(PegLedger::bridge_ledger_of("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"), Some(ETH_PEG_ASSET_ID));
+        assert_eq!(PegLedger::peg_out_asset_for(crate::cashout_ticket::KIND_COIN_ETH), Some(COIN_ETH_ASSET_ID));
         // ⛔ the deposit unit class: a Monero deposit belongs on Monero's ledger only, a Bitcoin one on the native only
         assert!(PegLedger::deposit_unit_matches(XMR_PEG_ASSET_ID, &xmr_addr));
         assert!(!PegLedger::deposit_unit_matches(NATIVE_PEG_ASSET_ID, &xmr_addr), "⛔ a Monero deposit on the satoshi ledger");
@@ -9583,7 +11823,7 @@ mod tests {
         let usdm_100: u128 = 10_000_000_000; // $100 — exactly 150 % backed
         let d_blind = usdm_decider::poseidon2_compress::lanes_of_const(&[0x11, 0x22, 0x33, 0x44]);
         // ⭐ §19.5b: every peg moves BOTH bridge ledgers (the cover) — the custodian proves from its openings of both
-        let openings = [(0u128, GENESIS_PEG_RESERVE_BLIND, 0u128, GENESIS_PEG_MINTED_BLIND), (0u128, rb, 0u128, mb)];
+        let openings = super::slots_with(0, [(0u128, GENESIS_PEG_RESERVE_BLIND, 0u128, GENESIS_PEG_MINTED_BLIND), (0u128, rb, 0u128, mb)]);
         // TAMPER: $101 against $150 is under 150 % — no proof
         assert!(peg.orchestrate_cover(true, XMR_PEG_ASSET_ID, &openings, one_xmr, usdm_100 + 100_000_000, &d_blind, &d_blind, None).is_none(), "⛔ an over-issuing Monero mint proved");
         let (blob, new_rc, new_mc, after) = peg
@@ -10021,7 +12261,7 @@ mod tests {
             &[0xb7u8; 32], &[0u8; 32], usdm_decider::poseidon2_compress::zero_digest(), &[0u8; 32], &[0u8; 32],
             &ctl_vs,
             &ctl_pq,
-            &honest);
+            &honest, 0);
         assert!(
             !matches!(expected, PegOutcome::InsufficientThreshold),
             "PRECONDITION: the honest 2-of-2 attestation must clear the threshold gate, so that a \
@@ -10039,7 +12279,7 @@ mod tests {
                 &[0xb7u8; 32], &[0u8; 32], usdm_decider::poseidon2_compress::zero_digest(), &[0u8; 32], &[0u8; 32],
                 &vs,
                 &pq,
-                &padded);
+                &padded, 0);
 
             assert_eq!(
                 verdict, expected,
@@ -10219,6 +12459,24 @@ mod supply_turnstile_tests {
     use super::*;
     use crate::chain_object::Class as C;
 
+    /// ⭐ V8 prover market piece 3 — THE PROVER POOL PAYS WHAT IT HOLDS, NO MORE: credited one share a payment (as the fold does),
+    /// it pays exactly that many one-share payouts and refuses the next, moving nothing; a refused payout leaves the pool whole.
+    #[test]
+    fn v8_the_prover_pool_pays_exactly_its_shares_and_refuses_past_them() {
+        let share = crate::peg_arith::PROVING_SHARE_ATOMIC;
+        let mut p = PegLedger::new(15_000);
+        assert!(!p.pay_prover_payout(share), "⛔ an empty pool paid a payout");
+        for _ in 0..7 {
+            assert!(p.credit_prover_pool(share), "the fold credits one share a payment");
+        }
+        for k in 0..7 {
+            assert!(p.pay_prover_payout(share), "payout {k} of the 7 the pool holds");
+        }
+        assert_eq!(p.prover_pool(), 0, "7 shares in, 7 out");
+        assert!(!p.pay_prover_payout(share), "⛔ the pool paid past what it held");
+        assert_eq!(p.prover_pool(), 0, "a refused payout moves nothing");
+    }
+
     /// ⭐⭐ §BR-10 — THE SUPPLY TURNSTILE'S RULE over every word and every class: the native words move only through a peg-in,
     /// a peg-out or a liquidation; the issued SAT only upward and only through the mining reward; a wrapped asset's words only
     /// through its mint, its registration or a liquidation; a step that moves nothing is always allowed. CALIBRATION: each
@@ -10285,9 +12543,36 @@ pub const SAT_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"SAT\0");
 /// dollar figure a person holding the coin sees, and the price the coin's bridge row will read the day it is added (B3/B5).
 pub const ETH_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"ETH\0");
 pub const ZEC_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"ZEC\0");
+/// ⭐ PRICE-SOURCES (lane o1, 2026-12-02): SOL's price-mark id, the same shape. Until that day only Haveno's relays priced SOL, so no
+/// two networks agreed and no SOL mark could form; the exchanges reached through Tor (`price_relay::EXCHANGES`) are the second network.
+/// The mark door (`PegLedger::mark_price_attested`) and the quote book read no asset list, so a node of an earlier release applies a
+/// SOL mark exactly as this one does: no rule changes.
+pub const SOL_PRICE_ASSET_ID: u32 = u32::from_le_bytes(*b"SOL\0");
 /// The repayment pot's haircut at launch (spec §2 item 5: ≥ 50 %, governed only tighter): the pot is valued at half the
 /// floor price, so a thin SAT market cannot overstate what the slashed bond repays.
 pub const REPAYMENT_HAIRCUT_BPS: u128 = 5_000;
+
+/// ⭐⭐ BRIDGE-COVER COVER-M (lane o1, 2026-12-02; docs/BRIDGE-COVER-DEEP-AUDIT-20261202.md) — the cover multiple's floor: 2×, in bps.
+pub const COVER_MULTIPLE_FLOOR_BPS: u128 = 20_000;
+/// The deepest 30-day drawdown the multiple answers for (50 %), so M stays within [2×, 4×].
+pub const COVER_DRAWDOWN_CAP_BPS: u128 = 5_000;
+
+/// ⭐⭐ BRIDGE-COVER COVER-M — THE COVER MULTIPLE, ADAPTIVE TO SAT'S OWN MEASURED RISK, in basis points: `M = 2 / (1 − d)`, `d` = SAT's
+/// 30-day drawdown `(avg7 − low30) / avg7` clamped to [0, 50 %], rounded UP (the conservative side). Read: bond covers the bridge's
+/// value 2× even after another fall as deep as the worst of the last 30 days. d = 0 → 20,000 (2×); 25 % → 26,667; 50 % → 40,000 (4×).
+/// `None` for an unpriced SAT (avg7 = 0): no figure, and every caller then fails closed (the whole bonded set signs).
+/// BORROWED: volatility-scaled margin (an exchange's scenario margin; a lending market's per-asset LTV tuned by volatility).
+/// SCALE: three integer operations. AI RESISTANT (b): a function of the chain's own price ledger, the same on every node.
+#[must_use]
+pub fn cover_multiple_bps(avg7: u128, low30: u128) -> Option<u128> {
+    if avg7 == 0 {
+        return None;
+    }
+    let d = if low30 >= avg7 { 0 } else { ((avg7 - low30) * 10_000 / avg7).min(COVER_DRAWDOWN_CAP_BPS) };
+    let denom = 10_000 - d;
+    Some((COVER_MULTIPLE_FLOOR_BPS * 10_000).div_ceil(denom))
+}
+
 /// The public blind every node commits a PUBLIC amount of the repayment under (`public_amount_commit`).
 pub const THEFT_PUBLIC_BLIND: crate::spend_frontier::Digest4 =
     usdm_decider::poseidon2_compress::lanes_of_const(&[0x7573_646d_7468_6566, 0x7075_626c_6963_626c]);
@@ -10750,15 +13035,32 @@ impl PegLedger {
         new_minted: &crate::spend_frontier::Digest4,
         new_reserve: &crate::spend_frontier::Digest4,
     ) -> Vec<u8> {
-        let mut m = crate::pqauth::node_statement(b"musdm.peg.unit-close.v1");
-        m.extend_from_slice(request_digest);
-        m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(&self.minted_commit));
-        m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(new_minted));
-        m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(&self.reserve_commit));
-        m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(new_reserve));
-        m
+        unit_close_statement(request_digest, &self.minted_commit, new_minted, &self.reserve_commit, new_reserve)
     }
+}
 
+/// ⭐ A-F346 — THE ONE unit close statement ≥ 2/3 of custody signs: the request, and both transitions, each from the commitment the
+/// ledger held when it was signed. The ledger's own door builds it from its commitments (`PegLedger::unit_close_msg`); a vault
+/// mate's hand-over carries the commitments the close was signed from, so a custodian that adopted past the close checks the very
+/// signatures the fold checked.
+#[must_use]
+pub fn unit_close_statement(
+    request_digest: &[u8; 32],
+    minted_before: &crate::spend_frontier::Digest4,
+    new_minted: &crate::spend_frontier::Digest4,
+    reserve_before: &crate::spend_frontier::Digest4,
+    new_reserve: &crate::spend_frontier::Digest4,
+) -> Vec<u8> {
+    let mut m = crate::pqauth::node_statement(b"musdm.peg.unit-close.v1");
+    m.extend_from_slice(request_digest);
+    m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(minted_before));
+    m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(new_minted));
+    m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(reserve_before));
+    m.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(new_reserve));
+    m
+}
+
+impl PegLedger {
     /// ⭐⭐ §BR-4 B4-3 — THE LEDGER'S HALF OF A UNIT CLOSE (the node has verified the burns and their memberships): the day's
     /// exact debt, the tally, both legs against THIS ledger, then every move. Returns the close's terms. Nothing moves on a
     /// refusal.
@@ -10961,6 +13263,40 @@ mod af69_stale_mark_tests {
         p.set_price_mark_for_test(NATIVE_PEG_ASSET_ID, 4 * crate::liquidation::PRICE_SCALE, 499);
         assert!(!p.mint_price_stale(NATIVE_PEG_ASSET_ID, 500), "a mark of the epoch just closed is fresh");
         assert!(p.mint_price_stale(XMR_PEG_ASSET_ID, 500), "one asset's mark never freshens another's");
+    }
+
+    /// ⛔ A-F225 — ON A STALE MARK A MINT IS COVERED ONLY BY THE DEPOSIT VALUED AT THE LOWER OF THE CUSTODIAN'S OWN FRESH QUOTE AND
+    /// THE PRICE THE MINT IS VALUED AT, AT THE LEDGER'S RATIO. Bitcoin's mark stands at 5 (no closed epoch: the average IS the
+    /// standing mark), the ratio 150 %. At the valuation 300 units cover a mint of exactly 1,000 and DB-124's door agrees; one atom
+    /// more is held. A quote BELOW the valuation covers only what the deposit is worth at it (300 at 4: 800, not 801 — a fall); a
+    /// quote ABOVE it covers no more than the valuation does (a rise lends nothing the door would not). A deposit far over its mint
+    /// is covered at a quote one atom under the average (the wiggle that held the first shape). No quote or a zero quote holds; a
+    /// vault's Bitcoin ledger reads Bitcoin's valuation and ratio; Monero unmarked and a malformed id cover nothing. No mark moves.
+    #[test]
+    fn af225_a_stale_mark_mint_is_covered_only_at_the_lower_of_the_own_quote_and_its_valuation() {
+        let s = crate::liquidation::PRICE_SCALE;
+        let mut p = PegLedger::new(15_000);
+        assert!(!p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(u128::MAX), u128::MAX, 0), "no mark: nothing values the mint, nothing covers it");
+        p.set_price_mark_for_test(NATIVE_PEG_ASSET_ID, 5 * s, 10);
+        let at = p.reference_price(NATIVE_PEG_ASSET_ID).expect("PRECONDITION: Bitcoin is priced");
+        assert_eq!(at, 5 * s, "PRECONDITION: with no closed epoch the mint is valued at the standing mark");
+        assert_eq!(p.required_ratio_bps(NATIVE_PEG_ASSET_ID), Some(15_000), "PRECONDITION: Bitcoin mints at 150 %");
+        assert!(p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(at), 300, 1_000), "at the valuation 300 units cover 1,000 (1,500 / 1.5)");
+        assert!(!p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(at), 300, 1_001), "one atom past the cover: held");
+        assert!(p.mint_is_covered_by_priced_deposit(NATIVE_PEG_ASSET_ID, 300, 1_000), "CALIBRATION: DB-124's door covers the same mint");
+        assert!(!p.mint_is_covered_by_priced_deposit(NATIVE_PEG_ASSET_ID, 300, 1_001), "CALIBRATION: …and refuses the same atom more");
+        assert!(p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(4 * s), 300, 800), "a fall: 300 at 4 covers 800");
+        assert!(!p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(4 * s), 300, 801), "…and not one atom more, though the average says 1,000");
+        assert!(p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(2 * at), 300, 1_000), "a rise covers what the valuation covers");
+        assert!(!p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(2 * at), 300, 1_001), "…and lends nothing past it");
+        assert!(p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(at - 1), 3_000, 1_000), "an over-backed deposit at a quote under the average: covered");
+        assert!(!p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, None, 3_000, 1_000), "no fresh quote: held, as A-F69 held it");
+        assert!(!p.stale_mark_mint_covered(NATIVE_PEG_ASSET_ID, Some(0), 3_000, 1_000), "a zero quote: held");
+        assert!(p.stale_mark_mint_covered(vault_ledger(1, NATIVE_PEG_ASSET_ID), Some(at), 300, 1_000), "a vault's Bitcoin ledger reads Bitcoin's valuation and ratio");
+        assert!(!p.stale_mark_mint_covered(vault_ledger(1, NATIVE_PEG_ASSET_ID), Some(at), 300, 1_001), "…and holds past its cover");
+        assert!(!p.stale_mark_mint_covered(XMR_PEG_ASSET_ID, Some(u128::MAX), u128::MAX, 0), "Monero unmarked: nothing values its mint");
+        assert!(!p.stale_mark_mint_covered(u32::MAX, Some(u128::MAX), u128::MAX, 0), "a malformed ledger id covers nothing");
+        assert_eq!(p.reference_price(NATIVE_PEG_ASSET_ID), Some(5 * s), "no chain mark moved");
     }
 }
 

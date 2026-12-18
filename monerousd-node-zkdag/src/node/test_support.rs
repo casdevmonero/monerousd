@@ -16,7 +16,7 @@ impl Node {
     /// Blocks are stamped at the chain's OWN target spacing: MEASURED 2026-11-16 (lane af58), a 1 s stamp against the derived
     /// ~5.3 s target (A-F60) made the DAA raise the work every window, and two pins spent 410 CPU-minutes in
     /// `PqPouwHasher::hash` without reaching a frozen bundle. At the target the work stays where the chain started.
-    pub(crate) fn serve_production_bundle_for_test(&mut self, mut ts: u64, tag: &str) -> crate::protocol::WireMsg {
+    pub fn serve_production_bundle_for_test(&mut self, mut ts: u64, tag: &str) -> crate::protocol::WireMsg {
         let step = self.params().target_spacing_ms.max(1);
         for k in 0..256u64 {
             if let Some(wire) = self.serve_join_bundle() {
@@ -33,20 +33,20 @@ impl Node {
     /// the fixtures can never fall behind our code again and update automatically"): the bundle this node SERVES, grown from its
     /// own tip at the chain's own spacing until one is servable. A tamper test edits a field of THIS bundle, so its refusal is
     /// the door's verdict on the field it changed, never `AnchorArray` on a draft (a refusal that could not fail).
-    pub(crate) fn served_bundle_for_test(&mut self) -> crate::sync::SyncBundle {
+    pub fn served_bundle_for_test(&mut self) -> crate::sync::SyncBundle {
         let ts = self.selected_tip().and_then(|t| self.relay.dag().get(&t).map(|n| n.header.timestamp)).unwrap_or(0);
         self.production_bundle_for_test(ts, "served-fixture")
     }
 
     /// The same production bundle, decoded, for a pin that hands it to `instant_sync` or edits one field of it.
-    pub(crate) fn production_bundle_for_test(&mut self, ts: u64, tag: &str) -> crate::sync::SyncBundle {
+    pub fn production_bundle_for_test(&mut self, ts: u64, tag: &str) -> crate::sync::SyncBundle {
         let crate::protocol::WireMsg::SyncResponse(wire) = self.serve_production_bundle_for_test(ts, tag) else { unreachable!() };
         crate::sync::SyncBundle::from_wire(&wire).expect("the production bundle decodes")
     }
 
     /// DB-402 census diagnostic (lane stable 2026-10-30): the finality tally by key — the fold cursor, the open tally's
     /// `(height, voter)` rows, and the deferred votes' keys — so two nodes whose `finality` field differs name the vote.
-    pub(crate) fn finality_keys_for_test(&self) -> String {
+    pub fn finality_keys_for_test(&self) -> String {
         let s = |v: &[u8; 32]| crate::hash::Hash32(*v).to_hex()[..6].to_string();
         let open: Vec<String> = self.finality.open_keys_for_test().iter().map(|(h, v, b)| format!("{h}:{}→{}", s(v), &b.to_hex()[..6])).collect();
         let deferred: Vec<String> = self.deferred_votes.keys().map(|(h, v)| format!("{h}:{}", s(v))).collect();
@@ -56,7 +56,7 @@ impl Node {
     /// DB-402 census diagnostic (lane stable 2026-10-30): WHERE this node's retained history starts, per store — the DAG,
     /// the record rows (in ordinal space), the per-ordinal indexes, the ladder spans and the certified prefix. Two nodes on
     /// one chain whose lines differ name the store whose retention floor is not a function of the chain.
-    pub(crate) fn retention_shape_for_test(&self) -> String {
+    pub fn retention_shape_for_test(&self) -> String {
         let dag = self.relay.dag();
         let min_score = dag.dag_recent_view(1 << 20).iter().map(|r| r.2).min();
         let ords = |m: &std::collections::HashMap<u64, u64>| {
@@ -98,7 +98,7 @@ impl Node {
     /// DB-402 census diagnostic (lane a 2026-10-27): why THIS node holds (or lacks) the record row at `seq` — its ordinal,
     /// whether the ordinal resolves back to it, the block that carries it, the row's shape and the retention reason.
     /// Read by `NetSim::replica_census` for a `da_mem`/`da_tags_mem` key one node holds and another lacks.
-    pub(crate) fn record_holding_diag_for_test(&self, seq: u64) -> String {
+    pub fn record_holding_diag_for_test(&self, seq: u64) -> String {
         let ord = self.da_record_ordinal(seq);
         let row = self.da_mem.get(&seq).map(|r| {
             let seed = r.0.len() == 1 && crate::cover::is_seed_note_in(&r.0[0], &r.0[0], &r.3);
@@ -155,7 +155,7 @@ impl Node {
     /// `k` indexes a deterministic witness, so a note planted at `k` in one test is the note spent at `k`
     /// in another, and a reproducer replays identically.
     #[cfg(test)]
-    pub(crate) fn test_spend_witness(k: u64) -> usdm_decider::whir_rec_block::SpendValidityWitness {
+    pub fn test_spend_witness(k: u64) -> usdm_decider::whir_rec_block::SpendValidityWitness {
         let lanes = |v: &[u64; 4]| -> [u64; usdm_decider::poseidon2_compress::DIGEST_LANES] {
             core::array::from_fn(|i| v[i % 4].wrapping_add(i as u64))
         };
@@ -184,7 +184,7 @@ impl Node {
     /// production-shaped callers (`consensus_scenarios::Sim::spend`, `mesh_runtime_scenarios`) hold a
     /// commitment, never a witness index, exactly as a wallet does.
     #[cfg(test)]
-    pub(crate) fn test_spendable_note(k: u64) -> (Vec<u8>, [u8; 32]) {
+    pub fn test_spendable_note(k: u64) -> (Vec<u8>, [u8; 32]) {
         let w = Self::test_spend_witness(k);
         let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w)
             .expect("the production prover states the spent note's leaf for a well-formed witness");
@@ -222,7 +222,7 @@ impl Node {
     /// So this proves witness `k` for real and reads every field off the proof. One spelling with
     /// [`Self::spend_tx_for_test`]: both take their nullifier, outputs and cross-bind from the prover.
     #[cfg(test)]
-    pub(crate) fn test_receive_tx(
+    pub fn test_receive_tx(
         k: u64,
         base: crate::mempool::PqTx,
         need: u32,
@@ -304,7 +304,7 @@ impl Node {
     /// (tens), built in-process and dropped with it. Never reachable from any production path.
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn test_spend_carrier(
+    pub fn test_spend_carrier(
         k: u64,
         salt: u64,
     ) -> Option<(
@@ -348,7 +348,7 @@ impl Node {
     /// public path-refresh stream, then `carrier_for` against the newest ring root. `None` when the book cannot build it
     /// (the record has not folded, or the stream does not reach it) — exactly when a wallet could not send either.
     #[cfg(test)]
-    pub(crate) fn member_leg_for_test(
+    pub fn member_leg_for_test(
         &self,
         cm: &[u8; 32],
         binder: crate::spend_frontier::Digest4,
@@ -410,7 +410,7 @@ impl Node {
     /// refolds to the newest ring root — the wallet's "confirmed" (DB-372), before which no member leg exists. A note
     /// still inside the fold lag is not spendable yet; that is the chain's confirmation depth, not a defect.
     #[cfg(test)]
-    pub(crate) fn member_path_ready_for_test(&self, cm: &[u8; 32]) -> bool {
+    pub fn member_path_ready_for_test(&self, cm: &[u8; 32]) -> bool {
         self.member_book_for_test(cm).is_ok_and(|b| b.path_ready(cm))
     }
 
@@ -424,7 +424,7 @@ impl Node {
     /// commitment stays in the append-only frontier forever. So the caller is handed the one coordinate
     /// the nullifier lane answers about, or it cannot check the double-spend law at all.
     #[cfg(test)]
-    pub(crate) fn spend_tx_for_test(
+    pub fn spend_tx_for_test(
         &mut self,
         cm: &[u8; 32],
         salt: u64,
@@ -481,7 +481,7 @@ impl Node {
     /// ⭐ DB-395 — the same production-shaped spend for an EXPLICIT witness. The pins that ask WHO can spend a note (a payer
     /// holding exactly what its own seal returned) build the spend from what THAT party holds, never from the corpus index.
     #[cfg(test)]
-    pub(crate) fn spend_tx_for_witness_for_test(
+    pub fn spend_tx_for_witness_for_test(
         &mut self,
         cm: &[u8; 32],
         w: &usdm_decider::whir_rec_block::SpendValidityWitness,
@@ -496,7 +496,7 @@ impl Node {
     /// blinding, the constant-width tag set, the lane evidence and the client stamp — each door's production shape.
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn spend_tx_from_carrier_for_test(
+    pub fn spend_tx_from_carrier_for_test(
         &mut self,
         cm: &[u8; 32],
         carrier: (
@@ -540,7 +540,7 @@ impl Node {
     ///    the weight the RPC sets (blob bytes).
     /// `tx_secret` is a per-tx secret, as the wallet's is. Not pooled: the caller offers it to a door.
     #[cfg(test)]
-    pub(crate) fn production_spend_tx_for_test(
+    pub fn production_spend_tx_for_test(
         &mut self,
         cm: &[u8; 32],
         salt: u64,
@@ -574,66 +574,58 @@ impl Node {
         Ok((tx, nf_bytes))
     }
 
-    /// TEST — the wallet's constant-width tag list for corpus spend `(k, salt)` and its spend-or-decoy carrier: the two reals
-    /// (nf, claim tag) at rows 0 and 1, then `cover_tag_native(note_leaf_of(tx_secret), slot)` decoys, `tx_secret` a per-tx
-    /// secret from the spend's own id (`aligned_padded_tags_of` + `build_spend_or_decoy_proof`). A function of `(k, salt)`
-    /// alone, so a load fixture proves it before the load, in parallel, as a wallet proves before it submits; memoised like
-    /// [`Self::test_spend_carrier`] (proving is not byte-deterministic). O1-FOOTPRINT-REVIEWED: test-only, tens of entries.
-    /// [`Self::test_wallet_tag_list`] for an explicit witness and its proven carrier `(blob, nf, tag1)` — uncached (a
-    /// witness is not a corpus index), the same list and carrier shape.
+    /// The ordinary fixture proves an epoch-zero payment with the dummy fee leg.
+    /// Both of its public tags must match the spend, including the shared bucket.
+    /// Keep the legacy proof path for readers of the earlier transaction shape.
     #[cfg(test)]
-    pub(crate) fn test_wallet_tag_list_for(
+    pub fn test_wallet_tag_list_for(
         w: &usdm_decider::whir_rec_block::SpendValidityWitness,
         blob: &[u8],
-        nf: crate::spend_frontier::Digest4,
+        tag0: crate::spend_frontier::Digest4,
         tag1: crate::spend_frontier::Digest4,
     ) -> Option<(Vec<crate::spend_frontier::Digest4>, Vec<u8>)> {
-        use usdm_decider::nf_sparse_air::{cover_tag_native, prove_spend_or_decoy_bytes, TagWitness};
-        let leaf = usdm_decider::whir_rec_block::spend_input_leaf(w)?;
+        use usdm_decider::nf_sparse_air::{cover_tags_in_bucket, prove_spend_or_decoy_bytes, TagWitness};
+        use usdm_decider::whir_rec_block::{epoch_tag_keyed, epoch_tag_last_pair, leg_b_nullifier, spend_input_leaf};
+        let nf_a = w.owner.nullifier(&spend_input_leaf(w)?);
+        let nf_b = leg_b_nullifier(w, None);
+        let expected = [nf_a, nf_b].map(|nf| epoch_tag_keyed(&nf, 0, &w.owner.seed));
+        if [tag0, tag1] != expected {
+            return None;
+        }
         let id = crate::mempool::PqTx::content_id(blob);
         let tx_secret = *Hash32::hash(&[b"MONEROUSD-TEST-WALLET-TX-SECRET-v1".as_slice(), id.as_bytes()].concat()).as_bytes();
         let bound = crate::spend_frontier::note_leaf_of(&tx_secret);
-        let mut tags = vec![nf, tag1];
-        tags.extend((2..crate::cover::TX_FIXED_NULLIFIER_COUNT as u64).map(|slot| cover_tag_native(bound, slot)));
-        let (claim_key, claim_leaf) = usdm_decider::slot_ledger::slot_claim_preimage(w.lc_blind, 0);
-        let mut wit = vec![
-            TagWitness::RealSpend { key: w.owner.nk, leaf },
-            TagWitness::RealSpend { key: claim_key, leaf: claim_leaf },
-        ];
+        let tags = cover_tags_in_bucket(&expected, bound, crate::cover::tx_tag_width());
+        if crate::params::canon_live() {
+            // Node::send_verdict_gathered requires the two proved tags and an empty auxiliary carrier.
+            return Some((tags, Vec::new()));
+        }
+        let mut wit = [nf_a, nf_b].map(|nf| {
+            let (key, leaf) = epoch_tag_last_pair(&nf, 0);
+            TagWitness::RealSpend { key, leaf }
+        }).into_iter().collect::<Vec<_>>();
         while wit.len() < tags.len() {
             wit.push(TagWitness::Decoy);
         }
-        Some((tags.clone(), prove_spend_or_decoy_bytes(bound, &tags, &wit)?))
+        let proof = prove_spend_or_decoy_bytes(bound, &tags, &wit)?;
+        Some((tags, proof))
     }
 
+    /// Cache only an identical corpus spend under the same payment shape.
     #[cfg(test)]
-    pub(crate) fn test_wallet_tag_list(k: u64, salt: u64) -> Option<(Vec<crate::spend_frontier::Digest4>, Vec<u8>)> {
-        use usdm_decider::nf_sparse_air::{cover_tag_native, prove_spend_or_decoy_bytes, TagWitness};
+    pub fn test_wallet_tag_list(k: u64, salt: u64) -> Option<(Vec<crate::spend_frontier::Digest4>, Vec<u8>)> {
         type Entry = (Vec<crate::spend_frontier::Digest4>, Vec<u8>);
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u64, u64), Entry>>> =
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u64, u64, bool), Entry>>> =
             std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Some(hit) = cache.lock().expect("the fixture cache is never poisoned").get(&(k, salt)) {
+        let key = (k, salt, crate::params::canon_live());
+        if let Some(hit) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
             return Some(hit.clone());
         }
         let w = Self::test_spend_witness(k);
-        let (blob, _, nf, _, tag1) = Self::test_spend_carrier(k, salt)?;
-        let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w)?;
-        let id = crate::mempool::PqTx::content_id(&blob);
-        let tx_secret = *Hash32::hash(&[b"MONEROUSD-TEST-WALLET-TX-SECRET-v1".as_slice(), id.as_bytes()].concat()).as_bytes();
-        let bound = crate::spend_frontier::note_leaf_of(&tx_secret);
-        let mut tags = vec![nf, tag1];
-        tags.extend((2..crate::cover::TX_FIXED_NULLIFIER_COUNT as u64).map(|slot| cover_tag_native(bound, slot)));
-        let (claim_key, claim_leaf) = usdm_decider::slot_ledger::slot_claim_preimage(w.lc_blind, 0);
-        let mut wit = vec![
-            TagWitness::RealSpend { key: w.owner.nk, leaf },
-            TagWitness::RealSpend { key: claim_key, leaf: claim_leaf },
-        ];
-        while wit.len() < tags.len() {
-            wit.push(TagWitness::Decoy);
-        }
-        let entry = (tags.clone(), prove_spend_or_decoy_bytes(bound, &tags, &wit)?);
-        cache.lock().expect("the fixture cache is never poisoned").insert((k, salt), entry.clone());
+        let (blob, _, tag0, _, tag1) = Self::test_spend_carrier(k, salt)?;
+        let entry = Self::test_wallet_tag_list_for(&w, &blob, tag0, tag1)?;
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, entry.clone());
         Some(entry)
     }
 
@@ -641,7 +633,7 @@ impl Node {
     /// tag set, the lane evidence and the client stamp. Returns the transaction and the nullifier it publishes.
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn build_spend_tx_for_test(
+    pub fn build_spend_tx_for_test(
         &mut self,
         cm: &[u8; 32],
         carrier: (
@@ -689,7 +681,7 @@ impl Node {
             }
             stamp += 1;
         };
-        let tx = crate::mempool::PqTx {
+        let tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             // The wallet's filing the carrier was proven under (`prove_wallet_spend`).
             note_clues: crate::note_transition::fixture_note_clues(&out_cms),
@@ -747,6 +739,7 @@ impl Node {
             // ⭐ DB-223 Q7: the input's member leg — every spend proves its input exists.
             member_carrier,
             member_tuple: member_tuple_bytes,
+            pair_notes: Vec::new(),
         };
         Ok((tx, b32(nf)))
     }
@@ -858,7 +851,7 @@ impl Node {
     /// derived 256-leaf root a membership door compares, and the fold verdict — so a cross-node root refusal names which
     /// node's bytes left the chain's.
     #[cfg(test)]
-    pub(crate) fn record_forensic(&self, addr: u64) -> String {
+    pub fn record_forensic(&self, addr: u64) -> String {
         let row = self.da_mem.get(&addr).map(|r| (r.0.len(), r.2));
         let block = self.block_for_record_addr(addr);
         let header_root = block.and_then(|b| self.relay.dag().get(&b).map(|n| n.header.output_notes_root));
@@ -881,17 +874,17 @@ impl Node {
     }
 
     #[cfg(test)]
-    pub(crate) fn mark_spine_stale_for_test(&mut self) {
+    pub fn mark_spine_stale_for_test(&mut self) {
         self.mark_spine_stale("test: a reorg below the fork point");
     }
 
     #[cfg(test)]
-    pub(crate) fn certified_anchor_for_test(&self) -> Option<crate::block::BlockId> {
+    pub fn certified_anchor_for_test(&self) -> Option<crate::block::BlockId> {
         self.certified_anchor
     }
 
     #[cfg(test)]
-    pub(crate) fn certified_prefix_len_for_test(&self) -> u64 {
+    pub fn certified_prefix_len_for_test(&self) -> u64 {
         self.certified_prefix_len
     }
 
@@ -901,19 +894,19 @@ impl Node {
     /// 512 by mining takes ~45 minutes (measured: 300 blocks in 25 min), which is not a unit pin; this
     /// drives the same counter with real blocks so the refusal path is exercised in seconds.
     #[cfg(test)]
-    pub(crate) fn push_unfolded_for_test(&mut self, b: crate::block::Block) {
+    pub fn push_unfolded_for_test(&mut self, b: crate::block::Block) {
         self.unfolded_blocks.push(b.into());
     }
 
     /// How many blocks this node holds unfolded — the fold lag, for the DB-161 pin.
     #[cfg(test)]
-    pub(crate) fn unfolded_blocks_len_for_test(&self) -> usize {
+    pub fn unfolded_blocks_len_for_test(&self) -> usize {
         self.unfolded_blocks.len()
     }
 
     /// The unfolded blocks themselves — the §SIMMEM pin breaks their bytes down by component.
     #[cfg(test)]
-    pub(crate) fn unfolded_blocks_for_test(&self) -> &[crate::block::IdBlock] {
+    pub fn unfolded_blocks_for_test(&self) -> &[crate::block::IdBlock] {
         &self.unfolded_blocks
     }
 
@@ -923,7 +916,7 @@ impl Node {
     /// chain both deeper than the retention window and stranded across a jump), and re-spelling the
     /// bookkeeping in the test would pin the spelling instead of the mechanism.
     #[cfg(test)]
-    pub(crate) fn arm_fold_wait_for_test(&mut self, id: crate::block::BlockId) {
+    pub fn arm_fold_wait_for_test(&mut self, id: crate::block::BlockId) {
         self.note_fold_wait_on(Some(id), "a test-armed wait");
     }
 
@@ -931,7 +924,7 @@ impl Node {
     /// comparison inside `retire_held_record_ids`; what this drives is the VERDICT it feeds, which a
     /// fixture cannot otherwise reach without reproducing a peer whose index outlived its bytes.
     #[cfg(test)]
-    pub(crate) fn force_da_want_stall_for_test(&mut self, stalled_ms: u64, wants: u64) {
+    pub fn force_da_want_stall_for_test(&mut self, stalled_ms: u64, wants: u64) {
         self.da_want_stall_passes = stalled_ms / 450; // the sweep cadence this was measured at
         self.da_want_stall_since_ms = if stalled_ms == 0 {
             0
@@ -948,40 +941,40 @@ impl Node {
     /// the counter's INCREMENT is one line in the `[fold-stuck]` branch that a pin cannot reach without
     /// also reproducing a stranded DAG; what this test drives is the VERDICT the counter feeds.
     #[cfg(test)]
-    pub(crate) fn force_fold_no_progress_for_test(&mut self, n: u64) {
+    pub fn force_fold_no_progress_for_test(&mut self, n: u64) {
         self.fold_no_progress_passes = n;
     }
 
     /// The reset the fold performs the instant it folds anything.
     #[cfg(test)]
-    pub(crate) fn clear_fold_no_progress_for_test(&mut self) {
+    pub fn clear_fold_no_progress_for_test(&mut self) {
         self.fold_no_progress_passes = 0;
         self.fold_wait_on = None;
     }
 
     /// G1g-v: the kept anchor body by its id and ONE wire encoding (postcard), compared live vs booted.
     #[cfg(test)]
-    pub(crate) fn anchor_body_wire_for_test(&self) -> Option<(crate::block::BlockId, Vec<u8>)> {
+    pub fn anchor_body_wire_for_test(&self) -> Option<(crate::block::BlockId, Vec<u8>)> {
         self.anchor_block_full.as_ref().map(|b| (b.id(), postcard::to_allocvec(b).expect("a held block encodes")))
     }
 
     /// The fold cursor, for the nameless-wedge pin.
     #[cfg(test)]
-    pub(crate) fn fold_chain_tip_for_test(&self) -> Option<crate::block::BlockId> {
+    pub fn fold_chain_tip_for_test(&self) -> Option<crate::block::BlockId> {
         self.fold_chain_tip
     }
 
     /// Whether block `id`'s record has folded here — so a pin reading "the node holds no record for X" can first
     /// assert X was FOLDED, and never passes because a stuck node folded nothing.
     #[cfg(test)]
-    pub(crate) fn block_record_folded_for_test(&self, id: &crate::block::BlockId) -> bool {
+    pub fn block_record_folded_for_test(&self, id: &crate::block::BlockId) -> bool {
         self.block_record_folded(id)
     }
 
     /// The blocks this node's A_tip fold stamped and that have not yet entered its window, each as `(id, held in the DAG?,
     /// whole body held anywhere?, in the window?, blue score)` — the census pin's view of a stamp left behind.
     #[cfg(test)]
-    pub(crate) fn nf_stamps_diag_for_test(&self) -> Vec<(crate::block::BlockId, bool, bool, bool, u64)> {
+    pub fn nf_stamps_diag_for_test(&self) -> Vec<(crate::block::BlockId, bool, bool, bool, u64)> {
         let dag = self.relay.dag();
         self.nf_unfolded_gen
             .keys()
@@ -1000,7 +993,7 @@ impl Node {
     /// `(selected tip blue score, plain-heaviest tip blue score, fold cursor blue score, record fold depth, served_seq)` —
     /// the census pin's view of where this node's fold root stands.
     #[cfg(test)]
-    pub(crate) fn fold_root_diag_for_test(&self) -> (u64, u64, u64, u64, u64) {
+    pub fn fold_root_diag_for_test(&self) -> (u64, u64, u64, u64, u64) {
         let dag = self.relay.dag();
         let score = |id: Option<crate::block::BlockId>| id.and_then(|i| dag.get(&i)).map_or(u64::MAX, |n| n.blue_score);
         let heaviest = dag.tips().iter().copied().max_by_key(|t| dag.canonical_order_key(t));
@@ -1010,7 +1003,7 @@ impl Node {
     /// Every buffered unfolded block as `(id, whole body?, record folded?, record ordinal, blue score, in the window?)` —
     /// for a census pin naming why one node still buffers a block its peers windowed.
     #[cfg(test)]
-    pub(crate) fn unfolded_diag_for_test(&self) -> Vec<(crate::block::BlockId, bool, bool, Option<u64>, u64, bool)> {
+    pub fn unfolded_diag_for_test(&self) -> Vec<(crate::block::BlockId, bool, bool, Option<u64>, u64, bool)> {
         let dag = self.relay.dag();
         self.unfolded_blocks
             .iter()
@@ -1031,7 +1024,7 @@ impl Node {
     /// Block `id`'s staged record row as this node holds it (the notes, in row order), for a pin comparing one node's
     /// row across its own restart (§8.14: a resume places, never re-grafts).
     #[cfg(test)]
-    pub(crate) fn record_row_for_test(&self, id: &crate::block::BlockId) -> Option<Vec<Vec<u8>>> {
+    pub fn record_row_for_test(&self, id: &crate::block::BlockId) -> Option<Vec<Vec<u8>>> {
         self.da_mem.get(&Self::da_record_id_for_block(id, 0)).map(|row| row.0.clone())
     }
 
@@ -1041,14 +1034,14 @@ impl Node {
     /// (`deliver_wanted_records_for_test` → `accept_fetched_record`) brings it back from a peer.
     /// cons: none — test builds only; it removes one row and adds nothing.
     #[cfg(test)]
-    pub(crate) fn withhold_block_record_for_test(&mut self, id: &crate::block::BlockId) -> bool {
+    pub fn withhold_block_record_for_test(&mut self, id: &crate::block::BlockId) -> bool {
         self.da_mem.remove(&Self::da_record_id_for_block(id, 0)).is_some()
     }
 
     /// This node's own frontier snapshot, built from the SAME public accessors the serve path uses, so a
     /// pin exercises the real bundle shape and not a second spelling of it.
     #[cfg(test)]
-    pub(crate) fn frontier_snapshot_for_test(&self) -> crate::sync::FrontierSnapshot {
+    pub fn frontier_snapshot_for_test(&self) -> crate::sync::FrontierSnapshot {
         crate::sync::FrontierSnapshot {
             root: *self.note_frontier_root().as_bytes(),
             height: self.note_frontier_count(),
@@ -1058,21 +1051,21 @@ impl Node {
 
     /// TESTS: how many spent leaves this node's sparse VIEW holds (`None` when it holds no view) — a diagnostic count.
     #[cfg(test)]
-    pub(crate) fn sparse_view_spent_leaf_count_for_test(&self) -> Option<usize> {
+    pub fn sparse_view_spent_leaf_count_for_test(&self) -> Option<usize> {
         self.sparse_work.as_ref().map(|t| t.spent_leaf_count())
     }
 
     /// TEST — the producer's own note carrier over `real_notes`, for a pin outside this module that lays a rogue block the way
     /// a producer seals one (the rogue-role census).
     #[cfg(test)]
-    pub(crate) fn note_commitment_carrier_for_test(&self, real_notes: &[u8]) -> Vec<u8> {
+    pub fn note_commitment_carrier_for_test(&self, real_notes: &[u8]) -> Vec<u8> {
         self.assemble_note_commitment_carrier(real_notes)
     }
 
     /// TEST LEVER (runtime-level pins only): place this node at a certified record position without a
     /// full DSYNC bundle — the shape a jumper is in. Never compiled into the binary.
     #[cfg(test)]
-    pub(crate) fn test_raise_certified_position(&mut self, position: u64) {
+    pub fn test_raise_certified_position(&mut self, position: u64) {
         if position > self.served_seq {
             self.served_seq = position;
         }
@@ -1081,21 +1074,32 @@ impl Node {
     /// TEST LEVER (runtime-level pins only): register a by-id BYTE want, the state a node is in while
     /// a copath needs a record it does not hold. Never compiled into the binary.
     #[cfg(test)]
-    pub(crate) fn test_want_record_by_id(&mut self, rid: u64) {
+    pub fn test_want_record_by_id(&mut self, rid: u64) {
         self.wanted_record_ids.insert(rid);
     }
 
     /// TEST LEVER (readiness pins only): name an ordinal-space hole, the state a node is in when a row
     /// it needs was skipped. Never compiled into the binary.
     #[cfg(test)]
-    pub(crate) fn want_ordinal_for_test(&mut self, ordinal: u64) {
+    pub fn want_ordinal_for_test(&mut self, ordinal: u64) {
         self.wanted_ordinals.insert(ordinal);
+    }
+
+    /// TEST LEVER (A-F318 runtime pin): the state of a node that holds the ROWS of `ordinals` but not their bytes (each
+    /// read MISSED, the DB-302 pin's "a da_load miss" shape), so the runtime's by-range ask names them. Never compiled into
+    /// the binary.
+    #[cfg(test)]
+    pub fn owe_record_bytes_at_for_test(&mut self, ordinals: &[u64]) {
+        for &o in ordinals {
+            self.da_store_ordinal(0x318_0000_0000 + o, o);
+        }
+        self.da_wanted.borrow_mut().extend(ordinals.iter().copied());
     }
 
     /// TEST LEVER (diagnostics): the by-ordinal wants as values, so a pin can NAME the ordinal a
     /// stuck want holds instead of only counting it. Never compiled into the binary.
     #[cfg(test)]
-    pub(crate) fn wanted_ordinals_for_test(&self) -> Vec<u64> {
+    pub fn wanted_ordinals_for_test(&self) -> Vec<u64> {
         self.wanted_ordinals.iter().copied().collect()
     }
 
@@ -1107,7 +1111,7 @@ impl Node {
     /// `missing_record_count`, and it is hard-capped at `TX_REQ_FIXED_COUNT`, so its LENGTH cannot
     /// distinguish "32 holes" from "at least 32 holes" — a reader that needs the difference must look at
     /// the members, which is what this hands back.
-    pub(crate) fn da_wanted_ids_for_test(&self) -> Vec<u64> {
+    pub fn da_wanted_ids_for_test(&self) -> Vec<u64> {
         self.da_wanted_ids.borrow().iter().copied().collect()
     }
 
@@ -1115,7 +1119,7 @@ impl Node {
     /// pending bucket? Ownership is the discriminator between a real note and the ownerless idle-block
     /// cover seed (they are byte-identical by design). Never compiled into the binary.
     #[cfg(test)]
-    pub(crate) fn note_is_owned_for_test(&self, cm: &[u8; 32]) -> bool {
+    pub fn note_is_owned_for_test(&self, cm: &[u8; 32]) -> bool {
         self.note_target_addr.contains_key(cm) || self.pending_bucket.contains_key(cm)
     }
 
@@ -1123,7 +1127,7 @@ impl Node {
     /// at genuinely CARRIES it as a real note (`da_load` = the reals; the 255 cover slots are regenerated
     /// at serve and are in no record's real list). Never compiled into the binary.
     #[cfg(test)]
-    pub(crate) fn note_filing_for_test(&self, cm: &[u8; 32]) -> (Option<u64>, bool, bool) {
+    pub fn note_filing_for_test(&self, cm: &[u8; 32]) -> (Option<u64>, bool, bool) {
         let addr = self.note_target_addr.get(cm).copied();
         let pending = self.pending_bucket.contains_key(cm);
         let real_at_addr = addr
@@ -1144,7 +1148,7 @@ impl Node {
     /// f(history, height, records or notes). No state is stored.
     /// The named-hole term of `sidecar_gap_count`, for a scenario's failure message.
     #[cfg(test)]
-    pub(crate) fn sidecar_named_hole_count_for_test(&self) -> u64 {
+    pub fn sidecar_named_hole_count_for_test(&self) -> u64 {
         self.sidecar_named_hole_count()
     }
 
@@ -1186,7 +1190,7 @@ impl Node {
     /// position the chain cannot back hands every spender an endpoint no peer will honour. This is the
     /// recorded cause of "sends that worked on a young chain and stopped forever on an older one".
     #[cfg(test)]
-    pub(crate) fn force_served_seq_for_selfproof(&mut self, seq: u64) {
+    pub fn force_served_seq_for_selfproof(&mut self, seq: u64) {
         self.served_seq = seq;
     }
 
@@ -1195,7 +1199,7 @@ impl Node {
     /// A party ahead here treats as IRREVERSIBLE what the mesh may still reorg: a payment declared
     /// final that can still be undone.
     #[cfg(test)]
-    pub(crate) fn force_finalized_height_for_selfproof(&mut self, h: u64) {
+    pub fn force_finalized_height_for_selfproof(&mut self, h: u64) {
         self.finality.force_finalized_height_for_selfproof(h);
     }
 
@@ -1205,7 +1209,7 @@ impl Node {
     /// comparison is proven able to go red: two nodes disagreeing here disagree about what has already
     /// been spent, and one will accept a double-spend the other refuses.
     #[cfg(test)]
-    pub(crate) fn force_nf_leaves_for_selfproof(&mut self, leaves: u64) {
+    pub fn force_nf_leaves_for_selfproof(&mut self, leaves: u64) {
         self.nf_leaves = leaves;
     }
 
@@ -1222,7 +1226,7 @@ impl Node {
     /// updates the DAG and the mempool together. Two copies of the rules with one accessor is the
     /// authority question this manifest exists to ask; recorded rather than quietly worked around.
     #[cfg(test)]
-    pub(crate) fn force_mint_ratio_bps_for_selfproof(&mut self, bps: u32) {
+    pub fn force_mint_ratio_bps_for_selfproof(&mut self, bps: u32) {
         let mut p = self.params().clone();
         p.mint_ratio_bps = bps;
         self.set_params(p);
@@ -1231,20 +1235,20 @@ impl Node {
     /// ⛔ SELF-PROOF ONLY — a membership tip no block produced (a holder would prove against a tree
     /// its peers do not have).
     #[cfg(test)]
-    pub(crate) fn force_membership_tip_root_for_selfproof(&mut self, root: crate::spend_frontier::Digest4) {
+    pub fn force_membership_tip_root_for_selfproof(&mut self, root: crate::spend_frontier::Digest4) {
         self.membership_tip_root = root;
     }
 
     /// ⛔ SELF-PROOF ONLY — an L2 settlement root no block produced.
     #[cfg(test)]
-    pub(crate) fn force_l2_state_root_for_selfproof(&mut self, root: [u8; 32]) {
+    pub fn force_l2_state_root_for_selfproof(&mut self, root: [u8; 32]) {
         self.l2_state_root = root;
     }
 
     /// ⛔ SELF-PROOF ONLY — a retention-endowment commitment no door produced (the doors have no production caller
     /// yet, so every real node holds the genesis commitment; DB-357's pin needs a value that differs from it).
     #[cfg(test)]
-    pub(crate) fn force_retention_endowment_for_selfproof(&mut self, d: crate::spend_frontier::Digest4) {
+    pub fn force_retention_endowment_for_selfproof(&mut self, d: crate::spend_frontier::Digest4) {
         self.peg.adopt_certified_retention_endowment(d);
     }
 
@@ -1255,7 +1259,7 @@ impl Node {
     /// nobody can locate is a note nobody can spend. Builds that violating state so the comparison in
     /// `Sim::cold_peer_verdict` is proven reachable rather than assumed.
     #[cfg(test)]
-    pub(crate) fn force_account_acc_for_selfproof(&mut self, acc: crate::hash::Hash32) {
+    pub fn force_account_acc_for_selfproof(&mut self, acc: crate::hash::Hash32) {
         self.account_acc = acc;
     }
 
@@ -1264,7 +1268,7 @@ impl Node {
     /// Advanced per block from the block's own confidential blobs, so two nodes that disagree here have
     /// folded different spend sets. Builds that violating state.
     #[cfg(test)]
-    pub(crate) fn force_nf_cover_conf_acc_for_selfproof(&mut self, acc: [u8; 32]) {
+    pub fn force_nf_cover_conf_acc_for_selfproof(&mut self, acc: [u8; 32]) {
         self.nf_cover_conf_acc = acc;
     }
 
@@ -1273,7 +1277,7 @@ impl Node {
     /// Builds the violating state for the LETTER half of `I-CP`, so that comparison is proven
     /// reachable rather than assumed. Nothing but the refutation lane may call it.
     #[cfg(test)]
-    pub(crate) fn force_letter_acc_for_selfproof(&mut self, acc: [u8; 32]) {
+    pub fn force_letter_acc_for_selfproof(&mut self, acc: [u8; 32]) {
         self.letter_acc = acc;
     }
 
@@ -1283,7 +1287,7 @@ impl Node {
     /// resolves, so a directory that is not a function of the chain misdirects a PAYMENT, not just a
     /// name lookup. Builds that violating state so the comparison is proven reachable.
     #[cfg(test)]
-    pub(crate) fn force_dir_acc_for_selfproof(&mut self, acc: [u8; 32]) {
+    pub fn force_dir_acc_for_selfproof(&mut self, acc: [u8; 32]) {
         self.directory.acc = acc;
     }
 
@@ -1310,7 +1314,7 @@ impl Node {
     /// addresses no block produced; one claiming a lower one truncates the served range, and a
     /// recipient's record falls outside what any peer will hand over.
     #[cfg(test)]
-    pub(crate) fn force_da_top_for_selfproof(&mut self, top: u64) {
+    pub fn force_da_top_for_selfproof(&mut self, top: u64) {
         self.da_top = top;
     }
 
@@ -1321,7 +1325,7 @@ impl Node {
     /// shape for a height it never applied — measured once as 512 leaves served for ONE ingested
     /// block.
     #[cfg(test)]
-    pub(crate) fn force_da_base_for_selfproof(&mut self, base: u64) {
+    pub fn force_da_base_for_selfproof(&mut self, base: u64) {
         self.da_base = base;
     }
 
@@ -1332,7 +1336,7 @@ impl Node {
     /// describes, and a spender folding that stream can never reproduce A_tip — its absence proof is
     /// refused and its money will not move.
     #[cfg(test)]
-    pub(crate) fn force_nf_fold_seq_for_selfproof(&mut self, seq: u64) {
+    pub fn force_nf_fold_seq_for_selfproof(&mut self, seq: u64) {
         self.nf_fold_seq = seq;
     }
 
@@ -1343,7 +1347,7 @@ impl Node {
     /// the very proof its own stream taught the wallet to build — measured on a real cross-device
     /// send as `MEMBERSHIP_PROOF_INVALID`, with nothing wrong on either side.
     #[cfg(test)]
-    pub(crate) fn force_served_membership_acc_for_selfproof(&mut self, acc: crate::spend_frontier::Digest4) {
+    pub fn force_served_membership_acc_for_selfproof(&mut self, acc: crate::spend_frontier::Digest4) {
         self.served_membership_acc = acc;
     }
 
@@ -1355,7 +1359,7 @@ impl Node {
     /// admits the validator, so the bonded-set comparison would answer first and this field's own
     /// comparison would never be exercised.)
     #[cfg(test)]
-    pub(crate) fn selfproof_plant_bond_locked_row(&mut self, id: [u8; 32]) {
+    pub fn selfproof_plant_bond_locked_row(&mut self, id: [u8; 32]) {
         let bonded_note = id.to_vec();
         self.bond_locked.insert(id, bonded_note);
     }
@@ -1366,7 +1370,7 @@ impl Node {
     /// bond mature early on this node — a flash-bond exit that drains the bond backing bridge
     /// security the instant an attack completes.
     #[cfg(test)]
-    pub(crate) fn selfproof_plant_bond_height_row(&mut self, id: [u8; 32], height: u64) {
+    pub fn selfproof_plant_bond_height_row(&mut self, id: [u8; 32], height: u64) {
         self.bond_height.insert(id, height);
     }
 
@@ -1377,13 +1381,13 @@ impl Node {
     /// set the chain did not produce accepts spends against an anchor no block ever committed, and
     /// refuses the anchors its peers accept. One O(1) append to the existing O(DEPTH) peak spine.
     #[cfg(test)]
-    pub(crate) fn force_root_history_append_for_selfproof(&mut self, leaf: [u8; 32]) -> bool {
+    pub fn force_root_history_append_for_selfproof(&mut self, leaf: [u8; 32]) -> bool {
         self.root_history
             .append(crate::spend_frontier::note_leaf_of(&leaf))
     }
 
     #[cfg(test)]
-    pub(crate) fn post_selfproof_resting_order(&mut self) {
+    pub fn post_selfproof_resting_order(&mut self) {
         let order = Self::selfproof_resting_order();
         self.order_book.insert_selfproof_entry(order);
     }
@@ -1391,7 +1395,7 @@ impl Node {
     /// DB-402 R1 CALIBRATION — DB-401's exact shape: the SAME offer with its maker's membership bind dropped (what every
     /// non-posting book held before DB-401). Same count, hollow content: only a content comparison can see it.
     #[cfg(test)]
-    pub(crate) fn post_selfproof_resting_order_without_its_bind(&mut self) {
+    pub fn post_selfproof_resting_order_without_its_bind(&mut self) {
         let mut order = Self::selfproof_resting_order();
         order.membership_carrier.clear();
         order.membership_tip.clear();
@@ -1401,7 +1405,7 @@ impl Node {
     /// DB-402 R1: a content digest of the whole book (every offer, every byte its `Debug` prints — terms, maker half, bind,
     /// payout), order-insensitive across levels. Replaces the cold-peer verdict's COUNT, which a hollow copy passes.
     #[cfg(test)]
-    pub(crate) fn order_book_digest_for_audit(&self) -> (u64, usize) {
+    pub fn order_book_digest_for_audit(&self) -> (u64, usize) {
         restart_census_fields::canonical_debug_of(&self.order_book)
     }
 
@@ -1419,7 +1423,7 @@ impl Node {
                 maker: MakerHalfPublic {
                     nullifier: [7u64; 8],
                     leaf_commit: [8u64; 8],
-                    payout_cm: [9u64; 8],
+                    payout_cm: [9u64; 8], tag_epoch: 0,
                 },
                 maker_bytes: Vec::new(),
                 payout_note: Vec::new(),
@@ -1437,7 +1441,7 @@ impl Node {
     /// `cfg(test)` and returns to this process's own harness ONLY — it is never served, logged or sent.
     /// The comparison that consumes it prints COUNTS, never a tag.
     #[cfg(test)]
-    pub(crate) fn da_tag_rows_for_test(&self) -> Vec<(u64, Vec<(u8, [u8; crate::oli::K_BYTES])>)> {
+    pub fn da_tag_rows_for_test(&self) -> Vec<(u64, Vec<(u8, [u8; crate::oli::K_BYTES])>)> {
         let mut out: Vec<(u64, Vec<(u8, [u8; crate::oli::K_BYTES])>)> = self
             .da_tags_mem
             .iter()
@@ -1459,7 +1463,7 @@ impl Node {
     ///
     /// DIGITAL-CASH-PRIVACY-REVIEWED: test-only; local coordinates, no note, tag, amount, key or owner.
     #[cfg(test)]
-    pub(crate) fn da_ord_rev_rows_for_test(&self) -> Vec<(u64, u64)> {
+    pub fn da_ord_rev_rows_for_test(&self) -> Vec<(u64, u64)> {
         let mut out: Vec<(u64, u64)> = self.da_ord_rev_mem.iter().map(|(o, a)| (*o, *a)).collect();
         out.sort_unstable_by_key(|(o, _)| *o);
         out
@@ -1500,7 +1504,7 @@ impl Node {
     /// returning `(carrier_bytes, endpoint_bytes)` in the 3-slot endpoint shape `check_bond_membership`
     /// reads. Test-only: production carriers are built by the spender from served data.
     #[cfg(test)]
-    pub(crate) fn plant_note_and_bind_for_test(
+    pub fn plant_note_and_bind_for_test(
         &mut self,
         cm: &[u8; 32],
         binder: crate::spend_frontier::Digest4,
@@ -1582,7 +1586,7 @@ impl Node {
     /// judge its position. It is OWED, not satisfied: the Sim's range lane reads this so that an empty askable list
     /// (`wanted_record_ordinals`) is never read as "nothing owed" (review, lane-wallet-cover).
     #[cfg(test)]
-    pub(crate) fn headers_first_defers_a_record_want(&self) -> bool {
+    pub fn headers_first_defers_a_record_want(&self) -> bool {
         self.wanted_ordinals
             .iter()
             .copied()
@@ -1592,7 +1596,7 @@ impl Node {
 
     /// Test-only: hold a span blob as if sealed here, so a serve-side pin has something to serve.
     #[cfg(test)]
-    pub(crate) fn hold_ladder_span_for_test(&mut self, span_index: u64, blob: Vec<u8>) {
+    pub fn hold_ladder_span_for_test(&mut self, span_index: u64, blob: Vec<u8>) {
         self.da_ladder_mem.insert(span_index, blob);
     }
 
@@ -1600,7 +1604,7 @@ impl Node {
     /// is not a hole. Splits "the mesh still owes me bytes" from "I was owed and never wrote it off",
     /// which are opposite defects with opposite fixes.
     #[cfg(test)]
-    pub(crate) fn payload_gap_stale_count_for_test(&self) -> usize {
+    pub fn payload_gap_stale_count_for_test(&self) -> usize {
         self.payload_gap
             .values()
             .filter(|rid| self.da_record_held(**rid))
@@ -1613,13 +1617,13 @@ impl Node {
     /// genuinely extensible (the same next leaf on two nodes must keep their roots equal). Production code
     /// appends only through `record_note_payload_for`, which folds a whole 256-leaf record.
     #[cfg(test)]
-    pub(crate) fn append_note_leaf_for_test(&mut self, leaf: crate::spend_frontier::Digest4) {
+    pub fn append_note_leaf_for_test(&mut self, leaf: crate::spend_frontier::Digest4) {
         self.spend_frontier.append(leaf);
     }
 
     /// Test-only accessors for the treeless double-spend gate: the exact calls the produce path makes.
     #[cfg(test)]
-    pub(crate) fn sparse_acc_verify_unspent_for_test(
+    pub fn sparse_acc_verify_unspent_for_test(
         &self,
         nf: &[u8; 32],
         copath: &[crate::spend_frontier::Digest4],
@@ -1630,7 +1634,7 @@ impl Node {
     /// DIAGNOSTIC (test-only): the authority root, the copath-source root, and whether a FRESH tag can be
     /// proved unspent right now. The three together say whether this node can still witness a spend at all.
     #[cfg(test)]
-    pub(crate) fn sparse_lockstep_for_test(&self) -> ([u8; 32], Option<[u8; 32]>, bool) {
+    pub fn sparse_lockstep_for_test(&self) -> ([u8; 32], Option<[u8; 32]>, bool) {
         let probe = Hash32::hash(b"sparse-lockstep-probe").0;
         (
             self.sparse_acc.root_bytes(),
@@ -1642,7 +1646,7 @@ impl Node {
     }
 
     #[cfg(test)]
-    pub(crate) fn sparse_acc_verify_and_insert_for_test(
+    pub fn sparse_acc_verify_and_insert_for_test(
         &mut self,
         nf: &[u8; 32],
         copath: &[crate::spend_frontier::Digest4],
@@ -1665,7 +1669,7 @@ impl Node {
     ///
     /// Takes the recipient's `scan_dk` because that is the only thing that can open the entry — a node cannot,
     /// and must not be able to, read what it stores.
-    pub(crate) fn account_bucket_positions_for_test(&self, scan_dk: &[u8]) -> Vec<([u8; 32], u64)> {
+    pub fn account_bucket_positions_for_test(&self, scan_dk: &[u8]) -> Vec<([u8; 32], u64)> {
         let mut out = Vec::new();
         for (bucket, entries) in self.account_buckets.iter() {
             for raw in entries {
@@ -1721,7 +1725,7 @@ impl Node {
     /// draws fresh randomness. It lets `Sim` derive each party's seed from its OWN seed and index, so a
     /// reproducer reproduces — which is the whole contract of the corpus.
     #[cfg(test)]
-    pub(crate) fn set_miner_seed_for_test(&mut self, seed: [u8; 32]) {
+    pub fn set_miner_seed_for_test(&mut self, seed: [u8; 32]) {
         self.miner_seed = seed;
         self.reward_recipient = Self::initial_reward_recipient(&seed);
         self.pow_miner = crate::pow::PowMiner::new();
@@ -1881,20 +1885,20 @@ impl Node {
 
     /// G1e-iv audit: the rewind ring as `(fold ordinal, frontier root, leaf count, membership accumulator)`, oldest first.
     #[cfg(test)]
-    pub(crate) fn spine_ring_for_audit(&self) -> Vec<(u64, crate::spend_frontier::Digest4, u64, Option<crate::spend_frontier::Digest4>)> {
+    pub fn spine_ring_for_audit(&self) -> Vec<(u64, crate::spend_frontier::Digest4, u64, Option<crate::spend_frontier::Digest4>)> {
         self.spine_recent_frontiers.iter().map(|(o, f, a, _)| (*o, f.root(), f.count(), *a)).collect()
     }
 
     /// TEST FIXTURE — this node holds no view (restarted, DSYNC-jumped, still warming): it can prove nothing, so its band
     /// moves only by relayed steps. Through the one wholesale view write.
     #[cfg(test)]
-    pub(crate) fn drop_view_for_test(&mut self) {
+    pub fn drop_view_for_test(&mut self) {
         self.set_sparse_work(None);
     }
 
     /// The band door's solicited window as held (G1g-iv: compared live vs booted).
     #[cfg(test)]
-    pub(crate) fn band_solicit_cap(&self) -> usize {
+    pub fn band_solicit_cap(&self) -> usize {
         self.band_door.solicit_cap()
     }
 
@@ -1905,7 +1909,7 @@ impl Node {
     /// the same step (`band_note_step_for_test`) is offered the same object, as the relay would. `None` when the step
     /// cannot be proven here: no view, a tag already spent, or the prover refused.
     #[cfg(test)]
-    pub(crate) fn band_plant_for_test(
+    pub fn band_plant_for_test(
         &mut self,
         ordinal: u64,
         tags: &[[u8; 32]],
@@ -1920,7 +1924,7 @@ impl Node {
     /// at `band_relay_k()`. `None`: nothing awaits, the step's admitted set is unknown here, no view is held, or the
     /// step did not verify.
     #[cfg(test)]
-    pub(crate) fn band_prove_pointer_for_test(&mut self) -> Option<crate::nf_sparse::BandTransition> {
+    pub fn band_prove_pointer_for_test(&mut self) -> Option<crate::nf_sparse::BandTransition> {
         let (ordinal, block, admitted) = self.band_door.awaiting_steps().into_iter().next()?;
         let admitted = admitted?;
         let k = self.band_door.chain_k();
@@ -1945,21 +1949,21 @@ impl Node {
     /// bound steps (`usdm_decider::nf_sparse_air::band_bound`; the bound certificate's law). An in-process hub arms every
     /// party together, so an armed node never meets a real step and a real door never meets a bound one.
     #[cfg(test)]
-    pub(crate) fn arm_band_double_for_test(&mut self) {
+    pub fn arm_band_double_for_test(&mut self) {
         self.band_door.arm_bound_double_for_test();
     }
 
     /// ⛔ TEST BUILDS ONLY — DB-454: the bound double's prove job declares `ms` of simulated cost per step, so a charged
     /// simulated mesh has the real lane's band timing (the reference step) with the double's microsecond proofs.
     #[cfg(test)]
-    pub(crate) fn set_band_double_charge_for_test(&mut self, ms: u64) {
+    pub fn set_band_double_charge_for_test(&mut self, ms: u64) {
         self.band_door.set_double_charge_for_test(ms);
     }
 
     /// TEST FIXTURE — prove and apply every awaiting step, in fold order, until the band is current (one real proof
     /// each). Returns the transitions, oldest first, so a peer can be offered the same objects.
     #[cfg(test)]
-    pub(crate) fn band_catch_up_for_test(&mut self) -> Vec<crate::nf_sparse::BandTransition> {
+    pub fn band_catch_up_for_test(&mut self) -> Vec<crate::nf_sparse::BandTransition> {
         let mut out = Vec::new();
         while self.band_door.pointer().is_some() {
             match self.band_prove_pointer_for_test() {
@@ -1983,7 +1987,7 @@ impl Node {
     /// set cannot prove one band step per 256 tags (MEASURED: a band step proves in 9.6 s at k = 1, 14 s at k = 8 — a
     /// 16,385-tag page would be 65 steps, eleven minutes). `false` when the band door refuses the adopt; nothing moved.
     #[cfg(test)]
-    pub(crate) fn plant_spent_set_for_test(&mut self, tags: &[[u8; 32]], next_ordinal: u64) -> bool {
+    pub fn plant_spent_set_for_test(&mut self, tags: &[[u8; 32]], next_ordinal: u64) -> bool {
         use usdm_decider::nf_sparse_air::{NF_BAND_ENTRIES, NF_BAND_LEVEL};
         let mut tree = crate::nf_sparse::RefSparseNf::new();
         for t in tags {
@@ -2015,7 +2019,7 @@ impl Node {
     /// Also the runtime's DB-4 poll: a node held for shells whose bodies no lane brought takes the certified bundle that
     /// covers them (`instant_sync`'s shell-hold arm).
     #[cfg(test)]
-    pub(crate) fn reanchor_if_stale_for_test(&mut self, from: &mut Node) -> bool {
+    pub fn reanchor_if_stale_for_test(&mut self, from: &mut Node) -> bool {
         if !(self.spine_stale || self.production_held_for_unapplied_shells()) || from.spine_stale {
             return false;
         }
@@ -2041,7 +2045,7 @@ impl Node {
     /// TESTS: THE SHELL-BODY LANE — the held shells oldest first, each body taken from the peer's live window
     /// (`whole_blocks_by_ids`, the by-id serve) into `fill_shell_body_preverified`. Returns the bodies landed.
     #[cfg(test)]
-    pub(crate) fn fill_held_shells_for_test(&mut self, from: &Node) -> usize {
+    pub fn fill_held_shells_for_test(&mut self, from: &Node) -> usize {
         let ids = self.held_shell_ids_oldest(16);
         if ids.is_empty() {
             return 0;
@@ -2057,7 +2061,7 @@ impl Node {
     /// adopt evicts every local ordinal claim the certified spine does not name ("the peer's pages re-supply the
     /// coordinates"); this is that lane. Returns the fresh rows landed.
     #[cfg(test)]
-    pub(crate) fn page_coordinates_for_test(&mut self, from: &Node) -> usize {
+    pub fn page_coordinates_for_test(&mut self, from: &Node) -> usize {
         if self.sidecar_backlog() > 0 {
             self.sidecar_cursor_heal();
         }
@@ -2080,7 +2084,7 @@ impl Node {
     /// TESTS: a jumper (a pivot and NO view) warms its view from `from` through the ONE warm door
     /// ([`Self::warm_view_from_for_test`]); any other node is left alone. `true` iff a view was installed this call.
     #[cfg(test)]
-    pub(crate) fn warm_if_viewless_for_test(&mut self, from: &Node) -> bool {
+    pub fn warm_if_viewless_for_test(&mut self, from: &Node) -> bool {
         if self.sparse_work.is_some() {
             return false;
         }
@@ -2114,7 +2118,7 @@ impl Node {
     }
 
     #[cfg(test)]
-    pub(crate) fn deliver_wanted_records_for_test(&mut self, from: &Node) -> usize {
+    pub fn deliver_wanted_records_for_test(&mut self, from: &Node) -> usize {
         // Both want sets — `wanted_record_ids` (the fold's `want_held_block_record`, the by-id lane) and `da_wanted_ids`
         // — exactly as the public `wanted_record_ids()` request is built. MEASURED 2026-10-05 21:24 (pins-r3c.log): the
         // helper read only `da_wanted_ids` and served nothing while the fold had three records wanted by id.
@@ -2125,7 +2129,7 @@ impl Node {
     /// production door (`accept_fetched_record`, judged against the root this node holds). A peer node is one holder;
     /// the frozen-consensus corpus (the records its recorded blocks commit to) is another.
     #[cfg(test)]
-    pub(crate) fn deliver_records_from_for_test(&mut self, holder: &dyn Fn(u64) -> Option<(Vec<u8>, Option<crate::cover::CoverKey>)>) -> usize {
+    pub fn deliver_records_from_for_test(&mut self, holder: &dyn Fn(u64) -> Option<(Vec<u8>, Option<crate::cover::CoverKey>)>) -> usize {
         let mut landed = 0usize;
         for rid in self.wanted_record_ids() {
             if let Some((notes, key)) = holder(rid) {
@@ -2141,7 +2145,7 @@ impl Node {
     /// TEST FIXTURE — note fold step `ordinal` with `tags` as its admitted set under the block id
     /// `band_plant_for_test` derives, so a second node can take the SAME relayed transition.
     #[cfg(test)]
-    pub(crate) fn band_note_step_for_test(&mut self, ordinal: u64, tags: &[[u8; 32]]) -> [u8; 32] {
+    pub fn band_note_step_for_test(&mut self, ordinal: u64, tags: &[[u8; 32]]) -> [u8; 32] {
         let mut pre = b"MUSD/test/planted-band-step".to_vec();
         pre.extend_from_slice(&ordinal.to_le_bytes());
         for t in tags {
@@ -2155,7 +2159,7 @@ impl Node {
     /// TEST DIAGNOSTIC — the band door's wait state in one line (ordinals and counts only): what a scenario verdict prints
     /// when a fold stands short of its spine, so a band wedge names its cause (an UNKNOWN step, a missing carrier, no view).
     #[cfg(test)]
-    pub(crate) fn band_diag_for_test(&self) -> String {
+    pub fn band_diag_for_test(&self) -> String {
         let steps = self.band_door.awaiting_steps();
         let unknown: Vec<u64> = steps.iter().filter(|(_, _, a)| a.is_none()).map(|(o, _, _)| *o).take(4).collect();
         let idle = steps.iter().filter(|(_, _, a)| a.as_ref().is_some_and(|a| a.is_empty())).count();
@@ -2184,12 +2188,18 @@ impl Node {
     /// measures a node no mesh runs: before DB-396 its door went STALE silently; since, its fold waits at the cap.
     /// TEST LEVER — the mesh size both shard policies read (`Node::visible_mesh_size`); `None` restores `known_peers() + 1`.
     #[cfg(test)]
-    pub(crate) fn set_visible_mesh_size_for_test(&mut self, mesh: Option<u32>) {
+    pub fn set_visible_mesh_size_for_test(&mut self, mesh: Option<u32>) {
         self.mesh_size_override_for_test = mesh;
     }
 
+    /// TEST LEVER (A-F143) — this node's record budget, as `MONEROUSD_RECORD_BUDGET_MB` sets it at start (`None`: no budget).
     #[cfg(test)]
-    pub(crate) fn autoprove_band_for_test(&mut self) {
+    pub fn set_record_budget_mb_for_test(&mut self, mb: Option<u64>) {
+        self.record_budget_mb = mb;
+    }
+
+    #[cfg(test)]
+    pub fn autoprove_band_for_test(&mut self) {
         self.band_door.arm_bound_double_for_test();
         self.band_autoprove_for_test = true;
     }
@@ -2201,7 +2211,7 @@ impl Node {
     /// aggregate and a real door never meets a bound one. NOT a soundness door: a simulation with a rogue producer never
     /// arms it.
     #[cfg(test)]
-    pub(crate) fn arm_template_double_for_test(&mut self) {
+    pub fn arm_template_double_for_test(&mut self) {
         self.template_double_for_test = true;
     }
 
@@ -2209,7 +2219,7 @@ impl Node {
     /// bound double. A real-ledger mesh arms every party together before its runtime is built (the preverify worker reads
     /// the flag then); a pin asserting real ledger bytes arms every node it builds. Ignored on a template-armed node.
     #[cfg(test)]
-    pub(crate) fn arm_real_ledger_for_test(&mut self) {
+    pub fn arm_real_ledger_for_test(&mut self) {
         self.real_ledger_for_test = true;
     }
 
@@ -2218,7 +2228,7 @@ impl Node {
     /// MEASURED 2026-10-09 (link 57): the restarted custodian and the never-pooled third node of the custody pins each
     /// stopped at "[fold-wait] ⏸ DB-396: the band lags the fold by its whole cap (64 step(s))", so the mint never folded.
     #[cfg(test)]
-    pub(crate) fn with_band_prover_for_test(mut self) -> Self {
+    pub fn with_band_prover_for_test(mut self) -> Self {
         self.autoprove_band_for_test();
         self
     }
@@ -2226,7 +2236,7 @@ impl Node {
     /// TEST LEVER (DB-396 C1) — an unfolded backlog of `n` distinct header-only blocks, planted with no fold pass, so P7's
     /// verdict at the DAG's retention window is asked without laying 7,516 blocks. The pin calls no fold after it.
     #[cfg(test)]
-    pub(crate) fn plant_unfolded_backlog_for_test(&mut self, n: usize) {
+    pub fn plant_unfolded_backlog_for_test(&mut self, n: usize) {
         let Some(g) = self.relay.dag().genesis().and_then(|g| self.relay.dag().get(&g)).map(|n| n.header.clone()) else {
             return;
         };
@@ -2239,32 +2249,32 @@ impl Node {
 
     /// TEST DOOR — this node's band door past an unbridgeable gap (see `BandDoor::force_stale_for_test`).
     #[cfg(test)]
-    pub(crate) fn force_band_stale_for_test(&mut self) {
+    pub fn force_band_stale_for_test(&mut self) {
         self.band_door.force_stale_for_test();
     }
 
     /// TEST DOOR (DB-428) — the held view's root (`None`: no view held).
     #[cfg(test)]
-    pub(crate) fn sparse_view_root_for_test(&self) -> Option<[u8; 32]> {
+    pub fn sparse_view_root_for_test(&self) -> Option<[u8; 32]> {
         self.sparse_work.as_ref().map(|t| t.root_bytes())
     }
 
     /// TEST DOOR (DB-428) — drop this node's view and point its accumulator at its band root: the state a joiner's adopt
     /// leaves (`forget_unvouched_sparse_root`, then the P1 follow), so a runtime pin can warm it toward its own band root.
     #[cfg(test)]
-    pub(crate) fn go_viewless_on_band_for_test(&mut self) {
+    pub fn go_viewless_on_band_for_test(&mut self) {
         self.forget_unvouched_sparse_root();
         self.view_follow_band_root();
     }
 
     /// TEST DOOR — install an empty held view, the state a completed warm or an adopt that carries one leaves.
     #[cfg(test)]
-    pub(crate) fn install_empty_view_for_test(&mut self) {
+    pub fn install_empty_view_for_test(&mut self) {
         self.set_sparse_work(Some(crate::nf_sparse::RefSparseNf::new()));
     }
 
     #[cfg(test)]
-    pub(crate) fn per_ordinal_map_sizes_for_test(&self) -> (usize, usize, usize, usize) {
+    pub fn per_ordinal_map_sizes_for_test(&self) -> (usize, usize, usize, usize) {
         (
             self.da_macc_fwd_mem.len(),
             self.da_macc_rev_mem.len(),
@@ -2275,7 +2285,7 @@ impl Node {
 
     /// Test-only write access to the ledger (a pin plants chain state a fixture has not folded yet).
     #[cfg(test)]
-    pub(crate) fn peg_mut_for_test(&mut self) -> &mut crate::peg::PegLedger {
+    pub fn peg_mut_for_test(&mut self) -> &mut crate::peg::PegLedger {
         &mut self.peg
     }
     /// Test-only mutable pool access — lets a test drive the pool's block-age clock and settlement directly,
@@ -2283,10 +2293,10 @@ impl Node {
     #[cfg(test)]
     /// TEST — the RAW book level's empty-slot count at `(pair, level)`, with no in-flight overlay: what the book itself
     /// holds, so a pin can assert the served width stays constant when the overlay hides a rung.
-    pub(crate) fn order_book_level_empty_for_test(&self, pair: crate::order_book::PairKey, level: u32) -> usize {
+    pub fn order_book_level_empty_for_test(&self, pair: crate::order_book::PairKey, level: u32) -> usize {
         self.order_book.level(pair, level).1
     }
-    pub(crate) fn mempool_mut(&mut self) -> &mut Mempool {
+    pub fn mempool_mut(&mut self) -> &mut Mempool {
         &mut self.mempool
     }
 
@@ -2294,17 +2304,17 @@ impl Node {
     /// pool with synthetic blobs. The production ZK gate is [`Node::ingest_tx`] (proven by the mempool
     /// `accept_verified` gate test + the `whir_decider` carrier-gate test).
     #[cfg(test)]
-    pub(crate) fn ingest_tx_unverified(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
+    pub fn ingest_tx_unverified(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
         self.mempool.accept(tx)
     }
 
     #[cfg(test)]
-    pub(crate) fn test_drop_record_bytes(&mut self, seq: u64) -> bool {
+    pub fn test_drop_record_bytes(&mut self, seq: u64) -> bool {
         self.da_mem.remove(&seq).is_some()
     }
 
     #[cfg(test)]
-    pub(crate) fn test_plant_ladder_root(&mut self, ordinal: u64, root: crate::spend_frontier::Digest4) {
+    pub fn test_plant_ladder_root(&mut self, ordinal: u64, root: crate::spend_frontier::Digest4) {
         // The format's ONE encoder (`ladder_slot_encode`), so a planted root reads back through the one
         // decoder. ⛔ §AG class 9: this laid eight LE limbs into a 32-byte slot — 64 bytes — overwriting
         // the next slot and PANICKING on the last (`range end index 72 out of range for slice of length
@@ -2320,12 +2330,12 @@ impl Node {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_want_record_by_ordinal(&mut self, ordinal: u64) {
+    pub fn test_want_record_by_ordinal(&mut self, ordinal: u64) {
         self.da_wanted.borrow_mut().insert(ordinal);
     }
 
     #[cfg(test)]
-    pub(crate) fn test_byte_wants(&self) -> (usize, usize) {
+    pub fn test_byte_wants(&self) -> (usize, usize) {
         (self.wanted_record_ids.len(), self.da_wanted.borrow().len())
     }
 
@@ -2344,19 +2354,19 @@ impl Node {
     /// running a template that skipped `USDM_BOND_RETIRED` (the `pool_unbond_past_the_door_for_test` shape), so a pin can
     /// prove the fold seats nothing even from a block carrying the bond WITH its proven statement.
     #[cfg(test)]
-    pub(crate) fn set_rogue_lays_usdm_bonds_for_test(on: bool) {
+    pub fn set_rogue_lays_usdm_bonds_for_test(on: bool) {
         ROGUE_LAYS_USDM_BONDS_FOR_TEST.with(|c| c.set(on));
     }
 
     /// A re-bond whose new weight is `weight` (the rest returns as change) — the §9.3 R1 attacker's shape, for the pins.
     #[cfg(test)]
-    pub(crate) fn build_sat_rebond_with_weight_for_test(&mut self, fresh_note: &[u8], locked_note: &[u8], wallet: &crate::faucet::RecipientSecrets, pk: &[u8], sk: &[u8], weight: u64) -> Option<crate::sat_bond_tx::SatBondTx> {
-        self.build_sat_bond_in_process(fresh_note, Some(locked_note), wallet, pk, sk, Some(weight))
+    pub fn build_sat_rebond_with_weight_for_test(&mut self, fresh_note: &[u8], locked_note: &[u8], wallet: &crate::faucet::RecipientSecrets, pk: &[u8], sk: &[u8], weight: u64) -> Option<crate::sat_bond_tx::SatBondTx> {
+        self.build_sat_bond_in_process(fresh_note, Some(locked_note), wallet, pk, sk, Some(weight), &crate::pqkem::keypair().0)
     }
     /// TEST ONLY — a ROGUE producer's pool: `t` enters this node's pool with no admission door run, so a pin can lay what an
     /// honest pool refuses (a second seat) and assert the FOLD's own verdict on every node.
     #[cfg(test)]
-    pub(crate) fn pool_sat_bond_past_the_door_for_test(&mut self, t: &crate::sat_bond_tx::SatBondTx) -> Result<Hash32, crate::mempool::MempoolError> {
+    pub fn pool_sat_bond_past_the_door_for_test(&mut self, t: &crate::sat_bond_tx::SatBondTx) -> Result<Hash32, crate::mempool::MempoolError> {
         let tx = self.spending_object_tx(t.to_object(), &t.own_nullifiers(), t.notes[1].clone())?;
         self.mempool.accept(tx)
     }
@@ -2365,7 +2375,7 @@ impl Node {
     /// [`Node::ingest_tx_unverified`]'s role and doc. The production admission gate is
     /// [`Node::apply_bond_set`] (proven by its own tamper/forged-entry refusal tests).
     #[cfg(test)]
-    pub(crate) fn admit_bond_unverified(
+    pub fn admit_bond_unverified(
         &mut self,
         vid: [u8; 32],
         amount: u128,
@@ -2384,14 +2394,14 @@ impl Node {
     /// graft). The protocol's own depth, never a tuned count. Returns the last timestamp used, so later blocks stay
     /// after it.
     #[cfg(test)]
-    pub(crate) fn fold_past_for_test(&mut self, peers: &mut [&mut Node], ts: u64, tag: &[u8]) -> u64 {
+    pub fn fold_past_for_test(&mut self, peers: &mut [&mut Node], ts: u64, tag: &[u8]) -> u64 {
         self.fold_past_stepped_for_test(peers, ts, 1_000, tag)
     }
 
     /// [`Self::fold_past_for_test`] with the blocks `step_ms` apart, for a pin whose later blocks carry fixed
     /// timestamps the fold blocks must stay below.
     #[cfg(test)]
-    pub(crate) fn fold_past_stepped_for_test(
+    pub fn fold_past_stepped_for_test(
         &mut self,
         peers: &mut [&mut Node],
         ts: u64,
@@ -2401,10 +2411,18 @@ impl Node {
         self.fold_past_blocks_for_test(peers, ts, step_ms, tag).0
     }
 
+    /// Number of following blocks a short linear fixture needs above a target
+    /// before that block can fold. The node still decides if the step succeeds.
+    #[cfg(test)]
+    pub(super) fn fold_lag_for_test(&self) -> u64 {
+        let look_ahead = if crate::canon_chain::canon_live() { crate::node::locks::FIN_WINDOW_LEVELS as u64 } else { 0 };
+        self.params().record_fold_depth + look_ahead
+    }
+
     /// [`Self::fold_past_stepped_for_test`], also handing back the blocks it produced, for a pin that replays the
     /// exact chain into a node that was not a peer (a restarted process, a third node fed blocks alone).
     #[cfg(test)]
-    pub(crate) fn fold_past_blocks_for_test(
+    pub fn fold_past_blocks_for_test(
         &mut self,
         peers: &mut [&mut Node],
         mut ts: u64,
@@ -2412,7 +2430,11 @@ impl Node {
         tag: &[u8],
     ) -> (u64, Vec<crate::block::Block>) {
         let mut made = Vec::new();
-        for i in 0..=self.params().record_fold_depth {
+        // ⛔ FIXTURE-DEFECT (lane eco, 2026-12-06, DD-SEAT-FOLD): "fold past" must count the FIN-FOLD-WINDOW look-ahead. Under the
+        // canonical chain (canon_live, the shipped default) a chain block folds only once FIN_WINDOW_LEVELS chain blocks stand above it
+        // below the root (fold.rs, 767295399 of 11-25), so record_fold_depth + 1 blocks left the target unfolded on a fold-at-tip
+        // fixture (record_fold_depth 0: one block, while four are needed) and every seat, bond or peg-in it carried never applied.
+        for i in 0..=self.fold_lag_for_test() {
             ts += step_ms;
             let mut seed = tag.to_vec();
             seed.extend_from_slice(&i.to_le_bytes());
@@ -2449,7 +2471,7 @@ impl Node {
     /// jumper runs none of these measures a node no mesh runs (2026-10-08: canonical_record_fold_tests' jumpers waited at
     /// "[fold-wait-why] … the fold-point spent set is blind" forever, leaving 69 of the origin's ordinals None).
     #[cfg(test)]
-    pub(crate) fn settle_mesh_lanes_for_test(&mut self, peers: &mut [&mut Node], max_passes: usize) {
+    pub fn settle_mesh_lanes_for_test(&mut self, peers: &mut [&mut Node], max_passes: usize) {
         let mut passes = 0usize;
         loop {
             let mut landed = 0usize;
@@ -2510,7 +2532,7 @@ impl Node {
     /// ⭐ DB-274 P2 (§8.7) — TESTS: produce until every unbonding window open on this node has closed AND the releasing
     /// block has folded on this node and every peer. Bounded by the window plus the fold depth, never open-ended.
     #[cfg(test)]
-    pub(crate) fn fold_past_unbond_window_for_test(&mut self, peers: &mut [&mut Node], mut ts: u64, tag: &[u8]) -> u64 {
+    pub fn fold_past_unbond_window_for_test(&mut self, peers: &mut [&mut Node], mut ts: u64, tag: &[u8]) -> u64 {
         let due = self.unbonding.values().map(|u| u.due_blue).max().unwrap_or(0);
         // A-F60: and the window's time half, on the chain tick
         let due_tick = self.unbonding.values().map(|u| u.due_tick).max().unwrap_or(0);
@@ -2538,7 +2560,7 @@ impl Node {
     /// DB-258 (tests): V's v2 unbond statement for THIS node's live bonding of V, filed under `(bucket, ek)`, signed.
     #[cfg(test)]
     /// V's signature over a FRESH unbond request (DB-258d: a fresh nonce on every call), with the nonce it signed.
-    pub(crate) fn sign_unbond_for_test(
+    pub fn sign_unbond_for_test(
         &self,
         sk: &[u8],
         vid: &[u8; 32],
@@ -2556,7 +2578,7 @@ impl Node {
     /// skipped the door puts in its own block. The graft-side release (`unbond_tx::apply_chain_unbond`) is the consensus
     /// rule such a block meets; a pin that needs an immature unbond carried uses this, never the door.
     #[cfg(test)]
-    pub(crate) fn pool_unbond_past_the_door_for_test(
+    pub fn pool_unbond_past_the_door_for_test(
         &mut self,
         pubkey: &[u8],
         sig: &[u8],
@@ -2574,14 +2596,14 @@ impl Node {
 
     /// TEST BUILDS ONLY: seat weight directly (the satoshi pins seat a finality-only validator to show it weighs no custody).
     #[cfg(test)]
-    pub(crate) fn validators_mut_for_test(&mut self) -> &mut ValidatorSet {
+    pub fn validators_mut_for_test(&mut self) -> &mut ValidatorSet {
         &mut self.validators
     }
 
     /// TEST (G1d): the three resume-derived fields as held — `(fold_checkpoint as (k, Debug of its frontier), synced,
     /// folded_floor sorted)`. cons: none — a test door; reads only.
     #[cfg(test)]
-    pub(crate) fn g1d_resume_fields_for_audit(&self) -> (Option<(u64, String)>, Option<SyncState>, Vec<crate::block::BlockId>) {
+    pub fn g1d_resume_fields_for_audit(&self) -> (Option<(u64, String)>, Option<SyncState>, Vec<crate::block::BlockId>) {
         let mut floor: Vec<crate::block::BlockId> = self.folded_floor.iter().copied().collect();
         floor.sort();
         (self.fold_checkpoint.as_ref().map(|(k, f, rh)| (*k, format!("{f:?} {rh:?}"))), self.synced.clone(), floor)
@@ -2590,7 +2612,7 @@ impl Node {
     /// TEST: this node's checkpoint exactly as a boot reads it — the snapshot AND its fold record, held in RAM.
     /// cons: none — a test door (cfg(test)) over the existing O(1) capture; writes nothing.
     #[cfg(test)]
-    pub(crate) fn checkpoint_for_test(&self) -> Option<(crate::persist::NodeSnapshot, crate::persist::FoldRecord)> {
+    pub fn checkpoint_for_test(&self) -> Option<(crate::persist::NodeSnapshot, crate::persist::FoldRecord)> {
         Some((self.export_snapshot()?, self.capture_fold_record().0))
     }
 
@@ -2601,7 +2623,7 @@ impl Node {
     /// the peer holds no view, this node cannot place the peer's root, or the door refuses.
     /// cons: none — a test door (cfg(test)); writes nothing beyond the view the runtime's warm installs.
     #[cfg(test)]
-    pub(crate) fn warm_view_from_for_test(&mut self, peer: &Node) -> Result<(), &'static str> {
+    pub fn warm_view_from_for_test(&mut self, peer: &Node) -> Result<(), &'static str> {
         // ⛔ A FIXTURE NEVER FALLS BEHIND THE CODE (2026-11-26): under the constant chain (`params::canon_live()`, ON in every build
         // since the A-F114 network upgrade) no node holds the spent set and the runtime warms NO view
         // (`NodeRuntime::drive_nf_pivot_job` returns at once, A-F114 U1). This door is the runtime's warm in process, so it does
@@ -2638,7 +2660,7 @@ impl Node {
     /// TEST: restart from a checkpoint through the ONE resume a node's boot runs ([`Self::resume_from_checkpoint`]).
     /// cons: none — a test door (cfg(test)); writes nothing.
     #[cfg(test)]
-    pub(crate) fn resume_from_checkpoint_for_test(
+    pub fn resume_from_checkpoint_for_test(
         &mut self,
         snap: crate::persist::NodeSnapshot,
         fold: crate::persist::FoldRecord,
@@ -2650,7 +2672,7 @@ impl Node {
     /// `(dag len, min non-genesis blue score, certified_anchor_score, dag blocks ≤ it, window entries ≤ it,
     /// window entries the DAG does not hold, their (min, max) blue score)`.
     #[cfg(test)]
-    pub(crate) fn dag_window_floor_probe(&self) -> (usize, u64, u64, usize, usize, usize, Option<(u64, u64)>) {
+    pub fn dag_window_floor_probe(&self) -> (usize, u64, u64, usize, usize, usize, Option<(u64, u64)>) {
         let dag = self.relay.dag();
         let g = dag.genesis();
         let ids = dag.block_ids();
@@ -2673,7 +2695,7 @@ impl Node {
     /// (in DAG + its blue score, in window + its stamp, in the unfolded carry, in-flight stamp, owed/placed by a pending base,
     /// in the adopted floor, this node's fold base seq and current generation).
     #[cfg(test)]
-    pub(crate) fn span_member_whereabouts(&self, id: &crate::block::BlockId) -> String {
+    pub fn span_member_whereabouts(&self, id: &crate::block::BlockId) -> String {
         let dag = self.relay.dag().get(id).map(|n| n.blue_score);
         let pend = self.nf_fold_base_pending.as_ref().map(|p| (p.owed.contains_key(id.as_bytes()), p.placed.contains(id.as_bytes())));
         format!(
@@ -2692,7 +2714,7 @@ impl Node {
 
     /// DIAGNOSTIC (test builds) — this node's fold base words and A_tip.
     #[cfg(test)]
-    pub(crate) fn fold_base_words_for_test(&self) -> (crate::spend_frontier::Digest4, u64, crate::spend_frontier::Digest4, u64) {
+    pub fn fold_base_words_for_test(&self) -> (crate::spend_frontier::Digest4, u64, crate::spend_frontier::Digest4, u64) {
         (self.nf_fold_base.0, self.nf_fold_base.1, self.nf_unspent_acc, self.nf_fold_seq)
     }
 

@@ -94,10 +94,10 @@ pub fn verdict(answers: &[Answer]) -> Option<u64> {
 /// The daemons of this node's Monero network.
 #[must_use]
 pub fn daemons() -> Vec<String> {
-    if crate::bridge::xmr_net_byte() == 18 && std::env::var("MONEROUSD_XMR_NET").as_deref() != Ok("regtest") {
+    if crate::bridge::xmr_net_byte() == 18 && crate::penv::var("MONEROUSD_XMR_NET").as_deref() != Ok("regtest") {
         return MAINNET_DAEMONS.iter().map(|s| (*s).to_string()).collect();
     }
-    match std::env::var("MONEROUSD_XMR_DAEMON_ONIONS") {
+    match crate::penv::var("MONEROUSD_XMR_DAEMON_ONIONS") {
         Ok(v) => v.split(',').map(str::trim).filter(|s| s.contains(".onion")).map(str::to_string).collect(),
         Err(_) => Vec::new(), // none listed: the check cannot reach three daemons, so nothing matures (fail closed)
     }
@@ -138,8 +138,8 @@ pub fn cross_checked_confirmations(txid: &str) -> Option<u64> {
         return verdict(&answers);
     }
     // A private regtest chain is one daemon on this machine: there is no second party to cross-check, and no real coin on it. Every other network takes the rule below.
-    if std::env::var("MONEROUSD_XMR_NET").as_deref() == Ok("regtest") {
-        let base = std::env::var("MONEROUSD_XMR_DAEMON_URL").ok().filter(|u| !u.trim().is_empty())?;
+    if crate::penv::var("MONEROUSD_XMR_NET").as_deref() == Ok("regtest") {
+        let base = crate::penv::var("MONEROUSD_XMR_DAEMON_URL").ok().filter(|u| !u.trim().is_empty())?;
         let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10)).build();
         let at = ask(&agent, base.trim_end_matches('/'), txid);
         let answers: Vec<Answer> = (1u8..=3).map(|d| ([d; 32], at)).collect();
@@ -164,6 +164,27 @@ pub fn cross_checked_confirmations(txid: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deposit's confirmations as the watcher reads them from the simulated Monero (three honest daemons on one chain): none
+    /// while it sits in the pool, then one per block from the block that holds it; a transaction no daemon holds has none.
+    /// TWO-PARTY-REVIEWED: the daemons are the other side (here the simulated chain answering as three); the rule over their
+    /// answers is pinned below, and the real daemons' crossing is the rig's `xmr-bridge`.
+    #[test]
+    fn a_deposit_counts_confirmations_only_once_a_block_holds_it() {
+        let _serial = crate::xmr_sim::serial().lock().unwrap_or_else(|e| e.into_inner());
+        let world = crate::xmr_sim::install(crate::xmr_sim::SimMonero::new(0x00da_e3_0126));
+        let addr = crate::xmr_sim::holding_subaddress("a person's primary", 0, 1);
+        let txid = world.chain().fund(&addr, 1_000_000_000_000).expect("the miner pays the address");
+        let id = crate::btc_tx::hex(&txid);
+        assert_eq!(cross_checked_confirmations(&id), None, "⛔ a transaction still in the pool counted a confirmation");
+        world.chain().mine(1);
+        assert_eq!(cross_checked_confirmations(&id), Some(1), "the block that holds it is its first confirmation");
+        world.chain().mine(9);
+        assert_eq!(cross_checked_confirmations(&id), Some(10), "one more a block");
+        assert_eq!(cross_checked_confirmations(&crate::btc_tx::hex(&[0x5au8; 32])), None, "a transaction no daemon holds has none");
+        assert_eq!(cross_checked_confirmations("not hex"), None, "a txid that is not one is no answer");
+        drop(world);
+    }
 
     /// ⭐⭐⭐ §22 6 — MONERO DAEMONS CROSS-CHECKED: three daemons putting the transaction in one block count, from the LOWEST of
     /// their tips (a daemon overstating its tip cannot hurry a deposit); two do not; one daemon answering three times is one;

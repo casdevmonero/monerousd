@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// TEST — ⭐ §BR-14: pay `c`'s creation fee the way the creator's wallet does: [`fund_creation_fee_note_for_test`] then
 /// [`creation_fee_leg_for_test`]. Returns the timestamp to continue from.
 #[cfg(test)]
-pub(crate) fn pay_creation_fee_for_test(
+pub fn pay_creation_fee_for_test(
     a: &mut crate::node::Node,
     peers: &mut [&mut crate::node::Node],
     c: &mut AssetCreateTx,
@@ -27,7 +27,7 @@ pub(crate) fn pay_creation_fee_for_test(
 /// TEST — lay the USDm note `tag`'s fee witness spends (worth the price + F + a remainder) on `a`, graft it on every peer,
 /// and fold it past the fold depth on every party. Returns the timestamp to continue from.
 #[cfg(test)]
-pub(crate) fn fund_creation_fee_note_for_test(
+pub fn fund_creation_fee_note_for_test(
     a: &mut crate::node::Node,
     peers: &mut [&mut crate::node::Node],
     c: &AssetCreateTx,
@@ -54,12 +54,12 @@ pub(crate) fn fund_creation_fee_note_for_test(
 /// exactly the price into [`creation_burn_cm`] of `c`, out1 = change, F welded), the one-step membership from `a`'s record,
 /// the change note and a change clue. Two creations built with one `tag` spend ONE note (one nullifier).
 #[cfg(test)]
-pub(crate) fn creation_fee_leg_for_test(a: &crate::node::Node, c: &AssetCreateTx, tag: u64) -> CreationFee {
+pub fn creation_fee_leg_for_test(a: &crate::node::Node, c: &AssetCreateTx, tag: u64) -> CreationFee {
     let price = c.creation_price();
     let w = creation_fee_witness_for_test(c, tag);
     let (_note, cm) = crate::node::tests::note_of_witness_for_test(&w);
     let (carrier, cms, nf, lc) =
-        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price).expect("the fee burn proves");
+        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price, 0).expect("the fee burn proves");
     assert_eq!(cms[0], creation_burn_cm(&c.asset_id, price), "CALIBRATION: the burn destroys exactly this creation's price");
     let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w).expect("a well-formed witness states its leaf");
     let (membership_carrier, membership_tip) =
@@ -79,7 +79,7 @@ pub(crate) fn creation_fee_leg_for_test(a: &crate::node::Node, c: &AssetCreateTx
         membership_carrier,
         membership_tip,
         change_note,
-        change_clue,
+        change_clue, tag_epoch: 0,
     }
 }
 
@@ -90,7 +90,7 @@ pub fn apply_chain_asset_spend(node: &mut crate::node::Node, blob: &[u8]) -> Ass
     }
 }
 
-pub(crate) fn asset_spend_refusal(
+pub fn asset_spend_refusal(
     node: &crate::node::Node,
     t: &AssetSpendTx,
     door: crate::respend::MemberDoor,
@@ -107,7 +107,18 @@ pub(crate) fn asset_spend_refusal(
     // §19: a spend carrying its MEMBER LEG (the tuple present) is judged by the one shared dispatcher — what the wallet
     // sends now (no spend path of the wallet names a record); the one-step form the node's own objects and the
     // fixtures still build is judged as before. Parity with the SAT-bond door, which takes both in its tip slot.
-    let verdict = if t.member_tuple.is_empty() {
+    // BOND-LEG-RETIRED (lane speed5-b4, 2026-11-28; the class of memory "MEMBER LEG RETIRED UNDER CANON"): under the constant
+    // chain a spend carries NO member leg: its membership and its absence are the spender's absence wrapper. MEASURED (the bridge
+    // proof on c482bff0): a wallet bond reached the node with an empty leg and was refused MALFORMED_SAT_BOND at the route, and
+    // this door would then refuse it ("membership does not verify"). Under the switch: at ADMIT the call's wrapper must hold
+    // (`Node::canon_leg_holds`, as the cash-out and relayed-stake doors check since 572f3971); at the FOLD the fold's per-leg
+    // wrapper rule judges this tag (`chain_object` TagRole::Leg). AI RESISTANT (a): the wrapper is a proof every node checks.
+    let verdict = if crate::params::canon_live() {
+        match door {
+            crate::respend::MemberDoor::Admit if !node.canon_leg_holds(&t.nullifier, &t.leaf_commit, t.tag_epoch) => crate::node::MemberVerdict::Refused,
+            _ => crate::node::MemberVerdict::Member,
+        }
+    } else if t.member_tuple.is_empty() {
         node.membership_carrier_verdict(
             &t.membership_carrier,
             t.leaf_commit,
@@ -174,7 +185,7 @@ pub(crate) fn asset_spend_refusal(
     None
 }
 
-pub(crate) fn apply_asset_spend(node: &mut crate::node::Node, payload: &[u8]) -> AssetApply {
+pub fn apply_asset_spend(node: &mut crate::node::Node, payload: &[u8]) -> AssetApply {
     let Some(t) = AssetSpendTx::decode(payload) else {
         return AssetApply::SpendRefused("the payload is not a transfer");
     };

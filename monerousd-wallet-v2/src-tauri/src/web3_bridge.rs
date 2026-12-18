@@ -82,7 +82,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::sim_clock::Instant; // the wallet's clock: crate::sim_clock::Instant shipped, the simulation's in a netsim ui-harness build
 
 /// The loopback port (the earlier desktop proxy's, so the extension's own permission list already names it).
 pub const PORT: u16 = 27751;
@@ -510,9 +511,9 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
                     return; // dropping the listener shuts the door
                 }
                 drop(g);
-                std::thread::sleep(Duration::from_millis(150));
+                crate::sim_clock::nap(Duration::from_millis(150));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            Err(_) => crate::sim_clock::nap(Duration::from_millis(150)),
         }
     }
 }

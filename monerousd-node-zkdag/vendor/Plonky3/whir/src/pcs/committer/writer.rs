@@ -44,7 +44,7 @@ pub(crate) fn commit_extension<F, EF, Dft, MT>(
 where
     F: TwoAdicField,
     EF: ExtensionField<F> + TwoAdicField,
-    Dft: TwoAdicSubgroupDft<F>,
+    Dft: TwoAdicSubgroupDft<F> + Sync,
     MT: Mmcs<F>,
 {
     assert!(inv_rate.is_power_of_two(), "a WHIR round's inverse rate is a power of two");
@@ -62,7 +62,7 @@ pub(crate) fn ext_coset_rows<F, EF, Dft>(dft: &Dft, rows: &CodewordRows<F, EF>, 
 where
     F: TwoAdicField,
     EF: ExtensionField<F> + TwoAdicField,
-    Dft: TwoAdicSubgroupDft<F>,
+    Dft: TwoAdicSubgroupDft<F> + Sync,
 {
     let (folded, shift) = rows.sub_coset_input(j);
     dft.coset_dft_algebra_batch(folded, shift)
@@ -80,7 +80,7 @@ pub(crate) fn dense_extension_codeword<F, EF, Dft>(
 where
     F: TwoAdicField,
     EF: ExtensionField<F> + TwoAdicField,
-    Dft: TwoAdicSubgroupDft<F>,
+    Dft: TwoAdicSubgroupDft<F> + Sync,
 {
     let num_variables = poly.num_variables();
     let height = inv_rate * (1 << (num_variables - folding));

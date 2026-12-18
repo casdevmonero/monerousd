@@ -354,6 +354,9 @@ impl World {
 
 pub mod keys;
 
+/// A-F224: a member past a third of its vault's bond, and the founder-free vault that keeps a dark one from holding the coins.
+pub mod heavy;
+
 /// Chain randomness for the model: any 32 bytes.
 #[must_use]
 pub fn entropy(a: u64, b: u64) -> [u8; 32] {

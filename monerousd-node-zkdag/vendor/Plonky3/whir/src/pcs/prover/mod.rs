@@ -112,7 +112,7 @@ impl<EF, F, Dft, MT, Challenger, L> WhirProver<EF, F, Dft, MT, Challenger, L>
 where
     F: TwoAdicField + Ord + p3_field::PrimeField64,
     EF: ExtensionField<F> + TwoAdicField,
-    Dft: TwoAdicSubgroupDft<F>,
+    Dft: TwoAdicSubgroupDft<F> + Sync,
     Challenger: FieldChallenger<F> + GrindingChallenger<Witness = F> + CanSampleUniformBits<F>,
     MT: Mmcs<F> + Sync,
     MT::Proof: Send,
@@ -184,7 +184,7 @@ where
         layout: L,
         prover_data: MT::ProverData<CodewordRows<F>>,
     ) where
-        Dft: TwoAdicSubgroupDft<F>,
+        Dft: TwoAdicSubgroupDft<F> + Sync,
         Challenger: CanObserve<MT::Commitment>,
     {
         // The claim-batching challenge is the first transcript action of the proof (`Layout::into_sumcheck`
@@ -206,9 +206,10 @@ where
         layout: L,
         prover_data: MT::ProverData<CodewordRows<F>>,
     ) where
-        Dft: TwoAdicSubgroupDft<F>,
+        Dft: TwoAdicSubgroupDft<F> + Sync,
         Challenger: CanObserve<MT::Commitment>,
     {
+        crate::real_work::note("WhirProver::prove_with_alpha");
         assert_eq!(self.folding_factor.at_round(0), layout.folding());
         let variable_order = L::variable_order();
 

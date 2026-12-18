@@ -356,6 +356,42 @@ pub fn path_closed_suffix(anchor: &[u8; 32], candidates: &[SuffixCandidate<'_>],
     out
 }
 
+/// Both ends use the upper median of the non-genesis level links. A short
+/// walk has no work comparison. The receiver still validates the links first.
+fn suffix_work_ok(mut works: Vec<u128>) -> impl Fn(u128) -> bool {
+    works.sort_unstable();
+    let median = works.get(works.len() / 2).copied().unwrap_or(0);
+    let short = works.len() < MIN_LINKS;
+    move |work| short || work.saturating_mul(SUFFIX_WORK_SLACK) >= median
+}
+
+/// Choose a parent-connected suffix for the server. The receiver independently
+/// checks every supplied header, commitment, voucher and work contribution.
+pub fn serving_suffix<'a>(
+    anchor: &[u8; 32],
+    links: &[LevelLink],
+    genesis: &[u8; 32],
+    headers: impl Iterator<Item = (&'a BlockHeader, u64, bool)>,
+) -> Vec<BlockHeader> {
+    let work_ok = suffix_work_ok(links.iter()
+        .filter(|link| link.header.id().as_bytes() != genesis)
+        .map(|link| link.header.work)
+        .collect());
+    let mut by_id = std::collections::HashMap::new();
+    let candidates: Vec<_> = headers
+        .filter(|(header, _, _)| work_ok(header.work))
+        .map(|(header, blue_score, vouches)| {
+            let id = *header.id().as_bytes();
+            by_id.insert(id, header);
+            SuffixCandidate { id, parents: &header.parents, blue_score, vouches }
+        })
+        .collect();
+    path_closed_suffix(anchor, &candidates, MAX_SUFFIX)
+        .iter()
+        .filter_map(|id| by_id.get(id).copied().cloned())
+        .collect()
+}
+
 pub fn suffix_chain_work(anchor: &[u8; 32], suffix: &[BlockHeader]) -> u128 {
     let mut path: std::collections::HashMap<[u8; 32], u128> = std::collections::HashMap::with_capacity(suffix.len() + 1);
     path.insert(*anchor, 0);
@@ -434,11 +470,7 @@ pub fn verify_join(proof: &JoinProof, claim: &JoinClaim<'_>, digest: &dyn Fn(&Bl
     if claim.declared_work > estimate.saturating_mul(WEIGHT_CAP_FACTOR) {
         return Err(R::WeightAboveEstimate);
     }
-    works.sort_unstable();
-    let median_work = match works.get(works.len() / 2) {
-        Some(w) => *w,
-        None => 0, // a chain with no level blocks yet: nothing to compare a suffix with
-    };
+    let work_ok = suffix_work_ok(works);
     // ── the suffix ──
     let mut above: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::with_capacity(proof.suffix.len() + 1);
     above.insert(*claim.anchor.id().as_bytes());
@@ -450,7 +482,7 @@ pub fn verify_join(proof: &JoinProof, claim: &JoinClaim<'_>, digest: &dyn Fn(&Bl
             return Err(R::NotMined);
         }
         // A young chain's first blocks carry the bootstrap difficulty, well above what its DAA settles on: too small a sample to judge by.
-        if works.len() >= MIN_LINKS && h.work.saturating_mul(SUFFIX_WORK_SLACK) < median_work {
+        if !work_ok(h.work) {
             return Err(R::SuffixEasy);
         }
         above.insert(*h.id().as_bytes());
@@ -649,6 +681,90 @@ pub struct JoinState {
     pub band: std::collections::BTreeMap<u64, ([u8; 32], [u8; 32])>,
     /// The history this node joined with, kept so a restart soon after joining can still judge the blocks above its anchor.
     pub history: Vec<HistoryStep>,
+}
+
+// ⭐⭐ SH5c FOR THE JOIN STATE (A-F156 F19, 2026-11-29) — THE PRE-SOLSTICE `JoinState`, FROZEN: the shape the release before Solstice 1.0
+// writes into every schema-76 checkpoint (`NodeSnapshotV76.join`). Its level entries and links carry whole BLOCK HEADERS, which Solstice
+// widened from 31 to 48 fields; read through the shared type, every real checkpoint failed "Hit the end of buffer" (the probe on run 7's
+// n0 checkpoint, 17:20). Frozen here, beside the private fields they must build, GENERIC in the header type (this file is shared with the
+// ledger crate, which holds no `legacy_v76`): the node names `JoinStateV76<BlockHeaderV76>` and converts through `Into<BlockHeader>`.
+// Never written: only read once at the handoff.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LevelLinkV76<H> {
+    pub header: H,
+    pub next: [u8; 32],
+    pub path: [[u8; 32]; LEVEL_PATH_DEPTH],
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LevelEntryV76<H> {
+    header: H,
+    array: Vec<[u8; 32]>,
+    inherited: Option<(usize, LevelLinkV76<H>)>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LevelStoreV76<H> {
+    by_level: Vec<std::collections::VecDeque<[u8; 32]>>,
+    entries: std::collections::HashMap<[u8; 32], LevelEntryV76<H>>,
+}
+
+impl<H> Default for LevelStoreV76<H> {
+    fn default() -> Self {
+        LevelStoreV76 { by_level: Vec::new(), entries: std::collections::HashMap::new() }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinStateV76<H> {
+    pub levels: LevelStoreV76<H>,
+    pub arrays: std::collections::HashMap<[u8; 32], Vec<[u8; 32]>>,
+    array_order: std::collections::VecDeque<[u8; 32]>,
+    pub fold: std::collections::BTreeMap<u64, (FoldStep, [u8; 32])>,
+    pub band: std::collections::BTreeMap<u64, ([u8; 32], [u8; 32])>,
+    pub history: Vec<HistoryStep>,
+}
+
+impl<H> Default for JoinStateV76<H> {
+    fn default() -> Self {
+        JoinStateV76 {
+            levels: LevelStoreV76::default(),
+            arrays: std::collections::HashMap::new(),
+            array_order: std::collections::VecDeque::new(),
+            fold: std::collections::BTreeMap::new(),
+            band: std::collections::BTreeMap::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl<H: Into<BlockHeader>> From<LevelLinkV76<H>> for LevelLink {
+    fn from(o: LevelLinkV76<H>) -> Self {
+        LevelLink { header: o.header.into(), next: o.next, path: o.path }
+    }
+}
+
+impl<H: Into<BlockHeader>> From<LevelEntryV76<H>> for LevelEntry {
+    fn from(o: LevelEntryV76<H>) -> Self {
+        LevelEntry { header: o.header.into(), array: o.array, inherited: o.inherited.map(|(l, k)| (l, k.into())) }
+    }
+}
+
+impl<H: Into<BlockHeader>> From<LevelStoreV76<H>> for LevelStore {
+    fn from(o: LevelStoreV76<H>) -> Self {
+        LevelStore { by_level: o.by_level, entries: o.entries.into_iter().map(|(k, e)| (k, e.into())).collect() }
+    }
+}
+
+impl<H: Into<BlockHeader>> From<JoinStateV76<H>> for JoinState {
+    /// Every field carried as it was; only the headers change shape (the Solstice fields at their empty values).
+    fn from(o: JoinStateV76<H>) -> Self {
+        JoinState { levels: o.levels.into(), arrays: o.arrays, array_order: o.array_order, fold: o.fold, band: o.band, history: o.history }
+    }
 }
 
 /// Commit steps kept. A joiner needs the band's lag plus the suffix, well inside this.
@@ -1002,6 +1118,39 @@ mod tests {
         let mut c = chain(40, false, 4, 4);
         c.proof.suffix[0].work = 0;
         assert_eq!(check(&c, c.work, c.state), Err(JoinRefusal::NotMined));
+    }
+
+    /// One lower-work side branch must not obstruct a valid recovery path.
+    /// TWO-PARTY-REVIEWED: build a server reply then use the original receiver verdict.
+    #[test]
+    fn a_lower_work_side_branch_does_not_block_a_valid_recovery_suffix() {
+        let mut c = chain(VOUCHERS, false, 64, 64);
+        assert!(c.proof.links.len() >= MIN_LINKS);
+        assert!(check(&c, c.work, c.state).is_ok());
+        let sibling = mined(vec![c.anchor.id()], &[], (0, NO_BLOCK, 0, NO_BLOCK), 4, 3500);
+        let child = mined(vec![sibling.id()], &[], (0, NO_BLOCK, 0, NO_BLOCK), 64, 3501);
+        let eligible = c.proof.suffix.clone();
+        c.proof.suffix.push(sibling.clone());
+        assert_eq!(check(&c, c.work, c.state), Err(JoinRefusal::SuffixEasy));
+        let ranked = eligible.iter().enumerate().map(|(i,h)| (h, i as u64 + 1, true))
+            .chain([(&sibling, 1, false), (&child, 2, false)]);
+        c.proof.suffix = serving_suffix(c.anchor.id().as_bytes(), &c.proof.links, &NO_BLOCK, ranked);
+        assert!(check(&c, c.work, c.state).is_ok(), "a full valid branch exists even beside an easier side branch");
+        assert_eq!(c.proof.suffix.len(), VOUCHERS);
+        c.proof.suffix.pop();
+        assert_eq!(check(&c, c.work, c.state), Err(JoinRefusal::FewVouchers));
+    }
+
+    #[test]
+    fn serving_keeps_the_original_receiver_work_bound_at_every_boundary() {
+        for n in [0, MIN_LINKS - 1, MIN_LINKS, MIN_LINKS + 1] {
+            let links: Vec<u128> = (0..n).map(|i| 4 * (i as u128 + 1)).collect();
+            let ok = suffix_work_ok(links.iter().rev().copied().collect());
+            for work in [0, 1, 4, 5, 6, u128::MAX] {
+                let refused = n >= MIN_LINKS && work.saturating_mul(SUFFIX_WORK_SLACK) < links[n / 2];
+                assert_eq!(ok(work), !refused);
+            }
+        }
     }
 
     #[test]

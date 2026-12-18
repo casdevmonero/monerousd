@@ -167,7 +167,7 @@ impl BridgeCreditTx {
                 note_clues.extend_from_slice(&self.owner_clue);
             }
         }
-        let mut tx = crate::mempool::PqTx {
+        let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             id: crate::mempool::PqTx::content_id(&blob),
             weight: blob.len() as u32,
@@ -189,6 +189,7 @@ impl BridgeCreditTx {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         // Grind the anti-spam stamp exactly as a real submit does (leading-zero bits of
         // blake3(id || pow_stamp || network_id)). Bounded work BY CONSTRUCTION: 2^stamp_bits expected

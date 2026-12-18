@@ -20,7 +20,7 @@
 //! PRIVATELY and independently confirm the deposit does NOT attest → the mint cannot fire.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// SELF-MAINTAINING deposit cache: the last (confirmed, pending) sats per watched reserve address, refreshed by a
@@ -33,7 +33,8 @@ struct DepositCache {
     want: HashSet<String>,             // addresses to keep refreshing forever
     // §BR-2: the coins behind `seen`, from the same source read — the attest door checks the ONE coin a co-signed
     // deposit's sweep authorization names (its value and its age against the 3-day mint window). Bounded as `want` is.
-    coins: HashMap<String, Vec<ReserveCoin>>,
+    // One discovery bit per existing entry. Never consulted for a balance or mint.
+    coins: HashMap<String, (Vec<ReserveCoin>, bool)>,
     // §BR-1/§BR-2: the scriptPubKeys a deposit coin's funding transaction SPENT (its senders), by coin txid — the wallet
     // refuses to cash out to one of them (paying a deposit's own sender links the exit to the entry). Filled once per coin
     // by the background loop, so the route that reads it never waits on the network. Bounded by `coins`.
@@ -47,7 +48,9 @@ struct DepositCache {
 }
 
 fn deposit_cache() -> &'static Mutex<DepositCache> {
-    static C: OnceLock<Mutex<DepositCache>> = OnceLock::new();
+    // ⭐ ONE CACHE PER PROCESS (lane sim-mesh, 2026-12-08): a daemon's one, as before; in the mesh (`harness::sim_mesh`, every node
+    // in one process) the SIMULATED process's own, so two custodians never read each other's deposits (`process_ctx::PerProcess`).
+    static C: crate::process_ctx::PerProcess<Mutex<DepositCache>> = crate::process_ctx::PerProcess::new();
     C.get_or_init(|| {
         Mutex::new(DepositCache {
             seen: HashMap::new(),
@@ -190,7 +193,7 @@ pub fn inject_confirmed_for_test(address: &str, sats: u64) {
     let mut h = blake3::Hasher::new_derive_key("MUSD/test/injected-deposit-coin/v1");
     h.update(address.as_bytes());
     let coin = ReserveCoin { txid: *h.finalize().as_bytes(), vout: 0, value_sats: sats, confirmations: required_confirmations(sats) };
-    c.coins.insert(address.to_string(), vec![coin]);
+    c.coins.insert(address.to_string(), (vec![coin], true));
 }
 
 /// Start the self-maintaining deposit watcher exactly once: a background thread that refreshes every watched
@@ -198,11 +201,15 @@ pub fn inject_confirmed_for_test(address: &str, sats: u64) {
 /// every RPC / mint check stays O(1) instant and always current. Auto-heals: a failed refresh just retries next
 /// cycle; a filter peer that breaks a rule or leaves is replaced by the bundled watcher. Idempotent — a second call is a no-op.
 pub fn start_deposit_watch() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
+    // ⭐ ONE WATCHER PER PROCESS, running AS that process (lane sim-mesh, 2026-12-08): in the mesh each simulated node's listener
+    // starts its own, and the thread adopts the node's network, files, environment and log (`process_ctx::ProcessCtx`).
+    static STARTED: crate::process_ctx::PerProcess<std::sync::atomic::AtomicBool> = crate::process_ctx::PerProcess::new();
+    if STARTED.get_or_init(|| std::sync::atomic::AtomicBool::new(false)).swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| loop {
+    let pctx = crate::process_ctx::ProcessCtx::capture();
+    std::thread::spawn(move || loop {
+        pctx.adopt(); // every pass runs as the process that started the watcher (idempotent; a daemon: no-op)
         let addrs: Vec<String> = {
             let c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
             c.want.iter().cloned().collect()
@@ -218,6 +225,7 @@ pub fn start_deposit_watch() {
             let src = btc_source(net_of_address(&a));
             if let Some(coins) = src.as_ref().and_then(|src| src.utxos(&a)) {
                 let (matured, pend) = matured_and_pending_of(&coins);
+                let activity = !coins.is_empty() || src.as_ref().is_some_and(|s| s.activity_seen(&a));
                 let need: Vec<[u8; 32]> = {
                     let c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
                     coins.iter().map(|k| k.txid).filter(|t| !c.funding.contains_key(t)).collect()
@@ -228,13 +236,15 @@ pub fn start_deposit_watch() {
                     .collect();
                 let mut c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
                 c.seen.insert(a.clone(), (matured, pend));
-                c.coins.insert(a, coins);
+                let entry = c.coins.entry(a).or_default();
+                entry.0 = coins;
+                entry.1 |= activity;
                 for (t, f) in fetched {
                     c.funding.insert(t, f);
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(8));
+        crate::process_ctx::nap(Duration::from_secs(8));
     });
 }
 
@@ -257,7 +267,7 @@ const BUILTIN_ESPLORA_ONIONS: &[&str] =
 pub fn esplora_bases(testnet: bool) -> Vec<String> {
     let seg = if testnet { "/testnet4/api" } else { "/api" };
     let mut bases: Vec<String> = Vec::new();
-    if let Ok(extra) = std::env::var("MONEROUSD_BTC_ESPLORA_ONIONS") {
+    if let Ok(extra) = crate::penv::var("MONEROUSD_BTC_ESPLORA_ONIONS") {
         for b in extra
             .split(',')
             .map(|s| s.trim().trim_end_matches('/'))
@@ -283,7 +293,7 @@ pub fn is_testnet_address(address: &str) -> bool {
 /// egresses over a raw/direct path. This is what keeps the bridge endpoint onion-only at every layer: the node
 /// reaches the external chain THROUGH Tor or not at all, so its IP is never revealed to the bridge source.
 pub fn agent() -> Option<ureq::Agent> {
-    let socks = std::env::var("MONEROUSD_TOR_SOCKS")
+    let socks = crate::penv::var("MONEROUSD_TOR_SOCKS")
         .ok()
         .filter(|s| !s.is_empty())?;
     // ureq's SOCKS5 sends the TARGET host to the proxy as a Domain (remote resolution), so the `.onion` is
@@ -385,7 +395,7 @@ pub fn btc_source(net: crate::btc_tx::BtcNet) -> Option<BtcSource> {
     if let Some(sim) = crate::btc_sim::installed() {
         return Some(BtcSource::Sim(sim));
     }
-    if let Ok(url) = std::env::var("MONEROUSD_BTC_RPC_URL") {
+    if let Ok(url) = crate::penv::var("MONEROUSD_BTC_RPC_URL") {
         if !url.trim().is_empty() {
             let url = url.trim().trim_end_matches('/').to_string();
             let after_scheme = url.split("://").nth(1)?;
@@ -408,10 +418,10 @@ pub fn btc_source(net: crate::btc_tx::BtcNet) -> Option<BtcSource> {
                 // the lane's tick — the tick asks again next cycle, nothing is decided by it.
                 ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build()
             };
-            let creds = match std::env::var("MONEROUSD_BTC_RPC_AUTH") {
+            let creds = match crate::penv::var("MONEROUSD_BTC_RPC_AUTH") {
                 Ok(a) if !a.trim().is_empty() => a.trim().to_string(),
                 _ => {
-                    let cookie_path = std::env::var("MONEROUSD_BTC_RPC_COOKIE").ok()?;
+                    let cookie_path = crate::penv::var("MONEROUSD_BTC_RPC_COOKIE").ok()?;
                     std::fs::read_to_string(cookie_path).ok()?.trim().to_string()
                 }
             };
@@ -444,7 +454,7 @@ fn log_core_error(method: &str, err: &serde_json::Value) {
 /// O1-FOOTPRINT-REVIEWED: one coin list per address this node scans (the reserve's and the watched deposits', as `want`).
 static CORE_SCAN: Mutex<()> = Mutex::new(());
 fn core_last() -> &'static Mutex<HashMap<String, Vec<ReserveCoin>>> {
-    static C: OnceLock<Mutex<HashMap<String, Vec<ReserveCoin>>>> = OnceLock::new();
+    static C: crate::process_ctx::PerProcess<Mutex<HashMap<String, Vec<ReserveCoin>>>> = crate::process_ctx::PerProcess::new(); // per process (lane sim-mesh)
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 const CORE_SCAN_BUSY: &str = "Scan already in progress";
@@ -531,14 +541,26 @@ impl BtcSource {
         }
     }
 
+    // A positive hint can only extend a restore. Core's unspent-only
+    // scan cannot reconstruct spends before this watcher started.
+    fn activity_seen(&self, address: &str) -> bool {
+        match self {
+            BtcSource::Neutrino { net } => crate::btc_neutrino::with_watch(*net, |w| w.activity_seen(address)).unwrap_or(false),
+            BtcSource::CoreRpc { .. } => false,
+            #[cfg(any(test, feature = "bridge-test-oracle"))]
+            BtcSource::Sim(s) => s.lock().unwrap_or_else(|e| e.into_inner()).received_sats(address) > 0,
+        }
+    }
+
     /// The UNSPENT coins at `address` with their depth: the bundled watcher's coins from committed blocks (no mempool —
     /// a light client asks for no transaction relay); Bitcoin Core's UTXO scan reports confirmed coins only.
     pub fn utxos(&self, address: &str) -> Option<Vec<ReserveCoin>> {
         match self {
             BtcSource::CoreRpc { .. } => self.core_utxos(address),
             BtcSource::Neutrino { net } => {
-                crate::btc_neutrino::watch_address(address); // registered for the next sweep; its coins once a block shows them
-                crate::btc_neutrino::with_watch(*net, |w| w.reserve_coins(address))
+                let (chain, script) = crate::btc_tx::script_pubkey_for_address(address)?;
+                if chain != *net || !crate::btc_neutrino::watch_address(address) { return None; }
+                crate::btc_neutrino::with_watch(*net, |w| w.observed_coins(address, &script))?
             }
             #[cfg(any(test, feature = "bridge-test-oracle"))]
             BtcSource::Sim(s) => s.lock().unwrap_or_else(|e| e.into_inner()).utxos(address),
@@ -639,7 +661,7 @@ impl BtcSource {
     /// AI resistance: (b). The estimate is this node's own reading of an outside source; a quorum signs only what each
     /// custodian's own estimate admits (`refuse` at the callers), unchanged.
     pub fn fee_rate_sat_vb(&self) -> Option<u64> {
-        if let Ok(v) = std::env::var("MONEROUSD_BTC_FEE_RATE_SAT_VB") {
+        if let Ok(v) = crate::penv::var("MONEROUSD_BTC_FEE_RATE_SAT_VB") {
             if let Ok(n) = v.trim().parse::<u64>() {
                 return Some(n.max(1));
             }
@@ -807,11 +829,17 @@ fn matured_and_pending_of(coins: &[ReserveCoin]) -> (u64, u64) {
     (matured, pending)
 }
 
-/// §BR-2 — every coin this node's watcher holds at `address` (a cache read).
+/// One snapshot for the rows and their observation status. None means
+/// the watcher has no result yet, including on the first read after restart.
 #[must_use]
-pub fn coins_cached(address: &str) -> Vec<ReserveCoin> {
+pub fn coins_cached(address: &str) -> Option<Vec<ReserveCoin>> {
+    coin_observation(address).map(|(coins, _)| coins)
+}
+
+/// Read the current outputs and the positive discovery hint under one lock.
+pub fn coin_observation(address: &str) -> Option<(Vec<ReserveCoin>, bool)> {
     let c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
-    c.coins.get(address).cloned().unwrap_or_default()
+    c.coins.get(address).cloned()
 }
 
 /// §BR-1/§BR-2 — the scripts a coin's funding transaction spent, if the watcher has read them (a cache read).
@@ -829,10 +857,41 @@ pub fn set_funding_for_test(txid: [u8; 32], scripts: Vec<Vec<u8>>) {
 
 /// ⭐ §BR-2 — the ONE coin a co-signed deposit's sweep authorization names, as this node's own source last read it: a
 /// cache read (O(1), never a network call on the attest path); `None` when this node has not seen it at the address.
+/// ⭐ A-F239 (lane eco, 2026-12-06) — THE READ REGISTERS. The address asked about is watched from then on (through
+/// [`watch_issued_reserve`], the one validated registrar), so the background loop fetches its coins and a later look sees the
+/// coin. A custodian of ANOTHER vault signing as a WITNESS never issued the address, and the attest gate read this cache
+/// before its own registrar ran, so the witness refused on every look and its watcher never fetched the coin. MEASURED (lap 7,
+/// founder-dark on k5cover fc2427b49, 20:08-20:50): the founding node logged 2,666 "watcher does not see the coin" refusals
+/// for the founder-free twin's deposit and the mint stood at GATHERING for 1,500 s. The attest gate calls this only after it
+/// has re-derived the address as the vault's own (DB-123), so no hostile string becomes sweep work here; the set is retired
+/// with the peg-in as before (`retire_reserve_watch`). cons: none on the path (one set insert under the lock it already takes).
 #[must_use]
 pub fn deposit_coin(address: &str, txid: &[u8; 32], vout: u32) -> Option<ReserveCoin> {
+    let _ = watch_issued_reserve(address);
     let c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
-    c.coins.get(address)?.iter().find(|k| &k.txid == txid && k.vout == vout).cloned()
+    c.coins.get(address)?.0.iter().find(|k| &k.txid == txid && k.vout == vout).cloned()
+}
+
+#[cfg(test)]
+mod af239_tests {
+    use super::*;
+
+    /// ⭐ A-F239 — A WITNESS THAT IS ASKED ABOUT A DEPOSIT COIN IT HAS NEVER SEEN WATCHES THE ADDRESS FROM THEN ON. An address no
+    /// path of this node issued (a twin vault's deposit, read by the founding custodian as a witness) is not watched; the first
+    /// look finds no coin and, from it on, the background loop fetches that address. CONTROL: a string that is no Bitcoin address
+    /// is still refused by the registrar, so the read never turns a hostile string into sweep work.
+    #[test]
+    fn af239_a_witness_asked_about_a_deposit_coin_watches_its_address_from_then_on() {
+        let addr = "bcrt1paf239afoundingwitnessneverissuedthistwinaddress";
+        let watched = |a: &str| deposit_cache().lock().unwrap_or_else(|e| e.into_inner()).want.contains(a);
+        assert!(!watched(addr), "no path of this node issued the address");
+        assert!(deposit_coin(addr, &[0x39u8; 32], 0).is_none(), "no coin is known before the watcher fetched the address");
+        assert!(watched(addr), "⛔ A-F239: the witness's watcher still does not fetch the address it was asked about");
+        let hostile = "NOT-AN-ADDRESS; rm -rf /";
+        assert!(deposit_coin(hostile, &[0x39u8; 32], 0).is_none(), "CONTROL: no coin at a hostile string");
+        assert!(!watched(hostile), "CONTROL: a hostile string never becomes sweep work");
+        retire_reserve_watch(addr);
+    }
 }
 
 /// TEST-ONLY: place one MORE coin at `address` beside the injected one (the §BR-2 mint-window arm names an old coin of its
@@ -841,7 +900,8 @@ pub fn deposit_coin(address: &str, txid: &[u8; 32], vout: u32) -> Option<Reserve
 pub fn add_coin_for_test(address: &str, coin: ReserveCoin) {
     let mut c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
     c.injected.insert(address.to_string());
-    let v = c.coins.entry(address.to_string()).or_default();
+    let (v, used) = c.coins.entry(address.to_string()).or_default();
+    *used = true;
     v.retain(|k| !(k.txid == coin.txid && k.vout == coin.vout));
     v.push(coin);
 }
@@ -851,7 +911,7 @@ pub fn add_coin_for_test(address: &str, coin: ReserveCoin) {
 #[must_use]
 pub fn injected_coin_for_test(address: &str) -> ReserveCoin {
     let c = deposit_cache().lock().unwrap_or_else(|e| e.into_inner());
-    c.coins.get(address).and_then(|v| v.first().cloned()).expect("inject_confirmed_for_test placed a coin here")
+    c.coins.get(address).and_then(|(v, _)| v.first().cloned()).expect("inject_confirmed_for_test placed a coin here")
 }
 
 #[cfg(all(test, feature = "pins-core"))]
@@ -866,7 +926,7 @@ mod tests {
     /// rpc_http), so the class is closed for all of them at once.
     #[test]
     fn lock_net_io_a_slow_bitcoin_source_never_holds_the_fee_estimate_caller() {
-        if std::env::var("MONEROUSD_BTC_FEE_RATE_SAT_VB").is_ok() {
+        if crate::penv::var("MONEROUSD_BTC_FEE_RATE_SAT_VB").is_ok() {
             return; // a fixed rate short-circuits the source; this pin measures the source path
         }
         fee_cache::reset();

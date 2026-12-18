@@ -83,6 +83,23 @@ fn add_const(b: &mut Builder, x: Ext, c: Fa4) -> Ext {
 
 /// The production Poseidon2 permutation of `inp` (base-field lanes held as extension values), every step constrained.
 pub fn production_perm(b: &mut Builder, inp: [Ext; WIDTH]) -> [Ext; WIDTH] {
+    // ⭐⭐ PS-1 ONE POSEIDON2 (docs/PROOF-STACK-WASTE-DEEP-AUDIT-20261127.md): when the row's permutation IS the production one
+    // (`committed_air::COMMITTED_AIR_SEED == whir_rec_block::REC_DECIDER_SEED`), the production permutation is ONE row of the SSA
+    // (`Builder::perm`), never ~7,800 multiply-adds. The chain's hashes are over base-field lanes (`poseidon2_compress::compress`
+    // reduces each limb into the field), so each input's extension lanes 1..3 are asserted zero: a caller handing an extension value
+    // makes no proof, as the multiply-add form would have hashed it differently from every native hash. MEASURED why: the tie's
+    // payout leaves were 488,312 of its 601k ops (the m23 rig, 2026-11-27), and the epoch leaf's 4-epoch cap is this same cost.
+    if crate::ssa::ROW_IS_PRODUCTION {
+        let mut base = [crate::ssa::ZERO; WIDTH];
+        for i in 0..WIDTH {
+            for l in 1..4 {
+                b.assert_eq(Ext([inp[i].0[l], crate::ssa::ZERO, crate::ssa::ZERO, crate::ssa::ZERO]), Ext::ZERO);
+            }
+            base[i] = inp[i].0[0];
+        }
+        let out = b.perm(base);
+        return core::array::from_fn(|i| Ext([out[i], crate::ssa::ZERO, crate::ssa::ZERO, crate::ssa::ZERO]));
+    }
     let rc = usdm_decider::pow_pq_air::production_constants();
     let l = layers();
     let mut s = matmul(b, &l.external, &inp);

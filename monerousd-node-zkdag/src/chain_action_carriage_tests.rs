@@ -48,7 +48,7 @@ pub(crate) mod tests {
 
     /// DB-273 §19 L1: the recipient a mint of `deposit_id` names — the commitment to [`owner_clue`] the quorum signs.
     pub(crate) fn recipient_of(deposit_id: &[u8; 32]) -> [u8; 32] {
-        crate::peg::peg_in_recipient(deposit_id, &owner_clue())
+        crate::peg::peg_in_recipient(deposit_id, &owner_clue(), &crate::node::tests::test_slot_tag(deposit_id))
     }
 
     /// Two nodes on one genesis, each holding the SAME bonded quorum and the SAME registered asset —
@@ -149,7 +149,7 @@ pub(crate) mod tests {
         let wtag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(ASSET);
         let wdb = usdm_decider::poseidon2_compress::lanes_of(&[0xdbu64, 0x80, 0xb, 0x4]); // DB-80b: the requester's blind
         let (wcarrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, &note_sk, &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, crate::peg::mint_kind_of(ASSET), &note_sk, &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         // The one production note layout: `leaf_to_cm_bytes(cm)` at the front, as every producer writes it.
         let mut note = vec![0u8; 1153];
@@ -241,7 +241,7 @@ pub(crate) mod tests {
         let wtag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(ASSET);
         let wdb = usdm_decider::poseidon2_compress::lanes_of(&[0xdbu64, 0x219, 0xb, 0x4]);
         let (wcarrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(MINTED, wtag, &note_sk, &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(MINTED, wtag, crate::peg::mint_kind_of(ASSET), &note_sk, &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         let note_of = |cm: usdm_decider::poseidon2_compress::Digest| -> Vec<u8> {
             let mut n = vec![0u8; crate::cover::PQ_NOTE_BYTES];
@@ -294,7 +294,7 @@ pub(crate) mod tests {
                 out0_opening: usdm_decider::poseidon2_compress::lanes_of(&[61, 62, 63, 64]),
                 out1_value: MINTED - out0,
                 out1_opening: usdm_decider::poseidon2_compress::lanes_of(&[71, 72, 73, 74]),
-                asset: wtag,
+                asset: wtag, epoch: 0,
             };
             assert_eq!(
                 asset_spend_input_leaf(&w).expect("the input opens"),
@@ -322,7 +322,7 @@ pub(crate) mod tests {
                 tip_root,
                 tip_acc,
                 owner_clues: vec![vec![0x5a; crate::peg_in_tx::OWNER_CLUE_MAX]; crate::asset_tx::ASSET_SPEND_OUTPUTS],
-                slot_tag: None,
+                slot_tag: None, tag_epoch: 0,
             }
         };
         let t = build(700);
@@ -483,6 +483,42 @@ pub(crate) mod tests {
         !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
     }
 
+    /// ⭐ A-F319 — `Block::seal_output_notes` is the producer's own seal: resealing a produced block changes none of what a node
+    /// checks against its notes (root, bundle, fronts, seed commit). A block whose notes change and whose root alone is resealed
+    /// (the twelve fixtures' shape before this) fails the bundle door and the fronts door; the same block sealed whole passes both.
+    /// RED before: `seal_output_notes` did not exist and the fixtures resealed the root alone (`DaBundleInvalid`, then
+    /// `DaFrontsInvalid`, on 15 rogue-role pins).
+    #[test]
+    fn af319_the_notes_seal_is_the_producers_and_a_root_resealed_alone_is_refused() {
+        let (mut a, _b, _pk, _sk) = pair();
+        let blk = a
+            .produce(4_500, crate::hash::Hash32::hash(b"af319-fr"), crate::hash::Hash32::hash(b"af319-mc"))
+            .expect("A produces a block");
+        assert!(!blk.output_notes.is_empty() && blk.cover_key.is_some(), "CALIBRATION: the block carries a payload and its cover key");
+        let sealed_of = |b: &crate::block::Block| (b.header.output_notes_root, b.da_bundle.clone(), b.da_fronts.clone(), b.header.cover_seed_commit);
+        let mut again = blk.clone();
+        again.seal_output_notes();
+        assert_eq!(sealed_of(&again), sealed_of(&blk), "⛔ the seal is not the producer's: resealing a produced block changed it");
+        let doors = |b: &crate::block::Block| {
+            (
+                crate::block::da_bundle_admits(&b.header.output_notes_root, &b.da_bundle),
+                crate::block::da_fronts_admit(&b.header, &b.da_bundle, &crate::block::fronts_or_derived(b)),
+            )
+        };
+        assert_eq!(doors(&blk), (true, true), "CONTROL: the produced block passes both doors");
+        // the notes change (one note's bytes replaced by another's), as a rogue fixture lays its own
+        let mut alone = blk.clone();
+        let w = crate::cover::PQ_NOTE_BYTES;
+        for byte in alone.output_notes[..w].iter_mut() {
+            *byte ^= 0x5a;
+        }
+        alone.header.output_notes_root = crate::block::da_notes_root_of(&alone.output_notes);
+        assert!(!doors(&alone).0, "⛔ a root resealed alone over other notes passed the bundle door");
+        let mut whole = alone.clone();
+        whole.seal_output_notes();
+        assert_eq!(doors(&whole), (true, true), "⛔ the notes sealed whole do not pass the doors a peer applies");
+    }
+
     fn a_price_mark_tx(a: &Node, pk: &[u8], sk: &[u8], epoch: u64, price: u128) -> crate::mempool::PqTx {
         a_price_mark_tx_for(a, pk, sk, ASSET, epoch, price)
     }
@@ -578,7 +614,7 @@ pub(crate) mod tests {
         let wtag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(ASSET);
         let wdb = usdm_decider::poseidon2_compress::lanes_of(&[0x22bu64, 0x224, 0xb, 0x4]);
         let (wcarrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, &note_sk, &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, crate::peg::mint_kind_of(ASSET), &note_sk, &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         let cm = crate::spend_frontier::leaf_to_cm_bytes(wcm);
         let note = sealed_note(&cm, b"s22b-wrapped-ciphertext");
@@ -689,7 +725,7 @@ pub(crate) mod tests {
         let wtag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(ASSET);
         let wdb = usdm_decider::poseidon2_compress::lanes_of(&[0xdbu64, 0x224, 0xb, 0x4]);
         let (wcarrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, &note_sk, &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, crate::peg::mint_kind_of(ASSET), &note_sk, &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         let cm = crate::spend_frontier::leaf_to_cm_bytes(wcm);
         let note = sealed_note(&cm, b"db224-wrapped-ciphertext");
@@ -960,6 +996,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// ⛔ A-F125 — UNDER THE SWITCH A BLOCK'S PLAIN OBJECT ITEMS ARE ITS CARRIED OBJECTS' OWN, OR THE BLOCK IS REFUSED: the plain
+    /// list makes each credited note a record leaf, so a producer that lists a note no object credits would give an unbacked
+    /// note a leaf (inflation), and one that strips an object would let it apply with no tag in the epoch tree (a double spend
+    /// beside a payment). Calibrated: the honest list passes; an added note, a dropped note and a stripped object refuse.
+    #[test]
+    fn af125_a_blocks_plain_object_items_must_be_its_carried_objects_own() {
+        use crate::consensus::{credit_set_is_carried_with_its_subjects, ConsensusError};
+        let rules = |b: &crate::block::Block| credit_set_is_carried_with_its_subjects(b, crate::block::credit_seal_key(&b.header, b.cover_key.as_ref()).as_ref(), false);
+        let mut a = testnet_node();
+        let note = sealed_note(crate::hash::Hash32::hash(b"af121-cm").as_bytes(), b"af121-ct");
+        let (mut blk, _) = a.carry_notes_in_a_block_for_test(4_500, &note);
+        let objs = crate::block::credit_set_iter(&blk.credit_set, crate::block::credit_seal_key(&blk.header, blk.cover_key.as_ref()).as_ref(), &blk.wide_objects).expect("parses");
+        blk.solstice_object_items = crate::block::solstice_object_items_of(&objs);
+        assert_eq!(blk.solstice_object_items.len(), 1, "PRECONDITION: the one justifier is one item");
+        assert_eq!(blk.solstice_object_items[0].outputs, vec![<[u8; 32]>::try_from(&note[..32]).expect("32")], "PRECONDITION: its item names the note it credits");
+        crate::params::set_canon_live_for_test(Some(true));
+        assert_eq!(rules(&blk), Ok(()), "CALIBRATION: the honest items pass under the switch");
+        let mut added = blk.clone();
+        added.solstice_object_items[0].outputs.push(*crate::hash::Hash32::hash(b"af121-unbacked").as_bytes());
+        let mut dropped = blk.clone();
+        dropped.solstice_object_items[0].outputs.clear();
+        let mut stripped = blk.clone();
+        stripped.solstice_object_items.clear();
+        for (what, b) in [("a note no object credits added", &added), ("its credited note dropped", &dropped), ("the object stripped", &stripped)] {
+            assert_eq!(rules(b), Err(ConsensusError::CreditSetNotCarriage), "⛔⛔⛔ a block with {what} from its plain object items was admitted");
+        }
+        crate::params::set_canon_live_for_test(None);
+    }
+
     /// ⭐⭐⭐ DB-224 — THE TWO BLOCK-VALIDITY RULES, EACH REFUSING, EACH CALIBRATED.
     ///
     /// (1) Carriage form: a credit set that carries a note PAYLOAD is refused (`CreditSetNotCarriage`) —
@@ -1193,6 +1258,7 @@ pub(crate) mod tests {
         let (wcarrier, wcm, _wdc) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(
             MINTED as u64,
             wtag,
+            crate::peg::mint_kind_of(ASSET),
             &note_sk,
             &wdb,
         )
@@ -1381,14 +1447,14 @@ pub(crate) mod tests {
         let mw = MakerHalfWitness {
             owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes_of(&[7_101, 7_102, 7_103, 7_104])),
             payout_opening: lanes_of(&[7_111, 7_112, 7_113, 7_114]),
-            lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+            lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
         };
         let tw = TakerHalfWitness {
             value_in: 1_000_000,
             owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(lanes_of(&[8_101, 8_102, 8_103, 8_104])),
             change_opening: lanes_of(&[8_111, 8_112, 8_113, 8_114]),
             payout_opening: lanes_of(&[8_121, 8_122, 8_123, 8_124]),
-            lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+            lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
         };
         let (maker_bytes, mp) = prove_order_maker_half(&mw, &t).expect("the maker half proves");
         let (taker_bytes, tp) =
@@ -1420,7 +1486,7 @@ pub(crate) mod tests {
         // ── 2. THE TAKER'S INPUT: a real wrapped mint over the taker's own note, in asset b.
         let wdb = lanes_of(&[0xdbu64, 0x224, 0xf1, 0x11]);
         let (wcarrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(tw.value_in, wtag, &tw.owner.opening(), &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(tw.value_in, wtag, crate::peg::mint_kind_of(ASSET), &tw.owner.opening(), &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         assert_eq!(
             crate::spend_frontier::leaf_to_cm_bytes(wcm),
@@ -1533,7 +1599,7 @@ pub(crate) mod tests {
         assert_eq!(
             a.execute_order_fill(
                 &maker_bytes, &mp, &taker_bytes, &tp, &t, &maker_payout, &taker_payout, &taker_change,
-                [slot0, taker_payout_clue.clone(), taker_change_clue.clone()], [Some(maker_bind), Some(taker_bind)],
+                [slot0, taker_payout_clue.clone(), taker_change_clue.clone()], [Some(maker_bind), Some(taker_bind)], 0,
             ),
             crate::node::OrderFillOutcome::Settled,
             "⛔ A refused a fill whose inputs a real chain route funded"
@@ -1560,11 +1626,11 @@ pub(crate) mod tests {
             .produce(now, crate::hash::Hash32::hash(b"db224-fill-fr-3"), crate::hash::Hash32::hash(b"db224-fill-mc-c"))
             .expect("C produces the block carrying the settlement");
         // DB-273 §19.6 L3, hop 2: the block C authored carries the maker's payout tag (cm ‖ k) for every peer.
-        let tag_w = 32 + crate::oli::K_BYTES;
+        let tag_w = crate::oli::FILING_REC;
         let maker_tag_carried = settle_blk.oli_tags.chunks(tag_w).any(|t| {
             t.len() == tag_w
                 && t[..32] == crate::spend_frontier::leaf_to_cm_bytes(mp.payout_cm)
-                && t[32..] == crate::oli::index_key(&maker_payout_clue)[..]
+                && t[32..32 + crate::oli::K_BYTES] == crate::oli::index_key(&maker_payout_clue)[..]
         });
         eprintln!(
             "[db273-l3] C's settlement block: {} tag(s); the maker's payout tag carried = {maker_tag_carried}",
@@ -1918,6 +1984,7 @@ pub(crate) mod tests {
                 new_reserve_commit: lanes(1),
                 new_minted_commit: lanes(5),
                 delta_commit: lanes(9),
+                slot_tag: crate::node::tests::test_slot_tag(&[1u8; 32]),
             },
             &[3u8; 16],
             &[4u8; 16],
@@ -1934,6 +2001,7 @@ pub(crate) mod tests {
                 new_minted_commit: lanes(15),
                 delta_commit: lanes(19),
                 proposal_nonce: [5u8; 32],
+                slot_tag: crate::node::tests::test_slot_tag(&[3u8; 32]),
             },
             &[6u8; 16],
             &[7u8; 16],
@@ -1952,7 +2020,7 @@ pub(crate) mod tests {
             // DB-273 §19.3 L2: the change's owner digest, signed in the v4 statement.
             change_owner: crate::peg_out_tx::change_owner_of(&owner_clue()),
             // DB-365: the change note's commitment, signed in the v5 statement.
-            change_cm: crate::spend_frontier::leaf_to_cm_bytes(lanes(61)),
+            change_cm: crate::spend_frontier::leaf_to_cm_bytes(lanes(61)), tag_epoch: 0,
         };
         let pout = crate::peg_out_tx::wire(&pout_hdr, &[10u8; 16], &[11u8; 32], &att, &pout_change, &[], &owner_clue(), &crate::peg_out_tx::ticket_parts_for_test());
         // No change note: no clue, and a zero change owner (the one encoding `decode` admits).
@@ -1969,7 +2037,7 @@ pub(crate) mod tests {
                 out1_cm: lanes(43),
                 leaf_commit: lanes(47),
                 reward_commit: lanes(31),
-                new_paid_commit: lanes(35),
+                new_paid_commit: lanes(35), tag_epoch: 0,
             },
             stake_carrier: vec![13u8; 16],
             supply_carrier: vec![14u8; 16],
@@ -2082,7 +2150,7 @@ pub(crate) mod tests {
     /// that day. The carrier's tip rule (DB-246) is still what admits or refuses a spend that DOES carry its copaths,
     /// which is the spend a wallet sends; that is the path measured here.
     fn db246_spend(n: &Node, nfs: &[[u8; 32]], w: &crate::nf_sparse::NfAbsenceWitness) -> crate::mempool::PqTx {
-        crate::mempool::PqTx {
+        crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             note_clues: Vec::new(),
             account_targets: Vec::new(),
@@ -2103,6 +2171,7 @@ pub(crate) mod tests {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         }
     }
 
@@ -3199,7 +3268,7 @@ pub(crate) mod tests {
         let wtag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(ASSET);
         let wdb = usdm_decider::poseidon2_compress::lanes_of(&[0xdbu64, 0x273, 0x19, 0x1]);
         let (wcarrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, &note_sk, &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, crate::peg::mint_kind_of(ASSET), &note_sk, &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         let cm = crate::spend_frontier::leaf_to_cm_bytes(wcm);
         let note = sealed_note(&cm, b"db273-s19-l1-note");
@@ -3218,7 +3287,7 @@ pub(crate) mod tests {
         crate::btc_watch::inject_confirmed_for_test(addr, 1_000_000);
         assert_eq!(
             node_a.publish_wrapped_mint(
-                ASSET, deposit_id, 3000, 2000, crate::peg::peg_in_recipient(&deposit_id, &clue), &note, &wcarrier, addr,
+                ASSET, deposit_id, 3000, 2000, crate::peg::peg_in_recipient(&deposit_id, &clue, &crate::node::tests::test_slot_tag(&deposit_id)), &note, &wcarrier, addr,
                 &pk, &sk, &[], &crate::pqauth::MlDsaVerifier, &clue, wdb,
             ),
             crate::peg::PegOutcome::ConfidentialPublished,

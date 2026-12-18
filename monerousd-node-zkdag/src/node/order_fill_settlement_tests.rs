@@ -47,6 +47,32 @@ fn a_node() -> Node {
     Node::with_params(g, p).expect("a fixture node builds")
 }
 
+// This pins transport of the two supplied witnesses only. The integrated
+// wallet trade exercises verification, publication and independent settlement.
+#[test]
+fn a_canonical_fill_keeps_both_spenders_wrappers() {
+    crate::params::set_canon_live_for_test(Some(true));
+    let node = a_node();
+    let tags = [[1u8; 32], [2u8; 32]];
+    assert!(node.order_fill_evidence(&tags).is_none());
+    let mut maker = crate::nf_sparse::CanonAbsence::default();
+    maker.proof = vec![1];
+    let mut taker = crate::nf_sparse::CanonAbsence::default();
+    taker.proof = vec![2];
+    let both = vec![maker, taker];
+    {
+        let bytes = postcard::to_allocvec(&both).expect("test witnesses encode");
+        let _scope = crate::canon_chain::scope_spender_wrappers(Some(bytes.clone()));
+        let (paths, evidence) = node.order_fill_evidence(&tags).expect("scoped evidence");
+        assert!(paths.is_empty());
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].proof, bytes);
+        assert_eq!(crate::nf_sparse::canon_wrappers(&evidence[0]), both);
+    }
+    assert!(node.order_fill_evidence(&tags).is_none());
+    crate::params::set_canon_live_for_test(None);
+}
+
 fn note_for(cm: crate::spend_frontier::Digest4) -> Vec<u8> {
     let mut v = vec![0u8; 1153];
     v[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cm));
@@ -138,7 +164,7 @@ fn a_trade(
     let mw = MakerHalfWitness {
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[maker_seed, maker_seed + 1, maker_seed + 2, maker_seed + 3])),
         payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[maker_seed + 10, maker_seed + 11, maker_seed + 12, maker_seed + 13]),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (mc, mp) = prove_order_maker_half(&mw, t).expect("maker half proves");
     let tw = TakerHalfWitness {
@@ -146,7 +172,7 @@ fn a_trade(
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[taker_seed, taker_seed + 1, taker_seed + 2, taker_seed + 3])),
         change_opening: usdm_decider::poseidon2_compress::lanes_of(&[taker_seed + 10, taker_seed + 11, taker_seed + 12, taker_seed + 13]),
         payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[taker_seed + 20, taker_seed + 21, taker_seed + 22, taker_seed + 23]),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (tc, tp) = prove_order_taker_half(&tw, t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).expect("taker half proves");
     let notes = [note_for(mp.payout_cm), note_for(tp.payout_cm), note_for(tp.change_cm)];
@@ -185,7 +211,7 @@ fn a_filled_order_leaves_the_book_so_no_later_taker_reads_a_dead_offer() {
     assert_eq!(before.len(), 1, "PRECONDITION: the order is being served");
 
     assert_eq!(
-        a.execute_order_fill(&mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], binds.clone()),
+        a.execute_order_fill(&mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], binds.clone(), 0),
         OrderFillOutcome::Settled,
         "the resting order fills"
     );
@@ -226,7 +252,7 @@ fn a_taker_who_pays_no_fee_cannot_settle_on_the_node() {
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[5_200, 5_201, 5_202, 5_203])),
         change_opening: usdm_decider::poseidon2_compress::lanes_of(&[5_210, 5_211, 5_212, 5_213]),
         payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[5_220, 5_221, 5_222, 5_223]),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (tc0, tp0) = prove_order_taker_half(&tw, &t, 0).expect("the fee-free half proves for ITS rate");
     let (f1, f2) = (note_for(tp0.payout_cm), note_for(tp0.change_cm));
@@ -244,7 +270,7 @@ fn a_taker_who_pays_no_fee_cannot_settle_on_the_node() {
     let level = a.post_order(resting).expect("the honest order rests");
 
     assert_eq!(
-        a.execute_order_fill(&mc, &mp, &tc0, &tp0, &t, &n0, &f1, &f2, [owner(1), owner(2), owner(3)], [None, None]),
+        a.execute_order_fill(&mc, &mp, &tc0, &tp0, &t, &n0, &f1, &f2, [owner(1), owner(2), owner(3)], [None, None], 0),
         OrderFillOutcome::ProofRefused,
         "a fill that pays no fee must NOT settle"
     );
@@ -285,7 +311,7 @@ fn the_node_verifies_against_its_own_retuned_rate_and_not_the_default() {
 
     // A half proved at the DEFAULT rate is now wrong for this node.
     assert_eq!(
-        a.execute_order_fill(&mc, &mp, &tc_default, &tp_default, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], binds.clone()),
+        a.execute_order_fill(&mc, &mp, &tc_default, &tp_default, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], binds.clone(), 0),
         OrderFillOutcome::ProofRefused,
         "after a retune, a half built at the OLD rate must be refused"
     );
@@ -296,12 +322,12 @@ fn the_node_verifies_against_its_own_retuned_rate_and_not_the_default() {
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[6_200, 6_201, 6_202, 6_203])),
         change_opening: usdm_decider::poseidon2_compress::lanes_of(&[6_210, 6_211, 6_212, 6_213]),
         payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[6_220, 6_221, 6_222, 6_223]),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (tc, tp) = prove_order_taker_half(&tw, &t, RETUNED).expect("proves at the retuned rate");
     let (g1, g2) = (note_for(tp.payout_cm), note_for(tp.change_cm));
     assert_eq!(
-        a.execute_order_fill(&mc, &mp, &tc, &tp, &t, &n0, &g1, &g2, [owner(1), owner(2), owner(3)], binds.clone()),
+        a.execute_order_fill(&mc, &mp, &tc, &tp, &t, &n0, &g1, &g2, [owner(1), owner(2), owner(3)], binds.clone(), 0),
         OrderFillOutcome::Settled,
         "a half built at the node's live rate settles — the retune took effect, both directions"
     );
@@ -336,7 +362,7 @@ fn a_fill_settled_on_one_node_reaches_the_same_spend_state_on_a_second_node() {
 
     // A admits the fill: both inputs burn on A.
     assert_eq!(
-        a.execute_order_fill(&mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], binds.clone()),
+        a.execute_order_fill(&mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)], binds.clone(), 0),
         OrderFillOutcome::Settled,
         "PRECONDITION: the fill settles on node A"
     );
@@ -452,7 +478,7 @@ fn a_fill_that_swaps_in_a_note_the_proof_never_attested_is_refused_before_anythi
     let v = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &stranger, &n1, &n2,
         [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(
         v,
         OrderFillOutcome::PayoutNoteMismatch,
@@ -465,7 +491,7 @@ fn a_fill_that_swaps_in_a_note_the_proof_never_attested_is_refused_before_anythi
     let v2 = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n0, &n1, &n2,
         [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(
         v2,
         OrderFillOutcome::Settled,
@@ -488,7 +514,7 @@ fn a_fill_that_swaps_the_makers_payout_with_the_takers_change_is_refused() {
     let v = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n2, &n1, &n0,
         [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(
         v,
         OrderFillOutcome::PayoutNoteMismatch,
@@ -509,7 +535,7 @@ fn a_note_too_short_to_carry_its_commitment_is_refused() {
     let v = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &vec![0u8; 31], &n1, &n2,
         [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(v, OrderFillOutcome::PayoutNoteMismatch);
 }
 
@@ -525,12 +551,12 @@ fn an_order_fill_settles_once_and_a_replay_is_refused_as_already_filled() {
 
     let v = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(v, OrderFillOutcome::Settled, "an honest fill settles");
 
     let again = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(
         again,
         OrderFillOutcome::OrderAlreadyFilled,
@@ -544,7 +570,7 @@ fn an_order_fill_settles_once_and_a_replay_is_refused_as_already_filled() {
 fn the_second_taker_to_race_one_order_is_refused_and_loses_nothing() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[100, 101, 102, 103])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[110, 111, 112, 113]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[100, 101, 102, 103])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[110, 111, 112, 113]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
     let mnote = note_for(mp.payout_cm);
     let build_taker = |seed: u64| {
@@ -553,7 +579,7 @@ fn the_second_taker_to_race_one_order_is_refused_and_loses_nothing() {
             owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[seed, seed + 1, seed + 2, seed + 3])),
             change_opening: usdm_decider::poseidon2_compress::lanes_of(&[seed + 10, seed + 11, seed + 12, seed + 13]),
             payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[seed + 20, seed + 21, seed + 22, seed + 23]),
-            lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+            lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
         };
         let (c, p) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
         let (pn, cn) = (note_for(p.payout_cm), note_for(p.change_cm));
@@ -602,12 +628,12 @@ fn the_second_taker_to_race_one_order_is_refused_and_loses_nothing() {
 
     let first = node.execute_order_fill(
         &mc, &mp, &c1, &p1, &t, &mnote, &n1a, &n1b, [owner(1), owner(2), owner(3)],
-     [mbind.clone(), t1]);
+     [mbind.clone(), t1], 0);
     assert_eq!(first, OrderFillOutcome::Settled, "the first taker wins the order");
 
     let second = node.execute_order_fill(
         &mc, &mp, &c2, &p2, &t, &mnote, &n2a, &n2b, [owner(1), owner(4), owner(5)],
-     [mbind, t2]);
+     [mbind, t2], 0);
     assert_eq!(second, OrderFillOutcome::OrderAlreadyFilled, "the second is refused");
     let loser_nf = crate::spend_frontier::leaf_to_cm_bytes(p2.nullifier);
     let path = node.da_sparse_copath(&loser_nf);
@@ -623,7 +649,7 @@ fn the_second_taker_to_race_one_order_is_refused_and_loses_nothing() {
 fn a_cheaper_terms_fill_is_refused_by_the_composed_proof() {
     let t = terms();
     let mut node = a_node();
-    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[100, 101, 102, 103])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[110, 111, 112, 113]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+    let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[100, 101, 102, 103])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[110, 111, 112, 113]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
     let (mc, mp) = prove_order_maker_half(&mw, &t).unwrap();
     let cheap = OrderTerms { pay_b: t.pay_b / 2, ..t };
     let tw = TakerHalfWitness {
@@ -631,13 +657,13 @@ fn a_cheaper_terms_fill_is_refused_by_the_composed_proof() {
         owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[200, 201, 202, 203])),
         change_opening: usdm_decider::poseidon2_compress::lanes_of(&[210, 211, 212, 213]),
         payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[220, 221, 222, 223]),
-        lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+        lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
     };
     let (tc, tp) = prove_order_taker_half(&tw, &cheap, crate::params::ORDER_FILL_FEE_BPS_DEFAULT).unwrap();
     let dummy = vec![0u8; 1153];
     let v = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &dummy, &dummy, &dummy, [owner(1), owner(2), owner(3)],
-     [None, None]);
+     [None, None], 0);
     assert_eq!(v, OrderFillOutcome::ProofRefused, "a half-price fill does not compose");
 }
 
@@ -652,7 +678,7 @@ fn a_note_cannot_be_both_sides_of_its_own_trade() {
     tp.nullifier = mp.nullifier; // forge: same input on both sides
     let v = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_ne!(v, OrderFillOutcome::Settled, "self-dealing never settles");
 }
 
@@ -667,10 +693,10 @@ fn a_missing_owner_refuses_before_anything_burns() {
     let (binds, _planted) = plant_trade(&mut node, &t, 400, 500, &mp, &tp, 60_000);
     let refused = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), Vec::new(), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(refused, OrderFillOutcome::MissingOwner);
     let settled = node.execute_order_fill(
         &mc, &mp, &tc, &tp, &t, &n0, &n1, &n2, [owner(1), owner(2), owner(3)],
-     binds.clone());
+     binds.clone(), 0);
     assert_eq!(settled, OrderFillOutcome::Settled, "the refusal burned nothing — the order still fills");
 }

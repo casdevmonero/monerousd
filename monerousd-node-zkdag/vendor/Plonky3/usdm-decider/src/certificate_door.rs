@@ -84,6 +84,7 @@ pub const CERT_CARRIER: CarrierParams = CarrierParams {
     rate_growth: 2,
     max_fold_grind: crate::committed_air::FIELD_GRIND_LIMIT,
     // verified in a circuit whose grind table is written for one figure per folding group
+    cap_height: 0,
     fold_grind_per_fold: false,
 };
 /// The fixed table's carrier: rate 1/32, 24 query-grinding bits, the inverse rate growing +2 per round, sized under

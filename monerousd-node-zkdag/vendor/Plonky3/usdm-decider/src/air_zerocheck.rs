@@ -857,17 +857,35 @@ pub fn prove_air_zerocheck<C: AirConstraint + Sync>(
     // (`sample`, the 256-insert band slice): these serial per-column loops were the zerocheck's single-threaded share
     // (~320 of its 2,059 samples, the rest already parallel).
     let mut eq_curr = eq_z_hypercube(z);
-    let mut col_curr: Vec<Vec<Ea4>> = cols
-        .par_iter()
-        .map(|c| c.iter().map(|&v| Ea4::from(v)).collect())
-        .collect();
-    let mut rot_curr: Vec<Vec<Ea4>> = cols
-        .par_iter()
-        .map(|c| {
-            let n = c.len();
-            (0..n).map(|i| Ea4::from(c[(i + 1) % n])).collect()
-        })
-        .collect();
+    // ⭐ ZC-LIFT-MEM (lane speed5-b4, 2026-11-27; docs/SOLSTICE-RECEIVE-DEEP-AUDIT-20261127.md PROVER-MEM): a gate with a base path
+    // runs round 0 on the BASE columns (`use_base` below: no read of `col_curr` in round 0, either loop), so the full-size
+    // extension copies of every column were built only to be folded once. They are built at round 0's fold instead, each column
+    // lifted and folded by the same `fold_one_var` one at a time: the same values at half the size (the SSA span part:
+    // ~1.8 GB → ~0.9 GB). Same values, same proof (pin `zc_lift_a_base_gate_s_lazy_columns_give_the_eager_bytes`).
+    let defer_lift = constraint.has_base_eval() && !direct_sampling() && !z.is_empty();
+    let mut col_curr: Vec<Vec<Ea4>> = if defer_lift {
+        Vec::new()
+    } else {
+        cols.par_iter().map(|c| c.iter().map(|&v| Ea4::from(v)).collect()).collect()
+    };
+    // ⭐ ZC-ROT-MEM (lane speed5-b4, 2026-11-27; docs/SOLSTICE-RECEIVE-DEEP-AUDIT-20261127.md SOL-RAM-1): a ROW-LOCAL gate never
+    // reads a rotation at a sample point (`shifted` is `Some([])` below), so its rotation tables were built and folded every
+    // round only to hand back their last values: one full Ea4 copy of EVERY column (the SSA span part: ~440 columns x 2^18
+    // rows, ~1.8 GB) held for the whole zerocheck. For such a gate the tables are not built; each `shifted_opened` value is
+    // computed at the end by the same steps (the same lift, then `fold_one_var` at every round challenge in order), one
+    // column at a time, so the values and the proof are the old ones (pin
+    // `zc_rot_a_row_local_gate_opens_the_rotation_the_folded_tables_opened`). CPU: the same folds, run once at the end.
+    // SCALE: one column's table (2^n Ea4) per worker instead of every column's. AI RESISTANT (a): no check moves.
+    let mut rot_curr: Vec<Vec<Ea4>> = if constraint.is_row_local() {
+        Vec::new()
+    } else {
+        cols.par_iter()
+            .map(|c| {
+                let n = c.len();
+                (0..n).map(|i| Ea4::from(c[(i + 1) % n])).collect()
+            })
+            .collect()
+    };
 
     // The prove-side out-of-range latch (see [`Row`]). It must stay FALSE for the whole prove: the
     // rows here are built from `cols`, so a gate reading past the trace is a local programming error,
@@ -1285,7 +1303,15 @@ pub fn prove_air_zerocheck<C: AirConstraint + Sync>(
         claim = lagrange_eval(&h, r_i);
         round_evals.push(h);
         eq_curr = fold_one_var(&eq_curr, r_i);
-        col_curr.par_iter_mut().for_each(|c| *c = fold_one_var(c, r_i));
+        if round == 0 && defer_lift {
+            // ZC-LIFT-MEM: the lift and round 0's fold, one column at a time (the values the eager tables folded to)
+            col_curr = cols
+                .par_iter()
+                .map(|c| fold_one_var(&c.iter().map(|&v| Ea4::from(v)).collect::<Vec<Ea4>>(), r_i))
+                .collect();
+        } else {
+            col_curr.par_iter_mut().for_each(|c| *c = fold_one_var(c, r_i));
+        }
         rot_curr.par_iter_mut().for_each(|c| *c = fold_one_var(c, r_i));
     }
     if _dbg {
@@ -1310,7 +1336,21 @@ pub fn prove_air_zerocheck<C: AirConstraint + Sync>(
     // shifted_opened = mle(rot, r): each column's next-row (rotation) MLE at the sumcheck point, folded
     // in lockstep above. Bound by the caller opening the committed rotation at r (row-local constraints
     // ignore these). Replaces the O(2^n)-per-point σ(r) MLE eval.
-    let shifted_opened: Vec<Ea4> = rot_curr.iter().map(|c| c[0]).collect();
+    let shifted_opened: Vec<Ea4> = if row_local {
+        // ZC-ROT-MEM: the rotation's value at r by the exact steps the folded table took (the lift, then each round's fold)
+        cols.par_iter()
+            .map(|c| {
+                let n = c.len();
+                let mut t: Vec<Ea4> = (0..n).map(|i| Ea4::from(c[(i + 1) % n])).collect();
+                for &r_i in &r_vec {
+                    t = fold_one_var(&t, r_i);
+                }
+                t[0]
+            })
+            .collect()
+    } else {
+        rot_curr.iter().map(|c| c[0]).collect()
+    };
     AirZerocheckProof { round_evals, opened, r: r_vec, shifted_opened }
 }
 
@@ -2046,6 +2086,129 @@ mod tests {
             let mut vch = mk_ch();
             let zv: Vec<Ea4> = (0..nv).map(|_| vch.sample_algebra_element()).collect();
             assert!(verify_air_zerocheck(&proof, &gate, &zv, &mut vch), "⛔ the one-pass proof does not verify: nvars {nv}, {w} laws");
+        }
+    }
+
+    /// WideGate's laws with a BASE path (row-local), so round 0 runs on the base columns and ZC-LIFT-MEM defers the lift.
+    struct BaseWideGate(WideGate);
+    impl AirConstraint for BaseWideGate {
+        fn degree(&self, nvars: usize) -> usize {
+            self.0.degree(nvars)
+        }
+        fn eval(&self, local: &crate::air_zerocheck::Row<'_>, at: &dyn Fn(usize, &[Ea4]) -> Ea4, x: &[Ea4]) -> Ea4 {
+            self.0.eval(local, at, x)
+        }
+        fn is_row_local(&self) -> bool {
+            true
+        }
+        fn shifted_cols(&self) -> Option<Vec<usize>> {
+            Some(Vec::new())
+        }
+        fn has_base_eval(&self) -> bool {
+            true
+        }
+        fn eval_base(&self, local: &crate::air_zerocheck::Row<'_, Fa4>, _at: &dyn Fn(usize) -> Fa4, _x: &[Fa4]) -> Ea4 {
+            let mut acc = Ea4::ZERO;
+            let mut g = Ea4::ONE;
+            for k in 0..self.0.w {
+                let (a, b, c) = (local[3 * k], local[3 * k + 1], local[3 * k + 2]);
+                acc += g * Ea4::from(c - a * a * a * b);
+                g *= self.0.gamma;
+            }
+            acc
+        }
+    }
+
+    /// ⭐ ZC-LIFT-MEM PIN — a base gate whose extension columns are built at round 0's fold (the lazy path) gives the bytes of
+    /// the eager reference (direct sampling: every column lifted up front, round 0 in the extension), and the proof verifies.
+    /// TWO-PARTY-REVIEWED: two sides — the prover, and a verifier that rebuilds its own transcript from nothing and must
+    /// accept the lazy path's proof; the cross-NODE side is the rig's real-node run of the build that carries it.
+    #[test]
+    fn zc_lift_a_base_gate_s_lazy_columns_give_the_eager_bytes() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for &(nv, w) in &[(7usize, 40usize), (10, 6), (2, 2)] {
+            let n = 1usize << nv;
+            let f = |s: u64| Fa4::from_u64(s.wrapping_mul(0x9E37_79B9).wrapping_add(41) % 2_000_003 + 1);
+            let mut cols: Vec<Vec<Fa4>> = Vec::with_capacity(3 * w);
+            for k in 0..w {
+                let a: Vec<Fa4> = (0..n).map(|i| f((k * 1000 + i) as u64)).collect();
+                let b: Vec<Fa4> = (0..n).map(|i| f((k * 1000 + i) as u64 + 3_333)).collect();
+                let c: Vec<Fa4> = (0..n).map(|i| a[i] * a[i] * a[i] * b[i]).collect();
+                cols.push(a);
+                cols.push(b);
+                cols.push(c);
+            }
+            let gate = BaseWideGate(WideGate { w, gamma: Ea4::from(Fa4::from_u64(555_555)) + Ea4::GENERATOR, row_local: true, declare: false });
+            let prove = |direct: bool| {
+                DIRECT_SAMPLING_FOR_TEST.store(direct, SeqCst);
+                let mut ch = mk_ch();
+                let z: Vec<Ea4> = (0..nv).map(|_| ch.sample_algebra_element()).collect();
+                let p = prove_air_zerocheck(&cols, &gate, &z, &mut ch);
+                DIRECT_SAMPLING_FOR_TEST.store(false, SeqCst);
+                (postcard::to_allocvec(&p).expect("the proof encodes"), p)
+            };
+            let (lazy, proof) = prove(false);
+            let (eager, _) = prove(true);
+            assert_eq!(lazy, eager, "⛔ nvars {nv}, {w} laws: the lazy-lift proof's bytes differ from the eager reference's");
+            let mut vch = mk_ch();
+            let zv: Vec<Ea4> = (0..nv).map(|_| vch.sample_algebra_element()).collect();
+            assert!(verify_air_zerocheck(&proof, &gate, &zv, &mut vch), "⛔ nvars {nv}: the lazy-lift proof does not verify");
+        }
+    }
+
+    /// A row-local gate seen through a wrapper that claims it is NOT row-local and reads every shifted column: the zerocheck
+    /// then builds and folds the rotation tables for it, the path ZC-ROT-MEM removed for row-local gates.
+    struct ForceRotationTables<'g>(&'g WideGate);
+    impl AirConstraint for ForceRotationTables<'_> {
+        fn degree(&self, nvars: usize) -> usize {
+            self.0.degree(nvars)
+        }
+        fn eval(&self, local: &crate::air_zerocheck::Row<'_>, at: &dyn Fn(usize, &[Ea4]) -> Ea4, x: &[Ea4]) -> Ea4 {
+            self.0.eval(local, at, x)
+        }
+        fn is_row_local(&self) -> bool {
+            false
+        }
+        fn shifted_cols(&self) -> Option<Vec<usize>> {
+            None
+        }
+    }
+
+    /// ⭐ ZC-ROT-MEM PIN — a row-local gate proven WITHOUT rotation tables gives the bytes the folded-tables path gives, its
+    /// `shifted_opened` included, and the proof verifies. Short-wide and tall-narrow shapes.
+    /// TWO-PARTY-REVIEWED: two sides — the prover, and a verifier that rebuilds its own transcript from nothing and must
+    /// accept the lean path's proof; the cross-NODE side is the rig's real-node run of the build that carries it.
+    #[test]
+    fn zc_rot_a_row_local_gate_opens_the_rotation_the_folded_tables_opened() {
+        for &(nv, w) in &[(7usize, 40usize), (10, 6), (3, 2)] {
+            let n = 1usize << nv;
+            let f = |s: u64| Fa4::from_u64(s.wrapping_mul(0x9E37_79B9).wrapping_add(29) % 2_000_003 + 1);
+            let mut cols: Vec<Vec<Fa4>> = Vec::with_capacity(3 * w + 2);
+            for k in 0..w {
+                let a: Vec<Fa4> = (0..n).map(|i| f((k * 1000 + i) as u64)).collect();
+                let b: Vec<Fa4> = (0..n).map(|i| f((k * 1000 + i) as u64 + 5_555)).collect();
+                let c: Vec<Fa4> = (0..n).map(|i| a[i] * a[i] * a[i] * b[i]).collect();
+                cols.push(a);
+                cols.push(b);
+                cols.push(c);
+            }
+            cols.push((0..n).map(|i| f(i as u64 + 77_777)).collect());
+            cols.push((0..n).map(|i| f(i as u64 + 88_888)).collect());
+            let gate = WideGate { w, gamma: Ea4::from(Fa4::from_u64(123_456_789)) + Ea4::GENERATOR, row_local: true, declare: false };
+            let run = |c: &dyn Fn(&mut Chl, &[Ea4]) -> AirZerocheckProof| {
+                let mut ch = mk_ch();
+                let z: Vec<Ea4> = (0..nv).map(|_| ch.sample_algebra_element()).collect();
+                let p = c(&mut ch, &z);
+                (postcard::to_allocvec(&p).expect("the proof encodes"), p)
+            };
+            let (lean, proof) = run(&|ch, z| prove_air_zerocheck(&cols, &gate, z, ch));
+            let (tables, tproof) = run(&|ch, z| prove_air_zerocheck(&cols, &ForceRotationTables(&gate), z, ch));
+            assert_eq!(proof.shifted_opened.len(), cols.len(), "⛔ nvars {nv}: the lean path opened no rotation");
+            assert_eq!(proof.shifted_opened, tproof.shifted_opened, "⛔ nvars {nv}: the lean rotation openings differ");
+            assert_eq!(lean, tables, "⛔ nvars {nv}, {w} laws: the lean row-local proof's bytes differ from the folded tables'");
+            let mut vch = mk_ch();
+            let zv: Vec<Ea4> = (0..nv).map(|_| vch.sample_algebra_element()).collect();
+            assert!(verify_air_zerocheck(&proof, &gate, &zv, &mut vch), "⛔ nvars {nv}: the lean proof does not verify");
         }
     }
 

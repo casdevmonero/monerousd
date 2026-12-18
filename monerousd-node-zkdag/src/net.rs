@@ -167,9 +167,13 @@ pub fn pad_to_cell(payload: &[u8]) -> Result<Vec<u8>, NetError> {
     Ok(cell)
 }
 
+/// Immutable padding for a scheduled slot. A sender that retains the bytes
+/// owns its copy. Synchronous readers can use this one public page directly.
+pub static COVER_BYTES: [u8; CELL_SIZE] = [0; CELL_SIZE];
+
 /// A cover cell (no real payload), carried in idle slots to hold the constant rate.
 pub fn cover_cell() -> Vec<u8> {
-    vec![0u8; CELL_SIZE]
+    COVER_BYTES.to_vec()
 }
 
 /// Recover the payload from a cell. A cover cell returns an empty payload (the caller drops it).

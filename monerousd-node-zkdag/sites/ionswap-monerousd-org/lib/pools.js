@@ -83,17 +83,17 @@ export const remove = (token, shares) => ask('ionRemove', { token, shares: Strin
 // Monday it picks, and nobody, the provider included, can take that liquidity out before that day. The chain enforces it
 // at the one place a removal is decided; these asks only carry the person's choice to the wallet, which states the date
 // in its own sheet before anything is spent.
-export const lock = (token, shares, fromWeek, untilWeek) => ask('ionLock', { token, shares: String(shares), fromWeek, untilWeek }, SLOW);
-export const unlock = (token, shares, week) => ask('ionUnlock', { token, shares: String(shares), week }, SLOW);
-export const removeLocked = (token, shares, week) => ask('ionRemoveLocked', { token, shares: String(shares), week }, SLOW);
-// The chain's grid of unlock dates: week w begins on Monday 00:00 UTC, week 0 on Monday 5 January 1970.
-export const WEEK_ZERO_SECS = 345600;
-export const WEEK_SECS = 604800;
-export const LOCK_WEEKS_MAX = 208; // four years
-export const weekStartMs = (w) => (WEEK_ZERO_SECS + w * WEEK_SECS) * 1000;
-/** The first unlock week on or after a moment (ms): the Monday 00:00 UTC on or after it. */
-export const weekOnOrAfter = (ms) => Math.ceil((ms / 1000 - WEEK_ZERO_SECS) / WEEK_SECS);
-export const weekDate = (w) => new Date(weekStartMs(w)).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+export const lock = (token, shares, fromUnit, untilUnit) => ask('ionLock', { token, shares: String(shares), fromUnit, untilUnit }, SLOW);
+export const unlock = (token, shares, unit) => ask('ionUnlock', { token, shares: String(shares), unit }, SLOW);
+export const removeLocked = (token, shares, unit) => ask('ionRemoveLocked', { token, shares: String(shares), unit }, SLOW);
+// The chain's grid of unlock times: a lock UNIT is one minute of the chain clock, unit 0 the Unix epoch (user 2026-11-29: "a custom
+// amount of time locked that can be any time"; before, a unit was a week beginning on a Monday)
+export const UNIT_SECS = 60;
+export const LOCK_UNITS_MAX = 4 * 365 * 24 * 60; // four years of minutes
+export const unitStartMs = (u) => u * UNIT_SECS * 1000;
+/** The first unlock unit on or after a moment (ms): the minute on or after it. */
+export const unitOnOrAfter = (ms) => Math.ceil(ms / (UNIT_SECS * 1000));
+export const unitDate = (u) => new Date(unitStartMs(u)).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC';
 /** A pool's lock as the node read it: `{ locked, pct, first }` — locked when more than half of its shares cannot be taken
  *  out now (shares locked until a later Monday, plus the dust no provider holds); `pct` that part; `first` the earliest
  *  future unlock week's date, or null. A launch curve's liquidity can never be taken out: it reads locked, 100 %. */
@@ -101,7 +101,7 @@ export function lockState(p) {
   const l = (p && p.lock) || {};
   const pct = Number(l.pct_e2 || 0) / 100;
   const first = l.first_unlock_secs == null ? null : new Date(Number(l.first_unlock_secs) * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
-  return { locked: l.status === 'locked', pct, first, nowWeek: Number.isFinite(Number(l.now_week)) ? Number(l.now_week) : null };
+  return { locked: l.status === 'locked', pct, first, nowUnit: Number.isFinite(Number(l.now_unit)) ? Number(l.now_unit) : null };
 }
 const PADLOCK = (open) => '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false"><rect x="2.5" y="7" width="11" height="8" rx="2" fill="currentColor"/><path d="' + (open ? 'M5 7V4.8a3 3 0 0 1 5.8-1.1' : 'M5 7V5a3 3 0 0 1 6 0v2') + '" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
 /** ⭐ THE LOCK ICON a pool shows everywhere it is listed (user 2026-11-12: "A green locked liquidity icon should show up on

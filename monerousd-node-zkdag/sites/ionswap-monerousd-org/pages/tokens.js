@@ -170,7 +170,8 @@ async function market(root, tag) {
   let asked = 0;
   const requote = async () => {
     const mine = ++asked;
-    const v = Number(st.amount);
+    const amount = st.amount.trim();
+    const v = amount.length <= 24 && !amount.includes(',') ? pools.atomic(amount) : null;
     st.q = null;
     $('mkQuote').innerHTML = '';
     $('mkGo').disabled = true;
@@ -178,7 +179,7 @@ async function market(root, tag) {
     $('mkGo').textContent = 'Reading the book…';
     try {
       const buying = st.side === 'buy';
-      const q = await (buying ? dex.quote(tag, dex.USDM, v * dex.UNIT) : dex.quote(dex.USDM, tag, v * dex.UNIT));
+      const q = await (buying ? dex.quote(tag, dex.USDM, v) : dex.quote(dex.USDM, tag, v));
       if (mine !== asked) return;
       if (!q || !q.liquidity) {
         $('mkGo').textContent = buying ? 'Nobody is selling yet' : 'Nobody is buying yet';
@@ -186,21 +187,31 @@ async function market(root, tag) {
         $('mkSub').textContent = buying ? '' : 'You can rest your own order below and the first buyer fills it.';
         return;
       }
+      const paid = dex.bookAmount(q.total_in), got = dex.bookAmount(q.total_out);
+      const each = buying ? Number(paid) / Number(got) : Number(got) / Number(paid);
+      $('mkQuote').innerHTML = '<span>You pay</span><b>' + paid + ' ' + (buying ? 'USDm' : esc(sym())) + '</b>' +
+        '<span>You receive before wallet fees</span><b>' + got + ' ' + (buying ? esc(sym()) : 'USDm') + '</b>' +
+        '<span>Approximate price per ' + esc(sym()) + '</span><b>' + dex.price(each) + '</b>';
+      $('mkSub').textContent = 'One order at the best available unit price within your budget. The wallet shows its fee before you confirm.';
       st.q = q;
-      const paid = q.total_in / dex.UNIT, got = q.total_out / dex.UNIT;
-      const each = buying ? paid / got : got / paid;
-      $('mkQuote').innerHTML = '<span>You pay</span><b>' + (buying ? usd(paid) : esc(dex.amountText(tk, q.total_in)) + ' ' + esc(sym())) + '</b>' +
-        '<span>You receive, exactly</span><b>' + (buying ? esc(dex.amountText(tk, q.total_out)) + ' ' + esc(sym()) : usd(got)) + '</b>' +
-        '<span>Price for each ' + esc(sym()) + '</span><b>' + dex.price(each) + '</b>' +
-        '<span>Orders filled</span><b>' + esc(q.rungs) + '</b>';
-      $('mkSub').textContent = q.shortfall > 0 ? 'The book fills ' + (buying ? usd(paid) : dex.amountText(tk, q.total_in) + ' ' + sym()) + ' of what you entered today; the rest stays with you.' : '';
       $('mkGo').disabled = false;
       $('mkGo').textContent = buying ? 'Buy ' + sym() : 'Sell ' + sym();
     } catch (e) { if (mine === asked) { $('mkGo').textContent = 'Could not read the book'; say($('mkMsg'), 'bad', dex.errText(e)); } }
   };
   let wait = 0;
-  $('mkAmt').addEventListener('input', (ev) => { st.amount = ev.target.value.replace(',', '.'); say($('mkMsg'), '', ''); clearTimeout(wait); wait = setTimeout(requote, 350); });
+  $('mkAmt').addEventListener('input', (ev) => {
+    // Invalidate the previous quote before the debounce or any late reply.
+    ++asked;
+    st.q = null;
+    $('mkGo').disabled = true;
+    $('mkQuote').textContent = $('mkSub').textContent = '';
+    st.amount = ev.target.value.replace(',', '.');
+    say($('mkMsg'), '', '');
+    clearTimeout(wait);
+    wait = setTimeout(requote, 350);
+  });
   root.querySelectorAll('[data-side]').forEach((b) => b.addEventListener('click', () => {
+    clearTimeout(wait);
     st.side = b.dataset.side;
     root.querySelectorAll('[data-side]').forEach((x) => x.classList.toggle('on', x === b));
     $('mkLab').textContent = st.side === 'buy' ? 'You pay' : 'You sell';
@@ -213,8 +224,9 @@ async function market(root, tag) {
     try {
       const q = st.q;
       // the floor is the quote itself: the wallet re-reads the book and refuses rather than fill at a worse price
-      const r = await (st.side === 'buy' ? dex.fill(tag, dex.USDM, q.total_in, q.total_out) : dex.fill(dex.USDM, tag, q.total_in, q.total_out));
-      say($('mkMsg'), r && r.complete ? 'ok' : 'warn', r && r.complete ? r.settled_rungs + ' order(s) accepted. What you bought is yours once the next blocks carry it. If another buyer\'s order lands first, your money returns to your wallet.' : 'Accepted ' + ((r && r.settled_rungs) || 0) + ' of ' + ((r && r.planned_rungs) || 0) + ' order(s). ' + (((r && r.refused) || [])[0] || 'The rest was not filled and nothing was taken for it.'));
+      const buying = st.side === 'buy';
+      await (buying ? dex.fill(tag, dex.USDM, q.total_in, q.total_out) : dex.fill(dex.USDM, tag, q.total_in, q.total_out));
+      say($('mkMsg'), 'ok', 'Order accepted. Check your wallet for final settlement.');
       setTimeout(() => { refreshHeld(); book(); }, 4000);
     } catch (e) { say($('mkMsg'), 'bad', dex.errText(e)); }
     st.busy = false; requote();

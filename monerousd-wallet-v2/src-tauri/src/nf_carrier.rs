@@ -315,15 +315,15 @@ const WORST_PASS_MS: u64 = 20_000 + PASS_SLEEP_MS;
 pub fn settled_within(nf: &[u8; 32], passes: u64) -> bool {
     let start = PASSES.load(Ordering::SeqCst);
     let failsafe =
-        std::time::Instant::now() + std::time::Duration::from_millis(passes.saturating_mul(WORST_PASS_MS));
+        crate::sim_clock::Instant::now() + std::time::Duration::from_millis(passes.saturating_mul(WORST_PASS_MS));
     loop {
         if authority(nf) == Authority::Settled {
             return true;
         }
-        if PASSES.load(Ordering::SeqCst) >= start.saturating_add(passes) || std::time::Instant::now() >= failsafe {
+        if PASSES.load(Ordering::SeqCst) >= start.saturating_add(passes) || crate::sim_clock::Instant::now() >= failsafe {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        crate::sim_clock::nap(std::time::Duration::from_millis(25));
     }
 }
 
@@ -716,7 +716,7 @@ pub fn spawn(node_url: impl Fn() -> String + Send + 'static) {
             // Standing on the tip (or nothing watched) ⇒ poll at the block cadence. No clock ever decides
             // that a note is unspendable; this only paces the loop.
             if !progressed {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                crate::sim_clock::nap(std::time::Duration::from_millis(250));
             }
         }
     });
@@ -744,10 +744,10 @@ mod tests {
         let holder = std::thread::spawn(move || {
             let _fold = CARRIERS.lock().unwrap_or_else(|e| e.into_inner());
             held_tx.send(()).expect("signal the hold");
-            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            crate::sim_clock::nap(std::time::Duration::from_millis(1_500));
         });
         held_rx.recv().expect("the fold holds the carriers now");
-        let t = std::time::Instant::now();
+        let t = crate::sim_clock::Instant::now();
         assert!(enqueue_watch(nf, padded.clone()), "a new watch is queued and published");
         assert!(matches!(authority(&nf), Authority::Building { .. }), "published as Building at once");
         assert!(!enqueue_watch(nf, padded), "a repeat watch is idempotent");
@@ -915,7 +915,7 @@ mod tests {
             let p = set(i);
             held.insert(p[0], maintained_for(p));
         }
-        let t = std::time::Instant::now();
+        let t = crate::sim_clock::Instant::now();
         assert!(apply_page(&mut held, &served_page(base, a_tip, &blocks, &ids, 7)), "the page folds");
         let ms = t.elapsed().as_millis();
         assert!(ms < 5_000, "⛔ a thousand watched notes took {ms} ms to follow four blocks — the follower is proving again");

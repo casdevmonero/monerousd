@@ -32,7 +32,7 @@ pub fn set_custodian(seated: bool) {
 /// The `monero-wallet-rpc` binary: `MONEROUSD_XMR_WALLET_RPC_BIN`, beside this executable (the app bundle), then the path.
 #[must_use]
 pub fn find_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("MONEROUSD_XMR_WALLET_RPC_BIN") {
+    if let Ok(p) = crate::penv::var("MONEROUSD_XMR_WALLET_RPC_BIN") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Some(p);
@@ -50,7 +50,7 @@ pub fn find_binary() -> Option<PathBuf> {
 /// The supervised custody wallet's directory, when this node runs one (no operator wallet named): where the multisig switch is written.
 #[must_use]
 pub fn wallet_dir() -> Option<PathBuf> {
-    if std::env::var("MONEROUSD_XMR_WALLET_RPC_URL").is_ok_and(|u| !u.trim().is_empty()) {
+    if crate::penv::var("MONEROUSD_XMR_WALLET_RPC_URL").is_ok_and(|u| !u.trim().is_empty()) {
         return None;
     }
     Some(crate::persist::state_dir().join("xmr-custody"))
@@ -119,7 +119,7 @@ pub fn wallet_url() -> Option<String> {
         return st.url.clone();
     }
     let bin = find_binary()?;
-    let socks = std::env::var("MONEROUSD_TOR_SOCKS").ok().filter(|s| !s.trim().is_empty())?;
+    let socks = crate::penv::var("MONEROUSD_TOR_SOCKS").ok().filter(|s| !s.trim().is_empty())?;
     let daemons = crate::xmr_daemons::daemons();
     if daemons.is_empty() {
         return None;

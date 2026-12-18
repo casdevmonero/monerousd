@@ -34,6 +34,17 @@ pub const DEPTH: usize = 13;
 pub const CAP: usize = 1 << DEPTH;
 /// The tags a span may carry: 16 records × 256 (`canon_chain::RECORD_TAGS`), leaving room for both sentinels.
 pub const SPAN_TAGS_MAX: usize = 16 * 256;
+/// ⭐ PERFECT-CHAIN B4b (docs/PERFECT-CHAIN-B4-DELEGATION-DEEP-AUDIT-20261123.md) — THE EPOCH'S ONE SORTED TREE: every tag of
+/// an epoch's 512 records (512 × 256 = 131,072) plus both sentinels needs 2^18 leaves. The carrier chain `G` absorbs its root
+/// once an epoch, so a carrier proves a note absent from a whole epoch with ONE low-leaf step of this depth.
+/// O1-FOOTPRINT-REVIEWED: one tree of EPOCH_CAP leaves built per epoch close (≈ 16 MB transient, a constant), dropped once
+/// its root is absorbed; no term in height, spends or notes.
+pub const EPOCH_DEPTH: usize = 18;
+/// The leaves an epoch's tree always has.
+pub const EPOCH_CAP: usize = 1 << EPOCH_DEPTH;
+/// The tags an epoch may carry: 512 records × 256.
+pub const EPOCH_TAGS_MAX: usize = 512 * 256;
+const _: () = assert!(EPOCH_TAGS_MAX + 2 <= EPOCH_CAP, "an epoch's tags and both sentinels fit its tree");
 
 /// The bits of each key lane (the circuit range-checks a difference of two of them with ONE `Builder::bits` row).
 pub const KEY_LANE_BITS: u32 = 24;
@@ -95,17 +106,28 @@ impl SortedSpan {
     /// means no nullifier at exactly that key can be proven absent (2⁻⁹⁶ for a holder's own nullifier).
     #[must_use]
     pub fn build(tags: &[Lanes]) -> Option<Self> {
-        if tags.len() > SPAN_TAGS_MAX {
+        Self::build_at(tags, DEPTH, SPAN_TAGS_MAX)
+    }
+
+    /// ⭐ B4b — the EPOCH's tree ([`EPOCH_DEPTH`]) over every tag of its records.
+    #[must_use]
+    pub fn build_epoch(tags: &[Lanes]) -> Option<Self> {
+        Self::build_at(tags, EPOCH_DEPTH, EPOCH_TAGS_MAX)
+    }
+
+    fn build_at(tags: &[Lanes], depth: usize, max: usize) -> Option<Self> {
+        if tags.len() > max {
             return None;
         }
-        let mut leaves: Vec<Lanes> = Vec::with_capacity(CAP);
+        let cap = 1usize << depth;
+        let mut leaves: Vec<Lanes> = Vec::with_capacity(cap);
         leaves.push(low_sentinel());
         let mut sorted = tags.to_vec();
         sorted.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| lanes_u32(a).cmp(&lanes_u32(b))));
         leaves.extend(sorted);
-        leaves.resize(CAP, high_sentinel());
+        leaves.resize(cap, high_sentinel());
         let mut levels = vec![leaves];
-        for d in 0..DEPTH {
+        for d in 0..depth {
             let next: Vec<Lanes> = levels[d].chunks_exact(2).map(|p| comp_native(&p[0], &p[1])).collect();
             levels.push(next);
         }
@@ -115,13 +137,26 @@ impl SortedSpan {
     /// The tree's root: what the canonical chain absorbs for the span.
     #[must_use]
     pub fn root(&self) -> Lanes {
-        self.levels[DEPTH][0]
+        self.levels[self.depth()][0]
+    }
+
+    /// ⭐ SOLSTICE V1-a — the tree's leaves in order (the low sentinel, the sorted tags, the high sentinels): the witness
+    /// `span_build_ssa` proves a sort of.
+    #[must_use]
+    pub fn leaves(&self) -> &[Lanes] {
+        &self.levels[0]
+    }
+
+    /// The tree's depth ([`DEPTH`] for a span's, [`EPOCH_DEPTH`] for an epoch's).
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.levels.len() - 1
     }
 
     fn path(&self, pos: usize) -> Vec<Lanes> {
-        let mut out = Vec::with_capacity(DEPTH);
+        let mut out = Vec::with_capacity(self.depth());
         let mut i = pos;
-        for d in 0..DEPTH {
+        for d in 0..self.depth() {
             out.push(self.levels[d][i ^ 1]);
             i >>= 1;
         }
@@ -141,6 +176,91 @@ impl SortedSpan {
             return None;
         }
         Some(Absence { pos: pos as u64, low, high, low_path: self.path(pos), high_path: self.path(pos + 1) })
+    }
+
+    /// ⭐ B4 layer 7 — the contiguous RUN of leaves whose adjacent pairs' open intervals meet the keys `[lo, hi)` (a bucket
+    /// keeper's range): from the leaf before the first key ≥ `lo` to the first key ≥ `hi`, with the paths of its two ends.
+    /// Bounded by the leaves in the range plus two.
+    #[must_use]
+    pub fn run_spanning(&self, lo: u128, hi: u128) -> RunProof {
+        let leaves = &self.levels[0];
+        let last_ix = leaves.len().saturating_sub(1);
+        let a = leaves.partition_point(|l| key(l) < lo).saturating_sub(1).min(last_ix.saturating_sub(1));
+        let b = leaves.partition_point(|l| key(l) < hi).clamp(a + 1, last_ix);
+        RunProof { pos: a as u64, leaves: leaves[a..=b].to_vec(), left: self.path(a), right: self.path(b) }
+    }
+}
+
+/// ⭐ B4 layer 7 — a contiguous run of a sorted tree's leaves with the paths of its two ends: every pair of adjacent leaves in
+/// the run, with both paths, follows ([`RunProof::pairs`]), at the bytes of the leaves plus two paths (≈ 1.7 KB for a bucket's
+/// run in an epoch, against ≈ 20 KB for its pairs written out).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunProof {
+    pub pos: u64,
+    pub leaves: Vec<Lanes>,
+    pub left: Vec<Lanes>,
+    pub right: Vec<Lanes>,
+}
+
+impl RunProof {
+    /// Every adjacent pair of the run with both paths, rebuilt from the run's leaves and its ends' paths (a node whose leaves
+    /// all lie in the run is hashed from them; one beside the run is an end path's sibling). `None` for a malformed run. A
+    /// rebuilt path that is wrong fails its root in the absence step, so this only ever fails closed.
+    #[must_use]
+    pub fn pairs(&self) -> Option<Vec<Absence>> {
+        let depth = self.left.len();
+        if self.right.len() != depth || self.leaves.len() < 2 {
+            return None;
+        }
+        let (a, z) = (self.pos, self.pos + self.leaves.len() as u64 - 1);
+        let mut memo: std::collections::HashMap<(usize, u64), Lanes> = std::collections::HashMap::new();
+        fn node(r: &RunProof, d: usize, i: u64, a: u64, z: u64, memo: &mut std::collections::HashMap<(usize, u64), Lanes>) -> Option<Lanes> {
+            if let Some(v) = memo.get(&(d, i)) {
+                return Some(*v);
+            }
+            let (lo, hi) = (i << d, ((i + 1) << d) - 1);
+            let v = if d == 0 {
+                if i < a || i > z {
+                    return None;
+                }
+                r.leaves[(i - a) as usize]
+            } else if hi < a {
+                if (a >> d) ^ 1 != i {
+                    return None;
+                }
+                r.left[d]
+            } else if lo > z {
+                if (z >> d) ^ 1 != i {
+                    return None;
+                }
+                r.right[d]
+            } else {
+                let l = node(r, d - 1, 2 * i, a, z, memo).or_else(|| (hi >= a && lo < a && (a >> (d - 1)) ^ 1 == 2 * i).then(|| r.left[d - 1]))?;
+                let rr = node(r, d - 1, 2 * i + 1, a, z, memo).or_else(|| (lo <= z && hi > z && (z >> (d - 1)) ^ 1 == 2 * i + 1).then(|| r.right[d - 1]))?;
+                comp_native(&l, &rr)
+            };
+            memo.insert((d, i), v);
+            Some(v)
+        }
+        let mut path_of = |q: u64| -> Option<Vec<Lanes>> {
+            (0..depth).map(|d| {
+                let s = (q >> d) ^ 1;
+                let (lo, hi) = (s << d, ((s + 1) << d) - 1);
+                if hi < a {
+                    Some(self.left[d])
+                } else if lo > z {
+                    Some(self.right[d])
+                } else {
+                    node(self, d, s, a, z, &mut memo)
+                }
+            }).collect()
+        };
+        (a..z)
+            .map(|p| {
+                let (lp, hp) = (path_of(p)?, path_of(p + 1)?);
+                Some(Absence { pos: p, low: self.leaves[(p - a) as usize], high: self.leaves[(p + 1 - a) as usize], low_path: lp, high_path: hp })
+            })
+            .collect()
     }
 }
 
@@ -163,9 +283,15 @@ pub fn root_of(leaf: &Lanes, pos: u64, path: &[Lanes]) -> Lanes {
 /// The native check of an [`Absence`] against a span's root: the circuit states exactly this.
 #[must_use]
 pub fn verify(root: &Lanes, nf: &Lanes, a: &Absence) -> bool {
+    verify_at(root, nf, a, DEPTH)
+}
+
+/// [`verify`] against a tree of `depth` levels (an epoch's: [`EPOCH_DEPTH`]).
+#[must_use]
+pub fn verify_at(root: &Lanes, nf: &Lanes, a: &Absence, depth: usize) -> bool {
     let k = key(nf);
-    a.low_path.len() == DEPTH
-        && a.high_path.len() == DEPTH
+    a.low_path.len() == depth
+        && a.high_path.len() == depth
         && key(&a.low) < k
         && k < key(&a.high)
         && root_of(&a.low, a.pos, &a.low_path) == *root
@@ -228,7 +354,9 @@ fn walk(b: &mut Builder, leaf: [Addr; RATE], pos: Addr, path: &[Lanes], root: [A
     for (lvl, s) in path.iter().enumerate() {
         let sa = b.load(s);
         let sib: [Addr; RATE] = sa[..].try_into().expect("eight lanes");
-        let last = (lvl + 1 == DEPTH).then_some(root);
+        // the LAST level is checked against the root, whatever the tree's depth (a path's length is the program's: an
+        // absence of another length is refused before it is laid, `emit_absence_at`)
+        let last = (lvl + 1 == path.len()).then_some(root);
         let (n, i2, _) = b.comp(cur, sib, ix, crate::ssa::ONE, Fa4::ONE, last);
         cur = n;
         ix = i2;
@@ -240,6 +368,23 @@ fn walk(b: &mut Builder, leaf: [Addr; RATE], pos: Addr, path: &[Lanes], root: [A
 /// `w`: the low and high leaves walk to `root` from adjacent positions (`pos`, `pos + 1`), and `k(low) < k(nf) < k(high)`.
 /// Cost: two walks of DEPTH levels, five `bits` rows, a handful of multiply-adds — whatever the span holds.
 pub fn emit_absence(b: &mut Builder, root: [Addr; RATE], nf: &[Addr], w: &Absence) {
+    emit_absence_at(b, root, nf, w, DEPTH);
+}
+
+/// ⭐ B4b — [`emit_absence`] against a tree of `depth` levels (an epoch's: [`EPOCH_DEPTH`]). A witness whose paths are of
+/// another length is laid as zeros of THIS depth (the program's shape never follows a witness) and records a mismatch, so no
+/// proof is made.
+pub fn emit_absence_at(b: &mut Builder, root: [Addr; RATE], nf: &[Addr], w: &Absence, depth: usize) {
+    let fixed;
+    let w = if w.low_path.len() == depth && w.high_path.len() == depth {
+        w
+    } else {
+        if b.mismatch.is_none() {
+            b.mismatch = Some(format!("an absence of depth {} laid at depth {depth}", w.low_path.len()));
+        }
+        fixed = Absence { pos: 0, low: w.low, high: w.high, low_path: vec![[Fa4::ZERO; RATE]; depth], high_path: vec![[Fa4::ZERO; RATE]; depth] };
+        &fixed
+    };
     let la = b.load(&w.low);
     let ha = b.load(&w.high);
     let low: [Addr; RATE] = la[..].try_into().expect("eight lanes");
@@ -372,5 +517,32 @@ mod tests {
             let (m, _) = lay(&r, &nf, &w);
             assert!(m.is_some(), "⛔ the circuit took {what}");
         }
+    }
+}
+
+#[cfg(test)]
+mod b4_l7_run_tests {
+    use super::*;
+
+    /// ⭐ B4 layer 7 — a run's rebuilt pairs are the tree's own (positions, leaves and both paths), for a run inside the tree,
+    /// one at its low end and one at its high end, and a run with one leaf moved yields pairs whose paths miss the root.
+    #[test]
+    fn b4_l7_a_runs_pairs_are_the_trees_own() {
+        let tags: Vec<Lanes> = (0..3_000u64).map(|i| core::array::from_fn(|l| Fa4::from_u64((i.wrapping_mul(2_654_435_761) >> (l * 3)) % 0x00FF_FFFF))).collect();
+        let t = SortedSpan::build_epoch(&tags).expect("the epoch builds");
+        let leaves = t.levels[0].clone();
+        for (lo, hi) in [(key(&leaves[1_000]), key(&leaves[1_020])), (0u128, key(&leaves[5])), (key(&leaves[leaves.len() - 6]), u128::MAX)] {
+            let run = t.run_spanning(lo, hi);
+            let ps = run.pairs().expect("the run rebuilds");
+            for p in &ps {
+                let pos = p.pos as usize;
+                assert_eq!((p.low, p.high), (leaves[pos], leaves[pos + 1]), "⛔ a rebuilt pair's leaves are not the tree's");
+                assert_eq!((&p.low_path, &p.high_path), (&t.path(pos), &t.path(pos + 1)), "⛔ a rebuilt path is not the tree's");
+            }
+        }
+        let mut bad = t.run_spanning(key(&leaves[1_000]), key(&leaves[1_020]));
+        bad.leaves[3][2] += Fa4::ONE;
+        let ps = bad.pairs().expect("rebuilds");
+        assert!(ps.iter().any(|p| root_of(&p.low, p.pos, &p.low_path) != t.root()), "⛔ a moved leaf's pairs still reach the root");
     }
 }

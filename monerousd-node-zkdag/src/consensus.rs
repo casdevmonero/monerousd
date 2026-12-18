@@ -26,6 +26,15 @@ use crate::params::ChainParams;
 /// Why a block failed consensus validation. Every variant rejects the OFFENDING block only.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConsensusError {
+    /// ⭐ D6′: a body whose pair lane is not the switch's constant width (or not empty before it).
+    #[error("the block's pair lane is not its constant width")]
+    PairLaneWidth,
+    /// ⭐ D6′: a header whose `pair_notes_root` does not commit to the body's pair lane.
+    #[error("header pair_notes_root does not commit to the block's pair lane")]
+    PairNotesRootMismatch,
+    /// ⭐ SOLSTICE SC8-g1 — a wide block's per-part sidecar digests are not its parts' own.
+    #[error("header solstice_part_sidecars do not commit to the block's parts")]
+    PartSidecarsMismatch,
     #[error("a non-genesis block has no parents")]
     NoParents,
     #[error("too many parents ({got} > dag_width {width})")]
@@ -60,6 +69,11 @@ pub enum ConsensusError {
     NoteCarrierWidth,
     #[error("header output_notes_root does not commit to the block's own output_notes")]
     OutputNotesRootMismatch,
+    /// ⭐ B6 — the block's data-availability bundle does not prove its header's notes root.
+    #[error("the block's data-availability bundle does not prove its notes root")]
+    DaBundleInvalid,
+    #[error("the block's carried fronts or seed are not the ones its header commits (B6 piece 1)")]
+    DaFrontsInvalid,
     /// The block's note payload is wider than the fixed DA blob ([`crate::block::DA_NOTES_BLOB_BYTES`]): its tail
     /// would be committed past every sampler's index range. The template never packs more (`select_for_template`).
     #[error("the block's note payload is wider than the fixed DA blob")]
@@ -74,6 +88,10 @@ pub enum ConsensusError {
     /// The header's `oli_tags_root` does not commit to the block's own carried locator tags.
     #[error("header oli_tags_root does not commit to the block's own oli_tags")]
     OliTagsRootMismatch,
+    /// ⭐ A-F277 — a filing record names a note this block carries and states another body hash than that note's own
+    /// (`note_transition::filing_bodies_agree`): the producer carried a body its payer's D never bound.
+    #[error("a filing record states another body hash than the note this block carries under its commitment")]
+    FilingBodyMismatch,
     /// ⭐ §BA — the header's `credit_set_root` does not commit to the block's own credit set. An
     /// unbound justification sidecar is worse than none: a relay could append the object that excuses
     /// whatever note it wanted to plant, with the block id unchanged.
@@ -306,6 +324,34 @@ fn body_commitments_admit(block: &Block, absent_ok: bool) -> Result<(), Consensu
     {
         return Err(ConsensusError::OutputNotesRootMismatch);
     }
+    // ⭐ PERFECT-CHAIN B6 — THE DATA-AVAILABILITY BUNDLE proves the header root close to a codeword of a blob-width payload,
+    // checked with or without the payload (`block::da_bundle_admits`). Like every carried part, it may be ABSENT only on the
+    // reduced-carrier door (`absent_ok`: a header shell, a fold-carry block, a DSYNC bundle block ship without their body);
+    // a bundle that IS carried is checked on both doors, and the gossip door (a whole body) requires it.
+    if !(absent_ok && block.da_bundle.is_empty()) && !crate::block::da_bundle_admits(&h.output_notes_root, &block.da_bundle) {
+        return Err(ConsensusError::DaBundleInvalid);
+    }
+    // ⭐ PERFECT-CHAIN B6 piece 1 — THE LEAVES' INPUTS (`Block::da_fronts`): the fronts the root commits and the seed the
+    // header commits, checked without the payload (`block::da_fronts_admit`). Absent only where the bundle may be (a
+    // reduced carrier, and a block received without its envelope); carried, it is checked on both doors.
+    // the carried fronts, else the ones the held payload and key derive (`block::fronts_or_derived`, the one rule both envelopes use)
+    let fronts = crate::block::fronts_or_derived(block);
+    if !((absent_ok || block.cover_key.is_none()) && fronts.is_empty())
+        && !crate::block::da_fronts_admit(h, &block.da_bundle, &fronts)
+    {
+        return Err(ConsensusError::DaFrontsInvalid);
+    }
+    // A held payload is whole units (the layout's one encoding, `block::da_unlay`) and its fronts are the carried ones.
+    if !block.output_notes.is_empty() {
+        if block.output_notes.len() % crate::cover::PQ_NOTE_BYTES != 0 {
+            return Err(ConsensusError::OutputNotesOverWidth);
+        }
+        if !fronts.is_empty()
+            && fronts.get(..crate::block::DA_FRONTS_SEGMENT_BYTES) != Some(&crate::block::da_fronts_segment(&block.output_notes)[..])
+        {
+            return Err(ConsensusError::DaFrontsInvalid);
+        }
+    }
     // ⭐⭐⭐ DB-165 — THE CONSTANT-WIDTH NOTE CARRIER, ENFORCED ON BOTH AXES.
     //
     // WIDTH FIRST, and it is a privacy gate rather than a soundness one: a carrier that is not exactly
@@ -328,15 +374,113 @@ fn body_commitments_admit(block: &Block, absent_ok: bool) -> Result<(), Consensu
             return Err(ConsensusError::NoteCommitmentsRootMismatch);
         }
     }
+    // ⭐ SOLSTICE D6′ — THE PAIR LANE binds as the note carrier does: under the switch a body carries exactly the lane's width and
+    // its header's root names it; before the switch the lane is empty and its root zero (one encoding either way).
+    if !(absent_ok && block.pair_notes.is_empty()) {
+        // ⭐ SC8-g2: one lane a part, each of the constant width with a count within its slots; ⭐ SC8 g3: a lane a CARRIED part
+        let parts = crate::block::held_part_list(block).len();
+        let want = if crate::params::canon_live() { crate::cover::PAIR_LANE_BYTES * parts } else { 0 };
+        if block.pair_notes.len() != want || (want > 0 && crate::cover::pair_lanes(&block.pair_notes).is_none()) {
+            return Err(ConsensusError::PairLaneWidth);
+        }
+        let root = if want == 0 {
+            crate::hash::Hash32::ZERO
+        } else if crate::block::wide_lanes(block) {
+            crate::block::wide_lane_root(crate::block::WIDE_PAIR, &crate::block::lane_sidecars(h)) // ⭐ SC8 R5
+        } else {
+            crate::cover::pair_notes_root_of(&block.pair_notes)
+        };
+        if h.pair_notes_root != root {
+            return Err(ConsensusError::PairNotesRootMismatch);
+        }
+    }
     // The spend-side twin: the tag set is what every node folds into A_tip and writes to its DA-nf
     // shard, so an altered set would leave two nodes holding one block id while folding DIFFERENT
     // spends. The carried height-1 fold cannot substitute — it is publicly re-provable in ~0 ms, so a
     // relay can strip the tags AND mint a matching fold. Only the id can bind them.
     let tags = &block.nullifier_proof.padded_tags;
-    if !((absent_ok && tags.is_empty())
-        || h.nullifier_tags_root == crate::block::nullifier_tags_root_of(tags))
-    {
+    let wide = crate::block::wide_lanes(block);
+    let tags_root = if wide { crate::block::wide_lane_root(crate::block::WIDE_TAGS, &crate::block::lane_sidecars(h)) } else { crate::block::nullifier_tags_root_of(tags) };
+    if !((absent_ok && tags.is_empty()) || h.nullifier_tags_root == tags_root) {
         return Err(ConsensusError::NullifierTagsRootMismatch);
+    }
+    // ⭐ SOLSTICE SC8-g1 — a WIDE block's per-part sidecar digests (one a part, none for one part) are its parts' own slices, so a
+    // custodian holding only its part can check it against the header (the gossip that carries a part only to its custodians, g3)
+    // ⭐ SC8 R5: one digest a part, and every part whose slices this body CARRIES checked against its own digest (today every
+    // body carries every part; after g3 a custodian's body carries its parts, and the roots above vouch for the rest)
+    // ⭐⭐ SC8 g3 — a STRIPPED body's carried-part list is well formed: strictly increasing, from part 0, inside the header's width,
+    // and only on a wide block; its per-part fields hold exactly those parts (one tag slice, filing slice, lane a part; a further
+    // ledger a carried part ≥ 1). Anything else is malformed, never a body judged on a guessed layout.
+    if !block.held_parts.is_empty() {
+        let k = crate::block::header_parts(h); // ⭐ SC8b 4e stage 3b: the stated width (the list's while it stands)
+        let held = &block.held_parts;
+        let ordered = held.first() == Some(&0) && held.windows(2).all(|w| w[0] < w[1]) && held.last().is_some_and(|&l| (l as usize) < k);
+        let tw = crate::cover::BLOCK_FIXED_NULLIFIER_COUNT;
+        if k <= 1
+            || !crate::params::canon_live()
+            || !ordered
+            || block.solstice_ledgers.len() + 1 != held.len()
+            || tags.len() != tw * held.len()
+            || block.oli_tags.len() != crate::block::OLI_TAGS_PADDED_BYTES * held.len()
+        {
+            return Err(ConsensusError::PartSidecarsMismatch);
+        }
+    }
+    // ⭐⭐ SC9-PADS: a tied body's ties are one a carried part, each a full part's leaf list in canonical lanes, and every carried
+    // part a full part's slots (its bodies are its slots: reals then pads); a moved tie word refuses through the root io
+    if !block.part_ties.is_empty() {
+        let held = crate::block::held_part_list(block);
+        let slots = &crate::block::stated_part_counts(h); // ⭐ SC8b 4e
+        if block.part_ties.len() != held.len()
+            || block.part_ties.iter().any(|t| !t.well_formed())
+            || held.iter().any(|&j| slots.get(j).copied() != Some(crate::block::PART_SLOTS as u32))
+        {
+            return Err(ConsensusError::PartSidecarsMismatch);
+        }
+    }
+    if !(absent_ok && tags.is_empty()) {
+        let parts = crate::block::parts_of(block);
+        if !wide && crate::block::part_sidecars_of(block) != h.solstice_part_sidecars {
+            return Err(ConsensusError::PartSidecarsMismatch);
+        }
+        // ⭐⭐ SC8b stage 4 — ONE ENCODING: a wide block under the switch names its parts by the parts root and the sidecars root
+        // alone; a header that carries a k-sized list beside them (or names neither) is malformed
+        if wide
+            && (crate::block::carries_part_lists(h)
+                || h.solstice_parts_root == crate::hash::Hash32::ZERO
+                || h.solstice_sidecars_root == crate::hash::Hash32::ZERO)
+        {
+            return Err(ConsensusError::PartSidecarsMismatch);
+        }
+        if wide {
+            // ⭐ SC8b 4e stage 3b: the lists, while they stand, name every part; without them each carried part proves its values
+            // (its sidecar to the sidecars root, its DA root by its tuple to the parts root) and the header states the width
+            let listed = !h.solstice_part_sidecars.is_empty();
+            if listed && (h.solstice_part_sidecars.len() != parts || h.solstice_part_da_roots.len() != parts) {
+                return Err(ConsensusError::PartSidecarsMismatch);
+            }
+            if !listed && (crate::block::header_parts(h) != parts || h.solstice_parts_root == crate::hash::Hash32::ZERO) {
+                return Err(ConsensusError::PartSidecarsMismatch);
+            }
+            for j in 0..parts {
+                // ⭐ SC8 g3: a part this body CARRIES (any of them, at its position), never a prefix
+                if !crate::block::holds_part(block, j) {
+                    continue;
+                }
+                let path = crate::block::carried_path(block, j);
+                if !crate::block::sidecar_holds(h, j, path, &crate::block::part_sidecar_digest(block, j)) {
+                    return Err(ConsensusError::PartSidecarsMismatch);
+                }
+                // ⭐ SC8 R6a: a carried part's pair lane is the one its DA root commits (what every node samples)
+                let tuple = crate::block::proven_tuple(h, j, path);
+                let want = crate::block::part_value(&h.solstice_part_da_roots, j, 2, tuple.as_ref());
+                if want.is_none()
+                    || crate::block::part_pair(block, j).and_then(usdm_decider::da_whir::commitment_root).map(crate::hash::Hash32) != want
+                {
+                    return Err(ConsensusError::PartSidecarsMismatch);
+                }
+            }
+        }
     }
     // ⭐⭐⭐ P4′a — THE TWO FINDABILITY SIDECARS, ENFORCED THE SAME WAY AND FOR A SHARPER REASON.
     //
@@ -349,7 +493,9 @@ fn body_commitments_admit(block: &Block, absent_ok: bool) -> Result<(), Consensu
     // Unenforced, this is also what would make the P4′b backfill unsound: a restarting node rebuilds its
     // locator index from sidecars an arbitrary peer hands it, and the ONLY thing that makes an arbitrary
     // peer safe to accept from is that the id binds what it serves.
-    if !bound(&block.oli_tags, h.oli_tags_root) {
+    // ⭐ SC8 R5: a wide block's filing is rooted over its part sidecars (each part's slice checked with its sidecar above)
+    let oli_ok = if wide { h.oli_tags_root == crate::block::wide_lane_root(crate::block::WIDE_OLI, &crate::block::lane_sidecars(h)) } else { bound(&block.oli_tags, h.oli_tags_root) };
+    if !oli_ok {
         return Err(ConsensusError::OliTagsRootMismatch);
     }
     if !bound(&block.account_targets, h.account_targets_root) {
@@ -422,6 +568,15 @@ fn body_commitments_admit(block: &Block, absent_ok: bool) -> Result<(), Consensu
         crate::block::credit_seal_key(&block.header, block.cover_key.as_ref()).as_ref(),
         absent_ok,
     )?;
+    // ⭐ SOLSTICE V2-g: the plain object tags are the ones the header names (no key needed): a stripped or swapped list is a
+    // different block. The digest is Poseidon (`span_fold_ssa::objects_digest`), which this shared module does not hold: the
+    // node installs it at boot ([`SOLSTICE_OBJECTS_CHECK`]); under the switch a door without it refuses (fail closed).
+    if crate::params::canon_live() && !absent_ok {
+        match SOLSTICE_OBJECTS_CHECK.get() {
+            Some(holds) if holds(block) => {}
+            _ => return Err(ConsensusError::CreditSetNotCarriage),
+        }
+    }
     // The directory sidecar (@username + group registrations) binds identically: a stripped or
     // swapped registration set is a DIFFERENT block, never a quietly divergent directory across
     // nodes. Same fail-closed-on-the-bad-block rule; the DAG never halts on it.
@@ -481,30 +636,66 @@ fn body_commitments_admit(block: &Block, absent_ok: bool) -> Result<(), Consensu
 /// 256 slots once.
 /// DIGITAL-CASH-PRIVACY-REVIEWED: a verdict only — nothing is logged, and every value compared is one of
 /// the block's own public commitments.
+/// ⭐ SOLSTICE V2-g — the node's check that a block's header names its plain object tags (installed at boot by
+/// `Node::boot`'s state initializer; `node::solstice_objects_holds`).
+pub static SOLSTICE_OBJECTS_CHECK: std::sync::OnceLock<fn(&crate::block::Block) -> bool> = std::sync::OnceLock::new();
+
 pub fn credit_set_is_carried_with_its_subjects(
     block: &Block,
     key: Option<&crate::cover::CoverKey>,
     absent_ok: bool,
 ) -> Result<(), ConsensusError> {
+    read_credit_entries(block, key, absent_ok).map(|_| ())
+}
+
+/// The full-body subject check and the objects a node may apply from this immutable read.
+pub fn checked_credit_objects(block: &Block, key: &crate::cover::CoverKey) -> Result<Vec<Vec<u8>>, ConsensusError> {
+    read_credit_entries(block, Some(key), false)?.ok_or(ConsensusError::CreditSetNotCarriage)
+}
+
+// Only a complete, keyed check exposes the entries to a caller. The public verdict
+// also accepts a reduced body or a deferred check, which must never authorize application.
+// The returned objects belong to this read alone. Nothing persists across a reorg or restart.
+fn read_credit_entries(
+    block: &Block,
+    key: Option<&crate::cover::CoverKey>,
+    absent_ok: bool,
+) -> Result<Option<Vec<Vec<u8>>>, ConsensusError> {
+    // ⛔ A-F125 — under the switch the block's PLAIN object items (each object's own tags and credited notes, the fold's object
+    // items: their notes become record leaves) must be exactly the carried objects' own, wherever the set can be read: a
+    // producer that lists a note no object credits would give it a leaf (inflation), and one that strips an object's tags would
+    // let it and a payment spend one note (V2-g's double spend). One derivation, `block::solstice_object_items_of`.
+    let items_check = |entries: &[Vec<u8>]| -> Result<(), ConsensusError> {
+        if crate::params::canon_live() && crate::block::solstice_object_items_of(entries) != block.solstice_object_items {
+            return Err(ConsensusError::CreditSetNotCarriage);
+        }
+        Ok(())
+    };
     if !crate::block::credit_set_present(&block.credit_set) {
-        return Ok(());
+        if absent_ok {
+            return Ok(None);
+        }
+        items_check(&[])?;
+        return Ok(Some(Vec::new()));
     }
     // §22: a sealed set this caller holds no key for is judged where the key is (the fold); nothing is admitted by it here.
     let Some(plain) = crate::block::credit_set_open(&block.credit_set, key) else {
-        return if key.is_some() { Err(ConsensusError::CreditSetNotCarriage) } else { Ok(()) };
+        return if key.is_some() { Err(ConsensusError::CreditSetNotCarriage) } else { Ok(None) };
     };
     if crate::block::sidecar_real_len(&plain) == 0 {
-        return Ok(());
+        items_check(&[])?;
+        return Ok(Some(Vec::new()));
     }
     let Some(frames) = crate::block::credit_set_iter_plain(&plain) else {
         return Err(ConsensusError::CreditSetNotCarriage);
     };
     // §22b: a wide reference resolves against the bytes beside the body; a body that names bytes it does not hold is
     // INCOMPLETE — refused as a body at the door (the honest envelope always carries them), waited for at the fold.
+    let lookup = crate::block::wide_lookup(&frames, &block.wide_objects);
     let mut entries: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
     for f in frames {
         match crate::block::wide_ref_hash(&f) {
-            Some(h) => match block.wide_objects.iter().find(|w| crate::block::wide_carriage_hash(w) == h) {
+            Some(h) => match lookup(&h) {
                 // an inline-sized object dressed as a reference is a second encoding of one object (§BA): refused
                 Some(w) if w.len() > crate::block::CREDIT_INLINE_MAX => entries.push(w.clone()),
                 Some(_) => return Err(ConsensusError::CreditSetNotCarriage),
@@ -515,6 +706,7 @@ pub fn credit_set_is_carried_with_its_subjects(
             None => entries.push(f),
         }
     }
+    items_check(&entries)?;
     let mut named: Vec<[u8; 32]> = Vec::new();
     for e in &entries {
         // §SIMMEM G13b: a bond-lane-only object in the credit lane is a second encoding of one object (it applies nothing
@@ -528,21 +720,37 @@ pub fn credit_set_is_carried_with_its_subjects(
         named.extend(refs.iter().map(|(_cm, slot)| *slot));
     }
     if named.is_empty() {
-        return Ok(()); // only note-free objects: nothing for the carrier to commit
+        return Ok(Some(entries)); // only note-free objects: nothing for the carrier to commit
     }
     if absent_ok && block.note_commitments.is_empty() {
-        return Ok(()); // a reduced body: its set justifies notes byte-exactly and applies no object (above)
+        return Ok(None); // a reduced body: its set justifies notes byte-exactly and applies no object (above)
     }
-    let Some(carrier) = crate::cover::BlockNoteCommitments::from_bytes(&block.note_commitments) else {
+    let Some(committed) = committed_note_slots(&block.note_commitments, &block.pair_notes) else {
         return Err(ConsensusError::CreditObjectWithoutSubject);
     };
-    let committed: std::collections::BTreeSet<[u8; 32]> =
-        (0..crate::cover::BLOCK_FIXED_NOTE_COUNT).filter_map(|i| carrier.slot(i)).collect();
     if named.iter().all(|slot| committed.contains(slot)) {
-        Ok(())
+        Ok(Some(entries))
     } else {
         Err(ConsensusError::CreditObjectWithoutSubject)
     }
+}
+
+/// ⭐⭐ THE NOTE SLOTS A BLOCK COMMITS — the ONE definition the credit-set door ([`credit_set_is_carried_with_its_subjects`]) and
+/// the producer's carriage filter (`Node::carriable_credit_objects`) both read, so a producer never drops an object the door would
+/// carry (PAIR-FRONTS-EMPTY, 2026-11-28: the producer read the carrier slots alone, the door both lanes; every Solstice block's SAT
+/// reward, whose note rides the pair lane, was dropped from its credit set, so no reward was ever credited or located). The
+/// carrier's slots, and ⭐ SOLSTICE D6′ every slot of the block's PAIR lane (65 B slots, header-bound by `pair_notes_root`, checked
+/// whole at the door), each committing its note by hash as a carrier slot does; a lane of any other width commits nothing.
+/// (SC9-PAIR-LANE-COUNT: every slot — the lane states no real count. A cover slot is bytes the producer drew, so an object naming
+/// one names a note the producer could equally have laid as real: no power the lane did not already give; the ledger door still
+/// decides each note.) `None`: the carrier bytes do not decode.
+#[must_use]
+pub fn committed_note_slots(note_commitments: &[u8], pair_notes: &[u8]) -> Option<std::collections::BTreeSet<[u8; 32]>> {
+    let carrier = crate::cover::BlockNoteCommitments::from_bytes(note_commitments)?;
+    let mut committed: std::collections::BTreeSet<[u8; 32]> =
+        (0..crate::cover::BLOCK_FIXED_NOTE_COUNT).filter_map(|i| carrier.slot(i)).collect();
+    committed.extend(crate::cover::pair_lanes_reals(pair_notes).into_iter().map(|n| crate::hash::Hash32::hash(n).0));
+    Some(committed)
 }
 
 /// The WHOLE-BODY arm of [`body_commitments_admit`]: EVERY part must reproduce its header
@@ -551,7 +759,19 @@ pub fn credit_set_is_carried_with_its_subjects(
 /// and `blake3("")` is its real, checkable value. Behaviour is byte-identical to the rules that used
 /// to sit inline in [`validate_structural`], in the same order, returning the same errors.
 pub fn validate_full_body_commitments(block: &Block) -> Result<(), ConsensusError> {
-    body_commitments_admit(block, false)
+    body_commitments_admit(block, false)?;
+    filing_bodies_admit(block)
+}
+
+/// ⭐ A-F277 — every filing record that names a note this block carries states that note's own body hash
+/// (`note_transition::filing_bodies_agree`); both body arms run it after the commitments bind the lanes it reads. A part
+/// a reduced carrier leaves absent carries no note, so no record names one there.
+fn filing_bodies_admit(block: &Block) -> Result<(), ConsensusError> {
+    if crate::note_transition::filing_bodies_agree(&block.oli_tags, &block.output_notes, &block.pair_notes) {
+        Ok(())
+    } else {
+        Err(ConsensusError::FilingBodyMismatch)
+    }
 }
 
 /// The REDUCED-CARRIER arm of [`body_commitments_admit`] — run by
@@ -561,7 +781,8 @@ pub fn validate_full_body_commitments(block: &Block) -> Result<(), ConsensusErro
 /// block and a DSYNC bundle block are objects this chain deliberately ships without their full body,
 /// and an absent part applies nothing (see the `absent_ok` residual on the shared function).
 pub fn validate_carried_body_commitments(block: &Block) -> Result<(), ConsensusError> {
-    body_commitments_admit(block, true)
+    body_commitments_admit(block, true)?;
+    filing_bodies_admit(block)
 }
 
 /// Self-contained validity — no DAG lookups; safe before parents are known. Both halves are now

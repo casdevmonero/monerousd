@@ -43,8 +43,10 @@ const OUTS_DOMAIN: u64 = 0x4d45_4d42_4f55_5453;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemberTransition {
     /// The aggregate proof.
+    #[serde(with = "crate::block::byte_field")]
     pub agg: Vec<u8>,
     /// `n × MEMBER_TUPLE_BYTES`.
+    #[serde(with = "crate::block::byte_field")]
     pub tuples: Vec<u8>,
     /// The circuit's public shape, in `note_transition`'s wire form.
     pub shape: [u32; 8],
@@ -485,13 +487,38 @@ pub struct LedgerDoor<'a> {
     pub padded_tags: &'a [[u8; 32]],
     pub seed_commit: &'a crate::hash::Hash32,
     pub ring_commit: &'a crate::hash::Hash32,
+    /// ⛔ A-F127 — the block's PAIR lane (`Block::pair_notes`, `cover::PAIR_LANE_BYTES`): under the switch its real notes are ledger
+    /// out cells that are no payload slot, and the body bind counts them (empty where the caller holds no lane: the old rule).
+    pub pair_lane: &'a [u8],
+    /// ⭐ SOLSTICE SC8-L2 (A-F129) — the block's ONE ROOT proves its ledgers' proofs (`node::ledger_root_proves`): the native verify
+    /// then accepts a ledger proof in its digest form (`block::is_agg_digest_form`) that left the common wire. False wherever the
+    /// caller does not hold the whole block (the proof must then travel and verify natively).
+    pub root_proves: bool,
 }
+
 
 impl<'a> LedgerDoor<'a> {
     /// The door's inputs from a whole block.
     #[must_use]
     pub fn of_block(b: &'a crate::block::Block) -> Self {
-        Self::of_parts(&b.header, &b.output_notes, &b.nullifier_proof.padded_tags, b.cover_key)
+        // ⭐ SC8-L2: no root verdict here (this file is also the ledger crate's, which has no node); a node caller holding the whole
+        // block adds it (`node::ledger_door_of`)
+        Self::of_parts(&b.header, &b.output_notes, &b.nullifier_proof.padded_tags, b.cover_key).with_pair_lane(&b.pair_notes)
+    }
+
+    /// ⭐ SC8-L2 — the same door with the root's verdict on the block's ledgers (`node::ledger_root_proves`, computed by the caller
+    /// from the whole block it holds).
+    #[must_use]
+    pub fn with_root_proves(mut self, proves: bool) -> Self {
+        self.root_proves = proves;
+        self
+    }
+
+    /// ⛔ A-F127 — the same door with the block's pair lane, for the body bind under the switch.
+    #[must_use]
+    pub fn with_pair_lane(mut self, lane: &'a [u8]) -> Self {
+        self.pair_lane = lane;
+        self
     }
 
     /// The door's inputs from a header and the carried parts (the graft carry holds no `Block`).
@@ -504,7 +531,7 @@ impl<'a> LedgerDoor<'a> {
         cover_key: Option<crate::cover::CoverKey>,
     ) -> Self {
         let real_notes = (!real_notes.is_empty()).then_some(real_notes);
-        Self { real_notes, cover_key, padded_tags, seed_commit: &h.cover_seed_commit, ring_commit: &h.member_ring_commit }
+        Self { real_notes, cover_key, padded_tags, seed_commit: &h.cover_seed_commit, ring_commit: &h.member_ring_commit, pair_lane: &[], root_proves: false }
     }
 }
 
@@ -569,22 +596,31 @@ pub fn spends_proven_on_block_with(
     } else if !mt.agg.is_empty() {
         return None; // one encoding: no member proof travels beside the joined one
     }
-    let mut admit = crate::note_transition::verify_ledger_on_wire_with(
+    let mut admit = crate::note_transition::verify_ledger_on_wire_rooted(
         nt,
         output_notes_root,
         p.seed_commit,
         oli_tags,
         p.padded_tags,
         ledger_bound,
+        p.root_proves, // ⭐ SC8-L2
     )?;
     // The body bind (spec §3.2), only where the body is held: out cells that are not the header slots derived from it
     // (or a body no slots derive from) receive none of this block's notes — on every node that holds it, whenever it
     // is held. Never a spend verdict: that would split a holder from a node the body never reached.
     if let Some(body) = p.real_notes {
         // §20.2: the header slots follow the record's cover key; a held body without its key cannot be bound (refused).
+        // ⛔ A-F127: under the switch a pair note (a self-pair change, a node-sealed note) is a ledger out cell in no payload slot,
+        // so equality with the payload's 256 slots refused every such block's notes; the rule there is the delivery property
+        // itself (`ledger_outs_cover_the_body`)
         let bound_body = p.cover_key.is_some_and(|k| {
-            crate::note_transition::header_note_cms_of_bodies(body, &k)
-                .is_some_and(|hc| crate::note_transition::ledger_outs_are_the_header_slots(&published, &hc))
+            if crate::params::canon_live() {
+                let pair: Vec<[u8; 32]> = crate::cover::pair_lanes_reals(p.pair_lane).iter().filter_map(|n| n.get(..32)?.try_into().ok()).collect();
+                crate::note_transition::ledger_outs_cover_the_body(&published, body, &pair, crate::cover::header_seed(body, &k))
+            } else {
+                crate::note_transition::header_note_cms_of_bodies(body, &k)
+                    .is_some_and(|hc| crate::note_transition::ledger_outs_are_the_header_slots(&published, &hc))
+            }
         });
         if !bound_body {
             admit.refuse_notes();
@@ -605,15 +641,40 @@ pub fn ledger_rows_as_spends(nt: &crate::note_transition::NoteTransition) -> Opt
     Some(
         rows.iter()
             .filter(|p| p[PUB_FLAGS][..4].iter().all(|f| *f == 0))
-            .map(|p| crate::note_transition::SpendTuple {
+            .map(|p| crate::note_transition::SpendTuple { fee_cm: [0u8; 32],
                 out0_cm: b(p[PUB_OUT0]),
                 out1_cm: b(p[PUB_OUT1]),
                 nullifier: b(p[PUB_TAG0]),
                 leaf_commit: b(p[PUB_LC]),
                 tag1: b(p[PUB_TAG1]),
+                // ⭐ B4: every stated row's gate proved its tag for the block's ONE epoch (the tree ledger's epoch law), the
+                // one the fold joins to the row's absence wrapper
+                tag_epoch: nt.tag_epoch,
             })
             .collect(),
     )
+}
+
+/// ⭐ V3 WIDTH D5 — A BLOCK'S stated rows over ALL its ledgers (its note transition, then `Block::solstice_ledgers`), in part
+/// order: [`stated_spend_rows`] of each. Every block-level reader of stated rows takes this, so a wide block's later parts are
+/// never read as absent. `None` when a ledger's list decodes in neither layout.
+#[must_use]
+pub fn block_stated_rows(block: &crate::block::Block) -> Option<Vec<crate::note_transition::SpendTuple>> {
+    let mut out = Vec::new();
+    for nt in block.note_transition.iter().chain(block.solstice_ledgers.iter()) {
+        out.extend(stated_spend_rows(nt)?);
+    }
+    Some(out)
+}
+
+/// ⭐ V3 WIDTH D5 — [`ledger_rows_as_spends`] over ALL a block's ledgers, in part order.
+#[must_use]
+pub fn block_ledger_rows(block: &crate::block::Block) -> Option<Vec<crate::note_transition::SpendTuple>> {
+    let mut out = Vec::new();
+    for nt in block.note_transition.iter().chain(block.solstice_ledgers.iter()) {
+        out.extend(ledger_rows_as_spends(nt)?);
+    }
+    Some(out)
 }
 
 /// ⛔⛔ DB-329 §7e × §RF-3 — the rows a note transition STATES as spends, in either of its two wire layouts: a ledger
@@ -797,7 +858,7 @@ mod tests {
     #[test]
     fn db223_a_member_tuple_binds_only_its_own_spend() {
         let c = |v: u64| crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[v, 3, 4]));
-        let spend = crate::note_transition::SpendTuple { out0_cm: c(21), out1_cm: c(22), nullifier: c(23), leaf_commit: c(24), tag1: c(25) };
+        let spend = crate::note_transition::SpendTuple { fee_cm: [0u8; 32], out0_cm: c(21), out1_cm: c(22), nullifier: c(23), leaf_commit: c(24), tag1: c(25), tag_epoch: 0, };
         let root = |b: &[u8; 32]| crate::spend_frontier::cm_bytes_to_root(b).expect("canonical");
         let honest = MemberTuple {
             leaf_commit: root(&spend.leaf_commit),

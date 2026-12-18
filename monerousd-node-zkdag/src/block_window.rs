@@ -56,6 +56,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::block::{Block, BlockId};
+use crate::sync::sidecar_bytes;
 
 /// The window directory's name prefix under the node's state directory: `pruning-window-{port}`.
 pub const WINDOW_DIR_PREFIX: &str = "pruning-window-";
@@ -84,13 +85,17 @@ pub struct WindowEntry {
     /// the gossip envelope), and a body read back opens and resolves exactly as it did when it folded. Re-installed on the
     /// block at every read ([`decode_entry`]).
     pub side_cover_key: Option<[u8; 32]>,
+    #[serde(with = "sidecar_bytes::Frames")]
     pub side_wide: Vec<Vec<u8>>,
-    /// §22c — the block's real notes and its stated spends' transactions, beside the body for as long as it is whole: a
-    /// peer served this block judges every stated spend itself (`spend_evidence`) and needs both to do it. They leave
-    /// with the block's proofs ([`BlockWindow::strip_below`]): a proofless block is served to nobody as a body to judge.
+    /// Real notes leave with the proofs. For a paired payment only the
+    /// committed transactions and tables stay as local reindexing inputs
+    /// until pruning, never as a servable proof or a second receipt.
+    #[serde(with = "sidecar_bytes::Payload")]
     pub side_notes: Vec<u8>,
+    #[serde(with = "sidecar_bytes::Frames")]
     pub side_txs: Vec<Vec<u8>>,
     /// lane agg — the block's openings tables (`Block::agg_tables`), beside its bodies and leaving with them.
+    #[serde(with = "sidecar_bytes::Frames")]
     pub side_tables: Vec<Vec<u8>>,
 }
 
@@ -102,8 +107,11 @@ struct WindowEntryV3 {
     blue_score: u64,
     selected_parent: Option<[u8; 32]>,
     side_cover_key: Option<[u8; 32]>,
+    #[serde(with = "sidecar_bytes::Frames")]
     side_wide: Vec<Vec<u8>>,
+    #[serde(with = "sidecar_bytes::Payload")]
     side_notes: Vec<u8>,
+    #[serde(with = "sidecar_bytes::Frames")]
     side_txs: Vec<Vec<u8>>,
 }
 
@@ -115,6 +123,7 @@ struct WindowEntryV2 {
     blue_score: u64,
     selected_parent: Option<[u8; 32]>,
     side_cover_key: Option<[u8; 32]>,
+    #[serde(with = "sidecar_bytes::Frames")]
     side_wide: Vec<Vec<u8>>,
 }
 
@@ -127,8 +136,62 @@ struct WindowEntryV1 {
     selected_parent: Option<[u8; 32]>,
 }
 
+impl WindowEntry {
+    /// The compact local entry must still reproduce the payment leaves
+    /// used to index change on restart. Preserve their committed inputs
+    /// only inside the existing pruning window. The block itself stays
+    /// proofless and cannot be served whole. No second history or index.
+    fn strip_for_storage(&mut self) {
+        let b = &mut self.block;
+        let digest = b.note_transition.as_ref().filter(|_| {
+            crate::params::canon_live() && !b.pair_notes.is_empty() && !b.tx_bodies.is_empty()
+        }).map(|nt| crate::block::agg_digest_form(&nt.agg));
+        b.strip_proofs();
+        self.side_notes = Vec::new();
+        if let (Some(nt), Some(d)) = (b.note_transition.as_mut(), digest) {
+            nt.agg = d;
+            if b.transitions_root() == b.header.transitions_root {
+                return;
+            }
+            if let Some(nt) = b.note_transition.as_mut() {
+                nt.agg.clear();
+            }
+        }
+        self.side_txs = Vec::new();
+        self.side_tables = Vec::new();
+    }
+
+    /// Only the local locator rebuild consumes retained payment data.
+    /// Recheck its commitment from the header and the exact carried parts.
+    /// A missing or damaged sidecar leaves the original stripped block.
+    fn into_locator_block(self, id: &BlockId) -> Block {
+        let mut b = self.block;
+        if !b.pow_proof.is_empty() || self.side_txs.is_empty() || b.id() != *id
+            || b.transitions_root() != b.header.transitions_root {
+            return b;
+        }
+        let Some(committed) = b.note_transition.as_ref().map(|nt| nt.bodies) else { return b };
+        b.tx_bodies = self.side_txs;
+        b.agg_tables = self.side_tables;
+        if !crate::block::bodies_match_commit(&b, &committed) {
+            b.tx_bodies.clear();
+            b.agg_tables.clear();
+        }
+        b
+    }
+}
+
+/// ⛔ TEST DOOR (lane eco, 2026-12-07): the block of a saved window entry through [`decode_entry`], for A-F213H's runtime pin in
+/// the crate above (`node_runtime.rs` `root_warm_tests`). It does not exist in a node binary.
+#[cfg(test)]
+#[must_use]
+pub fn decode_entry_block_for_test(bytes: &[u8]) -> Option<crate::block::Block> {
+    decode_entry(bytes).map(|e| e.block)
+}
+
 /// THE ONE DECODE of a stored entry: the current shape, else the pre-§22b one; the side fields go back onto the block.
-fn decode_entry(bytes: &[u8]) -> Option<WindowEntry> {
+/// `pub(crate)` (lane eco, 2026-12-06): A-F213c/d's pins read a block a real node stored through this same decode, never a copy of it.
+pub(crate) fn decode_entry(bytes: &[u8]) -> Option<WindowEntry> {
     let mut e = match crate::chain_object::decode_exact::<WindowEntry>(bytes) {
         Some(e) => e,
         None => match crate::chain_object::decode_exact::<WindowEntryV3>(bytes).map(|v| WindowEntry {
@@ -174,8 +237,10 @@ fn decode_entry(bytes: &[u8]) -> Option<WindowEntry> {
     };
     e.block.cover_key = e.side_cover_key;
     e.block.wide_objects = e.side_wide.clone();
-    e.block.tx_bodies = e.side_txs.clone();
-    e.block.agg_tables = e.side_tables.clone();
+    if !e.block.pow_proof.is_empty() || e.block.pair_notes.is_empty() || !e.side_notes.is_empty() {
+        e.block.tx_bodies = e.side_txs.clone();
+        e.block.agg_tables = e.side_tables.clone();
+    }
     // the body only when it is the body the header commits (a file edited on disk serves nothing it cannot bind)
     if !e.side_notes.is_empty() && crate::block::da_notes_root_of(&e.side_notes) == e.block.header.output_notes_root {
         e.block.output_notes = e.side_notes.clone();
@@ -189,9 +254,10 @@ fn decode_entry(bytes: &[u8]) -> Option<WindowEntry> {
 /// prunes at, so the bound is the DAG's own.
 pub struct BlockWindow {
     dir: Option<PathBuf>,
-    /// The in-memory store, used ONLY when `dir` is `None`.
+    /// The in-memory store, used ONLY when `dir` is `None`. The encoded length
+    /// follows its entry through replacement and eviction. It only feeds the census.
     /// O1-FOOTPRINT-REVIEWED: bounded by DAG_PRUNE_KEEP_MARGIN + DAG_PRUNE_SLACK + 2*merge_depth_cap + daa_sample_len (the Dag's retained span; `prune_below` enforces it)
-    mem: HashMap<BlockId, WindowEntry>,
+    mem: HashMap<BlockId, (WindowEntry, u64)>,
     /// id → blue score: the index every read goes through.
     /// O1-FOOTPRINT-REVIEWED: bounded by DAG_PRUNE_KEEP_MARGIN + DAG_PRUNE_SLACK + 2*merge_depth_cap + daa_sample_len (one entry per retained block)
     by_id: HashMap<BlockId, u64>,
@@ -349,7 +415,7 @@ impl BlockWindow {
     }
 
     /// `(score, id, gen, epoch)` from a window file name: the legacy name, step 1's `-g{gen}`, or `-g{gen}-e{epoch}`.
-    fn parse_name(name: &str) -> Option<(u64, BlockId, u64, u64)> {
+    pub(crate) fn parse_name(name: &str) -> Option<(u64, BlockId, u64, u64)> {
         let stem = name.strip_suffix(".blk")?;
         let (score, rest) = stem.split_once('-')?;
         let score: u64 = score.parse().ok()?;
@@ -501,6 +567,47 @@ impl BlockWindow {
         dropped
     }
 
+    /// ⛔⛔ A-F245 (lane eco, 2026-12-07) — THE WINDOW'S DIRECTORY LEFT UNDER IT: open it again, empty. The Solstice handoff
+    /// (`persist::move_aside_pre_solstice`, SH5d) renames `pruning-window-<port>` to `<name>.pre-solstice` while loading the
+    /// checkpoint, and `Node::boot` opens the window BEFORE that load (the restore reads it). The window kept its old path and its
+    /// index of the moved files, every later `keep` failed at its write with no word, and the node served none of the blocks it
+    /// folded after the upgrade: a peer that missed their gossip could never fetch them. MEASURED (lap12_f upgrade-handoff, cov8
+    /// 4d15285ae, 2026-12-07 02:2x): node 0 answered 278 block-part pulls "held without its proofs — notfound", its inventory
+    /// listed 8 candidates (the unfolded set) while its tip rose 233 → 834, node 1 buffered 554 blocks over ONE missing parent
+    /// (node 0's own block at fold ordinal 280) and never grafted one in 25 minutes; `pruning-window-29700` did not exist.
+    /// Kept: the checkpoint's reconciliation (`base_gen`, `boundary`, the write `epoch`) and the save path's `unflushed` handle,
+    /// so nothing the restore applied is undone. Dropped: the index of files that are no longer under the directory (they read as
+    /// missing; the moved-aside history stays with the old release, read only by its own door, SH5-TAGS-CARRY).
+    /// What accumulates: nothing (one stat a kept block). What can disagree: nothing (the index then names exactly the files on
+    /// disk). What repairs it: this. Returns how many index entries were dropped, `None` when the directory stands.
+    pub fn reopen_if_gone(&mut self) -> Option<usize> {
+        let dir = self.dir.clone()?;
+        if dir.is_dir() {
+            return None;
+        }
+        let dropped = self.by_id.len();
+        self.by_id.clear();
+        self.by_score.clear();
+        self.whole.clear();
+        self.gens.clear();
+        self.gen_counts.clear();
+        self.epochs.clear();
+        self.shadows.clear();
+        self.pending_unlink.borrow_mut().clear();
+        self.bytes = 0;
+        if std::fs::create_dir_all(&dir).is_err() {
+            eprintln!("[block-window] ⛔ {} is gone and cannot be created again — the window stays in RAM for this run", dir.display());
+            self.dir = None;
+        } else {
+            eprintln!(
+                "[block-window] {} left under the window (the Solstice handoff moves the old release's blocks aside) — opened again \
+                 empty, {dropped} stale entr(ies) dropped; every block folded from here is stored and served",
+                dir.display()
+            );
+        }
+        Some(dropped)
+    }
+
     /// Drop `id` from every index (its file is the caller's business).
     fn forget(&mut self, id: &BlockId) {
         if let Some(score) = self.by_id.remove(id) {
@@ -564,7 +671,7 @@ impl BlockWindow {
         self.by_id.is_empty()
     }
 
-    /// Bytes the stored blocks occupy — on disk when a directory is named, in RAM for an in-memory window.
+    /// Encoded bytes of stored blocks. A memory window counts the same representation as disk.
     pub fn stored_bytes(&self) -> usize {
         self.bytes as usize
     }
@@ -574,7 +681,7 @@ impl BlockWindow {
     pub fn ram_bytes(&self) -> usize {
         const INDEX_ENTRY_BYTES: usize = (32 + 8) + (8 + 32) + (32 + 8) + (32 + 8); // by_id + by_score + gens + epochs (DB-270)
         let index = self.by_id.len() * INDEX_ENTRY_BYTES;
-        if self.dir.is_some() { index } else { index + self.bytes as usize }
+        if self.dir.is_some() { index } else { index + self.bytes as usize + self.mem.len() * std::mem::size_of::<u64>() }
     }
 
     /// The lowest blue score held, if any — the floor the locator page lane reasons from.
@@ -586,6 +693,23 @@ impl BlockWindow {
     /// child's). Bounded by the window span.
     pub fn ascending(&self) -> Vec<(u64, BlockId)> {
         self.by_score.iter().copied().collect()
+    }
+
+    /// Measure the disk representation once on each in-memory write, without
+    /// allocating it. Stripping replaces the length along with the entry. A reorg
+    /// or prune consumes both, so no lengths accumulate or need a restart repair.
+    fn put_memory(&mut self, id: BlockId, entry: WindowEntry) -> bool {
+        let Ok(len) = postcard::experimental::serialized_size(&entry) else { return false };
+        let len = len as u64;
+        let previous = self.mem.insert(id, (entry, len)).map_or(0, |(_, old)| old);
+        self.bytes = self.bytes.saturating_sub(previous).saturating_add(len);
+        true
+    }
+
+    fn remove_memory(&mut self, id: &BlockId) -> Option<WindowEntry> {
+        let (entry, len) = self.mem.remove(id)?;
+        self.bytes = self.bytes.saturating_sub(len);
+        Some(entry)
     }
 
     /// Keep one whole block with its blue data. Idempotent: a block already held is not rewritten.
@@ -600,6 +724,8 @@ impl BlockWindow {
         // DB-270: the fold-base generation the block was folded into A_tip under (`GEN_NONMEMBER` if none).
         gen: u64,
     ) -> bool {
+        // ⛔ A-F245: a directory that left under this window (the Solstice handoff's move-aside) is opened again, empty, first
+        self.reopen_if_gone();
         let id = block.id();
         if self.by_id.contains_key(&id) {
             return false;
@@ -615,11 +741,9 @@ impl BlockWindow {
             side_txs: block.tx_bodies.clone(),
             side_tables: block.agg_tables.clone(),
         };
-        let Ok(bytes) = postcard::to_allocvec(&entry) else {
-            return false;
-        };
         match self.dir.as_ref() {
             Some(dir) => {
+                let Ok(bytes) = postcard::to_allocvec(&entry) else { return false };
                 // The owner-approved on-disk write (user 2026-09-21: "yes you have my permission for the on
                 // disc window"), recorded as `block_window.rs:pruning-window` in the storage decision channel.
                 // Written under a temp name and renamed into place, so a crash mid-write leaves no half file
@@ -631,16 +755,25 @@ impl BlockWindow {
                 // DB-270 step 2: a block pruned and kept again inside one epoch has the same name — its pending unlink
                 // would delete the file written now.
                 self.pending_unlink.borrow_mut().retain(|p| p != &final_path);
+                // LOCAL-STORAGE-REQUIRED: the write itself is unchanged (the owner-approved block window, user 2026-09-21,
+                // `block_window.rs:pruning-window`); A-F245 adds only the said-once line when it fails, so a block this node
+                // cannot store and therefore serves to no peer is never silent.
+                // bound: the DAG's retained span of whole blocks (`prune_below` at the DAG's horizon), never a term in height.
                 if std::fs::write(&tmp_path, &bytes).is_err() {
+                    crate::refusal_said::once("the block window", "a folded block's file could not be written, so no peer can fetch it from this node");
                     return false;
                 }
                 if std::fs::rename(&tmp_path, &final_path).is_err() {
                     let _ = std::fs::remove_file(&tmp_path);
+                    crate::refusal_said::once("the block window", "a folded block's file could not be renamed into place, so no peer can fetch it from this node");
                     return false;
                 }
+                self.bytes = self.bytes.saturating_add(bytes.len() as u64);
             }
             None => {
-                self.mem.insert(id, entry);
+                if !self.put_memory(id, entry) {
+                    return false;
+                }
             }
         }
         self.by_id.insert(id, blue_score);
@@ -649,7 +782,6 @@ impl BlockWindow {
         self.gens.insert(id, gen);
         self.epochs.insert(id, self.epoch.get());
         Self::count_add(&mut self.gen_counts, gen);
-        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
         // goods spec §3.3: every block this node keeps passes here once, so this is where its own wallet's claim
         // watch reads the rows (a no-op unless the wallet is waiting for a download's key)
         crate::claim_watch::note_block(block);
@@ -697,7 +829,7 @@ impl BlockWindow {
                 let bytes = std::fs::read(dir.join(self.name_of(score, id))).ok()?;
                 decode_entry(&bytes)
             }
-            None => self.mem.get(id).cloned(),
+            None => self.mem.get(id).map(|(entry, _)| entry.clone()),
         }
     }
 
@@ -705,6 +837,10 @@ impl BlockWindow {
     /// fact a fold or restart reads (header, tags, notes, sets) is in both forms.
     pub fn get(&self, id: &BlockId) -> Option<Block> {
         self.entry(id).map(|e| e.block)
+    }
+
+    pub(crate) fn locator_block(&self, id: &BlockId) -> Option<Block> {
+        self.entry(id).map(|entry| entry.into_locator_block(id))
     }
 
     /// The block for `id` only while it still carries its proofs: what a peer can verify, so every serve door reads this.
@@ -732,14 +868,10 @@ impl BlockWindow {
             if entry.block.pow_proof.is_empty() {
                 continue;
             }
-            entry.block.strip_proofs();
-            // §22c: the spends' transactions and the body beside them leave with the proofs
-            entry.side_txs = Vec::new();
-            entry.side_tables = Vec::new();
-            entry.side_notes = Vec::new();
-            let Ok(bytes) = postcard::to_allocvec(&entry) else { continue };
+            entry.strip_for_storage();
             match self.dir.as_ref() {
                 Some(dir) => {
+                    let Ok(bytes) = postcard::to_allocvec(&entry) else { continue };
                     let path = dir.join(self.name_of(s, &id));
                     let tmp = path.with_extension("strip.tmp");
                     let old = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -750,7 +882,9 @@ impl BlockWindow {
                     self.bytes = self.bytes.saturating_sub(old).saturating_add(bytes.len() as u64);
                 }
                 None => {
-                    self.mem.insert(id, entry);
+                    if !self.put_memory(id, entry) {
+                        continue;
+                    }
                 }
             }
             stripped += 1;
@@ -760,9 +894,15 @@ impl BlockWindow {
 
     /// Remove `id` and HAND ITS BODY BACK with its fold-base generation. The window holds only FOLDED blocks, so a
     /// block whose record a fold reorg evicted leaves it here and re-enters the unfolded set — where a node that never
-    /// folded it holds it. The file is deleted at once, never deferred: the re-fold may write the same name back before
-    /// a deferred unlink runs. A body that cannot be read back (or a file that cannot be deleted) stays held — `None` —
-    /// like `prune_below`'s refusal to forget a body it did not hand back.
+    /// folded it holds it. A body that cannot be read back stays held — `None` — like `prune_below`'s refusal to forget a
+    /// body it did not hand back.
+    /// ⛔ WINDOW-TAKE-UNLINK (lane o1, 2026-11-30): the FILE leaves at the next DURABLE checkpoint, never here (DB-270's
+    /// deferred unlink, `seal_epoch` → `flush_unlinks`, the rule `prune_below` and every re-stamp already follow). The last
+    /// durable checkpoint counts this block as folded, in the window; the next one carries it in its unfolded carry. Unlinked
+    /// at once, a crash between the two resumed a checkpoint whose block was on neither (BORROWED: Bitcoin Core prunes a
+    /// block file only after the chainstate that no longer needs it is flushed). The old reason to unlink at once — a re-fold
+    /// writing the same name back before a deferred unlink runs — is answered in `keep`, which drops a pending unlink of the
+    /// name it writes. FOLD-ONE-SOURCE-2's re-entry (fold.rs) and `rebuffer_unfolded_blocks` both take through here.
     /// ROOT-LAYER: the window is WRITTEN by the fold (`keep` at the fold step); the rewind is the one inverse of that
     /// write, so the eviction un-writes it here rather than any census or reader learning to skip evicted entries.
     /// MEASURED: before — fold-root-drop pin (scratchpad/night/droppin-red1.out) block_window + nf_unfolded_gen DIFFER
@@ -778,17 +918,12 @@ impl BlockWindow {
                 let path = dir.join(self.name_of(score, id));
                 let bytes = std::fs::read(&path).ok()?;
                 let e = decode_entry(&bytes)?;
-                std::fs::remove_file(&path).ok()?;
+                // O1-INFINITY-REVIEWED: one path queued on the window's existing pending-unlink list, flushed at the next durable checkpoint; the window stays horizon-bounded (keep_depth blocks, a constant) and nothing is read back as authority
+                self.pending_unlink.borrow_mut().push(path); // unlinked once a checkpoint that carries the block is durable
                 self.bytes = self.bytes.saturating_sub(bytes.len() as u64);
                 e
             }
-            None => {
-                let e = self.mem.remove(id)?;
-                if let Ok(v) = postcard::to_allocvec(&e) {
-                    self.bytes = self.bytes.saturating_sub(v.len() as u64);
-                }
-                e
-            }
+            None => self.remove_memory(id)?,
         };
         self.forget(id);
         Some((e.block, gen))
@@ -897,12 +1032,7 @@ impl BlockWindow {
                     }
                 }
                 None => {
-                    if let Some(e) = self.mem.remove(id) {
-                        let len = match postcard::to_allocvec(&e) {
-                            Ok(v) => v.len() as u64,
-                            Err(_) => 0, // census only — see the module doc
-                        };
-                        self.bytes = self.bytes.saturating_sub(len);
+                    if let Some(e) = self.remove_memory(id) {
                         out.push((e.block, gen));
                     }
                 }
@@ -918,14 +1048,129 @@ impl BlockWindow {
 }
 
 #[cfg(all(test, feature = "pins-core"))]
+mod recovery_bytes_tests;
+
+#[cfg(all(test, feature = "pins-core"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_pair_inputs_survive_only_for_local_reindexing() {
+        let mut b = block_with_ts(92);
+        b.tx_bodies = vec![vec![5; 19]];
+        b.agg_tables = vec![vec![7; 8]];
+        b.pair_notes = vec![3; crate::cover::PAIR_LANE_BYTES];
+        b.header.pair_notes_root = crate::cover::pair_notes_root_of(&b.pair_notes);
+        b.note_transition = Some(crate::note_transition::NoteTransition {
+            agg: vec![4; 128], tag_agg: vec![], tuples: vec![], shape: [0; 8],
+            clock_ms: 0, tag_epoch: 0,
+            bodies: crate::block::carried_commit(b.cover_key.as_ref(), &b.tx_bodies, &b.agg_tables),
+        });
+        b.header.transitions_root = b.transitions_root();
+        let id = b.id();
+        let mut window = BlockWindow::in_memory();
+        assert!(window.keep(&b, 1, 1, None, 0));
+        assert_eq!(window.strip_below(2), 1);
+        assert!(window.get_whole(&id).is_none());
+        assert!(window.get(&id).unwrap().tx_bodies.is_empty());
+        let e = window.entry(&id).unwrap();
+        let bytes = postcard::to_allocvec(&e).unwrap();
+        let mut disk = decode_entry(&bytes).unwrap();
+        assert!(disk.block.tx_bodies.is_empty() && disk.block.agg_tables.is_empty());
+        assert_eq!(disk.clone().into_locator_block(&id).tx_bodies, b.tx_bodies);
+        assert_eq!(window.locator_block(&id).unwrap().agg_tables, b.agg_tables);
+        disk.side_txs[0][0] ^= 1;
+        assert!(disk.into_locator_block(&id).tx_bodies.is_empty());
+        let mut changed = decode_entry(&bytes).unwrap();
+        changed.side_tables[0][0] ^= 1;
+        assert!(changed.into_locator_block(&id).tx_bodies.is_empty());
+        let mut stale = decode_entry(&bytes).unwrap();
+        stale.block.note_transition.as_mut().unwrap().bodies[0] ^= 1;
+        assert!(stale.into_locator_block(&id).tx_bodies.is_empty());
+    }
 
     fn block_with_ts(ts: u64) -> Block {
         let mut b = crate::block::genesis_block();
         b.header.timestamp = ts;
         b.pow_proof = vec![7u8; 32];
         b
+    }
+
+    /// ⛔ A-F245 (lane eco, 2026-12-07) — A WINDOW WHOSE DIRECTORY THE SOLSTICE HANDOFF MOVED ASIDE STILL STORES AND SERVES EVERY
+    /// BLOCK FOLDED AFTER IT. The boot opens the window, then the checkpoint load renames `pruning-window-<port>` to
+    /// `<name>.pre-solstice` (SH5d). RED on the code before: the next `keep` failed at its write with no word, the block was
+    /// served to no peer (lap12_f: node 1 buffered 554 blocks over one parent node 0 could not serve, for 25 minutes).
+    /// CONTROLS: the moved-aside history is untouched (its file is still there, under the old release's name); the stale entry
+    /// is dropped from the index rather than claimed; the checkpoint's generation and boundary survive the reopen; a reopen of
+    /// the directory finds the new block, the restart shape.
+    #[test]
+    fn af245_a_window_moved_aside_at_the_handoff_still_stores_and_serves_new_blocks() {
+        let dir = std::env::temp_dir().join(format!("usdmd-window-af245-test-{}", std::process::id()));
+        let aside = dir.with_extension("pre-solstice");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&aside);
+        let (old, new) = (block_with_ts(600), block_with_ts(700));
+        // the old release's run: the block is kept and a durable checkpoint counts it (an empty window opens at write epoch 1, so
+        // a checkpoint of epoch 0 would predate the block and the restore would delete it: the test's first setup did that, and its
+        // "dropped from the index" line passed for that reason, not this fix's)
+        // LOCAL-STORAGE-REQUIRED: a test of the owner-approved block window (`block_window.rs:pruning-window`, user 2026-09-21) in a
+        // temp directory it removes; it adds no write to production.
+        // bound: two block files in a temp directory, removed at the test's end.
+        let durable = {
+            let mut w = BlockWindow::open(dir.clone());
+            assert!(w.keep(&old, 10, 5, None, 0), "CALIBRATION: a pre-handoff block is kept");
+            let (e, unlink) = w.seal_epoch();
+            BlockWindow::flush_unlinks(&unlink);
+            e
+        };
+        // the upgraded node's boot: open the window, the restore's reconciliation to that checkpoint, then the move aside
+        let mut w = BlockWindow::open(dir.clone());
+        w.apply_checkpoint(durable, 3, 2);
+        assert!(w.contains(&old.id()), "CALIBRATION: the restored window holds the pre-handoff block before the move");
+        std::fs::rename(&dir, &aside).expect("CALIBRATION: the handoff moves the directory aside");
+        assert!(w.keep(&new, 20, 9, Some(old.id()), 3), "⛔ A-F245: a block folded after the handoff was not stored");
+        assert!(w.get(&new.id()).is_some(), "⛔ A-F245: a block folded after the handoff is not served");
+        assert!(!w.contains(&old.id()), "the moved-aside block is dropped from the index, never claimed");
+        assert_eq!((w.base_gen(), w.boundary()), (3, 2), "the checkpoint's reconciliation survives the reopen");
+        assert_eq!(std::fs::read_dir(&aside).map(|r| r.count()).unwrap_or(0), 1, "the old release's history stays where it was moved");
+        let reopened = BlockWindow::open(dir.clone());
+        assert!(reopened.get(&new.id()).is_some() && !reopened.contains(&old.id()), "a restart finds the new block, and only it");
+        // a directory that stands is never reopened
+        let mut steady = BlockWindow::open(dir.clone());
+        assert_eq!(steady.reopen_if_gone(), None, "a window whose directory stands is left as it is");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&aside);
+    }
+
+    /// ⛔ WINDOW-TAKE-UNLINK PIN (lane o1, 2026-11-30) — A TAKEN BLOCK STAYS ON DISK UNTIL A DURABLE CHECKPOINT NO LONGER COUNTS
+    /// IT. A block kept, a checkpoint sealed (it counts the block folded, in the window), the block taken back into the unfolded
+    /// set (FOLD-ONE-SOURCE-2's re-entry, or `rebuffer_unfolded_blocks`), then a CRASH before the next checkpoint: the reopened
+    /// window, reconciled to the last durable checkpoint, still holds it. And once the next checkpoint is durable (it carries the
+    /// block unfolded) the file is gone. RED before the fix: `take` unlinked at once.
+    #[test]
+    fn a_taken_block_survives_a_crash_before_the_next_durable_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("usdmd-window-take-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = block_with_ts(500);
+        let durable = {
+            let mut w = BlockWindow::open(dir.clone());
+            assert!(w.keep(&a, 10, 5, None, 0), "CALIBRATION: the block is kept");
+            let (e, unlink) = w.seal_epoch(); // the checkpoint that counts `a` folded is durable
+            BlockWindow::flush_unlinks(&unlink);
+            let (taken, _) = w.take(&a.id()).expect("CALIBRATION: the held block is taken");
+            assert_eq!(taken.id(), a.id());
+            assert!(!w.contains(&a.id()), "CALIBRATION: a taken block leaves the window's index");
+            e // the process ends here: no second checkpoint
+        };
+        let mut w = BlockWindow::open(dir.clone());
+        w.apply_checkpoint(durable, 0, 0);
+        assert!(w.get(&a.id()).is_some(), "⛔ WINDOW-TAKE-UNLINK: the block the last durable checkpoint counts is gone from disk");
+        // the clean path: taken, then the next checkpoint (which carries it unfolded) is durable — its file is unlinked then
+        let _ = w.take(&a.id()).expect("held again after the reopen");
+        let (_, unlink) = w.seal_epoch();
+        BlockWindow::flush_unlinks(&unlink);
+        assert_eq!(BlockWindow::open(dir.clone()).len(), 0, "a taken block's file leaves once a durable checkpoint carries it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The window keeps whole blocks with their blue data, answers by id, and drops everything below the

@@ -11,6 +11,13 @@
 //! thread so the UI thread never touches it; the loopback RPC binds instantly while Tor bootstraps in the
 //! background, so the UI never freezes.
 
+/// GATE-SPEAKS: the 30-s bucket the produce loop last printed its held gate in.
+static GATE_SPOKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GRIND-RAMP-ON-RESTART (lane o1, 2026-12-02): this process's boot resumed its own checkpoint (`BootReport::resumed`), set where the node
+/// boots — here, and in the daemon's own boot (`main.rs`, which then calls [`serve_node_over_onion_mesh`]; MEASURED run 34b: the launched
+/// rig's nodes booted there, "[persist] resumed committed checkpoint", and the flag set only here never fired) — and read where its runtime
+/// is built; one process, one boot.
+pub static BOOT_RESUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use crate::block::Block;
 use crate::node::Node;
 #[cfg(feature = "arti-onion")]
@@ -216,6 +223,8 @@ pub fn run_in_process(port: u16, net: &str) -> std::io::Result<()> {
     }
     // DB-341: this process serves `port`; every per-node file (the validator key first) is named by it.
     crate::persist::set_serving_port(port);
+    // ⭐ PHONE-RAM SPILL: the wallet's in-process node is the phone's node — its cached program tables keep their slots on disk
+    crate::node_runtime::arm_program_spill(&crate::persist::state_dir(), port);
     let mut params = ChainParams::default();
     // GENESIS = DETERMINISTIC PER-NETWORK CONSTANT (user 2026-07-13): identical to the daemon (main.rs). Genesis
     // identity is PURELY this network's id prefix — ZERO per-device / env input — so an in-process (phone) node and
@@ -230,6 +239,9 @@ pub fn run_in_process(port: u16, net: &str) -> std::io::Result<()> {
         wide_objects: Vec::new(),
         tx_bodies: Vec::new(),
         agg_tables: Vec::new(),
+        solstice_object_items: Vec::new(),
+        solstice_payouts: Vec::new(),
+        pair_notes: Vec::new(),
         note_commitments: Vec::new(),
         // The genesis id NAMES this network (see `block::genesis_header_for_network`): the all-constant header
         // gave every network the same `chain_id`, so a testnet node and a mainnet node looked identical while
@@ -246,10 +258,16 @@ pub fn run_in_process(port: u16, net: &str) -> std::io::Result<()> {
         dir_set: Vec::new(),
         letter_set: Vec::new(),
         tag_evidence: Vec::new(),
+        da_bundle: Vec::new(), // ⭐ B6: the producer sets it after sealing the root (`produce.rs`); a rebuilt body carries none
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
         note_transition: None,
         nullifier_proof: crate::block::NfBlockProof::default(),
         cover_transition: None,
         member_transition: None,
+        solstice_ledgers: Vec::new(),
     };
     let mut node = Node::with_params(genesis, params).map_err(|e| {
         std::io::Error::new(
@@ -274,6 +292,7 @@ pub fn run_in_process(port: u16, net: &str) -> std::io::Result<()> {
         std::io::Error::new(std::io::ErrorKind::Other, format!("the node's persisted checkpoint was refused — {why}"))
     })?;
     if boot.resumed {
+        BOOT_RESUMED.store(true, std::sync::atomic::Ordering::SeqCst); // GRIND-RAMP-ON-RESTART: read where the runtime is built
         eprintln!("[block-window] {} whole block(s) reopened from disk ({} KB)", boot.window.0, boot.window.1 / 1024);
         eprintln!("[node] resumed committed checkpoint (height continues, no wipe)");
         eprintln!("[da-census] retention sweep at boot: {} cover-shaped record(s) dropped, {} referenced record(s) kept", boot.swept.0, boot.swept.1);
@@ -300,7 +319,7 @@ pub fn run_in_process(port: u16, net: &str) -> std::io::Result<()> {
     // FREE is decided then, from chain state: the adaptive rule at its zero point (owner: "membership
     // bonding should be free whenever the required bond equals zero, i.e. reserve is zero"). No founding
     // keys, no charter constant: the chain records who bonded first.
-    if std::env::var("MONEROUSD_VALIDATOR_BOND")
+    if crate::penv::var("MONEROUSD_VALIDATOR_BOND")
         .ok()
         .and_then(|s| s.trim().parse::<u128>().ok())
         .map(|b| b > 0)
@@ -356,7 +375,7 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
     // SAFE-FALLBACK: none taken; a build with the oracle and without the word exits before it opens a port.
     #[cfg(feature = "bridge-test-oracle")]
     {
-        if std::env::var("MONEROUSD_TEST_ORACLE_OK").as_deref() != Ok("1") {
+        if crate::penv::var("MONEROUSD_TEST_ORACLE_OK").as_deref() != Ok("1") {
             eprintln!(
                 "[oracle] ⛔ this binary was built with the test deposit oracle (it can be told a foreign deposit was \
                  confirmed). It is not a node for real value and will not serve. A test rig sets MONEROUSD_TEST_ORACLE_OK=1."
@@ -470,7 +489,7 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
     };
     // Auto-peer: dial every `.onion` seed record the deployment pins (mutual — each seed also dials us back).
     let all_seeds: String = {
-        let pinned = std::env::var("MONEROUSD_LIBP2P_SEED_PEERS").unwrap_or_default();
+        let pinned = crate::penv::var("MONEROUSD_LIBP2P_SEED_PEERS").unwrap_or_default();
         match (pinned.trim().is_empty(), sibling_seeds.is_empty()) {
             (true, true) => String::new(),
             (true, false) => sibling_seeds.clone(),
@@ -542,6 +561,13 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
     // THIS file is the live driver, so the wiring lives HERE. cons: none beyond the pieces' own stated costs.
     let bulk_slot = crate::transport::CellTransport::bulk_serve_slot(&transport);
     let rt = Arc::new(Mutex::new(NodeRuntime::new(node, transport)));
+    // ⛔⛔ GRIND-RAMP-ON-RESTART (lane o1, 2026-12-02): a node that resumed its own checkpoint grinds at once and at full duty
+    // (`NodeRuntime::resume_grind_at_full_duty`); a genesis start and a joiner keep the slow start.
+    if BOOT_RESUMED.load(std::sync::atomic::Ordering::SeqCst) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        rt.lock().unwrap_or_else(|e| e.into_inner()).resume_grind_at_full_duty(now);
+        eprintln!("[produce] resumed from this node's own checkpoint: grinding at once at full duty (no first-block ramp)");
+    }
     // SPEED L7: the height this node had SEEN final before it stopped is re-installed (bound to the chain it resumed),
     // and kept current from here on — a restart never takes back a figure a wallet already showed as final. Wired HERE,
     // in the live driver (see the note above: `main.rs`'s own serve arm is never called in this build).
@@ -573,11 +599,22 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                 // DIGITAL-CASH-PRIVACY-REVIEWED: the ask's kind byte, two durations and a reply byte count — the
                 // asker already sees all of them; no id, record, note, amount, key or owner.
                 // cons: two `Instant::now()` per bulk ask; a line only for a hold past half a block time.
+                // ⭐ A-F213J (lane eco, 2026-12-07): a plain pushed send's proofs are checked with the lock RELEASED, as the RPC
+                // door's are (A-F213f): its gather under one short hold (state reads), its verdict with no lock held, then the serve
+                // below hands the decision to the push door, which re-reads only the state it named. Any other ask, and a push the
+                // pool refuses before a verify, is served exactly as before.
+                // ⛔ A-F213I (lane eco, 2026-12-07): a DA chunk or rows ask's codeword holder is built here too, with the lock
+                // released, and pinned for this thread until `_da_pin` drops after the serve (`node_runtime::bulk_ask_off_lock`).
+                let (decided, _da_pin) = crate::node_runtime::bulk_ask_off_lock(&*rt_bulk, req);
                 let wait_t0 = std::time::Instant::now();
                 match rt_bulk.lock() {
                     Ok(mut r) => {
                         let hold_t0 = std::time::Instant::now();
-                        let out = r.serve_bulk_bytes(req, turn, crate::protocol::RECORD_ANSWER_BUDGET_BYTES);
+                        let budget = crate::protocol::RECORD_ANSWER_BUDGET_BYTES;
+                        let out = match decided {
+                            Some(d) => r.serve_bulk_bytes_decided(req, turn, budget, d),
+                            None => r.serve_bulk_bytes(req, turn, budget),
+                        };
                         drop(r);
                         let hold_ms = hold_t0.elapsed().as_millis();
                         // The AGGREGATE too: many short holds can cost the drain more than one long one.
@@ -689,7 +726,7 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
     // The env var is read only as the operator's INTENT to attest with this node's identity. It no longer
     // bonds anything (see the retired self-bond block above).
     {
-        let wants_to_attest = std::env::var("MONEROUSD_VALIDATOR_BOND")
+        let wants_to_attest = crate::penv::var("MONEROUSD_VALIDATOR_BOND")
             .ok()
             .and_then(|s| s.trim().parse::<u128>().ok())
             .map(|b| b > 0)
@@ -720,9 +757,16 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
     {
         let rt = Arc::clone(&rt);
         std::thread::spawn(move || {
-            let (node_pk, node_sk) = load_or_create_node_identity_key(port);
+            let (mut node_pk, mut node_sk) = load_or_create_node_identity_key(port);
             let mut dialed: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut last_announce_ms: u64 = 0;
+            // ⛔⛔ ANNOUNCE-LIVE-IDENTITY (lane o1, 2026-12-02; docs/LOCK-FINAL-DEEP-AUDIT-20261202.md LF-IDS): the identity generation the
+            // key above belongs to (the ONE counter a provision moves, `validator::identity_generation`, which the lock signer and the
+            // voter already re-attach by: `lock_vote::LiveIdentity::moved`).
+            let mut key_gen = crate::validator::identity_generation();
+            // ⭐⭐ LF-6: this node's hidden service on our own network, announced when its intros or KEM key move (`generation`) and
+            // with every steady-state announce, independent of the onion (a node Tor never carried still announces it)
+            let (mut mix_gen, mut last_mix_ms): (u64, u64) = (0, 0);
             // When this node first noticed it had no onion identity yet, and when it last said so. See the
             // `[seed-line] still waiting` probe below: the wait for an identity was previously SILENT, which
             // is the single longest unexplained gap in a fresh node's life.
@@ -761,7 +805,29 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                     } else {
                         300_000
                     };
-                    if now.saturating_sub(last_announce_ms) >= announce_due_ms {
+                    // ⛔⛔ ANNOUNCE-LIVE-IDENTITY (lane o1, 2026-12-02; docs/LOCK-FINAL-DEEP-AUDIT-20261202.md LF-IDS) — THE RECORD IS SIGNED BY
+                    // THE IDENTITY THE NODE RUNS NOW. An operator's wallet installs its seed-derived validator identity LIVE
+                    // (`/provision_validator` → `validator::provision_identity`, which rewrites the key file; the voter re-attaches its
+                    // signers within a tick), and its SAT bond seats THAT id; this thread kept signing with the key it read at start, so
+                    // every peer filed the node under its old id while the lock committee named the new one. MEASURED (run 27 fin-lock,
+                    // 2c7bcb1f8): the payer's committee "2 member(s), 0 addressed, directory 1 peer(s)" with both nodes bonded through
+                    // their wallets. The announce now re-attaches by the same counter the lock signer and the voter use
+                    // (`validator::identity_generation`): a moved generation re-reads the key file (the ONE source `/validator_id`
+                    // reads), re-signs and announces at once, and `announce_peer` re-registers the directory's own id from the new
+                    // signer. SCALE: one atomic read a loop; one file read a provision. AI RESISTANT (c): the node's own key; peers
+                    // verify every record. cons: none (a record under the old id ages out of peers' directories as any record does).
+                    let mut key_switched = false;
+                    if crate::validator::identity_generation() != key_gen {
+                        key_gen = crate::validator::identity_generation();
+                        let (live_pk, live_sk) = load_or_create_node_identity_key(port);
+                        if live_pk != node_pk {
+                            node_pk = live_pk;
+                            node_sk = live_sk;
+                            key_switched = true;
+                            println!("[peer-announce] this node now runs another validator identity: its record is re-signed and announced at once");
+                        }
+                    }
+                    if key_switched || now.saturating_sub(last_announce_ms) >= announce_due_ms {
                         let addr = format!(
                             "/dns/{own_id}/tcp/{}",
                             crate::arti_transport::ONION_CELL_PORT
@@ -787,7 +853,35 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                             r.announce_own_record(own_id, addr, own_xpk, own_ek, &node_pk, &node_sk, now)
                         };
                         if signed {
+                            // ⛔ LOCK-ASK-REACH (lane o1, 2026-12-01): this path announced silently, so run 26's fin-lock red could not
+                            // tell a node that never announced from one whose record never arrived. The first announce and each
+                            // steady-state one are named (the 10 s re-announce while no writer exists is not, to keep the log small).
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase and a count; no address or key.
+                            if last_announce_ms == 0 || announce_due_ms == 300_000 {
+                                println!("[peer-announce] this node's own record was announced ({} live writer(s))", dir_peering.live_writers());
+                            }
                             last_announce_ms = now;
+                        }
+                    }
+                }
+                // ⭐⭐ LF-6 — THIS NODE'S HIDDEN SERVICE, signed by the same node key as its onion record, so a lock committee member
+                // drawn by its id is reached on our own network too. Due when the mix moved its intros or KEM key, every 10 s while
+                // no writer exists (as the onion record), else every 5 minutes. A service with no intro yet is not announced.
+                if let Some((_, _, intros, g)) = crate::pqmix::own_service() {
+                    let now = now_unix_ms();
+                    let due = if dir_peering.live_writers() == 0 { 10_000 } else { 300_000 };
+                    if !intros.is_empty() && (g != mix_gen || now.saturating_sub(last_mix_ms) >= due) {
+                        let sent = {
+                            let mut r = rt.lock().unwrap_or_else(|e| e.into_inner());
+                            r.announce_mix_service(&node_pk, &node_sk, now)
+                        };
+                        if sent {
+                            if g != mix_gen {
+                                // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase and a count; no address, key or relay id.
+                                println!("[mix-service] this node's hidden service was announced ({} intro relay(s))", intros.len());
+                            }
+                            mix_gen = g;
+                            last_mix_ms = now;
                         }
                     }
                 }
@@ -887,7 +981,7 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                 // runs BEFORE this node's onion is established, so a seed that was unreachable then would
                 // never be retried and the node would sit permanently islanded from the deployment it was
                 // configured to join.
-                if let Ok(seeds) = std::env::var("MONEROUSD_LIBP2P_SEED_PEERS") {
+                if let Ok(seeds) = crate::penv::var("MONEROUSD_LIBP2P_SEED_PEERS") {
                     // ⛔ NEVER DIAL OURSELVES. The canonical seed list is compiled into every build, so the node
                     // that PUBLISHED a seed reads its OWN onion back out of it and adds itself as a peer —
                     // measured live: `/get_peers` listed this node's own `.onion` alongside its real peer.
@@ -1168,6 +1262,8 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
             loop {
                 let now = now_unix_ms();
                 {
+                    // A-F213e: the relay tick folds peer blocks under the lock (`[msg-slow]`), so it runs at the lock's ceiling
+                    let _ceiling = usdm_decider::thread_tier::Serving::enter();
                     let mut r = rt.lock().unwrap_or_else(|e| e.into_inner());
                     r.tick_relay(now);
                 }
@@ -1248,6 +1344,8 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                 // Each of the cycle's three calls is now timed whole, so `[produce-time]` splits the entire cycle.
                 let begin_t0 = std::time::Instant::now();
                 let job = {
+                    // A-F213e: the template is built under the runtime lock, so it runs at the lock's ceiling (`thread_tier`)
+                    let _ceiling = usdm_decider::thread_tier::Serving::enter();
                     let mut r = rt.lock().unwrap_or_else(|e| e.into_inner());
                     crate::node_runtime::PRODUCE_LOCK_WAIT_MS.store(
                         wait_a_t0.elapsed().as_millis() as u64,
@@ -1284,12 +1382,31 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                         );
                         if let Some(mb) = mined {
                             let wait_c_t0 = std::time::Instant::now();
+                            // A-F213e: the own-block graft (the fold) runs under the lock at its ceiling, before the block provers
+                            // beside it (`thread_tier`); it drops after `r`, so the class falls only once the lock is free
+                            let _ceiling = usdm_decider::thread_tier::Serving::enter();
                             let mut r = rt.lock().unwrap_or_else(|e| e.into_inner());
                             crate::node_runtime::PRODUCE_LOCK_WAIT_MS.fetch_add(
                                 wait_c_t0.elapsed().as_millis() as u64,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
-                            r.finish_produce(job, mb);
+                            let mined_id = mb.id();
+                            let published = r.finish_produce(job, mb);
+                            // ⛔ P8-TIMELINE (lane o1, 2026-12-01): the block whose template laid real payments, published (or not) at this
+                            // wall clock, so its peer's `[p8-t] grafted` line and the payee wallet's `[p8-t] found` line split P8 after the lay.
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: this producer's own count of its own block's real payments (the `[p8]` line's), a
+                            // public block id and two times, local log only; printed only for a block that laid a real payment.
+                            let laid = crate::node_runtime::P8_LAID_REAL.swap(0, std::sync::atomic::Ordering::Relaxed);
+                            if laid > 0 {
+                                let at = crate::node_runtime::P8_LAID_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                                let now_wall = now_unix_ms();
+                                eprintln!(
+                                    "[p8-t] block {} laying {laid} real payment(s) {} at {now_wall}, {} ms after its template laid them",
+                                    &mined_id.to_hex()[..8],
+                                    if published { "published" } else { "NOT published (refused by this node's own door)" },
+                                    now_wall.saturating_sub(at)
+                                );
+                            }
                             crate::node_runtime::PRODUCE_BLOCKS
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             // SPEED LANE INSTRUMENT (user 2026-11-09): where one of this node's blocks spent its time, once per
@@ -1299,13 +1416,60 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                             let ld = |s: &std::sync::atomic::AtomicU64| s.load(std::sync::atomic::Ordering::Relaxed);
                             eprintln!(
                                 "[produce-time] template {} ms, prove {} ms, grind {} ms, lock waits {} ms — {} ms from the cycle's start \
-                                 (PACE-STAMP whole calls: begin {begin_ms} ms, complete {complete_ms} ms, rebind {rebind_ms} ms)",
+                                 (PACE-STAMP whole calls: begin {begin_ms} ms, complete {complete_ms} ms, rebind {rebind_ms} ms; \
+                                 PACE-STAMP-2: ledger join {} ms, own-block graft {} ms, of it relay receive {} ms)",
                                 ld(&crate::node_runtime::TEMPLATE_MS),
                                 ld(&crate::node_runtime::PRODUCE_TRANSITION_MS),
                                 ld(&crate::node_runtime::PRODUCE_GRIND_MS),
                                 ld(&crate::node_runtime::PRODUCE_LOCK_WAIT_MS),
-                                cyc_t0.elapsed().as_millis()
+                                cyc_t0.elapsed().as_millis(),
+                                ld(&crate::node_runtime::JOIN_LEDGER_MS),
+                                ld(&crate::node_runtime::GRAFT_MS),
+                                // A-F213 (lane o1, 2026-12-05): the graft's relay receive (DAG insert + the block's checks) split from the
+                                // fold and object apply after it, so a 2-4 s own-block graft under the lock names which half holds it
+                                ld(&crate::node_runtime::GRAFT_RELAY_MS),
                             );
+                            // ⛔ SOL-RAM-1 (MEASURED 2026-11-27, m23 at 8c0016c2, docs/SOLSTICE-RECEIVE-DEEP-AUDIT-20261127.md): a Solstice
+                            // node grew ~1 GB a minute (footprint 6,079 → 7,235 MB at height ~44) and no reading named the holder. Once a
+                            // produced block: the resident set beside the node's own RAM census (its three largest stores) and the
+                            // prover's program cache, so one run splits "a node store" from "a process cache" from "neither".
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: byte and entry counts of this node's own stores; no note, tag, amount or peer.
+                            // SCALE: one census walk a produced block (the census is the /ram_census route's), a constant per block.
+                            {
+                                let census = r.node().ram_census_named();
+                                let total: usize = census.iter().map(|(_, _, b)| *b).sum();
+                                let mut top = census.clone();
+                                top.sort_by(|a, b| b.2.cmp(&a.2));
+                                let top3: Vec<String> = top.iter().take(3).map(|(n, c, b)| format!("{n} {c}/{} MB", b >> 20)).collect();
+                                let (pc_bytes, pc_n) = usdm_agg::tree_ssa::program_cache_census();
+                                // PHONE-RAM-2: the fixed words and their runs, printed apart once a minute (a walk of the cache's words)
+                                {
+                                    static LAST_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let now_s = crate::node_runtime::unix_ms_now() / 1000;
+                                    if now_s.saturating_sub(LAST_RUNS.load(std::sync::atomic::Ordering::Relaxed)) >= 60 {
+                                        LAST_RUNS.store(now_s, std::sync::atomic::Ordering::Relaxed);
+                                        let (words, entries) = usdm_agg::tree_ssa::program_cache_runs();
+                                        // DIGITAL-CASH-PRIVACY-REVIEWED: program shape counts only, a function of the kinds met.
+                                        eprintln!("[mem-runs] program cache: {words} dense fixed word(s) held as {entries} row entr(ies)");
+                                    }
+                                }
+                                // ALLOC-CENSUS (2026-11-29): the allocator's own account beside the stores — `allocated` is what the
+                                // program holds, `resident` what the allocator keeps mapped; their gap is retention, never chain state.
+                                let alloc = crate::oscall::allocator_census().unwrap_or_default();
+                                eprintln!(
+                                    "[mem-attr] resident {} MB; node census {} MB ({}); program cache {} MB in {} program(s); verifier in flight {}; allocator allocated {} MB active {} MB resident {} MB retained {} MB",
+                                    crate::oscall::resident_kb().unwrap_or(0) >> 10,
+                                    total >> 20,
+                                    top3.join(", "),
+                                    pc_bytes >> 20,
+                                    pc_n,
+                                    r.preverify_inflight_count(),
+                                    alloc.allocated >> 20,
+                                    alloc.active >> 20,
+                                    alloc.resident >> 20,
+                                    alloc.retained >> 20
+                                );
+                            }
                         } else {
                             crate::node_runtime::PRODUCE_MINE_FAILS
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1315,7 +1479,19 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
                             std::sync::atomic::Ordering::Relaxed,
                         );
                     }
-                    None => std::thread::sleep(Duration::from_millis(50)),
+                    None => {
+                        // GATE-SPEAKS: which gate of `begin_produce` held the last attempt (node_runtime.rs line), every 30 s
+                        let now_s = now_unix_ms() / 30_000;
+                        if GATE_SPOKE.swap(now_s, std::sync::atomic::Ordering::Relaxed) != now_s {
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a source line number; no id, tag, amount or owner.
+                            eprintln!(
+                                "[produce] no block begun: the last gate that held it is node_runtime.rs:{} ({} slot(s) begun so far)",
+                                crate::node_runtime::BEGIN_GATE_LINE.load(std::sync::atomic::Ordering::Relaxed),
+                                crate::node_runtime::BEGIN_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(50))
+                    }
                 }
             }
         });
@@ -1368,9 +1544,9 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
             // first build wired the tick only into `main.rs`'s other serve path, and real nodes signed no lock
             // (MEASURED 2026-11-10 04:53, `locks.py`: 0 of the stake locked a payment that sat in the pool for 60 s).
             // cons: at most 9,437,192 B on disk for the table at any height (65,536 rows of 72 B, compacted), f(fixed constants).
+            // ⭐⭐ FIN-STAGE S3: the lock table and the key go to the runtime, their one owner (the tick and a lock ask sign there)
             // ⭐⭐ BOND-REDESIGN: this thread owns every worker that signs with the identity; a provision is attached live below.
-            let mut id = crate::validator::LiveIdentity::current();
-            let mut lock_guard = crate::spend_lock::LockGuard::for_node_vote_key();
+            let mut id = crate::lock_vote::attach_identity(&rt);
             // ⛔⛔ LIVE-FIN F1 (lane selfheal, 2026-11-25; docs/LIVE-FOLD-WEDGE-DEEP-AUDIT-20261125.md F1) — THE SEAT REQUEST IS
             // RE-SIGNED ON THIS PATH TOO. Under the constant chain a seat request expires (`SEAT_REQUEST_TTL_MS`, 600 s) and a node
             // that is not seated signs a fresh one (A-F114) — but that loop lived only in `main.rs`'s `run_node_runtime`, which the
@@ -1381,17 +1557,15 @@ pub fn serve_node_over_onion_mesh(node: Node, port: u16) -> std::io::Result<()> 
             // SCALE: one stale check a minute, one signature an expiry. AI RESISTANT (b): the seat door still checks the request.
             let mut last_seat_check = std::time::Instant::now();
             // the same gate as the daemon's other path: only a node that chose to bond (MONEROUSD_VALIDATOR_BOND > 0) re-signs
-            let bonds = std::env::var("MONEROUSD_VALIDATOR_BOND").ok().and_then(|s| s.trim().parse::<u128>().ok()).is_some_and(|b| b > 0);
+            let bonds = crate::penv::var("MONEROUSD_VALIDATOR_BOND").ok().and_then(|s| s.trim().parse::<u128>().ok()).is_some_and(|b| b > 0);
             loop {
                 std::thread::sleep(Duration::from_millis(200));
                 if id.moved() {
-                    id = crate::validator::LiveIdentity::current();
-                    lock_guard = crate::spend_lock::LockGuard::for_node_vote_key();
-                    rt.lock().unwrap_or_else(|e| e.into_inner()).node_mut().set_own_validator_id(crate::pqauth::pubkey_id(&id.pk));
+                    id = crate::lock_vote::attach_identity(&rt);
                     eprintln!("[validator] the provisioned identity is live on this node (no restart)");
                 }
                 let _ = crate::vote_guard::vote_tick(&rt, &mut guard, &id.pk, &id.sk);
-                let _ = crate::spend_lock::lock_tick(&rt, &mut lock_guard, &id.pk, &id.sk);
+                let _ = rt.lock().unwrap_or_else(|e| e.into_inner()).lock_tick_here();
                 if bonds && crate::params::canon_live() && last_seat_check.elapsed() >= Duration::from_secs(60) {
                     last_seat_check = std::time::Instant::now();
                     let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -1475,12 +1649,12 @@ fn arti_state_dir(port: u16) -> std::path::PathBuf {
     // `MONEROUSD_MESH_IDENTITY` names the identity SLOT explicitly, so a long-lived node (the desktop wallet's)
     // keeps ONE `.onion` for life no matter which loopback port it lands on. The port stays the default so the
     // same-host :27780/:27781 mesh below keeps distinct identities and never contends on one arti lock.
-    let slot = std::env::var("MONEROUSD_MESH_IDENTITY")
+    let slot = crate::penv::var("MONEROUSD_MESH_IDENTITY")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('.'))
         .unwrap_or_else(|| port.to_string());
-    if let Ok(d) = std::env::var("MONEROUSD_STATE_DIR") {
+    if let Ok(d) = crate::penv::var("MONEROUSD_STATE_DIR") {
         return std::path::PathBuf::from(d).join(format!("arti-{slot}"));
     }
     // iOS SANDBOX: `$HOME` is the app CONTAINER ROOT, which is NOT writable — only `Library/`, `Documents/`,
@@ -1490,7 +1664,7 @@ fn arti_state_dir(port: u16) -> std::path::PathBuf {
     // files). This is the write-permission fix that lets Tor bootstrap + the seed dial actually happen.
     #[cfg(target_os = "ios")]
     {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = crate::penv::var("HOME") {
             return std::path::PathBuf::from(home)
                 .join(format!("Library/Application Support/usdmd-arti-{slot}"));
         }

@@ -18,7 +18,7 @@
 //! that is larger, so a shallow reorg can never unwind a deposit worth more than a block reward after it minted.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::xmr_rpc::WalletRpc;
@@ -54,7 +54,9 @@ struct DepositCache {
 }
 
 fn cache() -> MutexGuard<'static, DepositCache> {
-    static CACHE: OnceLock<Mutex<DepositCache>> = OnceLock::new();
+    // ⭐ ONE CACHE PER PROCESS (lane sim-mesh, 2026-12-08): a daemon's one; in the mesh the SIMULATED process's own, so two
+    // custodians never read each other's wallet (`process_ctx::PerProcess`).
+    static CACHE: crate::process_ctx::PerProcess<Mutex<DepositCache>> = crate::process_ctx::PerProcess::new();
     let m = CACHE.get_or_init(|| Mutex::new(DepositCache::default()));
     // A poisoned lock holds a cache another thread was mid-write on; the figures inside are still this node's
     // own last reads, so the cache is taken as it stands rather than abandoned.
@@ -99,7 +101,11 @@ fn sweep_once(
     crossed: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<BTreeMap<String, (u64, u64)>, String> {
     rpc.refresh()?;
-    let incoming = rpc.incoming()?;
+    // ⭐ XMR-DEPOSIT-BOOK (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md §3 shape 4): a deposit is what this wallet still HOLDS
+    // at its payment id. A minted deposit swept into the reserve reads 0, so the minted book can let it go
+    // (`xmr_payout::XmrPayoutLane` names it swept) and a re-mint finds nothing; an unminted deposit is held frozen by every
+    // custodian (`xmr_payout::hold_unminted`), so nothing but its own mint or reclaim ever moves it.
+    let incoming = rpc.held_incoming()?;
     let mut out = BTreeMap::new();
     for a in want {
         let Some((pid, _main)) = crate::bridge::xmr_integrated_parts(a) else { continue };
@@ -132,11 +138,15 @@ fn sweep_once(
 /// every watched address's (matured, pending) stored, so every RPC / mint check stays O(1) and current. A node with
 /// no wallet-rpc sweeps nothing. Idempotent.
 pub fn start_deposit_watch() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
+    // ⭐ ONE WATCHER PER PROCESS, running AS that process (lane sim-mesh, 2026-12-08; `process_ctx`): in the mesh each simulated
+    // custodian sweeps ITS OWN wallet-rpc (its process environment names it).
+    static STARTED: crate::process_ctx::PerProcess<std::sync::atomic::AtomicBool> = crate::process_ctx::PerProcess::new();
+    if STARTED.get_or_init(|| std::sync::atomic::AtomicBool::new(false)).swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| loop {
+    let pctx = crate::process_ctx::ProcessCtx::capture();
+    std::thread::spawn(move || loop {
+        pctx.adopt(); // every pass runs as the process that started the watcher (idempotent; a daemon: no-op)
         if !cache().want.is_empty() {
             if let Some(rpc) = WalletRpc::from_env() {
                 if let Err(e) = sweep_now(&rpc) {
@@ -144,7 +154,7 @@ pub fn start_deposit_watch() {
                 }
             }
         }
-        std::thread::sleep(SWEEP_EVERY);
+        crate::process_ctx::nap(SWEEP_EVERY);
     });
 }
 
@@ -196,6 +206,35 @@ mod tests {
         assert_eq!(required_confirmations(XMR_TAIL_EMISSION_ATOMIC * 10), 10);
         assert_eq!(required_confirmations(XMR_TAIL_EMISSION_ATOMIC * 10 + 1), 11);
         assert_eq!(required_confirmations(XMR_TAIL_EMISSION_ATOMIC * 100), 100);
+    }
+
+    /// One sweep over the custody wallet on the simulated Monero: a deposit to a watched address is pending until it has its
+    /// confirmations AND three daemons agree on them, then matured (and its agreement kept, so it is asked once); a deposit to
+    /// another payment id is not the address's.
+    /// TWO-PARTY-REVIEWED: the wallet and the daemons are the simulated chain (`xmr_sim`, held to monerod by its contract pins).
+    #[test]
+    fn a_deposit_matures_only_with_its_confirmations_and_the_daemons_agreeing() {
+        let _serial = crate::xmr_sim::serial().lock().unwrap_or_else(|e| e.into_inner());
+        let world = crate::xmr_sim::install(crate::xmr_sim::SimMonero::new(0x5eed_0a7c));
+        let rpc = WalletRpc::from_env().expect("the simulated wallet");
+        let main = rpc.address().expect("the wallet's address");
+        let addr = crate::bridge::xmr_integrated_address(&main, &[0x11; 8]).expect("an integrated address");
+        let other = crate::bridge::xmr_integrated_address(&main, &[0x22; 8]).expect("another integrated address");
+        let amount = 1_000_000_000_000u64;
+        let need = required_confirmations(amount);
+        world.chain().fund(&addr, amount).expect("the depositor pays");
+        world.chain().mine(1);
+        let mut crossed = BTreeMap::new();
+        let want = vec![addr.clone(), other.clone()];
+        let seen = sweep_once(&rpc, &want, &mut crossed).expect("a sweep");
+        assert_eq!(seen.get(&addr), Some(&(0, amount)), "⛔ a deposit with one confirmation of {need} was matured");
+        assert_eq!(seen.get(&other), Some(&(0, 0)), "a deposit is only its own payment id's");
+        assert!(crossed.is_empty(), "nothing agreed yet");
+        world.chain().mine(need);
+        let seen = sweep_once(&rpc, &want, &mut crossed).expect("a sweep");
+        assert_eq!(seen.get(&addr), Some(&(amount, 0)), "with its confirmations and the daemons agreeing, the deposit is matured");
+        assert_eq!(crossed.get(&addr).map(BTreeSet::len), Some(1), "the agreed verdict is kept");
+        drop(world);
     }
 
     #[test]

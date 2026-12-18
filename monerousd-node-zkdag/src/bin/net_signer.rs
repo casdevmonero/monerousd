@@ -81,6 +81,13 @@ fn main() {
             let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
             println!("{hex} {}", usdmd_node::oli::shard_of(&k, a[2].parse().expect("shard bits")));
         }
+        // dsol-reference <out file>: the reference contract's code as hex, written to <out file>, and its height class printed —
+        // the bytes the node's pins prove (`usdm_ledger::dsol_call_tx::reference_program`), for ui-live-dsol-call to deploy
+        Some("dsol-reference") => {
+            let hex: String = usdmd_node::dsol_call_tx::reference_program().iter().map(|b| format!("{b:02x}")).collect();
+            std::fs::write(&a[1], hex).expect("the out file is writable");
+            println!("{}", usdmd_node::dsol_call_tx::REFERENCE_HEIGHT_CLASS);
+        }
         // address-match <key hex> <table hex file>: the public table's entries this key opens, each `ordinal slot`
         Some("address-match") => {
             let unhex = |h: &str| (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).expect("hex")).collect::<Vec<u8>>();
@@ -159,11 +166,13 @@ fn main() {
             let (asset, minted, deposit): (u32, u64, u64) = (a[2].parse().expect("asset"), a[3].parse().expect("minted"), a[4].parse().expect("deposit"));
             let owner = owner_of(&a[1]);
             let blind = fresh(&a[1], b"blind");
-            let tag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(asset);
-            let (carrier, cm, _) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(minted, tag, &owner.opening(), &blind).expect("an authorized amount proves");
+            // ⭐⭐ NW1-KIND-a: the node's one prove (a coin ledger's mint lays an order leaf, `peg::mint_kind_of`)
+            let (carrier, cm, _) = usdmd_node::peg::prove_wrapped_mint(minted, asset, &owner.opening(), &blind).expect("an authorized amount proves");
             let delta = usdmd_node::peg::PegLedger::mint_delta_commit(u128::from(minted), blind);
+            // ⭐ MINT-CLAIM (A-F216): every mint names a slot tag; a rig depositor's is a canonical digest from its seed text
+            let slot_tag = usdmd_node::spend_frontier::leaf_to_cm_bytes(fresh(&a[1], b"slot-tag"));
             println!(
-                r#"{{"asset_id":{asset},"deposit_id":"{}","deposit_value":{deposit},"mint":{minted},"note_payload":"{}","reserve_address":"{}","mint_carrier_hex":"{}","delta_commit":"{}","d_blind_hex":"{}","note_clue_hex":"{}","cm_hex":"{}"}}"#,
+                r#"{{"asset_id":{asset},"deposit_id":"{}","deposit_value":{deposit},"mint":{minted},"note_payload":"{}","reserve_address":"{}","mint_carrier_hex":"{}","delta_commit":"{}","d_blind_hex":"{}","note_clue_hex":"{}","slot_tag_hex":"{}","cm_hex":"{}"}}"#,
                 hexs(&usdmd_node::peg::deposit_id_for_reserve_address(&a[5])),
                 hexs(&note_of(cm)),
                 a[5],
@@ -171,6 +180,7 @@ fn main() {
                 hexs(&usdmd_node::spend_frontier::leaf_to_cm_bytes(delta)),
                 hexs(&usdmd_node::spend_frontier::digest_to_lane_bytes(&blind)),
                 hexs(&clue(&a[1], 0)),
+                hexs(&slot_tag),
                 hexs(&usdmd_node::spend_frontier::leaf_to_cm_bytes(cm)),
             );
         }
@@ -195,7 +205,7 @@ fn main() {
                 out0_opening: fresh(&a[1], format!("out0-{out0}").as_bytes()),
                 out1_value: minted - out0,
                 out1_opening: fresh(&a[1], format!("out1-{out0}").as_bytes()),
-                asset: wr::wrapped_asset_tag_u32(asset),
+                asset: wr::wrapped_asset_tag_u32(asset), epoch: 0,
             };
             let leaf = wr::asset_spend_input_leaf(&w).expect("the input opens");
             let (validity, cms, nf, lc) = wr::prove_asset_spend_validity_carrier_bytes(&w).expect("an honest transfer proves");

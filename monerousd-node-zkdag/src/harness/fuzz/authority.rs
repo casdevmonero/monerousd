@@ -90,8 +90,15 @@ pub const AUTHORITY_MANIFEST: &[(&str, Authority)] = &[
     // nodes, a joiner having booted later; unclassified, the census read it as a chain-derived field that differed.
     ("deep_fork_sweep_n", Authority::LocalCache),
     ("outside_dag_since", Authority::LocalCache),
+    // A-F161 (lane o1 2026-11-29): the unplaced-row sweep's timing map and its cursor — when THIS process first saw a row with no
+    // ordinal whose block its DAG no longer holds, and where its next page starts. A cold replayer starts both empty and
+    // releases the same rows one keep_depth later; no chain value reads either.
+    ("unplaced_row_since", Authority::LocalCache),
+    ("unplaced_row_cursor", Authority::LocalCache),
     // Z2 (lane funds 2026-10-27): a test-only override of the measured mesh size — this node's own knob, never a chain value.
     ("mesh_size_override_for_test", Authority::LocalCache),
+    // A-F143 (lane eco 2026-12-08): the device's record budget, read from its own environment at start — the owner's knob.
+    ("record_budget_mb", Authority::LocalCache),
     ("relay", Authority::ChainDerived),
     ("mempool", Authority::LocalCache),
     ("validators", Authority::ChainDerived),
@@ -231,6 +238,8 @@ pub const AUTHORITY_MANIFEST: &[(&str, Authority)] = &[
     ("reserve_solvency_hold", Authority::LocalCache),
     // §19.5a: the same F6 hold for Monero's ledger, set from THIS custodian's own Monero wallet balance — local by definition.
     ("xmr_reserve_solvency_hold", Authority::LocalCache),
+    // A-F319: the same F6 hold for every other coin, set from THIS custodian's own source for that coin — local by definition.
+    ("coin_reserve_solvency_holds", Authority::LocalCache),
     // A bounded ring of custody leaf members this node has seen announced.
     ("custody_leaf_ring", Authority::LocalCache),
     // DB-121x. Its own writer doc is explicit: "CACHE-ONLY: a mirror of the custodians' wallets' own
@@ -441,10 +450,15 @@ pub const AUTHORITY_MANIFEST: &[(&str, Authority)] = &[
     // history — the mirror of `custodian_opening_seal`; the chain decides the commitment (`peg`), never these.
     ("custodian_paid_seal", Authority::LocalCache),
     ("custodian_paid_history", Authority::LocalCache),
+    // A-F227: a `Class::EpochKeyRedeal` the fold applies REPLACES this custodian's share of that dealer's seed with its
+    // re-dealt share (the old one no longer verifies against the dealer's record). It is still LocalCache, for the same reason as below.
     // §BR-9a: this custodian's own epoch seed shares, captured from each `Class::EpochKeyDeal` the fold applies — its private
     // key material, the mirror of a share sealed to it on the chain. The chain decides the epoch key (`peg.epoch_keys`);
     // no door reads these as authority over a peer, and no other node can hold them.
     ("epoch_seed_shares", Authority::LocalCache),
+    // A-F227: the seeds this custodian dealt, kept until its rounds are released so it can re-deal them to custody bonded
+    // since. Its own key material, like its shares: the chain decides the key and the roster, and no door reads these.
+    ("epoch_dealt_seeds", Authority::LocalCache),
     ("unapplied_shell_floor", Authority::LocalCache),
     ("unapplied_shell_ceiling", Authority::LocalCache),
     ("unapplied_shell_count", Authority::LocalCache),
@@ -523,7 +537,7 @@ pub const AUTHORITY_MANIFEST: &[(&str, Authority)] = &[
     // against. A cache: the anchors themselves are chain state (`peg.epoch_anchors`); a restart refills this at the next one.
     ("epoch_anchor_frontier", Authority::LocalCache),
     // §19.5b: this custodian's rewind ring for its Monero-ledger opening (the native ring's twin) — its private witness.
-    ("xmr_opening_history", Authority::LocalCache),
+    ("wrapped_opening_history", Authority::LocalCache),
     ("fold_checkpoint", Authority::LocalCache),
     // A PUBLICATION QUEUE (DB-266): caught conflicting votes waiting to be paired and published as evidence. The
     // slashing it leads to moves only when a block carries the evidence. Its doc says: "A publication queue, not state."
@@ -568,6 +582,12 @@ pub const AUTHORITY_MANIFEST: &[(&str, Authority)] = &[
     ("vault_key_coin_view", Authority::LocalCache),
     // …and of whether ITS current Monero wallet holds the whole reserve its opening counts (the same kind of reading).
     ("xmr_reserve_whole", Authority::LocalCache),
+    // …and A-F334: whether ITS ETH, SOL and ZEC lanes read nothing under each replaced key (the same kind of reading, deciding
+    // only whether this custodian signs that key's retire).
+    ("replaced_coin_view", Authority::LocalCache),
+    // …and A-F252: whether ITS open Monero wallet is not the set's recorded one (a reading of its own wallet folder that
+    // decides only what this node serves as a deposit address).
+    ("xmr_custody_wallet_lost", Authority::LocalCache),
     // DB-274 P4b — the fold's before-image journal of the peg ledger and its floor: an UNDO log for a fold reorg, never
     // read as the chain's state (the ledger it restores is the chain-derived one).
     ("objects_fold_journal", Authority::LocalCache),

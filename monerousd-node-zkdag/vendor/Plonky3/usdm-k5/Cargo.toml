@@ -1,0 +1,31 @@
+# Copyright (c) 2026, The MoneroUSD Protocol
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file is an original work of the MoneroUSD Protocol, a post-quantum GHOSTDAG block-DAG
+# zero-knowledge confidential-value protocol. It is NOT part of the Monero Project. Licensed under
+# the Apache License, Version 2.0; see the LICENSE and NOTICE files at the repository root.
+
+[package]
+name = "usdm-k5"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2021"
+description = "K5 (money received while its owner is away never expires): the one-time Module-LWE key a payer derives from a payee's address, and the committee's linear encryption of a note key from Shamir shares (docs/LATE-UPDATE-FUNDS-DEEP-AUDIT-20261202.md §K5 v2)."
+publish = false
+
+[lib]
+name = "usdm_k5"
+
+[dependencies]
+# SHAKE (FIPS 202) from RustCrypto's sha3 at the version BOTH lockfiles already hold (the node's and Plonky3's: 0.10.9), so the
+# node can depend on this crate with no new crate in its build channel (xof.rs; the switch from tiny-keccak changed no byte)
+sha3 = "0.10.9"
+# the chain's Poseidon2 linear layers, applied by each member to its own shares (poseidon_mpc); no constants are copied here
+p3-field = { workspace = true }
+p3-koala-bear = { workspace = true }
+p3-poseidon2 = { workspace = true }
+
+[dev-dependencies]
+# the pin builds the chain's own permutation from its seed and compares (poseidon_mpc tests)
+rand = { workspace = true, features = ["sys_rng"] }
+p3-symmetric = { workspace = true }

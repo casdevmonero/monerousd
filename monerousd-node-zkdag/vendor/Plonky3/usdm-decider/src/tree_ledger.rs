@@ -34,7 +34,7 @@ use crate::hiding_decider::{Ea4, Fa4};
 use crate::poseidon2_compress::{Digest, DIGEST_LANES};
 use crate::settlement_delta::{
     chain_table_of, ledger_published_vals, note_ledger_bind, rows_digest_of, tie_run, LedgerPublished, LedgerRow,
-    DELTA_TUPLE_VALS, LEDGER_ABS_CLOCK, LEDGER_ROWS,
+    DELTA_TUPLE_VALS, LEDGER_ABS_CLOCK, LEDGER_ABS_EPOCH, LEDGER_ROWS,
 };
 use crate::slot_ledger as sl;
 use crate::whir_rec_block::{ColumnTieSpec, CrossTieSpec, CLOCK_LE_WIDTH, PUBLIC_BIND_TABLE};
@@ -49,32 +49,47 @@ const TL_CLOCK: usize = TL_EXT + sl::SL_EXT_COLS;
 pub const TL_STEP_COLS: usize = TL_CLOCK + CLOCK_LE_WIDTH;
 /// Where a step row's PUBLISHED block starts — what another statement's joint tie names (`tag_ledger::note_tags_tie`).
 pub const TL_PUB: usize = TL_EXT + sl::SL_PUB;
-/// The tuple's LAST digest, which no law reads (the absorbed digests and the clock are read): laid zero and forced zero.
-const TL_UNREAD_DIGEST: usize = DELTA_TUPLE_VALS / DIGEST_LANES - 1;
-const _: () = assert!(sl::ABS_DIGESTS <= LEDGER_ABS_CLOCK && LEDGER_ABS_CLOCK < TL_UNREAD_DIGEST);
+/// ⭐ PERFECT-CHAIN B4 — the tuple's LAST digest is the EPOCH its spend's gate proved the tag for (`LEDGER_ABS_EPOCH`): on a
+/// spend row it is the block's stated epoch's words, on a cover row zero, so no cell of the row is free (it was the one
+/// unread digest, forced zero, before B4 gave every gate an epoch).
+const _: () = assert!(sl::ABS_DIGESTS <= LEDGER_ABS_CLOCK && LEDGER_ABS_CLOCK < LEDGER_ABS_EPOCH && LEDGER_ABS_EPOCH == DELTA_TUPLE_VALS / DIGEST_LANES - 1);
 
 /// The tree ledger's constraint, per table.
 pub enum TreeLedgerAir {
-    Step { seed_commit: [Ea4; DIGEST_LANES], block_clock: Ea4, gamma: Ea4 },
+    Step { seed_commit: [Ea4; DIGEST_LANES], block_clock: Ea4, block_epoch: [Ea4; DIGEST_LANES], gamma: Ea4 },
     Chain(crate::sponge_chain_air::SpongeChainConstraint),
 }
 
 impl TreeLedgerAir {
     /// The step row's residuals, generic over the field its row lives in (V2 (b) piece 3: `gate_trace::Sym` traces this
     /// body into the program the tree runs in circuit; the `Ea4` instantiation is the production body).
-    pub(crate) fn step_residuals<E: crate::gate_trace::GateAlg>(local: &Row<'_, E>, seed_commit: &[E; DIGEST_LANES], block_clock: E) -> Vec<E> {
+    pub(crate) fn step_residuals<E: crate::gate_trace::GateAlg>(
+        local: &Row<'_, E>,
+        seed_commit: &[E; DIGEST_LANES],
+        block_clock: E,
+        block_epoch: &[E; DIGEST_LANES],
+    ) -> Vec<E> {
         let mut rs: Vec<E> = Vec::new();
         let abs = |k: usize, c: usize| local[k * DIGEST_LANES + c];
         sl::push_slot_ledger_laws(&mut rs, local, TL_EXT, &abs, seed_commit);
         // the clock law on every row (spend or cover), as `LedgerDeltaAir`: the absorbed clock is at or before the block's,
         // and its digest is the canonical four limbs
         crate::whir_rec_block::push_clock_le(&mut rs, local, TL_CLOCK, abs(LEDGER_ABS_CLOCK, 0), block_clock);
+        // ⭐⭐ SC9-FEE-COMMIT: lanes 1..=FEE_CM_LANES of a SPEND row's clock digest are its carrier's fee commitment; a cover row's
+        // stay zero (one spelling, degree 2); the lanes past them zero always. A-F235: in the TREE form nothing reads a spend
+        // row's lanes (B8 publishes no clock digest; the fee is bound in the payment's own leaf), so they are declared free
+        // in `free_columns` below. Only the BOUND ledger ties the whole tuple to the carrier's transcript.
+        let s = local[TL_EXT + sl::SL_IS_SPEND];
         for c in 1..DIGEST_LANES {
-            rs.push(abs(LEDGER_ABS_CLOCK, c));
+            if c <= crate::whir_rec_block::FEE_CM_LANES {
+                rs.push((E::ONE - s) * abs(LEDGER_ABS_CLOCK, c));
+            } else {
+                rs.push(abs(LEDGER_ABS_CLOCK, c));
+            }
         }
-        // the one unread tuple digest is zero, so no cell of the row is free
+        // ⭐ B4 — THE EPOCH LAW: a spend row's epoch digest is the block's stated epoch, a cover row's zero (`s` the spend bit)
         for c in 0..DIGEST_LANES {
-            rs.push(abs(TL_UNREAD_DIGEST, c));
+            rs.push(abs(LEDGER_ABS_EPOCH, c) - s * block_epoch[c]);
         }
         rs
     }
@@ -89,10 +104,10 @@ impl AirConstraint for TreeLedgerAir {
     }
     fn eval(&self, local: &Row<'_>, at: &dyn Fn(usize, &[Ea4]) -> Ea4, x: &[Ea4]) -> Ea4 {
         match self {
-            Self::Step { seed_commit, block_clock, gamma } => {
+            Self::Step { seed_commit, block_clock, block_epoch, gamma } => {
                 let mut acc = Ea4::ZERO;
                 let mut gp = Ea4::ONE;
-                for r in Self::step_residuals(local, seed_commit, *block_clock) {
+                for r in Self::step_residuals(local, seed_commit, *block_clock, block_epoch) {
                     acc += gp * r;
                     gp *= *gamma;
                 }
@@ -103,7 +118,7 @@ impl AirConstraint for TreeLedgerAir {
     }
     fn residuals(&self, local: &Row<'_>, at: &dyn Fn(usize, &[Ea4]) -> Ea4, x: &[Ea4]) -> Vec<Ea4> {
         match self {
-            Self::Step { seed_commit, block_clock, .. } => Self::step_residuals(local, seed_commit, *block_clock),
+            Self::Step { seed_commit, block_clock, block_epoch, .. } => Self::step_residuals(local, seed_commit, *block_clock, block_epoch),
             Self::Chain(c) => c.residuals(local, at, x),
         }
     }
@@ -116,9 +131,22 @@ impl AirConstraint for TreeLedgerAir {
             Self::Chain(c) => c.eval_base(local, at, x),
         }
     }
+    /// ⛔ A-F235 (lane eco, 2026-12-06): a SPEND row's clock-digest lanes 1..=FEE_CM_LANES (columns 49..=55) are declared,
+    /// because the tree form reads them nowhere. They hold the carrier's fee commitment (SC9-FEE-COMMIT). The bound ledger
+    /// ties the whole tuple to the carrier's transcript (`LedgerDeltaAir::free_columns`, the cross tie). The TREE ledger
+    /// ties only the PUBLISHED cells (B8, `SL_PUB`) to its chain and the chain to the bind (`ties`), and B8 publishes no
+    /// clock digest. The step laws read lane 0 (the clock law) and force these lanes to zero on a cover row only. So on a
+    /// spend row nothing the verifier checks depends on them: a prover's choice there changes no published cell, no rows
+    /// digest and no bind. The fee itself is bound where it is proven, in the payment's own leaf (gate J,
+    /// `whir_rec_block::PaymentClass`). MEASURED: the free-witness census refused columns [49..=55] on a real tree ledger
+    /// with spend rows (`node::vault_pins::bridge_cover_…`, its first run on the shipped ledger). The comment above the
+    /// lanes said "the door ties" them, but the tree door ties published cells only: a doc-code mismatch, found here.
     fn free_columns(&self) -> Option<Vec<usize>> {
         match self {
-            Self::Step { .. } => Some(Vec::new()),
+            Self::Step { .. } => {
+                let clock = crate::settlement_delta::LEDGER_ABS_CLOCK * DIGEST_LANES;
+                Some((clock + 1..=clock + crate::whir_rec_block::FEE_CM_LANES).collect())
+            }
             Self::Chain(c) => c.free_columns(),
         }
     }
@@ -141,12 +169,13 @@ fn e8(d: &Digest) -> [Ea4; DIGEST_LANES] {
 }
 
 /// The constraint for table `t` at batching scalar `gamma`.
-fn make(seed_commit: [Ea4; DIGEST_LANES], block_clock_h: u64) -> impl Fn(usize, Ea4) -> TreeLedgerAir + Clone {
+fn make(seed_commit: [Ea4; DIGEST_LANES], block_clock_h: u64, block_epoch_n: u64) -> impl Fn(usize, Ea4) -> TreeLedgerAir + Clone {
     let chain = crate::sponge_chain_air::make_constraint_with_seed(crate::committed_air::COMMITTED_AIR_SEED, Fa4::ZERO);
     let block_clock = crate::whir_rec_block::clock_const(block_clock_h);
+    let block_epoch = e8(&crate::whir_rec_block::epoch_words(block_epoch_n));
     move |t: usize, gamma: Ea4| {
         if t == TL_STEP {
-            TreeLedgerAir::Step { seed_commit, block_clock, gamma }
+            TreeLedgerAir::Step { seed_commit, block_clock, block_epoch, gamma }
         } else {
             TreeLedgerAir::Chain(chain(gamma))
         }
@@ -196,7 +225,7 @@ fn shapes() -> Option<Vec<(usize, usize)>> {
 #[must_use]
 pub fn tree_ledger_plan(onr_len: usize, dsr_len: usize) -> Option<TreeLedgerPlan> {
     let shapes = shapes()?;
-    let mk = make([Ea4::ZERO; DIGEST_LANES], 0);
+    let mk = make([Ea4::ZERO; DIGEST_LANES], 0, 0);
     let sets: Vec<Vec<usize>> = shapes.iter().enumerate().map(|(t, &(_, w))| crate::air_zerocheck::shifted_set(&mk(t, Ea4::ZERO), w)).collect();
     let degrees: Vec<usize> = shapes.iter().enumerate().map(|(t, &(nv, _))| mk(t, Ea4::ZERO).degree(nv)).collect();
     let (cross, cols) = ties(onr_len, dsr_len)?;
@@ -225,7 +254,35 @@ pub fn lay_tree_ledger(
     del_set_root: &[Fa4],
     seed: Digest,
     block_clock_h: u64,
+    block_epoch: u64,
 ) -> Option<(crate::light_batch_merge::LaidStatement<'static>, Vec<LedgerPublished>, Vec<Fa4>)> {
+    let laid = checked_tree_rows(pbs, rows, seed, block_clock_h, block_epoch)?;
+    let step: Vec<Vec<Fa4>> = (0..TL_STEP_COLS).map(|c| laid.iter().map(|(r, _)| r[c]).collect()).collect();
+    let published: Vec<LedgerPublished> = laid.iter().map(|x| x.1).collect();
+    let pvals: Vec<Vec<Fa4>> = published.iter().map(ledger_published_vals).collect();
+    let chain = chain_table_of(&pvals)?;
+    let rows_digest = rows_digest_of(&pvals, LEDGER_ROWS, DELTA_TUPLE_VALS)?;
+    let seed_commit = sl::seed_commit_native(seed);
+    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h, block_epoch);
+    let (cross, cols) = ties(output_notes_root.len(), del_set_root.len())?;
+    let mk = make(e8(&seed_commit), block_clock_h, block_epoch);
+    let statement = crate::light_batch_merge::LaidStatement {
+        tables: vec![step, chain],
+        make: Box::new(move |t, e| -> crate::light_batch_merge::BoxedConstraint<'static> { Box::new(mk(t, e)) }),
+        buses: Vec::new(),
+        cross,
+        cols,
+        joint: Vec::new(),
+        bind,
+    };
+    Some((statement, published, rows_digest))
+}
+
+// Both consumers run every row check, including the clock and epoch checks,
+// before taking the same ordered publication. No state persists between calls.
+fn checked_tree_rows(
+    pbs: &[Vec<Fa4>], rows: &[LedgerRow], seed: Digest, block_clock_h: u64, block_epoch: u64,
+) -> Option<Vec<(Vec<Fa4>, LedgerPublished)>> {
     use p3_field::PrimeField64;
     if pbs.is_empty() || rows.len() != LEDGER_ROWS || pbs.iter().any(|pb| pb.len() != 1 + DELTA_TUPLE_VALS) {
         return None;
@@ -249,8 +306,33 @@ pub fn lay_tree_ledger(
         let abs: [Digest; sl::ABS_DIGESTS] = core::array::from_fn(|k| digest_at(pb, k));
         let clock = crate::whir_rec_block::clock_of_lanes(&digest_at(pb, LEDGER_ABS_CLOCK))?;
         let mut row = vec![Fa4::ZERO; TL_STEP_COLS];
-        // the tuple: its read digests as the carrier binds them; the unread digest stays zero
-        row[..TL_UNREAD_DIGEST * DIGEST_LANES].copy_from_slice(&pb[1..1 + TL_UNREAD_DIGEST * DIGEST_LANES]);
+        // the tuple: its read digests as the carrier binds them; ⭐ B4 the epoch digest is the block's on a spend row (a carrier
+        // that proved its tag for another epoch is unstateable here) and zero on a cover row
+        row[..LEDGER_ABS_EPOCH * DIGEST_LANES].copy_from_slice(&pb[1..1 + LEDGER_ABS_EPOCH * DIGEST_LANES]);
+        // ⛔ LEDGER-COVER-CLOCK (lane speed5-b4, 2026-11-27): a COVER row carries its clock and nothing of spend 0's tuple. It took
+        // `pbs[0]`'s digests whole, and since SC9-FEE-COMMIT a spend's clock digest carries its fee commitment in lanes
+        // 1..=FEE_CM_LANES, which the cover row's law forces to zero (`TreeLedgerAir::step_residuals`: `(1 − s)·abs(CLOCK, c)`).
+        // So every ledger with a stated spend laid a witness that broke that law, and the light prove made a proof no verifier
+        // accepts. MEASURED (the m23 rig, `light_batch_merge::violations`): step-table rows 32.. (the cover rows) broke law 1178 of
+        // 1193, the first fee lane, and every padded block's ledger was refused by its own producer. A cover row's other tuple cells
+        // are read only through `s · abs` (zero on a cover row), so zero is their one value. Lane 0 of the clock stays: the clock law
+        // reads it. The published rows and the bind do not read these cells, so the statement is unchanged.
+        if r.spend_of.is_none() {
+            for (i, v) in row[..LEDGER_ABS_EPOCH * DIGEST_LANES].iter_mut().enumerate() {
+                if i != LEDGER_ABS_CLOCK * DIGEST_LANES {
+                    *v = Fa4::ZERO;
+                }
+            }
+        }
+        if r.spend_of.is_some() {
+            let ew = crate::whir_rec_block::epoch_words(block_epoch);
+            if digest_at(pb, LEDGER_ABS_EPOCH) != ew {
+                return None;
+            }
+            for c in 0..DIGEST_LANES {
+                row[LEDGER_ABS_EPOCH * DIGEST_LANES + c] = Fa4::from_u64(ew[c]);
+            }
+        }
         let p = sl::lay_slot_ledger_row(&mut row, TL_EXT, &abs, &r.witness);
         crate::whir_rec_block::fill_clock_le(&mut row, TL_CLOCK, clock, block_clock_h)?;
         laid.push((row, p));
@@ -259,25 +341,49 @@ pub fn lay_tree_ledger(
     if laid.windows(2).any(|w| w[0].1[sl::PUB_TAG0] == w[1].1[sl::PUB_TAG0]) {
         return None;
     }
-    let step: Vec<Vec<Fa4>> = (0..TL_STEP_COLS).map(|c| laid.iter().map(|(r, _)| r[c]).collect()).collect();
-    let published: Vec<LedgerPublished> = laid.iter().map(|x| x.1).collect();
-    let pvals: Vec<Vec<Fa4>> = published.iter().map(ledger_published_vals).collect();
-    let chain = chain_table_of(&pvals)?;
-    let rows_digest = rows_digest_of(&pvals, LEDGER_ROWS, DELTA_TUPLE_VALS)?;
-    let seed_commit = sl::seed_commit_native(seed);
-    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h);
-    let (cross, cols) = ties(output_notes_root.len(), del_set_root.len())?;
-    let mk = make(e8(&seed_commit), block_clock_h);
-    let statement = crate::light_batch_merge::LaidStatement {
-        tables: vec![step, chain],
-        make: Box::new(move |t, e| -> crate::light_batch_merge::BoxedConstraint<'static> { Box::new(mk(t, e)) }),
-        buses: Vec::new(),
-        cross,
-        cols,
-        joint: Vec::new(),
-        bind,
-    };
-    Some((statement, published, rows_digest))
+    Some(laid)
+}
+
+/// The bound simulator seals the published rows itself. Check the fixed
+/// table shape and ties, without materializing unused proof columns per block.
+#[cfg(any(test, feature = "test-support"))]
+pub fn published_for_bound_ledger(
+    pbs: &[Vec<Fa4>], rows: &[LedgerRow], seed: Digest, block_clock_h: u64, block_epoch: u64,
+    output_notes_root: &[Fa4], del_set_root: &[Fa4],
+) -> Option<Vec<LedgerPublished>> {
+    let laid = checked_tree_rows(pbs, rows, seed, block_clock_h, block_epoch)?;
+    shapes()?;
+    ties(output_notes_root.len(), del_set_root.len())?;
+    Some(laid.into_iter().map(|(_, published)| published).collect())
+}
+
+#[test]
+fn bound_ledger_publication_matches_the_producer() {
+    use crate::settlement_delta::plan_ledger_rows;
+    let seed = [42u64; DIGEST_LANES];
+    let root = [Fa4::ONE; DIGEST_LANES];
+    let filing = |a: &Digest, b: &Digest| Some(crate::nullifier_insert_air::poseidon_pair_native(*a, *b));
+    for count in [1, 2, LEDGER_ROWS] {
+        let rows = plan_ledger_rows(seed, count, &[], &[], &filing).expect("synthetic row plan");
+        let mut pbs = vec![vec![Fa4::ZERO; 1 + DELTA_TUPLE_VALS]; count];
+        for (i, pb) in pbs.iter_mut().enumerate() {
+            pb[1 + sl::ABS_NULLIFIER * DIGEST_LANES] = Fa4::from_u64(i as u64 + 1);
+        }
+        let compare = |p: &[Vec<Fa4>], s, epoch| {
+            let full = lay_tree_ledger(p, &rows, Fa4::ONE, &root, &root, s, 0, epoch).map(|(_, published, _)| published);
+            let fast = published_for_bound_ledger(p, &rows, s, 0, epoch, &root, &root);
+            assert_eq!(full, fast);
+            fast.is_some()
+        };
+        assert!(compare(&pbs, seed, 0));
+        assert!(!compare(&pbs, [1; DIGEST_LANES], 0));
+        assert!(!compare(&pbs, seed, 1));
+        assert!(!compare(&[], seed, 0));
+        pbs[0][1 + LEDGER_ABS_CLOCK * DIGEST_LANES] = Fa4::ONE;
+        assert!(!compare(&pbs, seed, 0));
+        pbs[0].pop();
+        assert!(!compare(&pbs, seed, 0));
+    }
 }
 
 /// PEER — the tree ledger's statement as the verifier builds it from the block alone (the published list it carries).
@@ -289,6 +395,7 @@ pub fn tree_ledger_stated(
     seed_commit: Digest,
     published: &[LedgerPublished],
     block_clock_h: u64,
+    block_epoch: u64,
 ) -> Option<crate::light_batch_merge::StatedStatement<'static>> {
     if published.len() != LEDGER_ROWS || !crate::settlement_delta::ledger_list_is_canonical(published) {
         return None;
@@ -296,8 +403,8 @@ pub fn tree_ledger_stated(
     let pvals: Vec<Vec<Fa4>> = published.iter().map(ledger_published_vals).collect();
     let rows_digest = rows_digest_of(&pvals, LEDGER_ROWS, DELTA_TUPLE_VALS)?;
     let (cross, cols) = ties(output_notes_root.len(), del_set_root.len())?;
-    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h);
-    let mk = make(e8(&seed_commit), block_clock_h);
+    let bind = note_ledger_bind(domain, output_notes_root, del_set_root, &rows_digest, &seed_commit, block_clock_h, block_epoch);
+    let mk = make(e8(&seed_commit), block_clock_h, block_epoch);
     Some(crate::light_batch_merge::StatedStatement {
         make: Box::new(move |t, e| -> crate::light_batch_merge::BoxedConstraint<'static> { Box::new(mk(t, e)) }),
         cross,
@@ -319,8 +426,9 @@ pub fn prove_tree_ledger(
     del_set_root: &[Fa4],
     seed: Digest,
     block_clock_h: u64,
+    block_epoch: u64,
 ) -> Option<(Vec<u8>, Vec<LedgerPublished>, Vec<Fa4>)> {
-    let (st, published, rows_digest) = lay_tree_ledger(pbs, rows, domain, output_notes_root, del_set_root, seed, block_clock_h)?;
+    let (st, published, rows_digest) = lay_tree_ledger(pbs, rows, domain, output_notes_root, del_set_root, seed, block_clock_h, block_epoch)?;
     let laid_shapes: Vec<(usize, usize)> =
         st.tables.iter().map(|t| (t.first().map_or(0, Vec::len).trailing_zeros() as usize, t.len())).collect();
     if Some(laid_shapes) != shapes() {
@@ -340,8 +448,9 @@ pub fn verify_tree_ledger(
     seed_commit: Digest,
     published: &[LedgerPublished],
     block_clock_h: u64,
+    block_epoch: u64,
 ) -> bool {
-    match tree_ledger_stated(domain, output_notes_root, del_set_root, seed_commit, published, block_clock_h) {
+    match tree_ledger_stated(domain, output_notes_root, del_set_root, seed_commit, published, block_clock_h, block_epoch) {
         Some(st) => crate::light_batch_merge::verify_joined(bytes, vec![st]),
         None => false,
     }

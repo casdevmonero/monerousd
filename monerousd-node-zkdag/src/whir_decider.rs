@@ -31,11 +31,8 @@ use crate::hash::Hash32;
 use p3_field::PrimeCharacteristicRing;
 use usdm_decider::air_zerocheck::AirConstraint;
 use usdm_decider::hiding_decider::{Ea4, Fa4};
-use usdm_decider::{
-    prove_air_direct_light_decider_selfcontained_bytes,
-    verify_air_direct_light_decider_selfcontained_bytes,
-    verify_spend_carrier_bytes,
-};
+use usdm_decider::committed_air::{prove_air_blinded_bytes, verify_air_blinded_bytes};
+use usdm_decider::verify_spend_carrier_bytes;
 
 /// The production [`ConsensusVerifier`] on the canonical whole-chain WHIR light decider
 /// (`usdm_decider::whole_chain`) — the ONE adopt-gate implementation network-wide, so a bundle served by
@@ -138,23 +135,38 @@ pub fn pqspend_direct_verify_carrier(carrier: &[u8]) -> Option<Vec<u8>> {
     Some(Vec::new())
 }
 
-/// Startup health check on the pure-Rust WHIR direct light decider: prove→verify a real BOOLEANITY AIR
-/// (`x·(x−1) = 0` on a 0/1 column) end-to-end. `true` ⇒ the prover+verifier are sound on this build (a
-/// non-boolean column would fail the zerocheck → false); `false` ⇒ the engine is broken and the node must
-/// not trust the verify gate.
+/// Startup health check on the engine the spend door verifies with: prove→verify a real BOOLEANITY AIR
+/// (`x·(x−1) = 0` on a 0/1 column) end-to-end, and see the same proof with one byte changed REFUSED. `true` ⇒ the
+/// prover and verifier work on this build and the verifier is not a yes-machine; `false` ⇒ the engine is broken and
+/// the node must not trust the verify gate.
+///
+/// ⛔ A-F152 / A-F57 (lane eco, 2026-12-08): this checked the DIRECT light decider (`verify_air_direct_light_decider_*`),
+/// whose masked sumcheck drops its final target (`whir pcs::hiding::verify_hvzk`) and opens no commitment, so it
+/// verified an engine no door uses and one that binds nothing. The spend door verifies with the COMMITTED engine
+/// (`verify_spend_carrier_bytes` → `committed_air::verify_air_blinded_bytes`, whir_rec_block.rs:5392), so the health
+/// check runs that engine; this was the node's only production reach into the unbound one.
 pub fn decider_selftest() -> bool {
-    // A minimal REAL row-local AIR: booleanity of column 0 over a 32-row 0/1 trace (height = 2^5, the
-    // carrier convention — the direct engine's folding needs height ≥ 2^folding, so 4 rows is too small).
+    let Some(proof) = selftest_proof() else {
+        return false;
+    };
+    let make = |gamma: Ea4| BooleanityGate { gamma };
+    let ok = verify_air_blinded_bytes(&proof, make, &[], SELFTEST_SHAPE);
+    let mut bad = proof;
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    ok && !verify_air_blinded_bytes(&bad, make, &[], SELFTEST_SHAPE)
+}
+
+/// The laid shape of the self-test trace: one column of 32 rows (height 2^5, the carrier convention).
+const SELFTEST_SHAPE: (usize, usize) = (5, 1);
+
+/// The self-test's proof on the committed engine: booleanity of one 32-row 0/1 column. `None` when the prover fails
+/// (no OS entropy for the blinding, which the committed prover refuses to work without).
+fn selftest_proof() -> Option<Vec<u8>> {
     let col0: Vec<Fa4> = (0..32u64)
         .map(|i| if i % 2 == 0 { Fa4::ZERO } else { Fa4::ONE })
         .collect();
-    let cols: Vec<Vec<Fa4>> = vec![col0];
-    let make = |gamma: Ea4| BooleanityGate { gamma };
-    let proof = match prove_air_direct_light_decider_selfcontained_bytes(cols, make, &[]) {
-        Some(p) => p,
-        None => return false,
-    };
-    verify_air_direct_light_decider_selfcontained_bytes(&proof, make, &[], (5, 1))
+    prove_air_blinded_bytes(vec![col0], |gamma: Ea4| BooleanityGate { gamma }, &[])
 }
 
 /// A minimal ROW-LOCAL booleanity constraint `γ·(x·(x−1))` on column 0 — the honest self-test AIR

@@ -1441,7 +1441,7 @@ mod weld_cost_probe {
             &crate::whir_rec_block::to_f(&nf),
             &crate::whir_rec_block::to_f(&commit),
             &crate::whir_rec_block::to_f(&crate::whir_rec_block::test_clue_digest(0)),
-            &crate::whir_rec_block::to_f(&crate::whir_rec_block::spend_tag1(&w)),
+            &crate::whir_rec_block::to_f(&crate::whir_rec_block::spend_tag1(&w)), &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)),
         );
         (bytes, bundle, pb)
     }

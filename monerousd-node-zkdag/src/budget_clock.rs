@@ -344,9 +344,11 @@ impl<T: Send + 'static> OffLockJob<T> {
         let (tx, rx) = std::sync::mpsc::channel();
         let done = register_spawn();
         let (entropy, freeze) = (fork_entropy(), FROZEN.with(Cell::get)); // a replayable node's worker replays too
+        let inherited = capture_worker_inherit(); // a per-thread arm a higher crate registered (the simulator's tree double)
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                apply_worker_inherit(inherited);
                 seed_entropy_this_thread(entropy);
                 freeze_this_thread(freeze);
                 let c0 = charged_cpu_us();
@@ -371,9 +373,11 @@ impl<T: Send + 'static> OffLockJob<T> {
         let (tx, rx) = std::sync::mpsc::channel();
         let done = register_spawn();
         let (entropy, freeze) = (fork_entropy(), FROZEN.with(Cell::get)); // a replayable node's worker replays too
+        let inherited = capture_worker_inherit(); // a per-thread arm a higher crate registered (the simulator's tree double)
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                apply_worker_inherit(inherited);
                 seed_entropy_this_thread(entropy);
                 freeze_this_thread(freeze);
                 let c0 = charged_cpu_us();
@@ -405,9 +409,11 @@ impl<T: Send + 'static> OffLockJob<T> {
         let (tx, rx) = std::sync::mpsc::channel();
         let done = register_spawn();
         let (entropy, freeze) = (fork_entropy(), FROZEN.with(Cell::get)); // a replayable node's worker replays too
+        let inherited = capture_worker_inherit(); // a per-thread arm a higher crate registered (the simulator's tree double)
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                apply_worker_inherit(inherited);
                 seed_entropy_this_thread(entropy);
                 freeze_this_thread(freeze);
                 let (out, held_us) = alone_us(f);
@@ -697,5 +703,28 @@ mod off_lock_job_tests {
              (one Poseidon2 permutation, ≥ 50 ns)"
         );
         assert!(charged >= phantom / 1_000, "the charge clock ({charged} µs) carries the hits' charge ({} µs)", phantom / 1_000);
+    }
+}
+
+/// ⭐ WORKER INHERITANCE — a per-thread arm a HIGHER crate registers so a worker this module spawns takes its spawner's value.
+/// This crate is the lowest layer (it cannot name usdm-agg); the simulator registers the bound tree double's arm
+/// (`usdm_agg::tree_ssa::{sim_double_armed, arm_sim_double}`, `NetSim::with_band_double`) and every off-lock job spawned by
+/// [`OffLockJob::spawn`], [`OffLockJob::spawn_with_declared_cost`] or [`OffLockJob::spawn_on_cores`] then judges the tree as
+/// its spawner does. Nothing registers it outside a simulation, so a production spawn reads `None` and applies nothing.
+/// What it holds: two function pointers, set once a process (code, not state); it never grows.
+static WORKER_INHERIT: std::sync::OnceLock<(fn() -> bool, fn(bool))> = std::sync::OnceLock::new();
+
+/// Register the per-thread arm workers inherit (first registration wins; the simulator registers the same pair every time).
+pub fn register_worker_inherit(capture: fn() -> bool, apply: fn(bool)) {
+    let _ = WORKER_INHERIT.set((capture, apply));
+}
+
+pub fn capture_worker_inherit() -> Option<bool> {
+    WORKER_INHERIT.get().map(|(capture, _)| capture())
+}
+
+pub fn apply_worker_inherit(v: Option<bool>) {
+    if let (Some(v), Some((_, apply))) = (v, WORKER_INHERIT.get()) {
+        apply(v);
     }
 }

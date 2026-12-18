@@ -25,6 +25,7 @@
 //! minimal JSON writer keep the node's dependency surface (and compile) small. Binds 127.0.0.1 ONLY
 //! (loopback, Pillar-1: no metadata leaves the box); the P2P mesh ([`crate::net`]) is onion-only + separate.
 
+use usdm_node_core::deposit_watch::DepositWatch;
 use crate::fixed::FixedBytes;
 use crate::mempool::PqTx;
 use crate::node_runtime::NodeRuntime;
@@ -33,6 +34,7 @@ use crate::transport::CellTransport;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+pub use usdm_node_core::rpc_http::*; // the items the core needs from this file live below it (rpc_http_base.rs)
 
 /// Bind a loopback [`TcpListener`] with `SO_REUSEADDR` so a RESTARTED node RECLAIMS its own port from a
 /// `TIME_WAIT` socket a just-killed prior instance left behind. Plain `TcpListener::bind` omits `SO_REUSEADDR`,
@@ -65,6 +67,9 @@ pub fn reusable_tcp_listener(host: &str, port: u16) -> std::io::Result<TcpListen
 pub fn start_watchers() {
     crate::btc_watch::start_deposit_watch();
     crate::xmr_watch::start_deposit_watch();
+    crate::eth_watch::start_deposit_watch(); // B3-E3c: idle until this node names an Ethereum source and watches an address
+    crate::sol_watch::start_deposit_watch(); // B4-ROW: idle until this node names a Solana source and watches an account
+    crate::zec_watch::start_deposit_watch(); // B5-WATCH: idle until this node names its Zcash view (zec-light) and watches a deposit
 }
 
 /// Serve the loopback HTTP RPC on `127.0.0.1:port`, driving the shared running [`NodeRuntime`]. Blocks
@@ -105,16 +110,35 @@ const RPC_WORKERS: usize = 32;
 const RPC_QUEUE: usize = 512;
 const RPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Bind the published view once at listener startup. The listener and its runtime
+/// share one snapshot, even when several simulated peers run in this process.
+pub(crate) struct RpcEndpoint<T: CellTransport> {
+    rt: Arc<Mutex<NodeRuntime<T>>>,
+    view: Arc<LiveRpc>,
+}
+
+impl<T: CellTransport> RpcEndpoint<T> {
+    pub(crate) fn new(rt: Arc<Mutex<NodeRuntime<T>>>) -> Self {
+        let view = rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).live_rpc.clone();
+        Self { rt, view }
+    }
+}
+
 fn rpc_pool<T: CellTransport + Send + 'static>(rt: Arc<Mutex<NodeRuntime<T>>>) -> std::sync::mpsc::SyncSender<TcpStream> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(RPC_QUEUE);
     let rx = Arc::new(Mutex::new(rx));
+    let watched = Arc::downgrade(&rt);
+    if let Err(e) = std::thread::Builder::new().name("rpc-inflight".into()).spawn(move || inflight_watch(&INFLIGHT, &watched, INFLIGHT_EVERY)) {
+        eprintln!("[rpc-inflight] ⛔ the in-flight watch did not start ({e}); the server answers as before, unwatched");
+    }
+    let endpoint = Arc::new(RpcEndpoint::new(rt));
     for i in 0..RPC_WORKERS {
-        let (rx, rt) = (Arc::clone(&rx), Arc::clone(&rt));
+        let (rx, endpoint) = (Arc::clone(&rx), Arc::clone(&endpoint));
         let spawned = std::thread::Builder::new().name(format!("rpc-{i}")).spawn(move || loop {
             let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
             match next {
                 Ok(s) => {
-                    if let Err(e) = handle_conn(s, &rt) {
+                    if let Err(e) = handle_conn(s, &endpoint) {
                         if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut {
                             eprintln!("[rpc-pool] a connection ended with {e}");
                         }
@@ -128,6 +152,159 @@ fn rpc_pool<T: CellTransport + Send + 'static>(rt: Arc<Mutex<NodeRuntime<T>>>) -
         }
     }
     tx
+}
+
+/// ⛔ RPC-INFLIGHT (lane eco, 2026-12-08) — A WORKER THAT NEVER RETURNS IS NAMED WHILE IT STANDS. MEASURED (lap 19R, fd27 a5a76a46c,
+/// rig eco-nsw25, `ui-live-native-swaps`): node 0 kept producing and folding blocks, yet from its log line 2,907 to its end every
+/// connection was answered `[rpc-pool] the queue holds 512 connections` (19,655 lines) and no `[rpc-wait]` line was written again:
+/// all [`RPC_WORKERS`] workers had entered a route and none came back, the wallet read DEGRADED 1,449 times and its swap never
+/// reached the node. `[rpc-wait]` is written when an answer is MADE, so a route that never answers said nothing, and the run could
+/// not tell a worker starving on the runtime lock from a worker held inside a route by something else.
+/// So each answer being made is registered here ([`inflight_enter`], left by its guard's drop however the answer ends), and a
+/// watch thread ([`inflight_watch`]) names, once per [`INFLIGHT_EVERY`], every route a worker has stood inside past
+/// [`INFLIGHT_STUCK`], with whether the runtime lock can be taken at that moment ([`lock_wait_ms`], bounded by
+/// [`INFLIGHT_LOCK_PROBE`]): taken at once means the workers wait on something else inside the route; not taken in the bound means
+/// they wait on the lock. BORROWED: PostgreSQL's `pg_stat_activity` (what each backend is doing and since when) and Bitcoin Core's
+/// RPC `getrpcinfo` (`active_commands` with their durations).
+/// SCALE: the registry holds at most one entry per worker ([`RPC_WORKERS`], a constant), whatever the users or the height; the
+/// watch writes at most one line per [`INFLIGHT_EVERY`] and only while a worker stands past [`INFLIGHT_STUCK`]. NOTHING HALTS: the
+/// watch takes the runtime lock only by `try_lock` inside its bound, so it can never be the one that waits for ever; it ends when the
+/// runtime is gone (the pool's workers ended). PRIVACY (DIGITAL-CASH-PRIVACY-REVIEWED): a route's path is printed only when it is a
+/// short literal of letters, `_` and `/` ([`inflight_path`]); anything carrying a digit or other text (an id, a query) is never
+/// printed. AI RESISTANT (b): code; it decides nothing, it names.
+const INFLIGHT_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an answer stands inside its route before the watch names it.
+const INFLIGHT_STUCK: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most the watch waits to see whether the runtime lock can be taken.
+const INFLIGHT_LOCK_PROBE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The answers being made now: a counter for the next entry's id, and each entry's id, printable path and start.
+struct Inflight {
+    next: u64,
+    live: Vec<(u64, String, std::time::Instant)>,
+}
+
+static INFLIGHT: Mutex<Inflight> = Mutex::new(Inflight { next: 0, live: Vec::new() });
+
+/// An answer's place in the registry, left when it is dropped (the answer made, or the worker unwound).
+struct InflightGuard<'a> {
+    reg: &'a Mutex<Inflight>,
+    id: u64,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut r = self.reg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        r.live.retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+/// What the watch may print of a request's path: the path without its query when it is a literal of at most 40 letters, `_` and
+/// `/`; otherwise a fixed word, so an id, a number or a caller's free text never reaches the log.
+fn inflight_path(path: &str) -> String {
+    let p = path.split('?').next().unwrap_or("");
+    if !p.is_empty() && p.len() <= 40 && p.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == '/') {
+        p.to_string()
+    } else {
+        "(a path not printed)".to_string()
+    }
+}
+
+/// Register an answer being made on `path` since `at` in `reg`; it stays registered until the guard drops.
+fn inflight_enter<'a>(reg: &'a Mutex<Inflight>, path: &str, at: std::time::Instant) -> InflightGuard<'a> {
+    let mut r = reg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = r.next;
+    r.next = r.next.wrapping_add(1);
+    r.live.push((id, inflight_path(path), at));
+    InflightGuard { reg, id }
+}
+
+/// The routes answers have stood inside for at least `older` at `now`: each printable path, how many stand in it and the oldest's
+/// seconds, the most crowded first.
+fn inflight_stuck(reg: &Mutex<Inflight>, now: std::time::Instant, older: std::time::Duration) -> Vec<(String, usize, u64)> {
+    let r = reg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut by: Vec<(String, usize, u64)> = Vec::new();
+    for (_, path, at) in &r.live {
+        let age = now.saturating_duration_since(*at);
+        if age < older {
+            continue;
+        }
+        match by.iter_mut().find(|(p, _, _)| p == path) {
+            Some(e) => {
+                e.1 += 1;
+                e.2 = e.2.max(age.as_secs());
+            }
+            None => by.push((path.clone(), 1, age.as_secs())),
+        }
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    by
+}
+
+/// Try immediately, then allow a short update to finish. Return the acquired
+/// guard itself so the caller reads exactly the state it acquired. No page,
+/// cursor or retry state survives the request. A long update returns busy,
+/// a failed writer remains unavailable. The budget measures actual worker time.
+fn try_lock_within<M>(
+    m: &Mutex<M>,
+    bound: std::time::Duration,
+    interval: std::time::Duration,
+) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, M>> {
+    use std::sync::TryLockError::WouldBlock;
+    let start = std::time::Instant::now();
+    let mut result = m.try_lock();
+    while matches!(result, Err(WouldBlock)) {
+        let left = bound.saturating_sub(start.elapsed());
+        if left.is_zero() || interval.is_zero() { break; }
+        std::thread::sleep(interval.min(left));
+        if start.elapsed() >= bound { break; }
+        result = m.try_lock();
+    }
+    result
+}
+
+/// How many milliseconds `m` took to take, by `try_lock` every 10 ms, or `None` when it was not taken within `bound`.
+fn lock_wait_ms<M>(m: &Mutex<M>, bound: std::time::Duration) -> Option<u128> {
+    let t0 = std::time::Instant::now();
+    match try_lock_within(m, bound, std::time::Duration::from_millis(10)) {
+        Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => Some(t0.elapsed().as_millis()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The `[rpc-inflight]` line for `stuck` (from [`inflight_stuck`]) of `workers` workers, with the runtime lock's probe.
+fn inflight_line(stuck: &[(String, usize, u64)], workers: usize, lock_ms: Option<u128>, bound: std::time::Duration) -> String {
+    let n: usize = stuck.iter().map(|s| s.1).sum();
+    let routes: Vec<String> = stuck.iter().map(|(p, k, oldest)| format!("{p} ×{k} (oldest {oldest} s)")).collect();
+    let lock = match lock_ms {
+        Some(ms) => format!("the runtime lock was taken in {ms} ms now, so these wait inside their routes, not on it"),
+        None => format!("the runtime lock was not taken in {} ms now, so these wait on it", bound.as_millis()),
+    };
+    format!("[rpc-inflight] ⛔ {n} of {workers} worker(s) stand inside a route past {} s: {}; {lock}", INFLIGHT_STUCK.as_secs(), routes.join(" · "))
+}
+
+/// One look of the watch at `now`: `None` when the runtime is gone (the watch ends), `Some(None)` when no answer stands past
+/// [`INFLIGHT_STUCK`], else the line to print.
+fn inflight_step<M>(reg: &Mutex<Inflight>, rt: &std::sync::Weak<Mutex<M>>, now: std::time::Instant) -> Option<Option<String>> {
+    let rt = rt.upgrade()?;
+    let stuck = inflight_stuck(reg, now, INFLIGHT_STUCK);
+    if stuck.is_empty() {
+        return Some(None);
+    }
+    let lock_ms = lock_wait_ms(&rt, INFLIGHT_LOCK_PROBE);
+    Some(Some(inflight_line(&stuck, RPC_WORKERS, lock_ms, INFLIGHT_LOCK_PROBE)))
+}
+
+/// The watch: one look every `every` ([`inflight_step`]) until the runtime is gone.
+fn inflight_watch<M>(reg: &Mutex<Inflight>, rt: &std::sync::Weak<Mutex<M>>, every: std::time::Duration) {
+    loop {
+        match inflight_step(reg, rt, std::time::Instant::now()) {
+            None => return,
+            Some(Some(line)) => eprintln!("{line}"),
+            Some(None) => {}
+        }
+        crate::process_ctx::nap(every);
+    }
 }
 
 /// One accepted connection to the pool, with its read and write bounded; past the queue's depth it is answered `503` and closed.
@@ -148,6 +325,15 @@ fn hand_to_pool(pool: &std::sync::mpsc::SyncSender<TcpStream>, s: TcpStream) {
 fn owner_clue_field(body: &str) -> Option<Vec<u8>> {
     let clue = json_str_field(body, "note_clue_hex").and_then(|h| hex_decode(&h))?;
     (!clue.is_empty() && clue.len() <= crate::peg_in_tx::OWNER_CLUE_MAX).then_some(clue)
+}
+
+/// ⭐⭐ MINT-CLAIM (A-F216) — a mint request's SLOT TAG (`slot_tag_hex`, 32 bytes, a canonical digest): the requesting wallet's
+/// device-slot claim `N_d` when it claims a slot by this mint, a random canonical digest when its slot is decided. A request
+/// with none, or with bytes no claim could be, is refused at the door (the object's decode refuses it on every node too).
+fn mint_slot_tag_field(body: &str) -> Option<[u8; 32]> {
+    let b = json_str_field(body, "slot_tag_hex").and_then(|h| hex_decode(&h))?;
+    let t: [u8; 32] = b.as_slice().try_into().ok()?;
+    crate::peg::mint_slot_tag_is_canonical(&t).then_some(t)
 }
 
 /// ⭐ DB-273 §19 — THE OWNERS OF AN OBJECT'S NOTES, IN THE OBJECT'S ORDER: the one clue-list codec's records
@@ -231,7 +417,7 @@ pub fn serve_listener_for_harness<T: CellTransport + Send + 'static>(
 
 pub(crate) fn handle_conn<T: CellTransport>(
     mut s: TcpStream,
-    rt: &Arc<Mutex<NodeRuntime<T>>>,
+    endpoint: &RpcEndpoint<T>,
 ) -> std::io::Result<()> {
     let (method, path, body, from) = match read_request(&mut s) {
         Some(r) => r,
@@ -245,8 +431,148 @@ pub(crate) fn handle_conn<T: CellTransport>(
             return write_response(&mut s, 403, &format!("{{\"status\":\"FORBIDDEN\",\"error\":\"{why}\"}}"), None);
         }
     };
-    let (code, json) = route(rt, &method, &path, &body);
+    // ⭐ A-F213f [rpc-wait] (lane eco, 2026-12-07): what a caller WAITS for its answer, measured at the one door every request
+    // passes (the runtime lock it queues on, and the route's own work). It names which routes a person waits on while the own-block
+    // graft holds the lock, so the batch that moves reads and sends off the lock is built from a measurement
+    // (docs/AF213-FOLD-OFF-LOCK-DEEP-AUDIT-20261206.md §A-F213f, item 3); the own-block graft line stays printed for the producer's pace.
+    // DIGITAL-CASH-PRIVACY-REVIEWED: the route's PATH only, every route being a fixed literal (`route` matches whole paths), never its
+    // query or body, so a which-item never reaches a log; a path no route serves is printed as "(no route)". Bound: one line per
+    // answer slower than RPC_WAIT_LOG_MS, a constant.
+    let t0 = std::time::Instant::now();
+    let _inflight = inflight_enter(&INFLIGHT, &path, t0); // RPC-INFLIGHT: left when this answer is made, however it ends
+    let (code, json) = route_with_snapshot(&endpoint.rt, Some(endpoint.view.as_ref()), &method, &path, &body);
+    if let Some(line) = rpc_wait_line(&method, &path, code, t0.elapsed().as_millis()) {
+        eprintln!("{line}");
+    }
     write_response(&mut s, code, &json, cors.as_deref())
+}
+
+/// The slowest answer [`handle_conn`] does not log as `[rpc-wait]`: half the A-F213 census bound (2,000 ms), so a run's log names every
+/// answer the census could count and the ones approaching it.
+const RPC_WAIT_LOG_MS: u128 = 1_000;
+
+/// The `[rpc-wait]` line for one answer that took `waited` ms, or none below [`RPC_WAIT_LOG_MS`]: the method, the route's path with
+/// its query cut off, the wait and the status; a path no route serves (404) is "(no route)", so a caller's free text never reaches
+/// the log.
+fn rpc_wait_line(method: &str, path: &str, code: u16, waited: u128) -> Option<String> {
+    if waited < RPC_WAIT_LOG_MS {
+        return None;
+    }
+    let named = if code == 404 { "(no route)" } else { path.split('?').next().unwrap_or("") };
+    Some(format!("[rpc-wait] {method} {named} {waited} ms (status {code})"))
+}
+
+#[cfg(test)]
+mod rpc_wait_tests {
+    // TWO-PARTY-REVIEWED: a pure formatter of this node's own log line; the second side is pay_lib's census, which reads it from
+    // a real node's log on the rig.
+    #[test]
+    fn rpc_wait_names_a_slow_route_by_its_path_alone() {
+        assert_eq!(super::rpc_wait_line("POST", "/submit_pq_tx", 200, 999), None, "an answer under the bound is not logged");
+        assert_eq!(
+            super::rpc_wait_line("GET", "/wallet_scan?bucket=ab12&from=7", 200, 2_195).as_deref(),
+            Some("[rpc-wait] GET /wallet_scan 2195 ms (status 200)"),
+            "the path alone, never the query"
+        );
+        assert_eq!(
+            super::rpc_wait_line("GET", "/note/deadbeef", 404, 1_000).as_deref(),
+            Some("[rpc-wait] GET (no route) 1000 ms (status 404)"),
+            "a path no route serves is never printed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rpc_inflight_tests {
+    // TWO-PARTY-REVIEWED: a registry and a log line of this node's own RPC server, read by no peer; the second side is the rig run that
+    // reads the line from a real node's log (ui-live-native-swaps, whose stuck workers it exists to name).
+    use super::{inflight_enter, inflight_line, inflight_path, inflight_step, inflight_stuck, inflight_watch, lock_wait_ms, Inflight};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn reg() -> Mutex<Inflight> {
+        Mutex::new(Inflight { next: 0, live: Vec::new() })
+    }
+
+    /// ⛔ RPC-INFLIGHT: an answer standing inside its route past the bound is named with its route and age while it stands, and is
+    /// gone once it is made. RED before: nothing registered an answer, so a worker that never returned was named by nothing.
+    #[test]
+    fn rpc_inflight_an_answer_standing_past_the_bound_is_named_and_leaves_when_made() {
+        let r = reg();
+        let t0 = Instant::now();
+        let a = inflight_enter(&r, "/defi_book", t0);
+        let b = inflight_enter(&r, "/defi_book?pair=0", t0 + Duration::from_secs(5));
+        let c = inflight_enter(&r, "/get_info", t0 + Duration::from_secs(50));
+        let stuck = inflight_stuck(&r, t0 + Duration::from_secs(60), Duration::from_secs(30));
+        assert_eq!(stuck, vec![("/defi_book".to_string(), 2, 60)], "⛔ the two old answers are not named by route with the oldest age");
+        drop(a);
+        drop(b);
+        assert!(inflight_stuck(&r, t0 + Duration::from_secs(60), Duration::from_secs(30)).is_empty(), "⛔ an answer made stays named");
+        drop(c);
+        assert!(r.lock().unwrap_or_else(std::sync::PoisonError::into_inner).live.is_empty(), "⛔ the registry outlives its answers");
+    }
+
+    #[test]
+    fn canonical_page_waits_for_a_short_update_and_never_reads_an_unfinished_page() {
+        use std::sync::TryLockError;
+        let page = Mutex::new(1u64);
+        let (started, held) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut data = page.lock().unwrap();
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(4));
+                *data = 2;
+            });
+            held.recv_timeout(Duration::from_secs(1)).unwrap();
+            let fresh = super::try_lock_within(&page, Duration::from_millis(150), Duration::from_millis(1));
+            assert_eq!(fresh.as_deref().ok(), Some(&2));
+        });
+        let _held = page.lock().unwrap();
+        assert!(matches!(super::try_lock_within(&page, Duration::from_millis(16), Duration::from_millis(1)),
+                         Err(TryLockError::WouldBlock)));
+    }
+
+    /// The probe tells a free lock from a held one within its bound, and the line says which.
+    #[test]
+    fn rpc_inflight_the_lock_probe_tells_a_free_lock_from_a_held_one() {
+        let m = Mutex::new(0u8);
+        assert!(lock_wait_ms(&m, Duration::from_millis(200)).is_some_and(|ms| ms < 200), "a free lock is taken at once");
+        let held = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(lock_wait_ms(&m, Duration::from_millis(50)), None, "⛔ a held lock read as free: the probe would mislead the run");
+        drop(held);
+        let stuck = vec![("/defi_book".to_string(), 32, 412)];
+        let free = inflight_line(&stuck, 32, Some(3), Duration::from_secs(10));
+        assert!(free.contains("32 of 32") && free.contains("/defi_book ×32 (oldest 412 s)") && free.contains("not on it"), "{free}");
+        let held = inflight_line(&stuck, 32, None, Duration::from_secs(10));
+        assert!(held.contains("was not taken in 10000 ms") && held.contains("wait on it"), "{held}");
+    }
+
+    /// No id, number or free text of a request reaches the line: only a short literal path.
+    #[test]
+    fn rpc_inflight_prints_a_literal_route_only() {
+        assert_eq!(inflight_path("/canon/window"), "/canon/window");
+        assert_eq!(inflight_path("/defi_book?pair=3"), "/defi_book", "the query is cut");
+        assert_eq!(inflight_path("/note/deadbeef00"), "(a path not printed)", "⛔ a path with a digit reached the log");
+        assert_eq!(inflight_path(&format!("/{}", "a".repeat(64))), "(a path not printed)", "⛔ a long path reached the log");
+    }
+
+    /// The watch names a stuck answer once a look, says nothing while none stands, and ends when the runtime is gone.
+    #[test]
+    fn rpc_inflight_the_watch_names_stuck_answers_and_ends_with_its_runtime() {
+        let r = reg();
+        let rt = Arc::new(Mutex::new(0u8));
+        let weak = Arc::downgrade(&rt);
+        let now = Instant::now();
+        assert_eq!(inflight_step(&r, &weak, now), Some(None), "nothing stands: nothing is said");
+        let g = inflight_enter(&r, "/submit_defi_order", now);
+        let line = inflight_step(&r, &weak, now + Duration::from_secs(31)).flatten().expect("⛔ a worker standing 31 s was not named");
+        assert!(line.contains("/submit_defi_order ×1 (oldest 31 s)") && line.contains("not on it"), "{line}");
+        drop(g);
+        drop(rt);
+        assert_eq!(inflight_step(&r, &weak, now), None, "⛔ the watch outlives the runtime it watches");
+        inflight_watch(&r, &weak, Duration::from_millis(1)); // returns: the runtime is gone
+    }
 }
 
 /// Map a parsed request to a response rendered as JSON, against the LIVE running node. Kept pure over
@@ -254,6 +580,16 @@ pub(crate) fn handle_conn<T: CellTransport>(
 /// module — `db350_cm_ask_privacy_tests` — drives a wallet's exact requests through it).
 pub(crate) fn route<T: CellTransport>(
     rt: &Arc<Mutex<NodeRuntime<T>>>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    route_with_snapshot(rt, None, method, path, body)
+}
+
+fn route_with_snapshot<T: CellTransport>(
+    rt: &Arc<Mutex<NodeRuntime<T>>>,
+    snapshot: Option<&LiveRpc>,
     method: &str,
     path: &str,
     body: &str,
@@ -328,7 +664,8 @@ pub(crate) fn route<T: CellTransport>(
         // Page width fixed at 96 newest blocks — a display page over the DAG's own O(1) retention.
         // Each row also carries the header's `work` (lane timewarp, 2026-11-15): the DAA target each block was mined at, a
         // consensus-public header field every peer already holds, so a real-node check can verify on the live chain that the
-        // target never moves past `miner::DAA_CLAMP` per block and that stamps keep to median-time-past (the time-warp row).
+        // target never RISES past `miner::DAA_CLAMP` per block (A-F145: the clamp is one-way; a fall is the relief rule's, by
+        // design) and that stamps keep to median-time-past (the time-warp row).
         // A decimal string: a u128 does not fit a JSON number exactly. DIGITAL-CASH-PRIVACY-REVIEWED: work is the header's
         // public difficulty, the same for every block of a window; it names no transaction, value or person.
         ("GET", "/dag_recent") | ("POST", "/dag_recent") => {
@@ -441,6 +778,7 @@ pub(crate) fn route<T: CellTransport>(
                         nullifier: limbs4(body, "nullifier")?,
                         leaf_commit: limbs4(body, "leaf_commit")?,
                         payout_cm: limbs4(body, "payout_cm")?,
+                        tag_epoch: json_num_field(body, "tag_epoch")?,
                     },
                     maker_bytes: json_str_field(body, "maker_bytes_hex")
                         .and_then(|h| hex_decode(&h))?,
@@ -454,12 +792,20 @@ pub(crate) fn route<T: CellTransport>(
                     // ⛔ DB-150 — AN ORDER WITHOUT ITS MEMBERSHIP CROSS-BIND CAN NEVER SETTLE, so it is
                     // refused at the post rather than discovered at the fill. Only the maker can build
                     // the proof that their own input note is in this chain's note frontier.
-                    membership_carrier: json_str_field(body, "membership_carrier_hex")
-                        .and_then(|h| hex_decode(&h))
-                        .filter(|c| !c.is_empty())?,
-                    membership_tip: json_str_field(body, "membership_tip_hex")
-                        .and_then(|h| hex_decode(&h))
-                        .filter(|t| crate::node::Node::membership_endpoint_len_ok(t.len()))?,
+                    // ⛔ NAMES-CANON-DEX (2026-11-27): under the constant chain the maker's leg is its absence wrapper (this call's
+                    // `canon_absence_hex`, relayed and held for takers below); the wallet sends no member leg, so the fields are optional
+                    membership_carrier: if crate::params::canon_live() {
+                        json_str_field(body, "membership_carrier_hex").and_then(|h| hex_decode(&h)).unwrap_or_default()
+                    } else {
+                        json_str_field(body, "membership_carrier_hex").and_then(|h| hex_decode(&h)).filter(|c| !c.is_empty())?
+                    },
+                    membership_tip: if crate::params::canon_live() {
+                        json_str_field(body, "membership_tip_hex").and_then(|h| hex_decode(&h)).unwrap_or_default()
+                    } else {
+                        json_str_field(body, "membership_tip_hex")
+                            .and_then(|h| hex_decode(&h))
+                            .filter(|t| crate::node::Node::membership_endpoint_len_ok(t.len()))?
+                    },
                     // ⭐ DB-273 §19.6 L3: the MAKER's payout owner (its OLI clue), chosen by the maker and carried by the
                     // order. A post without one is BAD_REQUEST: its payout would be filed for nobody.
                     payout_clue: json_str_field(body, "payout_clue_hex")
@@ -504,8 +850,13 @@ pub(crate) fn route<T: CellTransport>(
                 }
                 _ => return (422, err_json("MEMBERSHIP_REFUSED")),
             }
+            // ⭐ A-F114 (audit D3, 2026-11-22): the maker's leg, whose absence wrapper the post carries: relayed to every node and
+            // held there (`canon_held_wrappers`), so a taker's wallet reads it from its own node and its fill carries both legs'
+            // wrappers (the pool reads one a leg). The order post itself stays wrapper-free: it is a block-carried object.
+            let maker_leg = (crate::spend_frontier::leaf_to_cm_bytes(order.maker.nullifier), order.maker.leaf_commit);
             match g.node_mut().post_order(order) {
                 Ok(level) => {
+                    g.relay_spender_wrappers(&[maker_leg]);
                     // ⭐⭐⭐ AN ORDER THAT RESTS ON ONE NODE MUST REACH THE MESH. Without this the book is
                     // NODE-LOCAL and a maker is only visible to takers who happened to pick the same node
                     // — not an exchange, and a decentralization break (your ability to trade would depend
@@ -614,11 +965,14 @@ pub(crate) fn route<T: CellTransport>(
                 let hex4 = |v: &crate::spend_frontier::Digest4| -> String {
                     hex_encode(&crate::spend_frontier::leaf_to_cm_bytes(*v))
                 };
+                // ⭐ PERFECT-CHAIN B4: the epoch the maker's half states (its nullifier is the lot note's tag for it): a fill
+                // states the same one for both halves, so a taker builds only against an order of its own open epoch
                 items.push(format!(
-                    "{{\"lot\":{},\"pay_b\":{},\"expires_at_height\":{},\"nullifier\":\"{}\",\"leaf_commit\":\"{}\",\"payout_cm\":\"{}\",\"maker_bytes_hex\":\"{}\",\"payout_note_hex\":\"{}\",\"membership_carrier_hex\":\"{}\",\"membership_tip_hex\":\"{}\",\"payout_clue_hex\":\"{}\"}}",
+                    "{{\"lot\":{},\"pay_b\":{},\"expires_at_height\":{},\"tag_epoch\":{},\"nullifier\":\"{}\",\"leaf_commit\":\"{}\",\"payout_cm\":\"{}\",\"maker_bytes_hex\":\"{}\",\"payout_note_hex\":\"{}\",\"membership_carrier_hex\":\"{}\",\"membership_tip_hex\":\"{}\",\"payout_clue_hex\":\"{}\"}}",
                     o.terms.lot,
                     o.terms.pay_b,
                     o.terms.expires_at_height,
+                    o.maker.tag_epoch,
                     hex4(&o.maker.nullifier),
                     hex4(&o.maker.leaf_commit),
                     hex4(&o.maker.payout_cm),
@@ -722,12 +1076,14 @@ pub(crate) fn route<T: CellTransport>(
                     nullifier: limbs4(body, "maker_nullifier")?,
                     leaf_commit: limbs4(body, "maker_leaf_commit")?,
                     payout_cm: limbs4(body, "maker_payout_cm")?,
+                    tag_epoch: json_num_field(body, "tag_epoch")?,
                 };
                 let taker = usdm_decider::whir_rec_block::TakerHalfPublic {
                     nullifier: limbs4(body, "taker_nullifier")?,
                     leaf_commit: limbs4(body, "taker_leaf_commit")?,
                     change_cm: limbs4(body, "taker_change_cm")?,
                     payout_cm: limbs4(body, "taker_payout_cm")?,
+                    tag_epoch: json_num_field(body, "tag_epoch")?,
                 };
                 let terms = usdm_decider::whir_rec_block::OrderTerms {
                     lot: json_num_field(body, "lot")?,
@@ -796,6 +1152,7 @@ pub(crate) fn route<T: CellTransport>(
                     &mc, &maker, &tc, &taker, &terms, &m_note, &t_note, &c_note,
                     [maker_clue, t_payout_clue, t_change_clue],
                     [maker_bind, taker_bind],
+                    json_num_field(body, "tag_epoch").unwrap_or(0),
                 )
             };
             use crate::node::OrderFillOutcome as O;
@@ -895,10 +1252,11 @@ pub(crate) fn route<T: CellTransport>(
                             nullifier: b32("fee_nullifier")?,
                             leaf_commit: b32("fee_leaf_commit")?,
                             carrier: hx("fee_carrier_hex")?,
-                            membership_carrier: hx("fee_membership_carrier_hex")?,
-                            membership_tip: hx("fee_membership_tip_hex")?,
+                            membership_carrier: if crate::params::canon_live() { hx("fee_membership_carrier_hex").unwrap_or_default() } else { hx("fee_membership_carrier_hex")? }, // NAMES-CANON: no member leg under the switch
+                            membership_tip: if crate::params::canon_live() { hx("fee_membership_tip_hex").unwrap_or_default() } else { hx("fee_membership_tip_hex")? }, // NAMES-CANON: no member leg under the switch
                             change_note: hx("fee_change_note_hex")?,
                             change_clue: hx("fee_change_clue_hex")?,
+                            tag_epoch: json_num_field(body, "tag_epoch")?,
                         }
                     },
                     // §12.6: the picture's own bytes, when the creator puts them on the chain. Its rules are the
@@ -1219,7 +1577,8 @@ pub(crate) fn route<T: CellTransport>(
                     nullifier: nf,
                     leaf_commit: limbs4(body, "leaf_commit")?,
                     validity_carrier: blob(body, "validity_carrier")?,
-                    membership_carrier: blob(body, "membership_carrier")?,
+                    // BOND-LEG-RETIRED: under the constant chain the wallet sends no member leg (its wrapper rides `canon_absence_hex`)
+                    membership_carrier: if crate::params::canon_live() { blob(body, "membership_carrier").unwrap_or_default() } else { blob(body, "membership_carrier")? },
                     member_tuple: blob(body, "member_tuple").unwrap_or_default(), // §19: the member leg's tuple
                     named_record: json_num_field(body, "named_record")?,
                     tip_prev: limbs4(body, "tip_prev")?,
@@ -1227,6 +1586,7 @@ pub(crate) fn route<T: CellTransport>(
                     tip_acc: limbs4(body, "tip_acc")?,
                     owner_clues,
                     slot_tag: json_str_field(body, "slot_tag").and_then(|s| hex_decode(&s)).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()),
+                    tag_epoch: json_num_field(body, "tag_epoch")?,
                 })
             })();
             let Some(t) = parsed else {
@@ -1240,6 +1600,10 @@ pub(crate) fn route<T: CellTransport>(
             }
             let outcome = {
                 let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                // BOND-LEG-RETIRED: the call's absence wrapper is what the door checks under the constant chain (`canon_leg_holds`)
+                if let Some(w) = crate::canon_chain::spender_wrappers() {
+                    g.node_mut().canon_hold_wrappers(t.nullifier, w);
+                }
                 g.node_mut().execute_asset_spend(&t)
             };
             use crate::node::AssetSpendOutcome as A;
@@ -1268,6 +1632,25 @@ apply on this node alone — the double-spend shape — so it is refused outrigh
                 ),
             }
         }
+        ("GET", "/custody_header") | ("POST", "/custody_header") => {
+            // ⛔⛔ SAT-BOND-CARRIES-CUSTODY (lane o1, 2026-12-01; A-F185): this node's own PUBLIC custody keys — the reserve points its validator
+            // key derives (`bridge::node_own_bridge_custody`) and the encapsulation key it opens sealed requests with
+            // (`bridge::node_own_custody_kem`), the same two a boot seat request reads — for the wallet whose identity this node runs to
+            // carry in its SAT bond, so the bond seats keys with its weight. DIGITAL-CASH-PRIVACY-REVIEWED: public keys a seat publishes on
+            // chain anyway; no secret, note, amount or holder. A node holding no validator key answers 503 and no bond can be built against it.
+            match (crate::bridge::node_own_bridge_custody(), crate::bridge::node_own_custody_kem()) {
+                (Some((secp33, ed32)), Some((kem_ek, _dk))) if !secp33.is_empty() && !kem_ek.is_empty() => (
+                    200,
+                    format!(
+                        "{{\"status\":\"OK\",\"custody_secp33_hex\":\"{}\",\"custody_ed32_hex\":\"{}\",\"custody_kem_ek_hex\":\"{}\"}}",
+                        hex_encode(&secp33),
+                        hex_encode(&ed32),
+                        hex_encode(&kem_ek)
+                    ),
+                ),
+                _ => (503, "{\"status\":\"NO_CUSTODY_KEYS\"}".to_string()),
+            }
+        }
         ("POST", "/submit_sat_bond") => {
             // ⭐ SATOSHI §8.3 — the wallet's custody bond in SAT (`Class::SatBond`): the exact field set of `/submit_asset_spend`
             // plus the seat (`weight`, `vid_hex`, `pubkey_hex`, `sig_hex`). Parity with that door (§9.6 q6): every parse check,
@@ -1284,19 +1667,28 @@ apply on this node alone — the double-spend shape — so it is refused outrigh
             fn note(body: &str, field: &str) -> Option<Vec<u8>> {
                 json_str_field(body, field).and_then(|s| hex_decode(&s)).filter(|b| b.len() >= 32)
             }
+            // ⛔ BOND-SPEAKS (2026-11-29): a refusal names the field it could not read, never one word for all of them. MEASURED why:
+            // the bridge proof on 92d21c07 met `400 — MALFORMED_SAT_BOND` and no reading of the parse could tell which field failed.
+            let why = std::cell::Cell::new("");
+            let need = |f: &'static str, ok: bool| {
+                if !ok && why.get().is_empty() {
+                    why.set(f);
+                }
+            };
             let parsed = (|| {
                 let b32 = |f: &str| json_str_field(body, f).and_then(|s| hex_decode(&s)).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-                let nf = b32("nullifier")?;
-                let (n0, n1) = (note(body, "note0")?, note(body, "note1")?);
+                let nf = { let v = b32("nullifier"); need("nullifier", v.is_some()); v? };
+                let (n0, n1) = ({ let v = note(body, "note0"); need("note0", v.is_some()); v? }, { let v = note(body, "note1"); need("note1", v.is_some()); v? });
                 // the change note's owner (notes[1]); the locked note is filed by the unbond that returns it
-                let mut owner_clues = clues_keyed_to_notes(body, &[n1.as_slice()])?;
+                let mut owner_clues = { let v = clues_keyed_to_notes(body, &[n1.as_slice()]); need("note_clues_hex (one clue keyed to note1)", v.is_some()); v? };
                 let owner_clue = owner_clues.pop()?;
                 Some(crate::sat_bond_tx::SatBondTx {
                     notes: [n0, n1],
                     nullifier: nf,
-                    leaf_commit: limbs4(body, "leaf_commit")?,
-                    validity_carrier: blob(body, "validity_carrier")?,
-                    membership_carrier: blob(body, "membership_carrier")?,
+                    leaf_commit: { let v = limbs4(body, "leaf_commit"); need("leaf_commit", v.is_some()); v? },
+                    validity_carrier: { let v = blob(body, "validity_carrier"); need("validity_carrier", v.is_some()); v? },
+                    // BOND-LEG-RETIRED: under the constant chain the wallet sends no member leg (its wrapper rides `canon_absence_hex`)
+                    membership_carrier: if crate::params::canon_live() { blob(body, "membership_carrier").unwrap_or_default() } else { { let v = blob(body, "membership_carrier"); need("membership_carrier", v.is_some()); v? } },
                     // §19 (2026-10-28, lane funds): the member leg's tuple beside the carrier — absent = the one-step
                     // form (a fixture's), which the door still judges until batch 16 retires it.
                     // ROOT-LAYER: the route only carries what the wallet PRODUCED (`membership_bind_for`, its own book);
@@ -1306,30 +1698,46 @@ apply on this node alone — the double-spend shape — so it is refused outrigh
                     //   pins + the journey's T3 bond arm of this landing).
                     // MUST-STAY-GREEN: the one-step bond fixtures (`dd_sat_bond`, fuzz/wire) decode with an empty tuple.
                     member_tuple: blob(body, "member_tuple").unwrap_or_default(),
-                    named_record: json_num_field(body, "named_record")?,
-                    tip_prev: limbs4(body, "tip_prev")?,
-                    tip_root: limbs4(body, "tip_root")?,
-                    tip_acc: limbs4(body, "tip_acc")?,
-                    weight: json_num_field(body, "weight")?,
-                    vid: b32("vid_hex")?,
-                    pubkey: blob(body, "pubkey_hex")?,
-                    sig: blob(body, "sig_hex")?,
+                    named_record: { let v = json_num_field(body, "named_record"); need("named_record", v.is_some()); v? },
+                    tip_prev: { let v = limbs4(body, "tip_prev"); need("tip_prev", v.is_some()); v? },
+                    tip_root: { let v = limbs4(body, "tip_root"); need("tip_root", v.is_some()); v? },
+                    tip_acc: { let v = limbs4(body, "tip_acc"); need("tip_acc", v.is_some()); v? },
+                    weight: { let v = json_num_field(body, "weight"); need("weight", v.is_some()); v? },
+                    vid: { let v = b32("vid_hex"); need("vid_hex", v.is_some()); v? },
+                    pubkey: { let v = blob(body, "pubkey_hex"); need("pubkey_hex", v.is_some()); v? },
+                    sig: { let v = blob(body, "sig_hex"); need("sig_hex", v.is_some()); v? },
                     owner_clue,
                     // §9 RE-BOND: both halves of the leg or neither (one alone is malformed, never half a re-bond)
                     rebond: match (b32("rebond_nullifier_hex"), b32("rebond_locked_cm_hex")) {
                         (Some(nullifier_locked), Some(locked_cm)) => Some(crate::sat_bond_tx::RebondLeg { nullifier_locked, locked_cm }),
                         (None, None) => None,
-                        _ => return None,
+                        _ => {
+                            need("rebond (both halves or neither)", false);
+                            return None;
+                        }
+                    },
+                    tag_epoch: { let v = json_num_field(body, "tag_epoch"); need("tag_epoch", v.is_some()); v? },
+                    // ⛔ A-F185: the seat's custody keys, under the signature (`custody_header` from the node that runs the identity)
+                    custody: crate::sat_bond_tx::BondCustody {
+                        secp33: { let v = blob(body, "custody_secp33_hex"); need("custody_secp33_hex", v.is_some()); v? },
+                        ed32: { let v = b32("custody_ed32_hex"); need("custody_ed32_hex", v.is_some()); v? },
+                        kem_ek: { let v = blob(body, "custody_kem_ek_hex"); need("custody_kem_ek_hex", v.is_some()); v? },
                     },
                 })
             })();
             let Some(t) = parsed else {
-                return (400, err_json("MALFORMED_SAT_BOND"));
+                eprintln!("[sat-bond] refused MALFORMED_SAT_BOND: the field `{}` did not read", why.get());
+                return (400, err_json(&format!("MALFORMED_SAT_BOND: {}", why.get())));
             };
             if crate::sat_bond_tx::SatBondTx::decode(&t.encode()).is_none() {
-                return (400, err_json("MALFORMED_SAT_BOND"));
+                eprintln!("[sat-bond] refused MALFORMED_SAT_BOND: the bond does not survive its own encode/decode");
+                return (400, err_json("MALFORMED_SAT_BOND: encode/decode round trip"));
             }
             let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            // BOND-LEG-RETIRED: the call's absence wrapper is what the door checks under the constant chain (`canon_leg_holds`)
+            if let Some(w) = crate::canon_chain::spender_wrappers() {
+                g.node_mut().canon_hold_wrappers(t.nullifier, w);
+            }
             if let Some(why) = crate::node::objects::sat_bond_tx::sat_bond_refusal(g.node(), &t, crate::respend::MemberDoor::Admit) {
                 return (422, format!("{{\"status\":\"ERROR\",\"error\":\"SAT_BOND_REFUSED\",\"detail\":\"{why}\"}}"));
             }
@@ -1341,12 +1749,30 @@ travel. The note is burned, the weight seats and the change is credited when a b
 now.\"}"
                         .to_string(),
                 ),
-                Err(_) => (
-                    503,
-                    "{\"status\":\"ERROR\",\"error\":\"NOT_PUBLISHED\",\"detail\":\"The bond was NOT admitted as a \
+                // ⛔ BOND-DOOR-REASONS (2026-11-29; AGENTS.md §2 NO ASSUMPTIONS "cite or do not claim"): the pool's verdict is printed and
+                // an end this node's window does not hold is answered as what it is — the chain re-folded under the wallet's carrier,
+                // a retry after its re-read, never a wrong bond. MEASURED why (bridge proof on b41f7064, operator wallet): 31 bonds in
+                // 15 minutes were answered 503 "Retry" with NOTHING on either side naming the cause (`AnchorNotHeld`, returned by
+                // `member_carrier_verdict` with no line) while the carrier held records the node had re-folded (CARRIER-SETTLED-REGRESS).
+                // DIGITAL-CASH-PRIVACY-REVIEWED: the error variant's name only; no tag, note, amount or key.
+                Err(e) => {
+                    eprintln!("[sat-bond] ⛔ not published: {e:?}");
+                    if matches!(e, crate::mempool::MempoolError::AnchorNotHeld) {
+                        return (
+                            409,
+                            "{\"status\":\"ERROR\",\"error\":\"BOND_ANCHOR_NOT_HELD\",\"detail\":\"The bond's absence wrapper ends at a \
+record this node's window does not hold (the chain re-folded under the wallet's carrier), so NOTHING was burned or seated. The \
+wallet re-reads the chain and sends it again.\"}"
+                                .to_string(),
+                        );
+                    }
+                    (
+                        503,
+                        "{\"status\":\"ERROR\",\"error\":\"NOT_PUBLISHED\",\"detail\":\"The bond was NOT admitted as a \
 transaction, so NOTHING was burned or seated. Retry.\"}"
-                        .to_string(),
-                ),
+                            .to_string(),
+                    )
+                }
             }
         }
         ("POST", "/json_rpc") => {
@@ -1732,6 +2158,24 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let rows: Vec<String> = crate::veil_lane::client().proofs_of(&root).iter().map(|(h, shown)| format!("{{\"holder\":\"{}\",\"shown\":{shown}}}", json_escape(h))).collect();
             (200, format!("{{\"status\":\"OK\",\"asked\":{asked},\"answers\":[{}]}}", rows.join(",")))
         }
+        // ⭐⭐ SOLSTICE V6b — THE DIRECT RECEIVE's three local routes (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.9). The
+        // node holds no key that opens a direct blob: it files, hands to its own wallet, and sends on a circuit of its own.
+        // DIGITAL-CASH-PRIVACY-REVIEWED: local routes of this node's own wallet; opaque blobs; the receive onion is the
+        // hidden address the wallet itself names in its payment requests.
+        ("GET", "/receive/onion") => match crate::arti_transport::receive_onion() {
+            Some(o) => (200, format!("{{\"onion\":\"{o}\"}}")),
+            None => (200, "{\"onion\":null}".to_string()),
+        },
+        ("GET", "/direct/inbox") => {
+            let blobs: Vec<String> = crate::arti_transport::direct_inbox_take().iter().map(|b| format!("\"{}\"", hex_encode(b))).collect();
+            (200, format!("{{\"blobs\":[{}]}}", blobs.join(",")))
+        }
+        ("POST", "/direct/send") => {
+            let onion = json_str_field(body, "onion").unwrap_or_default();
+            let Some(bytes) = hex_decode(&json_str_field(body, "blob").unwrap_or_default()) else { return (200, err_json("BAD_BLOB")) };
+            let sent = rt.lock().unwrap_or_else(|e| e.into_inner()).direct_send(&onion, &bytes);
+            (200, format!("{{\"sent\":{sent}}}"))
+        }
         ("POST", "/letter/send") => {
             let blob = json_str_field(body, "blob").unwrap_or_default();
             let bytes = match hex_decode(&blob) {
@@ -1748,6 +2192,139 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 g.gossip_letter(bytes)
             };
             (200, format!("{{\"status\":\"OK\",\"relayed\":{relayed}}}"))
+        }
+        // ⭐ SOLSTICE V6 — RECEIVED IN ONE ROUND TRIP: a payee's wallet, handed a payment's id by its payer (a sealed receipt
+        // letter), asks ITS OWN node whether that payment is admitted here — admitted means its carriers verified at this
+        // node's pool door and its tags met no spend — and reads its output notes to open with its own keys. The answer names
+        // nothing the asker did not already hold (the id) and reveals interest only to the asker's own node.
+        // §9.6: (1)/(2) the pool door's own checks, already made; (3) nothing is created here (settlement is the block's);
+        // (4) a replay is the pool's id set; (5) one map read; (6) parity with the pool door it reads; (7) constant; (8) (a)
+        // for the proofs the pool checked, (c) for "this node is the asker's own".
+        // ⭐ SOLSTICE V8 (p1) — A PAYER'S OWN LEAF: the payment's leaf its payer proved after the tap, for the node holding that
+        // payment for aggregation (`Node::adopt_payer_leaf` checks it against the held statement; a refused leaf changes nothing:
+        // the holder proves it as before). Body `{"id": <tree-form id hex>, "leaf": <leaf hex>}`.
+        // ⭐ SOLSTICE AGGREGATE L2 — THE OPEN MERGE-JOB MARKET (`crate::agg_market`, getwork / Stratum shape): any machine asks
+        // for a merge job, proves it with its own payout as the top, and submits it; this node verifies the merged root ALONE,
+        // under the statements it holds itself and the payouts it combined itself, before it records anything. §9.6 in
+        // `agg_market`'s module doc. The answer names no owner, amount or link: a job is what a producer taking the bundle
+        // already receives and what the block later publishes.
+        // ⭐ SOLSTICE V9 piece 2 — stage a prepared wrapper ahead of its send (`stage_absence`'s doc). Body `{"absence_hex"}`: it
+        // must decode as the send door's own witness list (anything else is refused, never stored).
+        // ⭐⭐ FIN-ASK-PREP — the wallet's next spends' tag shards (`"shards": "3,7"`, at most `LOCK_PREP_SHARDS`): this node keeps
+        // prepared lock-ask streams to their committees, so a tap's finality ask needs no rendezvous. DIGITAL-CASH-PRIVACY-REVIEWED:
+        // the wallet's own node only; a shard is what the spend's public tag states at the tap.
+        ("POST", "/lock/prepare") => {
+            let shards: Vec<u32> = json_str_field(body, "shards").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            g.set_lock_prep_shards(shards);
+            (200, "{\"status\":\"OK\"}".to_string())
+        }
+        ("POST", "/stage_absence") => {
+            let Some(bytes) = hex_decode(&json_str_field(body, "absence_hex").unwrap_or_default()).filter(|b| !b.is_empty()) else {
+                return (200, err_json("BAD_ABSENCE"));
+            };
+            if crate::chain_object::decode_exact::<Vec<crate::nf_sparse::NfAbsenceWitness>>(&bytes).is_none() {
+                return (200, err_json("BAD_ABSENCE"));
+            }
+            let id = stage_absence(bytes);
+            (200, format!("{{\"status\":\"OK\",\"ref\":\"{}\"}}", hex_encode(&id)))
+        }
+        ("GET", "/agg/work") => {
+            let mut job = [0u8; 32];
+            if getrandom::getrandom(&mut job).is_err() {
+                return (200, err_json("NO_ENTROPY"));
+            }
+            let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let now = g.now_unix_ms();
+            match g.node_mut().offer_merge_job(now, job) {
+                Some(j) => (200, format!("{{\"status\":\"OK\",\"job\":\"{}\"}}", hex_encode(&j.encode()))),
+                None => (200, "{\"status\":\"NO_WORK\"}".to_string()),
+            }
+        }
+        ("POST", "/agg/merge") => {
+            let Some(job) = hex_decode(&json_str_field(body, "job").unwrap_or_default()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) else {
+                return (200, err_json("BAD_JOB"));
+            };
+            let Some(root) = hex_decode(&json_str_field(body, "root").unwrap_or_default()).filter(|b| !b.is_empty() && b.len() <= crate::agg_root::ROOT_MAX_BYTES) else {
+                return (200, err_json("BAD_ROOT"));
+            };
+            // ⭐ FAN4: `payouts` — one payout a share the merge pays (c − 1, comma-separated hex; at most MAX_FAN_IN − 1)
+            let list = json_str_field(body, "payouts").unwrap_or_default();
+            let Some(payouts) = list
+                .split(',')
+                .take(usdm_agg::tree_ssa::MAX_FAN_IN)
+                .map(|h| hex_decode(h).and_then(|b| crate::prover_payout_tx::ProverPayoutTx::decode(&b)))
+                .collect::<Option<Vec<_>>>()
+                .filter(|v| !v.is_empty() && v.len() < usdm_agg::tree_ssa::MAX_FAN_IN)
+            else {
+                return (200, err_json("BAD_PAYOUT"));
+            };
+            // §9.6 (5): one market verify at a time, on this request's own thread (never the node's merge thread); a second
+            // submission meanwhile is refused BUSY with its job kept live, so the worker may submit it again.
+            static MARKET_VERIFY_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if MARKET_VERIFY_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return (200, "{\"status\":\"BUSY\"}".to_string());
+            }
+            struct Release;
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    MARKET_VERIFY_BUSY.store(false, std::sync::atomic::Ordering::Release); // also on an unwind
+                }
+            }
+            let _release = Release;
+            let taken = {
+                let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let now = g.now_unix_ms();
+                g.node_mut().take_market_job(&job, now, payouts)
+            };
+            let answer = match taken {
+                Err(why) => format!("{{\"status\":\"REFUSED\",\"why\":\"{}\"}}", json_escape(why)),
+                Ok((ids, statements, combined)) => {
+                    if !crate::agg_market::verify_market_merge(&statements, &combined, &root) {
+                        "{\"status\":\"REFUSED\",\"why\":\"ROOT\"}".to_string()
+                    } else if rt.lock().unwrap_or_else(|e| e.into_inner()).node_mut().finish_market_merge(&ids, root, combined) {
+                        "{\"status\":\"OK\"}".to_string()
+                    } else {
+                        "{\"status\":\"REFUSED\",\"why\":\"STALE\"}".to_string()
+                    }
+                }
+            };
+            (200, answer)
+        }
+        ("POST", "/agg/leaf") => {
+            let Some(raw) = hex_decode(&json_str_field(body, "id").unwrap_or_default()).filter(|b| b.len() == 32) else {
+                return (200, err_json("BAD_ID"));
+            };
+            let Some(leaf) = hex_decode(&json_str_field(body, "leaf").unwrap_or_default()).filter(|b| !b.is_empty() && b.len() <= crate::agg_root::ROOT_MAX_BYTES) else {
+                return (200, err_json("BAD_LEAF"));
+            };
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&raw);
+            let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            // ⭐ SOLSTICE (A-F134's leaf path): the wallet's OWN payment is never held here for aggregation (only a push target
+            // holds one), so its leaf rides the push to its holder (`NodeRuntime::own_payer_leaf`)
+            if g.own_payer_leaf(crate::hash::Hash32(id), leaf.clone()) {
+                return (200, "{\"status\":\"OK\",\"rides\":\"push\"}".to_string());
+            }
+            match g.node_mut().adopt_payer_leaf(&crate::hash::Hash32(id), leaf) {
+                Ok(()) => (200, "{\"status\":\"OK\"}".to_string()),
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed refusal string; no id, amount or owner.
+                Err(why) => (200, format!("{{\"status\":\"REFUSED\",\"why\":\"{}\"}}", json_escape(why))),
+            }
+        }
+        ("GET", "/pool/verified") => {
+            let id_hex = json_str_field(body, "id").unwrap_or_default();
+            let Some(raw) = hex_decode(&id_hex).filter(|b| b.len() == 32) else { return (200, err_json("BAD_ID")) };
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&raw);
+            let id = crate::hash::Hash32(id);
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let node = g.node();
+            let held = node.agg_held_full(&id).or_else(|| node.mempool_get(&id));
+            match held {
+                Some(tx) => (200, format!("{{\"held\":true,\"outputs\":\"{}\"}}", hex_encode(&tx.output_notes))),
+                None => (200, "{\"held\":false}".to_string()),
+            }
         }
         ("GET", "/letter/inbox") => {
             let g = letter_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -2152,273 +2729,47 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             }
         }
         ("POST", "/submit_pq_tx") => {
-            let hex = match json_str_field(body, "tx_as_hex") {
-                Some(h) => h,
-                None => return (200, err_json("MISSING_TX_AS_HEX")),
+            // ⛔ UX-SEND P8-PARTS (lane o1, 2026-12-01): how long this door takes from the body to its answer (a duration only), so the
+            // ~470 ms after a prepared send's validity proof (run 16: 1,009 ms tap → accepted) is split between the wallet and the node
+            let door_t0 = std::time::Instant::now();
+            // ⭐ SOLSTICE V8 p1: the body's transaction is built by the ONE parser a payer's wallet also runs on its own body
+            // (to prove its own leaf from exactly the transaction this door holds), `pq_tx_from_submit_body`
+            #[allow(unused_mut)]
+            let mut tx = match pq_tx_from_submit_body(body) {
+                Ok(t) => t,
+                Err(e) => return e,
             };
-            let blob = match hex_decode(&hex) {
-                Some(b) if !b.is_empty() => b,
-                _ => return (200, err_json("BAD_HEX")),
-            };
-            // The carrier blob IS the unit the light decider verifies. Build the mempool tx; the id is
-            // the content hash of the blob, so a tampered blob cannot masquerade as another tx. The
-            // client (wallet) grinds the #72 anti-spam stamp non-outsourceably and supplies it as
-            // `pow_stamp`; absent → 0, which the mempool's stamp gate rejects fail-closed.
-            let id = PqTx::content_id(&blob);
-            let weight = blob.len() as u32;
-            let pow_stamp = json_num_field(body, "pow_stamp").unwrap_or(0);
-            // goods spec §9.1: the chain clock the spend's carrier was proven against (`PqTx::clock_ms`); absent → 0, the
-            // clock of a transaction whose statement binds none. The door refuses a value off the hour grid or ahead of
-            // the chain clock, and the carrier verifies under no other value.
-            let clock_ms = json_num_field(body, "clock_ms").unwrap_or(0);
-            // The tx's CONFIDENTIAL OUTPUT notes (recipient + change), concatenated 1153-byte payloads. When
-            // this tx is grafted into a block they are recorded to the served note index (same generic path as
-            // cover/coinbase), so the recipient can locally scan its note. Absent for non-transfer carriers.
-            // FAIL CLOSED ON A PRESENT-BUT-UNDECODABLE FIELD. This used to be `.unwrap_or_default()`, which
-            // turned ANY decode failure into an EMPTY note set — and an empty note set is not an error anywhere
-            // downstream: the tx pools, gossips, is selected and settles perfectly, carrying NO recipient note.
-            // The sender gets `status OK`, the block is valid, nothing is ever logged, and the payment simply
-            // does not exist for its recipient. A silently-dropped field on the money path must be a REJECTION,
-            // never a default — if the caller sent notes we could not read, we must not pretend it sent none.
-            let output_notes = match json_str_field(body, "output_notes_hex") {
-                None => Vec::new(), // genuinely absent: a non-transfer carrier legitimately has no notes
-                Some(h) => match hex_decode(&h) {
-                    Some(b) => b,
-                    None => return (200, err_json("BAD_OUTPUT_NOTES_HEX")),
-                },
-            };
-            // ⭐ THE NOTES A SUBMIT ACTUALLY CARRIES — the first point at which a payment can become noteless.
-            //
-            // MEASURED: 175 of 175 produced blocks carried exactly 1,153 note bytes (the constant entropy
-            // note); a settling payment carries recipient + change = 2,306. I inferred the cause was cover
-            // out-ranking payments in `select_for_template` and built a regression test for it — then ran the
-            // NEGATIVE CONTROL twice, with the ordering reverted, and the test passed both times. The
-            // hypothesis is REFUTED: selection was never starving payments.
-            //
-            // So the question moves one hop earlier: does the tx carry output notes when it is ADMITTED? A tx
-            // that enters the pool noteless can never contribute notes to a block, and every downstream layer
-            // (target lookup, bucket filing, peer adopt, recipient detection) is then starved by construction.
-            // This is a fact to read, not another inference.
-            //
-            // Per-SUBMIT, a rare user-driven event — no per-block bytes. DIGITAL-CASH-PRIVACY-REVIEWED: a
-            // BYTE COUNT only. Never a note, cm, amount, key, address or owner.
-            eprintln!(
-                "[submit-notes] tx carries {} output-note byte(s) ({} whole note(s)); a settling transfer \
-                 needs recipient+change",
-                output_notes.len(),
-                output_notes.len() / 1153
-            );
-            // The spend's NULLIFIER (4 KoalaBear limbs packed as 32 bytes). The carrier PROVES this is the spent
-            // note's TRUE nullifier (welded public), so recording it in the tx lets the mempool + cross-block
-            // double-spend gates reject a second spend of the same note. Absent for non-transfer carriers.
-            let nullifier_bytes: Option<[u8; 32]> = json_str_field(body, "nullifier_hex")
-                .and_then(|h| hex_decode(&h))
-                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-            // FULLY-PRIVATE MULTI-INPUT spend: the N spent notes' nullifiers, concatenated 32-byte packings. Present
-            // (≥2) ⇒ this is a single-tx consolidation of N confidential inputs → 2 outputs; the node records ALL N
-            // as spent (each input's double-spend is caught) and verifies via the multi-input carrier gate below.
-            let multi_nfs: Vec<[u8; 32]> = json_str_field(body, "nullifiers_hex")
-                .and_then(|h| hex_decode(&h))
-                .map(|b| {
-                    b.chunks_exact(32)
-                        .map(|c| {
-                            let mut a = [0u8; 32];
-                            a.copy_from_slice(c);
-                            a
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            // ⭐ ROW 0 IS THE SPEND'S NULLIFIER (link 62). The TX-level verdict (`Node::send_verdict`, shared with the gossip
-            // door) reads the nullifier from the transaction's own tag list — row 0, where the membership binder, the member
-            // tuple and the template's spend tuple already read it — so a `nullifier_hex` naming any other tag is a request
-            // this door cannot honour as written, refused by name rather than silently re-read.
-            if let (Some(nf), Some(row0)) = (nullifier_bytes, multi_nfs.first()) {
-                if nf != *row0 {
-                    eprintln!("[admit-gate] ⛔ REFUSED a tx whose nullifier_hex is not row 0 of its tag list");
-                    return (200, "{\"status\":\"REJECTED\",\"reason\":\"NULLIFIER_NOT_ROW_0\"}".to_string());
-                }
-            }
-            // STAKE-to-earn: the 32-byte note_cm(s) of this tx's output notes being STAKED (locked into the
-            // stake accumulator to earn a fee-redistribution share). Empty for a plain transfer.
-            let stake_notes = json_str_field(body, "stake_notes_hex")
-                .and_then(|h| hex_decode(&h))
-                .unwrap_or_default();
-            // ⛔ DB-327 — A STAKE-BEARING TRANSACTION IS REFUSED AT THIS DOOR, BEFORE ANY PROOF IS VERIFIED. Its
-            // `stake_notes` (`cm ‖ amount ‖ nullifier`) published the staked AMOUNT and the staked note's FUTURE spend
-            // nullifier to every node, so the unstake was linked to the stake; and the stake itself never landed
-            // (DB-313: evicted at template) and paid 0 (DB-237 §1). The pool/gossip door refuses the same predicate
-            // (`admit_tx_shared`, lane-db224); this arm fails fast and names the reason. The private stake (DB-237)
-            // re-opens staking as an ordinary constant-shape spend.
-            // ROOT-LAYER: this door is where a client's bytes first become a transaction, so a refusal here means the
-            // leaking field is never verified, pooled or gossiped from this node.
-            // MEASURED: READ (DB-327: the wallet no longer sends it; any other client still could); pin
-            // `db327_a_stake_bearing_submit_is_refused_at_the_door_before_any_proof`.
-            // MUST-STAY-GREEN: every body without `stake_notes_hex` reaches the gates it reached before; bonds unchanged.
-            if !stake_notes.is_empty() {
-                return (
-                    422,
-                    "{\"status\":\"ERROR\",\"error\":\"STAKE_PAUSED\",\"detail\":\"a stake publishes its amount and its \
-                     note's future nullifier, so staking is paused until the private stake (DB-237); nothing was \
-                     admitted\"}"
-                        .to_string(),
-                );
-            }
-            // ⛔⛔⛔ VALIDATOR BONDS ARE SAT-ONLY (`Node::USDM_BOND_RETIRED`, 2026-10-07): a submit carrying a USDm bond
-            // statement (`bond_notes_hex`) is refused HERE, keyed on the field alone, before any proof is verified or any
-            // note pooled — legibly, so the wallet says why (the STAKE_PAUSED arm's shape just above). A validator bonds SAT
-            // through `/submit_sat_bond`. Privacy: a FIXED string.
-            if json_str_field(body, "bond_notes_hex").is_some_and(|h| !h.is_empty()) {
-                eprintln!("[admit-gate] ⛔ REFUSED a USDm bond: validator bonds are SAT (/submit_sat_bond)");
-                return (422, err_json(crate::node::Node::USDM_BOND_RETIRED));
-            }
-            // Per-note DETECTION CLUES (oblivious cold-restore), read by THE one clue-list codec (DB-330): whole or
-            // not at all. They ride the transaction (`note_clues` below) and are FILED at admission, on this node and
-            // on every node that admits the gossiped transaction, under DB-330's rule — a record is filed only for a
-            // note this transaction carries as its own output. (The old comment here said "no griefing surface";
-            // there was one: nothing checked the cm, and first-writer-wins let a record for ANY note stand.)
-            let clue_records: Vec<([u8; 32], Vec<u8>)> = json_str_field(body, "note_clues_hex")
-                .and_then(|h| hex_decode(&h))
-                .and_then(|bytes| crate::node::Node::parse_note_clue_records(&bytes))
-                .unwrap_or_default();
-            // ⭐ DB-273 §19.7 L4a (2026-09-30): THE ACCOUNT-TARGET INTAKE IS DELETED — `/submit` reads no
-            // `account_targets_hex`, carries none on the transaction and files none. A target was `note_cm ‖
-            // bucket_id ‖ ek`, and a bucket id is a per-WALLET constant: carried on the tx and the block, it published
-            // one wallet's id beside every payment it received and every change it made (`PqTx::account_targets`,
-            // `Block::account_targets`, both FILED_OPEN). No wallet reads a bucket since L5 and the wallet builds no
-            // target since this landing, so an honest transaction's targets are empty; the field, the header root and
-            // the store are deleted at the one re-genesis (L4b). A stale wallet's `account_targets_hex` is ignored.
-
-            // COUPLED-SWAP witness intake: the spender's SELF-BUILT non-membership `InsertWitness` per spent
-            // nullifier (postcard-encoded Vec), so `nullifier_witnesses_gate` verifies each against the O(1)
-            // `nullifier_acc` root — the node holds NO nullifier tree to consult. Absent / malformed ⇒ empty (a
-            // spend then fails the witness-mandatory gate fail-closed; a non-spend cover/coinbase carries none).
-            // ⭐ CONSTANT-WIDTH ADMISSION PROOF: one carrier proving EVERY carried tag is either a real spend's
-            // nullifier or a correctly-derived decoy (`nf_sparse_air::verify_spend_or_decoy_bytes`), WITHOUT
-            // revealing which. This is what lets a tx settle the constant per-tx width: the multi-input gate below
-            // asks the spend carrier to prove ALL carried tags are real spends, which a decoy-carrying tx can
-            // never satisfy, and telling the node the split would leak the real-input count.
-            let spend_or_decoy_proof: Vec<u8> = json_str_field(body, "spend_or_decoy_hex")
-                .and_then(|h| hex_decode(&h))
-                .unwrap_or_default();
-            // ⭐ DB-223 — the spend input's member-path carrier and its public tuple, when the wallet proved one. ABSENT
-            // is the legacy membership door's case; PRESENT but undecodable is refused here, never silently dropped
-            // (a spend that sent a carrier must be judged by it). The pool door verifies it (`Node::ingest_tx`).
-            let member_field = |name: &str| -> Result<Vec<u8>, ()> {
-                match json_str_field(body, name) {
-                    None => Ok(Vec::new()),
-                    Some(h) => hex_decode(&h).ok_or(()),
-                }
-            };
-            let (member_carrier, member_tuple) = match (member_field("member_carrier_hex"), member_field("member_tuple_hex")) {
-                (Ok(c), Ok(t)) if c.is_empty() == t.is_empty() => (c, t),
-                _ => return (422, err_json("MEMBER_CARRIER_MALFORMED")),
-            };
-            let nullifier_witnesses_parsed: Vec<crate::nf_sparse::CompressedCopath> =
-                json_str_field(body, "nullifier_witnesses_hex")
-                    .and_then(|h| hex_decode(&h))
-                    .and_then(|b| {
-                        crate::chain_object::decode_exact::<Vec<crate::nf_sparse::CompressedCopath>>(&b)
-                    })
-                    .unwrap_or_default();
-            // ⭐⭐⭐ FOLD-NOT-HOLD ABSENCE INTAKE (brick C3, O(1)) — the spender's SELF-MAINTAINED recursive absence
-            // carrier per spent nullifier: it maintains ONE self-overwriting proof, folding each new block in O(1)
-            // as it arrives (NEVER a genesis→tip walk), and attaches the O(1) proof here. `nullifier_witnesses_gate`
-            // verifies each against this node's O(1) A_tip (`verify_nf_absence_chain`) with NO copath and NO held
-            // tree. Absent / malformed ⇒ empty (a spend then fails the fold gate fail-closed; a cover/coinbase
-            // carries none). ([[project_fold_not_hold_produce_full_design]])
-            let nullifier_absence_parsed: Vec<crate::nf_sparse::NfAbsenceWitness> =
-                json_str_field(body, "nullifier_absence_hex")
-                    .and_then(|h| hex_decode(&h))
-                    .and_then(|b| {
-                        crate::chain_object::decode_exact::<Vec<crate::nf_sparse::NfAbsenceWitness>>(&b)
-                    })
-                    .unwrap_or_default();
-            // ⛔⛔⛔ THE OFF-LOCK `direct_ok` ARM IS DELETED. IT PROVED NOTHING ABOUT THIS TRANSACTION.
-            //
-            // It read `pqspend_direct_verify_carrier(&blob).is_some()`, i.e. `verify_spend_carrier_bytes` —
-            // ONE row-local AIR (`in - out - fee == 0`) whose ENTIRE public input is the CONSTANT
-            // `SPEND_CARRIER_DOMAIN`: one field element, with ZERO slots for the nullifier, the output
-            // commitments, the anchor root or the chain id. Nothing in that statement names THIS tx, so ONE
-            // carrier admitted EVERY transaction — measured with `nullifiers` empty, `output_notes`
-            // arbitrary, `bond_notes` / `stake_notes` / `account_targets` / `note_clues` /
-            // `membership_leaf_commit` / `membership_tip` all substituted, and across chain ids — all
-            // ADMITTED with the SAME proof, whose construction needs NO secret at all (three integers).
-            // A tx with EMPTY nullifiers clears the membership gate below vacuously, so this arm alone
-            // minted arbitrary `output_notes` out of nothing.
-            //
-            // ⛔ A DISJUNCTION IS AS STRONG AS ITS WEAKEST ARM. Beside it sat the SOUND arms —
-            // `spend_ok` / `multi_ok` / `bond_ok` / `stake_ok`, which weld the anchor root, BOTH output
-            // commitments, the nullifier and the membership cross-bind as PUBLIC inputs — so the sound
-            // gates never had to run. DELETED AT SOURCE rather than gated around: no honest sender ever
-            // produced this carrier (`build_spend_carrier`, the conservation-only producer, had no
-            // production caller — only its own tests), so removing the arm refuses exactly the forgeries.
-            //
-            // cons: the off-lock parallel pre-verify goes with it. That win was real (1-core → cores× on
-            // admission) and it is not worth one field element of statement: the arms that remain read
-            // `rt.node().spend_frontier_root()` and are therefore on-lock by construction. Recovering the
-            // parallelism means hoisting the root read, not restoring an empty proof.
-            // ([[project_launch_readiness_program]] · CHARTER §9.6 item 2 — PROOF, named where it runs.)
-            // ⭐⭐⭐ THE CLUES RIDE THE TX — see `PqTx::note_clues` for the measured race this removes.
-            // Encoded by the SAME codec the staging side parses (DB-330), so the wire form and the map can never drift.
-            let carried_clues: Vec<u8> = crate::node::Node::encode_note_clue_records(&clue_records);
-
-            let mut tx = PqTx {
-                clock_ms,
-                note_clues: carried_clues,
-                // DB-273 L4a: no account targets (the intake above is deleted); the field goes at the re-genesis (L4b).
-                account_targets: Vec::new(),
-                // ⭐⭐⭐ THE SPEND-OR-DECOY CARRIER RIDES THE TRANSACTION — cleared below unless it verified over this
-                // transaction's own tag set (`SendArms::cover`), so the producer holds it by construction.
-                spend_or_decoy: spend_or_decoy_proof,
-                member_carrier,
-                member_tuple,
-                id,
-                blob,
-                weight,
-                nullifiers: if !multi_nfs.is_empty() {
-                    // Multi-input: EVERY spent input's nullifier is recorded so each is protected from re-spend.
-                    multi_nfs
-                        .iter()
-                        .map(|nf| crate::hash::Hash32(*nf))
-                        .collect()
+            // ⭐ A-F213F (lane eco, 2026-12-07) — NO FOLD STEP AND NO OTHER CALL WAITS ON A SEND'S PROOFS. READ (audit
+            // docs/AF213-FOLD-OFF-LOCK-DEEP-AUDIT-20261206.md §A-F213f, reads 2–6): this door held the runtime lock through every
+            // proof verify of the send, a second source of holds beside the fold that every wallet pass and the fold queued behind.
+            // Now: (1) the lock is held only to read what the verdict needs (`send_gather`: state reads, no proof verify on a
+            // member-leg spend); (2) the verifies run with the lock released (`SendGather::verdict`, pure); (3) the lock is taken
+            // again, the state read again, and the send pooled on the first verdict only when every value it read is unchanged
+            // (`same_inputs`), else decided again from the fresh read under that lock (the fold moved in between: one more verify,
+            // never a stale admission). The two reads and the accept still queue for the lock like every route; the view the fold
+            // publishes after each step (§A-F213f, item 1) is what takes them off it.
+            // BORROWED-FROM geth's txpool and Bitcoin Core's script cache (proofs checked outside the pool lock, state re-checked
+            // under it). The legacy one-step membership carrier verifies against a record in this node's window inside the gather,
+            // so it keeps one lock for the whole verdict, as before. COSTS: two state reads (two digests, a clock, at most two
+            // absence gathers: microseconds) instead of one; nothing stored. `handle_conn`'s `[rpc-wait] POST /submit_pq_tx` line
+            // names every answer of this door past 1 s (the census bound is 2 s), lock wait and verify together.
+            let gathered_alone = tx.membership_carrier.is_empty();
+            let (verdict, mut rt) = if gathered_alone {
+                let first = rt.lock().unwrap_or_else(|e| e.into_inner()).node().send_gather(&tx);
+                let decided = first.verdict(&tx);
+                let held = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let fresh = held.node().send_gather(&tx);
+                if first.same_inputs(&fresh, &tx) {
+                    (decided, held)
                 } else {
-                    match nullifier_bytes {
-                        Some(nf) => vec![crate::hash::Hash32(nf)],
-                        // A carrier that spends no note (cover, coinbase) states no tag; every spend-class gate below
-                        // requires `nullifier_bytes`, so this arm admits nothing by itself.
-                        None => Vec::new(),
-                    }
-                },
-                pow_stamp,
-                output_notes,
-                stake_notes,
-                bond_notes: Vec::new(),
-                // COUPLED-SWAP: the spender SELF-BUILT a non-membership `InsertWitness` per nullifier (from the
-                // replicated nullifier stream it fetched via /get_nullifier_stream, rebuilt an identical IMT LOCALLY,
-                // self-verified vs `nullifier_root()`) and attaches them here (postcard-encoded). The node holds NO
-                // nullifier tree for admission — `nullifier_witnesses_gate` verifies each carried witness against the
-                // O(1) `nullifier_acc` root. Empty ⇒ a non-spend carrier (cover / coinbase) with no nullifier to gate.
-                // ⭐ O(1) NOTE-MEMBERSHIP CARRIER, off the wire. The spender proves its note is a member of
-                // this chain in constant size; `membership_gate` below checks it against the node's OWN
-                // accumulator. `membership_leaf_commit` is a per-tx COMMITMENT to the spent note's leaf, never
-                // the leaf — publishing that would link this spend to the receive that created the note.
-                membership_carrier: json_str_field(body, "membership_carrier_hex")
-                    .and_then(|h| hex_decode(&h))
-                    .unwrap_or_default(),
-                membership_tip: json_str_field(body, "membership_tip_hex")
-                    .and_then(|h| hex_decode(&h))
-                    .unwrap_or_default(),
-                membership_folded_through: json_num_field(body, "membership_folded_through")
-                    .unwrap_or(0),
-                membership_leaf_commit: json_str_field(body, "membership_leaf_commit_hex")
-                    .and_then(|h| hex_decode(&h))
-                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                    .unwrap_or([0u8; 32]),
-                nullifier_witnesses: nullifier_witnesses_parsed,
-                nullifier_absence: nullifier_absence_parsed, // brick C3: O(1) fold absence proofs, spender-self-maintained
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: a FIXED string — no note, tag, amount or key.
+                    eprintln!("[submit] the chain moved while a send's proofs were checked: decided again on this node's state now");
+                    (fresh.verdict(&tx), held)
+                }
+            } else {
+                let held = rt.lock().unwrap_or_else(|e| e.into_inner());
+                (held.node().send_verdict(&tx), held)
             };
-            let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             // ⭐⭐⭐ THE TX-LEVEL SEND VERDICT (link 62) — the ONE function the gossip door runs too (`Node::send_verdict`:
             // the one-step membership gate and its obligation, the canonical clue list, the spend / multi-input /
             // spend-or-decoy arms, the multi-input-needs-cover refusal, each with its history and its §9.6 answers).
@@ -2427,7 +2778,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // strip the carrier and pool the rest under the same id. A stripped spend can never be stated by a block, and the
             // honest spend was then refused `tx already in the pool`: anyone who saw a payment could kill it with one byte.
             let refused = |reason: &str| (200, format!("{{\"status\":\"REJECTED\",\"reason\":\"{reason}\"}}"));
-            match rt.node().send_verdict(&tx) {
+            match verdict {
                 Ok(arms) => {
                     if !arms.cover {
                         return refused("SPEND_OR_DECOY_INVALID");
@@ -2470,7 +2821,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     // answer the one hop still unmeasured: are the bytes the wallet SEALED the same bytes this
                     // node RECORDS? A digest compares them without ever printing a note.
                     eprintln!(
-                        "[submit] accepted; pool {} tx(s); {} output-note bytes; payload digest {}",
+                        "[submit] accepted in {} ms at this door; pool {} tx(s); {} output-note bytes; payload digest {}",
+                        door_t0.elapsed().as_millis(),
                         rt.node().mempool().len(),
                         out_len,
                         &hex_encode(crate::hash::Hash32::hash(&out_dbg).as_bytes())[..16]
@@ -2593,10 +2945,14 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 .iter()
                 .map(|(n, c, b)| format!("{{\"store\":\"{n}\",\"entries\":{c},\"bytes\":{b}}}"))
                 .collect();
+            // ALLOC-CENSUS (2026-11-29): the process's resident set and the allocator's own account beside the stores, so one
+            // read splits a footprint into stores, live heap and the allocator's retention (`oscall::allocator_census`).
             (
                 200,
                 format!(
-                    "{{\"status\":\"OK\",\"total_bytes\":{total},\"stores\":[{}]}}",
+                    "{{\"status\":\"OK\",\"total_bytes\":{total},\"resident_kb\":{},\"allocator\":{},\"stores\":[{}]}}",
+                    crate::oscall::resident_kb().unwrap_or(0),
+                    crate::oscall::allocator_census_json(),
                     items.join(",")
                 ),
             )
@@ -2819,10 +3175,15 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let claim = path == "/submit_defi_claim";
             let mut pair = 0u8;
+            // ⭐ A-F114 (audit D1, 2026-11-22): the slot's leg `(published tag, leaf_commit)`, whose wrapper the call carries:
+            // custody's intake reads a slot by the wrapper its holder relayed (`canon_slot_state`), and none ever arrived, so
+            // under the switch a real order or claim waited Pending for good
+            let mut leg: Option<([u8; 32], crate::spend_frontier::Digest4)> = None;
             let why = if claim {
                 match crate::defi_batch::DefiClaimTx::decode(&bytes) {
                     Some(t) => {
                         pair = t.pair;
+                        leg = Some((crate::spend_frontier::leaf_to_cm_bytes(t.nullifier), t.leaf_commit));
                         t.self_valid()
                     }
                     None => Some("a malformed claim"),
@@ -2832,40 +3193,36 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 match crate::defi_batch::DefiOrderTx::decode(&bytes) {
                     Some(o) => {
                         pair = o.pair;
+                        leg = Some((crate::spend_frontier::leaf_to_cm_bytes(o.nullifier), o.leaf_commit));
                         o.self_valid(t)
                     }
                     None => Some("a malformed order"),
                 }
             };
+            if let (None, Some(l)) = (why, leg) {
+                rt.relay_spender_wrappers(&[l]);
+            }
             match why {
                 Some(why) => (200, format!("{{\"status\":\"REFUSED\",\"reason\":\"{}\"}}", why.replace('"', "'"))),
                 None if rt.node_mut().push_defi_intake(pair, claim, bytes) => (200, "{\"status\":\"OK\",\"verdict\":\"HANDED_TO_CUSTODY\"}".to_string()),
                 None => (200, "{\"status\":\"REFUSED\",\"reason\":\"the custody hand-off is full — try again in a moment\"}".to_string()),
             }
         }
-        ("POST", "/defi_fill") => {
-            // ⭐ §BR-15 — where this node's wallet's order filled, when it missed its batch's outcome: the refund leaf or the buy
-            // leaf at a tick, among the notes this node's held records name. DIGITAL-CASH-PRIVACY-REVIEWED: answered to this
-            // node's own wallet over loopback; nothing is stored or gossiped.
-            let lanes = |k: &str| json_str_field(body, k).and_then(|h| hex_decode(&h)).and_then(|b| crate::spend_frontier::digest_from_lane_bytes(&b));
-            let (Some(ac), Some(lc)) = (lanes("amount_commit_hex"), lanes("limit_commit_hex")) else {
+        ("POST", "/held_wrapper") => {
+            // ⭐ A-F114 (audit D3) — the absence wrapper this node holds for one published tag (`canon_held_wrappers`, relayed
+            // by the tag's spender): a taker's wallet reads a resting order's maker wrapper here to carry it in its fill.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: asked of the taker's OWN node about an order it is about to fill (the fill names the
+            // same tag to the same node); the answer is the spender's public wrapper bytes.
+            let Some(tag) = json_str_field(body, "tag_hex").and_then(|h| hex_decode(&h)).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) else {
                 return (200, err_json("BAD_FIELDS"));
             };
-            let hint = json_str_field(body, "tick").and_then(|s| s.parse::<i64>().ok());
-            // ⭐ EARN — an Earn batch's leaf and a deposit batch's leaf say so in their lanes; no leaf names an index (the order
-            // carries its own). DIGITAL-CASH-PRIVACY-REVIEWED: as above.
-            let held = {
-                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
-                g.node().held_note_cms()
-            };
-            match crate::defi_batch::find_fill_x(&held, &ac, &lc, hint) {
-                Some((None, _, _)) => (200, "{\"status\":\"OK\",\"refund\":true}".to_string()),
-                Some((Some((t, j, sells)), earn, dep)) => {
-                    (200, format!("{{\"status\":\"OK\",\"refund\":false,\"tick\":{t},\"j_min\":{j},\"sells\":{sells},\"earn\":{earn},\"dep\":{dep}}}"))
-                }
-                None => (200, "{\"status\":\"NOT_YET\"}".to_string()),
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            match g.node().canon_held_wrappers.iter().find(|(k, _)| *k == tag) {
+                Some((_, w)) => (200, format!("{{\"status\":\"OK\",\"wrappers_hex\":\"{}\"}}", hex_encode(w))),
+                None => (200, "{\"status\":\"NOT_HELD\"}".to_string()),
             }
         }
+        ("POST", "/defi_fill") => defi_fill_answer(rt, body),
         ("POST", "/unit_book") => {
             // ⭐ §BR-4 — the public unit book a wallet dates its unit by: the day at this node's tip, each band's epoch, each
             // band's floor price word, and each cell's open count (all public by design, docs/BR-4-7 §10.3).
@@ -2975,10 +3332,16 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let chain_id = rt.node().dag().genesis().map(|g| hex_encode(g.as_bytes())).unwrap_or_else(|| "nogenesis".to_string());
             let ledger = rt.node().peg().deployments();
             let id = crate::deployment::rule_set_id(&chain_id, ledger);
+            // LOCK-IN-HEIGHT (2026-11-29): the height each deployment is in force from once decided (`activation_height`), so a check
+            // or an operator reads where this node halts or switches, never a log line (the upgrade rehearsal read a lull as the halt)
+            let window_len = crate::deployment::normal_window_len(rt.node().params().reward_epoch_blocks);
             let rows: Vec<String> = ledger
                 .table()
                 .iter()
-                .map(|d| format!("{{\"name\":\"{}\",\"bit\":{},\"state\":\"{:?}\"}}", d.name, d.bit, ledger.state(d.name)))
+                .map(|d| {
+                    let at = ledger.activation_height(d.name, window_len).map_or("null".to_string(), |a| a.to_string());
+                    format!("{{\"name\":\"{}\",\"bit\":{},\"state\":\"{:?}\",\"activation_height\":{at}}}", d.name, d.bit, ledger.state(d.name))
+                })
                 .collect();
             (
                 200,
@@ -3039,6 +3402,148 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 ),
             )
         }
+        ("GET", "/solstice_shapes") => {
+            // ⭐ SC9 (A-F130's attack row) — the PUBLIC count fields of up to 64 recent blocks' headers (the tips and their ancestors,
+            // newest first): `solstice_pay` and `solstice_part_counts`, what every observer of a header reads. A check asserts they
+            // state slots only (every count `PART_PAYMENTS`, `pay` = 32 × parts), never a block's real payment count.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: header fields every peer already holds; no body, note, key or owner.
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let dag = g.node().dag();
+            let mut seen = std::collections::HashSet::new();
+            let mut todo: std::collections::VecDeque<crate::block::BlockId> = dag.tips().into_iter().collect();
+            let mut rows = Vec::new();
+            while let Some(id) = todo.pop_front() {
+                if rows.len() >= 64 || !seen.insert(id) {
+                    continue;
+                }
+                let Some(n) = dag.get(&id) else { continue };
+                let h = &n.header;
+                rows.push(format!(
+                    "{{\"id\":\"{}\",\"pay\":{},\"counts\":[{}]}}",
+                    &id.to_hex()[..16],
+                    h.solstice_pay,
+                    crate::block::stated_part_counts(h).iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+                ));
+                todo.extend(h.parents.iter().copied());
+            }
+            (200, format!("{{\"status\":\"OK\",\"slots\":{},\"blocks\":[{}]}}", usdm_agg::tree_ssa::PART_PAYMENTS, rows.join(",")))
+        }
+        ("GET", "/solstice_recent_sends") => {
+            // ⭐⭐ PRIV-5 (`pad-real`, docs/PRIVACY-EVERY-LAYER-SPEC-20261126.md row L3) — the PUBLIC fields of every send body the 16
+            // newest blocks this node holds carry, real payments and pads alike, as any relay of the blocks reads them: its tags, clock,
+            // fee commitment, clue list, blob, output commitments (each note's first 32 bytes) and pair head. A check passes only when
+            // no learned rule over these tells a payment from a pad better than chance.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: bytes of block bodies every peer already carries and serves; no key, opening, amount or
+            // owner (amounts are committed, notes are ciphertexts). SCALE: ≤ 16 blocks × their bodies, one read under the lock.
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let node = g.node();
+            let dag = node.dag();
+            let mut seen = std::collections::HashSet::new();
+            let mut todo: std::collections::VecDeque<crate::block::BlockId> = dag.tips().into_iter().collect();
+            let (mut blocks, mut rows) = (0usize, Vec::new());
+            while let Some(id) = todo.pop_front() {
+                if blocks >= 16 || !seen.insert(id) {
+                    continue;
+                }
+                let Some(n) = dag.get(&id) else { continue };
+                todo.extend(n.header.parents.iter().copied());
+                let Some(b) = node.full_block_by_id(&id) else { continue };
+                blocks += 1;
+                for raw in &b.tx_bodies {
+                    let Some(tx) = crate::chain_object::decode_exact::<crate::mempool::PqTx>(raw) else { continue };
+                    if tx.nullifiers.is_empty() || crate::chain_object::unframe(&tx.blob).is_some() {
+                        continue;
+                    }
+                    let cms: Vec<String> = tx.output_notes.chunks(crate::cover::PQ_NOTE_BYTES).map(|n| hex_encode(&n[..n.len().min(32)])).collect();
+                    // ⛔⛔ PRIV-L3 PAD-STATEMENT (2026-12-01): and the body's stripped wrapper statement bytes (its `end`, `now`, `r`, epoch
+                    // and window anchor, public in the body), its stamp and its weight — the fields a pad once stated differently
+                    // (`window_of = 0`), which this route did not serve, so no attack could see them.
+                    let absence = tx.nullifier_absence.first().map(|w| hex_encode(&w.proof)).unwrap_or_default();
+                    rows.push(format!(
+                        "{{\"tags\":[{}],\"clock_ms\":{},\"fee_cm\":\"{}\",\"clues\":\"{}\",\"blob\":\"{}\",\"cms\":[{}],\"pair\":\"{}\",\"absence\":\"{absence}\",\"stamp\":{},\"weight\":{}}}",
+                        tx.nullifiers.iter().map(|t| format!("\"{}\"", hex_encode(t.as_bytes()))).collect::<Vec<_>>().join(","),
+                        tx.clock_ms,
+                        hex_encode(&tx.fee_cm),
+                        hex_encode(&tx.note_clues),
+                        hex_encode(&tx.blob),
+                        cms.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","),
+                        hex_encode(&tx.pair_notes[..tx.pair_notes.len().min(64)]),
+                        tx.pow_stamp,
+                        tx.weight,
+                    ));
+                }
+            }
+            (200, format!("{{\"status\":\"OK\",\"blocks\":{blocks},\"sends\":[{}]}}", rows.join(",")))
+        }
+        ("GET", "/solstice_body_shapes") => {
+            // ⭐⭐ PRIV-1 L2 (`uniform-shape`, docs/PRIVACY-EVERY-LAYER-SPEC-20261126.md) — the FIELD LENGTHS of every send body the
+            // recent blocks this node holds carry (up to 64 blocks, the tips and their ancestors), grouped by shape with a count of
+            // each: what any relay of the bodies reads off the wire. A check passes only when every send (a real payment and a pad
+            // alike) has ONE shape, so no field's length tells a payment from a pad, or one amount, input count or payer from another.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: byte LENGTHS of bodies every peer already carries; no byte of any body, no id, note,
+            // key, amount or owner. SCALE: ≤ 64 blocks × their bodies, one read under the lock.
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let node = g.node();
+            let dag = node.dag();
+            let mut seen = std::collections::HashSet::new();
+            let mut todo: std::collections::VecDeque<crate::block::BlockId> = dag.tips().into_iter().collect();
+            let mut shapes: std::collections::BTreeMap<(&'static str, Vec<usize>), usize> = std::collections::BTreeMap::new();
+            let (mut blocks, mut unreadable) = (0usize, 0usize);
+            while let Some(id) = todo.pop_front() {
+                if blocks >= 64 || !seen.insert(id) {
+                    continue;
+                }
+                let Some(n) = dag.get(&id) else { continue };
+                todo.extend(n.header.parents.iter().copied());
+                let Some(b) = node.full_block_by_id(&id) else { continue };
+                blocks += 1;
+                for raw in &b.tx_bodies {
+                    let Some(tx) = crate::chain_object::decode_exact::<crate::mempool::PqTx>(raw) else {
+                        unreadable += 1;
+                        continue;
+                    };
+                    let class = if crate::chain_object::unframe(&tx.blob).is_some() {
+                        "object"
+                    } else if tx.nullifiers.is_empty() {
+                        "other"
+                    } else {
+                        "send"
+                    };
+                    let shape = vec![
+                        raw.len(),
+                        tx.blob.len(),
+                        tx.nullifiers.len(),
+                        tx.note_clues.len(),
+                        tx.account_targets.len(),
+                        tx.output_notes.len(),
+                        tx.stake_notes.len(),
+                        tx.bond_notes.len(),
+                        postcard::to_allocvec(&tx.nullifier_witnesses).map_or(0, |v| v.len()),
+                        postcard::to_allocvec(&tx.nullifier_absence).map_or(0, |v| v.len()),
+                        tx.membership_carrier.len(),
+                        tx.membership_tip.len(),
+                        tx.spend_or_decoy.len(),
+                        tx.member_carrier.len(),
+                        tx.member_tuple.len(),
+                        tx.pair_notes.len(),
+                    ];
+                    *shapes.entry((class, shape)).or_default() += 1;
+                }
+            }
+            let rows: Vec<String> = shapes
+                .iter()
+                .map(|((class, s), c)| {
+                    format!("{{\"class\":\"{class}\",\"count\":{c},\"lens\":[{}]}}", s.iter().map(usize::to_string).collect::<Vec<_>>().join(","))
+                })
+                .collect();
+            (
+                200,
+                format!(
+                    "{{\"status\":\"OK\",\"fields\":\"body,blob,tags,clues,targets,outputs,stake,bond,witnesses,absence,membership,tip,cover,member,tuple,pair\",\"blocks\":{blocks},\"unreadable\":{unreadable},\"shapes\":[{}]}}",
+                    rows.join(",")
+                ),
+            )
+        }
         ("GET", "/get_info") => {
             // ⭐ PROOF-OF-LIFE MUST NEVER BLOCK (user 2026-08-25: the wallet UI flashed "Starting your
             // node…" and reset the balance card whenever a status probe landed during adopt/heal work).
@@ -3055,14 +3560,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let mut rt = match acquired {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    let c = get_info_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    if c.is_empty() {
-                        // ⛔ NOT `busy:true` AND NOTHING ELSE — that answer took 103 SECONDS to become
-                        // useful on a freshly launched node (see `publish_live_status`). The height is
-                        // published lock-free by the runtime, so it is available on the very first poll.
-                        return (200, busy_info_json());
-                    }
-                    return (200, c.clone());
+                    return (200, LiveRpc::busy_info(snapshot));
                 }
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             };
@@ -3348,6 +3846,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     let record_want_stall_ms = rt.node().da_want_stall_ms();
                     let fold_unfolded = rt.node().unfolded_blocks_len();
                     let fold_wait_passes = rt.node().fold_wait_state().map(|(_, k)| k).unwrap_or(0);
+                    let fold_wait_why = rt.node().fold_wait_why; // ⛔ SOLSTICE M8: why the fold waits, a fixed string
                     // ONE question, one answer: the door, the runtime's escalation and the ecosystem gate
                     // all read the same verdict, so they cannot disagree about whether this node is stuck.
                     let fold_wedged = rt.node().fold_wedge_reason().is_some();
@@ -3368,7 +3867,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                         // DAG must leak zero throughput/volume metadata to an observer (an adaptive `required_stamp_bits`
                         // already carries the only congestion signal the wallet needs to size its anti-spam PoW).
                         format!(
-                            "{{\"status\":\"OK\",\"blocks\":{},\"blocks_in_memory\":{},\"tips\":{},\"blue_score\":{},\"height\":{},\"finalized_height\":{},\"required_stamp_bits\":{},\"dag_width\":{},\"target_spacing_ms\":{},\"sat_halving_interval\":{},\"tx_per_block\":{},\"tps\":{},\"proving_power\":{},\"chain_id\":\"{}\",\"mesh_joined\":{},\"mesh_joined_how\":\"{}\",\"foreign_network_contacts\":{},\"network_id\":\"{}\",\"build_unix\":{},\"build_time\":\"{}\",\"build_src\":\"{}\",\"peers\":{},\"live_peer_contacts\":{},\"live_peer_contacts_delta\":{},\"live_writers_held\":{},\"onion_published\":{},\"own_addr\":\"{}\",\"served_seq\":{},\"records_held\":{},\"record_top\":{},\"final_record_top\":{},\"history_complete\":{},\"nf_fold_seq\":{},\"account_root\":\"{}\",\"token_registry_root\":\"{}\",\"membership_acc\":\"{}\",\"unspent_root\":\"{}\",\"produce_lock_wait_ms\":{},\"produce_grind_ms\":{},\"produce_cycle_ms\":{},\"produce_blocks\":{},\"produce_mine_fails\":{},\"tip_work\":{},\"tick_passes\":{},\"tick_last_ms\":{},\"tick_blocks\":{},\"ip_attempts\":{},\"ip_template_none\":{},\"ip_mine_none\":{},\"ip_graft_none\":{},\"bp_slots\":{},\"bp_jobs\":{},\"bp_template_none\":{},\"template_ms\":{},\"graft_ms\":{},\"graft_relay_ms\":{},\"graft_unspent_ms\":{},\"graft_record_ms\":{},\"graft_bond_ms\":{},\"ing_blocks\":{},\"ing_verify_ms\":{},\"ing_graft_ms\":{},\"ing_apply_ms\":{},\"ing_save_ms\":{},\"ing_pow_ms\":{},\"ing_settle_ms\":{},\"unspent_serve_ready\":{},\"wanted_records\":{},\"wanted_ids\":{},\"missing_records\":{},\"missing_by_ordinal\":{},\"missing_by_record_id\":{},\"missing_da_by_id\":{},\"missing_da_by_ordinal\":{},\"missing_spendfold_gap\":{},\"missing_want_cap\":{},\"missing_wants_saturated\":{},\"note_payload_debt\":{},\"sidecar_gap_count\":{},\"fold_unfolded\":{},\"fold_wait_passes\":{},\"fold_wedged\":{},\"record_debt_stalled\":{},\"nf_view_present\":{},\"nf_view_matches_acc\":{},\"record_want_stall_passes\":{},\"record_want_stall_ms\":{},\"private_network\":\"{}\"}}",
+                            "{{\"status\":\"OK\",\"blocks\":{},\"blocks_in_memory\":{},\"tips\":{},\"blue_score\":{},\"height\":{},\"finalized_height\":{},\"required_stamp_bits\":{},\"dag_width\":{},\"target_spacing_ms\":{},\"sat_halving_interval\":{},\"tx_per_block\":{},\"tps\":{},\"proving_power\":{},\"chain_id\":\"{}\",\"mesh_joined\":{},\"mesh_joined_how\":\"{}\",\"foreign_network_contacts\":{},\"network_id\":\"{}\",\"build_unix\":{},\"build_time\":\"{}\",\"build_src\":\"{}\",\"peers\":{},\"live_peer_contacts\":{},\"live_peer_contacts_delta\":{},\"live_writers_held\":{},\"onion_published\":{},\"own_addr\":\"{}\",\"served_seq\":{},\"records_held\":{},\"record_top\":{},\"final_record_top\":{},\"history_complete\":{},\"nf_fold_seq\":{},\"account_root\":\"{}\",\"token_registry_root\":\"{}\",\"membership_acc\":\"{}\",\"unspent_root\":\"{}\",\"produce_lock_wait_ms\":{},\"produce_grind_ms\":{},\"produce_cycle_ms\":{},\"produce_blocks\":{},\"produce_mine_fails\":{},\"tip_work\":{},\"tick_passes\":{},\"tick_last_ms\":{},\"tick_blocks\":{},\"ip_attempts\":{},\"ip_template_none\":{},\"ip_mine_none\":{},\"ip_graft_none\":{},\"bp_slots\":{},\"bp_jobs\":{},\"bp_template_none\":{},\"template_ms\":{},\"graft_ms\":{},\"graft_relay_ms\":{},\"graft_unspent_ms\":{},\"graft_record_ms\":{},\"graft_bond_ms\":{},\"ing_blocks\":{},\"ing_verify_ms\":{},\"ing_graft_ms\":{},\"ing_apply_ms\":{},\"ing_save_ms\":{},\"ing_pow_ms\":{},\"ing_settle_ms\":{},\"unspent_serve_ready\":{},\"wanted_records\":{},\"wanted_ids\":{},\"missing_records\":{},\"missing_by_ordinal\":{},\"missing_by_record_id\":{},\"missing_da_by_id\":{},\"missing_da_by_ordinal\":{},\"missing_spendfold_gap\":{},\"missing_want_cap\":{},\"missing_wants_saturated\":{},\"note_payload_debt\":{},\"sidecar_gap_count\":{},\"fold_unfolded\":{},\"fold_wait_passes\":{},\"fold_wait_why\":\"{}\",\"fold_wedged\":{},\"record_debt_stalled\":{},\"nf_view_present\":{},\"nf_view_matches_acc\":{},\"record_want_stall_passes\":{},\"record_want_stall_ms\":{},\"private_network\":\"{}\"}}",
                             // ⛔ `blocks` NOW MEANS CHAIN HEIGHT, NOT THIS PROCESS'S IN-MEMORY COUNT.
                             //
                             // It used to report `n_blocks` — the blocks THIS PROCESS holds in memory. After an
@@ -3411,14 +3910,14 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                             rt.node().token_registry_root().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                             rt.node().membership_acc().iter().map(|w| format!("{w:016x}")).collect::<String>(),
                             rt.node().nullifier_root().iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                            pp_lock_wait, pp_grind, pp_cycle, pp_blocks, pp_fails, tip_work, tick_passes, tick_last_ms, tick_blocks, ip_att, ip_tmpl, ip_mine, ip_graft, bp_slots, bp_jobs, bp_tmpl_none, tmpl_ms, graft_ms, g_relay, g_uns, g_rec, g_bond, ing_blocks, ing_verify, ing_graft, ing_apply, ing_save, ing_pow, ing_settle, unspent_serve_ready, wanted_records, wanted_ids, missing_records, mw_ord, mw_rid, mw_da_id, mw_da_ord, mw_gap, missing_want_cap, missing_wants_saturated, note_payload_debt, sidecar_gap_count, fold_unfolded, fold_wait_passes, fold_wedged, record_debt_stalled, nf_view_present, nf_view_matches_acc, record_want_stall_passes, record_want_stall_ms, crate::pqmix::network_state()
+                            pp_lock_wait, pp_grind, pp_cycle, pp_blocks, pp_fails, tip_work, tick_passes, tick_last_ms, tick_blocks, ip_att, ip_tmpl, ip_mine, ip_graft, bp_slots, bp_jobs, bp_tmpl_none, tmpl_ms, graft_ms, g_relay, g_uns, g_rec, g_bond, ing_blocks, ing_verify, ing_graft, ing_apply, ing_save, ing_pow, ing_settle, unspent_serve_ready, wanted_records, wanted_ids, missing_records, mw_ord, mw_rid, mw_da_id, mw_da_ord, mw_gap, missing_want_cap, missing_wants_saturated, note_payload_debt, sidecar_gap_count, fold_unfolded, fold_wait_passes, fold_wait_why, fold_wedged, record_debt_stalled, nf_view_present, nf_view_matches_acc, record_want_stall_passes, record_want_stall_ms, crate::pqmix::network_state()
                         ),
                     )
                 }
                 _ => (200, err_json("UNEXPECTED_RESPONSE")),
             };
             if resp.0 == 200 && resp.1.starts_with("{\"status\":\"OK\",\"blocks\"") {
-                *get_info_cache().lock().unwrap_or_else(|e| e.into_inner()) = resp.1.clone();
+                rt.live_rpc.info.publish(&resp.1);
             }
             resp
         }
@@ -3537,8 +4036,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
         }
         ("GET", "/get_solvency") | ("GET", "/reserves") => {
             // ⛔ READERS NEVER QUEUE BEHIND THE WRITER (performance cardinal). The runtime PUBLISHES this answer once per
-            // tick while it already holds the lock (`publish_live_solvency`, beside `publish_live_status`), so this
-            // read never waits on a block apply. Only a process that has not finished its first tick takes the lock.
+            // tick beside `publish_status`. Only a cold listener or an in-process call without a listener
+            // reads directly from the requested runtime.
             // ROOT-LAYER: the value is PRODUCED by the writer that holds the peg ledger, at the moment it holds it. A
             // reader-side cache would still have made the first busy read wait, and would have left the answer's age
             // decided by whichever request happened to win the lock.
@@ -3547,7 +4046,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // After: the next gate run on a binary with this change (recorded in docs/DEPLOY-GATE.md when run).
             // MUST-STAY-GREEN: the solvency body is byte-identical to before (one serializer, `solvency_body`); the
             // reserves page and every step-7 launchpad surface; `/get_info`'s DB-137 path is untouched.
-            if let Some(b) = published_solvency() {
+            if let Some(b) = snapshot.and_then(|view| view.solvency.body()) {
                 return (200, b);
             }
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -3638,6 +4137,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let guard = rt.lock().unwrap_or_else(|e| e.into_inner());
             let node = guard.node();
             let (tip, rows) = node.applied_real_note_members_from(from, max);
+            // ⛔ RESTORE-FIRST-BALANCE (lane o1, 2026-12-01): the blue score of this node's fold cursor, on the same coordinate as `height`,
+            // so a restored install's first pass decaps only the blocks above what the locator index covers (wallet `restore_scan_from`).
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a public chain position, the same for every caller.
+            let fold_blue = node.fold_cursor_blue();
             let mut items: Vec<String> = Vec::with_capacity(rows.len());
             for (h, id, members) in rows {
                 // ⭐ DB-223: `members` = `[[accepted block id, its note count], …]` in the order `notes_hex`
@@ -3676,7 +4179,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 ));
             }
             drop(guard);
-            (200, format!("{{\"status\":\"OK\",\"tip\":{tip},\"blocks\":[{}]}}", items.join(",")))
+            (200, format!("{{\"status\":\"OK\",\"tip\":{tip},\"fold_blue\":{fold_blue},\"blocks\":[{}]}}", items.join(",")))
         }
         ("GET", "/get_height") | ("GET", "/get_tip") => {
             // ⭐ TIP-OFF-LOCK (lane livewedge, 2026-11-26, docs/UX-DEEP-AUDIT-20261126.md U19): the `/get_info` shape (DB-137), try the
@@ -3693,11 +4196,9 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let mut rt = match acquired {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    let c = get_tip_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    if !c.is_empty() {
-                        return (200, c.clone());
+                    if let Some(body) = snapshot.and_then(|view| view.tip.read()) {
+                        return (200, body);
                     }
-                    drop(c);
                     rt.lock().unwrap_or_else(|e| e.into_inner()) // nothing published yet (a fresh process): wait, as before
                 }
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -3717,7 +4218,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                         blue_score, blue_score, finalized_height, tip_hex
                     );
                     // TIP-OFF-LOCK: the body a busy lock serves next (public chain structure only, as above)
-                    *get_tip_cache().lock().unwrap_or_else(|e| e.into_inner()) = body.clone();
+                    rt.live_rpc.tip.publish(&body);
                     (200, body)
                 }
                 _ => (200, err_json("UNEXPECTED_RESPONSE")),
@@ -4055,6 +4556,38 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     let mut rows: Vec<(u64, u64, bool, Vec<(u64, Vec<u8>)>)> =
                         Vec::with_capacity(entries.len());
                     for (id, slot) in &entries {
+                        if by_ordinal && *id & crate::oli::PAIR_ORDINAL_BIT != 0 {
+                            // ⭐ SOLSTICE D6′ step 3: a PAIR position (`oli::PAIR_ORDINAL_BIT`) — the slot of the block's pair lane at the
+                            // main record ordinal under the bit (decoded here once; the ordinal under it is the only number resolved).
+                            // Answered from the block's header-bound lane SLOTS (never its count or tags), 65 B a slot.
+                            // ⭐ SC8-g2b: the ordinal names the main record AND the lane (lane 0 for a one-lane block: today's)
+                            let Some((main, lane_ix)) = crate::oli::pair_ordinal_parts(*id) else { continue };
+                            let Some(a) = g.node().da_addr_at_ordinal(main) else {
+                                g.node_mut().want_record_at_ordinal(main);
+                                rows.push((*id, u64::MAX, true, Vec::new()));
+                                continue;
+                            };
+                            // ⭐ PAIR-ROWS (A-F171): the pair lane's row this node kept at the fold first — it outlives the block body
+                            if let Some((rid, n)) = slot.and_then(|s| g.node().pair_row_note(a, lane_ix, s)) {
+                                rows.push((*id, rid, false, vec![(slot.unwrap_or(0), n)]));
+                                continue;
+                            }
+                            // ⭐ SC8 g3: the named part's lane where this node's body carries it (by part, never by position)
+                            // ⭐ SC8-restore-by-part: a part this node does not hold is asked of its subnet (pending until it arrives)
+                            let bid = g.node().block_for_record_addr(a);
+                            let lane = bid.and_then(|b| g.restore_part_lane(&b, lane_ix as usize).map(|l| (b, l)));
+                            let mut picked: Vec<(u64, Vec<u8>)> = Vec::new();
+                            let mut at = u64::MAX;
+                            if let Some((bid, lane)) = lane.as_ref() {
+                                at = crate::node::Node::pair_record_id(bid);
+                                let this_lane: &[u8] = lane;
+                                if let Some(n) = slot.and_then(|s| crate::cover::pair_lane_slots(this_lane).chunks_exact(crate::faucet::PAIR_NOTE_BYTES).nth(s as usize)) {
+                                    picked.push((slot.unwrap_or(0), n.to_vec()));
+                                }
+                            }
+                            rows.push((*id, at, lane.is_none(), picked));
+                            continue;
+                        }
                         if by_ordinal {
                             // NOT-AN-ADDRESS: `id` is a fold ordinal here, resolved or wanted as one, never both.
                             let Some(a) = g.node().da_addr_at_ordinal(*id) else {
@@ -4062,45 +4595,18 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                                 rows.push((*id, u64::MAX, true, Vec::new()));
                                 continue;
                             };
-                            let held = g.node().da_record_notes(a);
-                            let mut picked: Vec<(u64, Vec<u8>)> = Vec::new();
-                            if let Some(b) = held.as_ref() {
-                                for (idx, n) in b.chunks_exact(crate::cover::PQ_NOTE_BYTES).enumerate() {
-                                    if *slot == Some(idx as u64) {
-                                        picked.push((idx as u64, n.to_vec()));
-                                    }
-                                }
-                            }
-                            rows.push((*id, a, held.is_none(), picked));
+                            let held = slot.and_then(|s| g.node().da_selected_note(a, s));
+                            rows.push((*id, a, held.is_none(), held.unwrap_or_default()));
                             continue;
                         }
                         // Same want registration as the single-position path: a record this node
                         // lacks is fetched by id through the proven heal plumbing.
                         g.node_mut().want_record_at_id(*id);
                         let addr = g.node().da_addr_at_ordinal(*id).unwrap_or(*id);
-                        let blob = g
-                            .node()
-                            .da_record_notes(addr)
-                            .or_else(|| g.node().da_record_notes(*id));
-                        let mut notes: Vec<(u64, Vec<u8>)> = Vec::new();
-                        if let Some(b) = blob.as_ref() {
-                            // ROOT-LAYER: the note width is a property of the COVER encoding — the
-                            // one crate constant `crate::cover::PQ_NOTE_BYTES` is its producer; a
-                            // local re-statement here could silently drift from it.
-                            // MEASURED: fix-round — same value (1153), byte-identical slicing; the
-                            // item-12 pin's slot-addressed byte asserts stay green.
-                            // MUST-STAY-GREEN: item12 batch pin; the pq-notes wire tests.
-                            let mut off = 0usize;
-                            let mut idx = 0u64;
-                            while off + crate::cover::PQ_NOTE_BYTES <= b.len() {
-                                if *slot == Some(idx) {
-                                    notes.push((idx, b[off..off + crate::cover::PQ_NOTE_BYTES].to_vec()));
-                                }
-                                off += crate::cover::PQ_NOTE_BYTES;
-                                idx += 1;
-                            }
-                        }
-                        rows.push((*id, addr, blob.is_none(), notes));
+                        let held = slot.and_then(|s| {
+                            g.node().da_selected_note(addr, s).or_else(|| g.node().da_selected_note(*id, s))
+                        });
+                        rows.push((*id, addr, held.is_none(), held.unwrap_or_default()));
                     }
                     let top = g.node().da_highest_record_ordinal().unwrap_or(0);
                     (rows, top)
@@ -4583,9 +5089,13 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // their OWN seats as `validators - founding_seated` (A-F100's class: the founding custodian no rig node holds).
             let bonded = vs.bonded_ids();
             let founding = crate::defi_launch::genesis_seats().iter().filter(|(id, _, _, _)| bonded.contains(id)).count();
+            // A-F227: `key_round_min_holders`, the fewest custodians holding a share of any dealt key round from the release epoch
+            // on (`EpochKeyLedger::min_holders_from_release`). It is the size of a public roster: a count, never an id, weight or
+            // stake. `null` while no round is dealt.
+            let holders = rt.node().peg().epoch_keys().min_holders_from_release().map_or("null".to_string(), |h| h.to_string());
             (
                 200,
-                format!("{{\"status\":\"OK\",\"validators\":{},\"founding_seated\":{}}}", vs.len(), founding),
+                format!("{{\"status\":\"OK\",\"validators\":{},\"founding_seated\":{},\"key_round_min_holders\":{holders}}}", vs.len(), founding),
             )
         }
         ("POST", "/path_refresh_stream") => {
@@ -5119,13 +5629,60 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let tip_blue = rt.node().selected_tip_blue_score().unwrap_or(0);
             // A-F60: the unbonding window and the tip on ONE clock, the chain tick — what a delegation's `matures` names
             let tip_tick = rt.node().chain_tick();
+            // ⭐⭐ BRIDGE-COVER: how many payout quarters in a row closed with a vault's cover unproven (each moves 5 points of every
+            // fee from the buffer to the bonders), the open quarter and whether
+            // the verified statement covers every moved custody ledger.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: public chain words (a count, a quarter, vault indexes and their marks); no amount,
+            // total, custodian or note; the same bytes for every asker.
+            let peg = rt.node().peg();
+            let vaults: Vec<String> = peg.vaults_requiring_cover().into_iter().map(|v| format!("{{\"vault\":{v},\"covered\":{}}}", peg.custody_covered(v).is_some())).collect();
+            let cover_quarter = peg.cover_period_open().map_or_else(|| "null".to_string(), |q| q.to_string());
             (
                 200,
                 format!(
-                    "{{\"status\":\"OK\",\"targets\":[{}],\"unbond_window_ticks\":{},\"tip_tick\":{tip_tick},\"tip_blue_score\":{tip_blue},\"bond_yield_index\":\"{}\"}}",
+                    "{{\"status\":\"OK\",\"targets\":[{}],\"unbond_window_ticks\":{},\"tip_tick\":{tip_tick},\"tip_blue_score\":{tip_blue},\"bond_yield_index\":\"{}\",\"cover_short\":{},\"cover_step_pct\":{},\"cover_quarter\":{cover_quarter},\"cover_vaults\":[{}]}}",
                     rows.join(","),
                     rt.node().unbond_ticks(),
-                    rt.node().peg().bond_yield_index()
+                    peg.bond_yield_index(),
+                    peg.cover_short(),
+                    crate::peg::COVER_STEP_PCT,
+                    vaults.join(",")
+                ),
+            )
+        }
+        ("POST", "/lock/final") => {
+            // ⭐⭐ LF-2 (lane o1, 2026-12-02) — FINAL BY CERTIFICATE for the notes THIS node's own wallet names: `{"cms":["<hex>",…]}`
+            // (at most `FINAL_ASK_MAX`), answered `{"final":[bool,…]}` in the same order (`Node::final_by_certificate`: the payment
+            // that made each note is watched and its committee asked for locks; `true` once a certificate is held). Moves no value;
+            // writes only node-local caches (docs/FUNDS-LOSS-KILL-LIST.md, `/lock/final`).
+            // DIGITAL-CASH-PRIVACY-REVIEWED: the wallet sends this only to its OWN co-located node (it refuses a remote one), so which
+            // notes it holds never leaves the device; the answer is booleans. One reader: the wallet's balance summary.
+            let cms: Vec<[u8; 32]> = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("cms").and_then(|c| c.as_array()).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|h| h.as_str().and_then(hex_decode).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
+                .take(crate::node::locks::FINAL_ASK_MAX)
+                .collect();
+            let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let finals = rt.node_mut().final_by_certificate(&cms);
+            let list: Vec<&str> = finals.iter().map(|f| if *f { "true" } else { "false" }).collect();
+            (200, format!("{{\"status\":\"OK\",\"final\":[{}]}}", list.join(",")))
+        }
+        ("GET", "/lock/status") | ("POST", "/lock/status") => {
+            // ⛔ LOCK-STATUS (lane o1, 2026-12-01): whether this node's payment-lock signer is installed and weighs now (its lock tick's own
+            // predicate), the fold cursor's blue score and the first level of the finality epoch it sits in — what a check waits on
+            // before it asks for a payment's locks. DIGITAL-CASH-PRIVACY-REVIEWED: whether this node holds a seated validator key (its
+            // seat is public consensus state) and two public chain positions; no key, statement, tag or amount.
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let (installed, weighs) = rt.lock_signer_status();
+            let blue = rt.node().fold_cursor_blue();
+            (
+                200,
+                format!(
+                    "{{\"status\":\"OK\",\"installed\":{installed},\"weighs\":{weighs},\"fold_blue\":{blue},\"epoch_start\":{}}}",
+                    crate::validator::epoch_start(blue)
                 ),
             )
         }
@@ -5218,7 +5775,11 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let depositor = json_str_field(body, "depositor_x_hex")
                 .and_then(|h| hex_decode(&h))
                 .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-            let (btc_addr, xmr_addr) = rt.node().reserve_addresses_for_blind(&d_blind, depositor.as_ref());
+            // ONE REGISTRY (Codex REVIEW of 0e4cb43a3): the coin table names the asset's address kind, and ONE decider derives
+            // every kind's address (`Node::deposit_address_of`, the twin of the check every custodian runs before it attests). A
+            // native address carries the vault it was cut under (A-F224: it reveals nothing the address does not).
+            let coin = crate::bridge_assets::by_ticker(&asset.to_ascii_uppercase());
+            let got = coin.filter(|_| n > 0).map(|c| rt.node().deposit_address_of(c.address_kind, &d_blind, depositor.as_ref()));
             drop(rt);
             if n == 0 {
                 // No bonded validator has registered custody yet → no threshold reserve key exists → fail-closed.
@@ -5227,35 +5788,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     "{\"status\":\"OK\",\"reserve_ready\":false,\"reason\":\"no_bonded_quorum\"}"
                         .to_string(),
                 )
-            } else if asset.eq_ignore_ascii_case("BTC") {
-                match btc_addr {
-                    Some(addr) => (
-                        200,
-                        format!(
-                            "{{\"status\":\"OK\",\"reserve_ready\":true,\"asset\":\"BTC\",\"deposit_address\":\"{}\",\"address_kind\":\"btc-taproot\",\"threshold\":{},\"validators\":{},\"group_commit\":\"{}\"}}",
-                            addr, threshold, n, group_hex
-                        ),
-                    ),
-                    None => (200, "{\"status\":\"OK\",\"reserve_ready\":false,\"reason\":\"no_custody_key\"}".to_string()),
-                }
-            } else if asset.eq_ignore_ascii_case("XMR") {
-                // DB-121x: the Monero deposit address is the bonded set's k-of-n multisig wallet (learned from the
-                // set's signed announcements — this node needs no Monero wallet to serve it) integrated with a
-                // payment id that is a function of the set and the mint blind (DB-123). No known wallet ⇒ no
-                // address: an address nothing could spend from would strand the depositor's coin (owner
-                // 2026-09-21: "no placeholder addresses… only real derived reserve addresses").
-                match xmr_addr {
-                    Some(addr) => (
-                        200,
-                        format!(
-                            "{{\"status\":\"OK\",\"reserve_ready\":true,\"asset\":\"XMR\",\"deposit_address\":\"{}\",\"address_kind\":\"xmr-integrated\",\"threshold\":{},\"validators\":{},\"group_commit\":\"{}\"}}",
-                            addr, threshold, n, group_hex
-                        ),
-                    ),
-                    None => (200, "{\"status\":\"OK\",\"reserve_ready\":false,\"asset\":\"XMR\",\"reason\":\"xmr_custody_not_ready\"}".to_string()),
-                }
+            } else if let (Some(c), Some(got)) = (coin, got) {
+                (200, crate::bridge_assets::reserve_answer(c.ticker, c.address_kind.deposit_label(), got, threshold, n, &group_hex))
             } else {
-                // Honest fail-closed: only the BTC + XMR bridge endpoints are live. We NEVER fabricate an address
+                // Honest fail-closed: only the BTC, XMR, ETH, SOL and ZEC bridge endpoints are live. We NEVER fabricate an address
                 // for an unbridged asset — a fake here would lose the user's funds.
                 let a: String = asset
                     .chars()
@@ -5263,6 +5799,27 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     .take(8)
                     .collect();
                 (200, format!("{{\"status\":\"OK\",\"reserve_ready\":false,\"asset\":\"{}\",\"reason\":\"asset_bridge_pending\"}}", a))
+            }
+        }
+        ("POST", "/zec_deposit_address") => {
+            // ⭐ B5-WALLET — A VAULT MEMBER'S ANSWER: the diversified Orchard deposit address of its vault's Zcash key under the blind's
+            // tag, derived by this custodian's own Zcash view from the recorded ak and the members' view seed. The asking wallet counts it
+            // only where three custodians' answers are identical (a lying custodian is outvoted; the mint's own ownership check, two
+            // thirds of the vault, refuses any other address).
+            // §9.6: (3) no value moves here; (5) one derivation a call, a 4 KiB body; (8) (b) checked by the asker against two others.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: the asker reaches this over Tor; the blind's tag is the deposit's own, which every custodian
+            // opens from the sealed leg at mint anyway; the answer is a Zcash address, public once used.
+            if body.len() > 4096 {
+                return (200, err_json("TOO_LARGE"));
+            }
+            let Some(d_blind) = json_str_field(body, "d_blind_hex").and_then(|h| hex_decode(&h)).and_then(|b| crate::spend_frontier::digest_from_lane_bytes(&b)) else {
+                return (200, err_json("BAD_BLIND"));
+            };
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            match rt.node().zec_deposit_address_for(&d_blind) {
+                // ⛔ A-F353: with the vault it was cut under — the wallet keeps it and names it in every request (`request_vault`)
+                Some((addr, vault)) => (200, serde_json::json!({ "status": "OK", "address": addr, "vault": vault }).to_string()),
+                None => (200, err_json("NOT_A_MEMBER")),
             }
         }
         ("POST", "/get_governance") | ("GET", "/get_governance") => {
@@ -5650,28 +6207,28 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     // build its removal, an unlock or an extension, and shows the date.
                     let share = hex_decode(&tag.to_lowercase()).and_then(|b| <[u8; 24]>::try_from(b.as_slice()).ok()).and_then(|t| rt.node().ion_cache().share_of_tag(&t));
                     match share {
-                        Some((token, week)) => {
+                        Some((token, unit)) => {
                             let of = rt.node().resolve_dir_asset(&hex_encode(&token));
                             let sym = of.map(|a| a.symbol.clone()).unwrap_or_default();
                             let sym = if sym.is_empty() { "pool".to_string() } else { sym };
-                            let (kind, symbol, name) = if week == 0 {
+                            let (kind, symbol, name) = if unit == 0 {
                                 ("pool_share", format!("{sym}-USDm LP"), format!("Your part of the {sym} pool (hand it back on the Pools page for both assets)"))
                             } else {
                                 (
                                     "pool_share_locked",
                                     format!("{sym}-USDm LP (locked)"),
-                                    format!("Your part of the {sym} pool, locked: it can be taken out from the unlock date on, and earns fees until then"),
+                                    format!("Your part of the {sym} pool, locked: it can be taken out from the unlock time on, and earns fees until then"),
                                 )
                             };
                             (
                                 200,
                                 format!(
-                                    "{{\"status\":\"OK\",\"found\":true,\"id\":\"\",\"tag\":\"{}\",\"kind\":\"{kind}\",\"symbol\":\"{}\",\"name\":\"{}\",\"pool_token\":\"{}\",\"lock_week\":{week},\"unlock_secs\":{},\"creator\":\"\",\"logo\":\"\",\"collection\":\"\",\"has_art\":false}}",
+                                    "{{\"status\":\"OK\",\"found\":true,\"id\":\"\",\"tag\":\"{}\",\"kind\":\"{kind}\",\"symbol\":\"{}\",\"name\":\"{}\",\"pool_token\":\"{}\",\"lock_unit\":{unit},\"unlock_secs\":{},\"creator\":\"\",\"logo\":\"\",\"collection\":\"\",\"has_art\":false}}",
                                     tag.to_lowercase(),
                                     json_escape(&symbol),
                                     json_escape(&name),
                                     hex_encode(&token),
-                                    if week == 0 { 0 } else { crate::ion_pool_tx::lock_week_start_secs(week) }
+                                    if unit == 0 { 0 } else { crate::ion_pool_tx::lock_unit_start_secs(unit) }
                                 ),
                             )
                         }
@@ -5800,10 +6357,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 (a.as_ref().map(|a| a.symbol.clone()).unwrap_or_default(), a.as_ref().map(|a| a.name.clone()).unwrap_or_default())
             };
             // the lock status every row reads is at THIS node's chain clock (the median time past of its selected tip)
-            let now_week = crate::ion_pool_tx::lock_week_of(node.chain_time_ms() / 1_000);
+            let now_unit = crate::ion_pool_tx::lock_unit_of(node.chain_time_ms() / 1_000);
             let supply_of = |r: &crate::ion_pool_tx::IonRow| node.resolve_dir_asset(&hex_encode(&r.token)).and_then(|a| a.supply);
             let (total, page): (usize, Vec<String>) = if q.is_empty() {
-                let page = node.ion_cache().ranked().skip(skip).take(max).map(|r| { let (symbol, name) = named(r); ion_row_json(r, &symbol, &name, false, now_week, supply_of(r)) }).collect();
+                let page = node.ion_cache().ranked().skip(skip).take(max).map(|r| { let (symbol, name) = named(r); ion_row_json(r, &symbol, &name, false, now_unit, supply_of(r)) }).collect();
                 (usize::try_from(node.ion_cache().rows_held()).unwrap_or(usize::MAX), page)
             } else {
                 let hits: Vec<(&crate::ion_pool_tx::IonRow, String, String)> = node
@@ -5812,7 +6369,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     .map(|r| { let (symbol, name) = named(r); (r, symbol, name) })
                     .filter(|(r, symbol, name)| hex_encode(&r.token).starts_with(&q) || symbol.to_lowercase().contains(&q) || name.to_lowercase().contains(&q))
                     .collect();
-                (hits.len(), hits.iter().skip(skip).take(max).map(|(r, symbol, name)| ion_row_json(r, symbol, name, false, now_week, supply_of(r))).collect())
+                (hits.len(), hits.iter().skip(skip).take(max).map(|(r, symbol, name)| ion_row_json(r, symbol, name, false, now_unit, supply_of(r))).collect())
             };
             (200, format!("{{\"status\":\"OK\",\"ready\":true,\"total\":{total},\"skip\":{skip},\"pools\":[{}],{}}}", page.join(","), ion_fees_json()))
         }
@@ -5830,8 +6387,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             match node.ion_cache().row(&token) {
                 Some(r) => {
                     let a = node.resolve_dir_asset(&hex_encode(&token));
-                    let now_week = crate::ion_pool_tx::lock_week_of(node.chain_time_ms() / 1_000);
-                    let row = ion_row_json(r, &a.as_ref().map(|a| a.symbol.clone()).unwrap_or_default(), &a.as_ref().map(|a| a.name.clone()).unwrap_or_default(), true, now_week, a.as_ref().and_then(|a| a.supply));
+                    let now_unit = crate::ion_pool_tx::lock_unit_of(node.chain_time_ms() / 1_000);
+                    let row = ion_row_json(r, &a.as_ref().map(|a| a.symbol.clone()).unwrap_or_default(), &a.as_ref().map(|a| a.name.clone()).unwrap_or_default(), true, now_unit, a.as_ref().and_then(|a| a.supply));
                     (200, format!("{{\"status\":\"OK\",\"ready\":true,\"found\":true,\"pending\":{pending},\"pool\":{row},{}}}", ion_fees_json()))
                 }
                 None => (200, format!("{{\"status\":\"OK\",\"ready\":true,\"found\":false,\"pending\":{pending},{}}}", ion_fees_json())),
@@ -6649,23 +7206,193 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 None => (200, err_json("ONION_NOT_UP_YET")),
             }
         }
-        ("POST", "/canon/records") | ("GET", "/canon/records") => {
-            // ⭐ A-F114 2c — THE CANONICAL TAG CHAIN'S RECENT RECORDS, for a wallet's absence carrier: each record's chain
-            // index, its block's blue score (the coordinate a wallet's scan counts), its end value, its tag lane and its output
-            // leaves, oldest first, from `from`, at most 64 a page.
-            // DIGITAL-CASH-PRIVACY-REVIEWED: a CONSTANT broadcast — the tag lanes every block already carries on the wire
-            // and the chain values every node derives from them, identical for every caller; nothing is keyed by a
-            // nullifier, a note or a key, and the reply does not vary with who asks.
-            // SCALE: ≤ 64 records × ~16 KB a page; the window itself is canon_chain::CANON_RECENT_RECORDS records.
+        ("POST", "/keeper/enrol") => {
+            // ⭐ PERFECT-CHAIN B4b — ENROL A NOTE WITH THIS NODE'S KEEPER (A-F120): its nullifier lanes and the wallet's carrier end
+            // at an epoch close. DIGITAL-CASH-PRIVACY-REVIEWED: reached only over the node's onion (no account, no address); the
+            // keeper learns `nf` (it can recognise the note's spend: the residual stated in `keeper.rs`), never the note's leaf,
+            // value or owner, and nothing here is logged.
+            let h32 = |f: &str| -> Option<[u8; 32]> {
+                let x = json_str_field(body, f)?;
+                let v: Vec<u8> = (0..x.len()).step_by(2).map(|i| x.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<_>>()?;
+                v.try_into().ok()
+            };
+            let (Some(nf), Some(start), Some(next)) = (h32("nf"), h32("start"), json_num_field(body, "next")) else {
+                return (400, err_json("BAD_REQUEST"));
+            };
+            let (Some(nf), Some(start)) = (crate::canon_chain::digest_of_bytes(&nf), crate::canon_chain::digest_of_bytes(&start)) else {
+                return (400, err_json("NON_CANONICAL"));
+            };
+            let newest = {
+                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let i = g.node().canon_index;
+                (i / crate::canon_carrier_core::EPOCH as u64).checked_sub(1)
+            };
+            let term = json_num_field(body, "term").unwrap_or(crate::keeper::TERM_DEFAULT);
+            let nonce = json_num_field(body, "stamp").unwrap_or(0);
+            let bucket = json_num_field(body, "bucket").unwrap_or(0); // ⭐ B4 layer 7 / ⛔ A-F137: the note's KEY WORD (24 bits)
+            // ⭐⭐ A-F120 K1: the owner's proof of a real note (`absence_u::prove_enrol`, a wrapper's wire size, hex): a proven note is
+            // kept until spent; without it the enrolment is the unproven, term-paid form (K1d). A field that is present but not hex is
+            // a bad request, never silently the unproven form.
+            let proof: Option<Vec<u8>> = match json_str_field(body, "proof") {
+                None => None,
+                Some(x) => match (0..x.len()).step_by(2).map(|i| x.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<Vec<u8>>>() {
+                    Some(v) if x.len() % 2 == 0 => Some(v),
+                    _ => return (400, err_json("BAD_REQUEST")),
+                },
+            };
+            // ⭐ B7: ONE answer shape whatever happened (a status of fixed length and a 32-byte id, zeros on a refusal); the reason
+            // is logged here, never sent (DIGITAL-CASH-PRIVACY-REVIEWED: a reason string, no note value)
+            let (st, id) = match crate::keeper::enrol(crate::canon_chain::to_lanes(&nf), bucket, crate::canon_chain::to_lanes(&start), next, newest, proof.as_deref(), term, nonce) {
+                Ok(id) => {
+                    // ⭐⭐ A-F120 K3: a proven note's keeper list (the onion addresses its wallet chose), so its keepers can repair the set
+                    // without its owner. Bounded: at most 8 addresses of at most 128 bytes each; anything else is ignored, never stored.
+                    if proof.is_some() {
+                        let list: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
+                            .ok()
+                            .and_then(|v| v["keepers"].as_array().cloned())
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|x| x.as_str().filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_string))
+                            .take(8)
+                            .collect();
+                        if !list.is_empty() {
+                            crate::keeper::merge_list(&id, &list);
+                        }
+                    }
+                    ("OK", id)
+                }
+                Err(why) => {
+                    eprintln!("[keeper] an enrolment refused: {why}");
+                    ("NO", [0u8; 32])
+                }
+            };
+            (200, format!("{{\"status\":\"{st}\",\"id\":\"{}\"}}", hex_encode(&id)))
+        }
+        ("POST", "/keeper/scope") => {
+            // ⭐⭐ U1e-i (d) — this keeper's scope: the width and its held shards as runs (`keeper::scope`), so a wallet enrols a note
+            // only with keepers that hold its shard, naming the shard to none of the others. DIGITAL-CASH-PRIVACY-REVIEWED: public
+            // node metadata (a custody run is a public function of the node's onion); the ask carries nothing.
+            let (k, runs) = crate::keeper::scope();
+            let rs: Vec<String> = runs.iter().map(|(a, n)| format!("[{a},{n}]")).collect();
+            (200, format!("{{\"k\":{k},\"runs\":[{}]}}", rs.join(",")))
+        }
+        ("POST", "/keeper/fetch") => {
+            // ⭐ B4b — a kept note's carrier proven to the newest epoch this keeper holds (the wallet relabels and merges it,
+            // `CanonCarrier::rejoin`). DIGITAL-CASH-PRIVACY-REVIEWED: asked by the slot id the enrolment returned, over the onion.
+            let id = json_str_field(body, "id").and_then(|x| {
+                let v: Vec<u8> = (0..x.len()).step_by(2).map(|i| x.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<_>>()?;
+                <[u8; 32]>::try_from(v).ok()
+            });
+            let Some(id) = id else { return (400, err_json("BAD_REQUEST")) };
+            // ⭐ B7: ONE answer shape — a proof of fixed wire size (an empty one when pending), an end and a next of fixed width
+            (200, keeper_fetch_json(crate::keeper::fetch(id)))
+        }
+        // ⭐⭐ B4 layer 7 — A BUCKET WATCH (`keeper::enrol_bucket`): a payer enrols the note it just made for its recipient,
+        // `{beta, record, pos, term, stamp}`; ONE answer shape `{status, id}` whatever happened (B7). DIGITAL-CASH-PRIVACY-
+        // REVIEWED: reached over the node's onion only; the watch names a bucket and a creation position the payer knows, never
+        // an owner, value or tag, and nothing is logged but a refusal's reason.
+        ("POST", "/keeper/bucket_enrol") => {
+            let leaf = json_str_field(body, "leaf").and_then(|x| {
+                let v: Vec<u8> = (0..x.len()).step_by(2).map(|i| x.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<_>>()?;
+                crate::canon_chain::digest_of_bytes(&<[u8; 32]>::try_from(v).ok()?)
+            });
+            let (Some(beta), Some(leaf), Some(record), Some(pos)) = (json_num_field(body, "beta"), leaf, json_num_field(body, "record"), json_num_field(body, "pos")) else {
+                return (400, err_json("BAD_REQUEST"));
+            };
+            let newest = {
+                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let i = g.node().canon_index;
+                (i / crate::canon_carrier_core::EPOCH as u64).checked_sub(1)
+            };
+            let term = json_num_field(body, "term").unwrap_or(crate::keeper::TERM_DEFAULT);
+            let nonce = json_num_field(body, "stamp").unwrap_or(0);
+            // ⭐⭐ U1e-i (d): the note's creation shard (the paying part, which its payer knows), 0 at one shard
+            let made_shard = json_num_field(body, "shard").unwrap_or(0);
+            let (st, id) = match u32::try_from(pos).map_err(|_| "a position past its width").and_then(|p| crate::keeper::enrol_bucket(beta, crate::canon_chain::to_lanes(&leaf), record, p, made_shard, newest, term, nonce)) {
+                Ok(id) => ("OK", id),
+                Err(why) => {
+                    eprintln!("[keeper] a bucket watch refused: {why}");
+                    ("NO", [0u8; 32])
+                }
+            };
+            (200, format!("{{\"status\":\"{st}\",\"id\":\"{}\"}}", hex_encode(&id)))
+        }
+        // ⭐ B4 layer 7 — the returning owner's fetch of a watch by its id (`keeper::bucket_id` of its own note): `{status, watch}`
+        // with the watch's start value and light epochs (postcard, hex). Its size follows the epochs kept, never the owner.
+        ("POST", "/keeper/bucket_fetch") => {
+            let leaf = json_str_field(body, "leaf").and_then(|x| {
+                let v: Vec<u8> = (0..x.len()).step_by(2).map(|i| x.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<_>>()?;
+                crate::canon_chain::digest_of_bytes(&<[u8; 32]>::try_from(v).ok()?)
+            });
+            let (Some(beta), Some(leaf)) = (json_num_field(body, "beta"), leaf) else { return (400, err_json("BAD_REQUEST")) };
+            match crate::keeper::bucket_fetch(beta, &crate::canon_chain::to_lanes(&leaf)) {
+                Some(w) => (200, format!("{{\"status\":\"OK\",\"watch\":\"{}\"}}", hex_encode(&w))),
+                None => (200, "{\"status\":\"NO\",\"watch\":\"\"}".to_string()),
+            }
+        }
+        ("POST", "/canon/window") | ("GET", "/canon/window") => {
+            // ⭐ CERT-SETTLE-CARRY T4 — A SPEND'S WINDOW ANCHOR, for a wallet's spend: a recent block X0 (this node's selected tip, in the
+            // past of any block built after it), the rows of X0's unfolded window (`Node::cert_window_rows`: each block's id and the root of
+            // its published payment outputs) and every window block's outputs, so a wallet spends a note of a grafted, unfolded block
+            // (`canon_carrier_core::CanonCarrier::spend_note_window`) and states the same anchor on every spend.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a CONSTANT broadcast — published payment outputs every block carries and the roots every
+            // node derives from them, identical for every caller; nothing is keyed by a note or a key (a wallet never asks for ONE
+            // block, which would say which payment paid it).
+            // SCALE: the window's blocks (≤ `CERT_WINDOW_LEVELS` blue levels) × their outputs (≤ 2 a payment), a constant of the protocol.
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g.node();
+            if n.selected_tip().is_none() {
+                drop(g);
+                return (503, "{\"status\":\"NO_TIP\"}".to_string());
+            }
+            // ⛔ WINDOW-OF-X0 (2026-11-29): the anchor served is the NEWEST selected-chain block whose window this node can build
+            // WHOLE (`Node::served_window_anchor`, the one rule a pad's anchor follows too: PRIV-L3 PAD-STATEMENT).
+            let built = n.served_window_anchor();
+            // ⭐⭐ A-F223: each window block's DEAD outputs (the fold's verdict, `Node::window_block_dead_outputs`), read under the same
+            // lock as the window it describes. A constant broadcast like the rest of this reply; empty on an honest chain.
+            let dead: Vec<Vec<crate::spend_frontier::Digest4>> =
+                built.as_ref().map(|(_, blocks, _)| blocks.iter().map(|(id, outs)| n.window_block_dead_outputs(id, outs)).collect()).unwrap_or_default();
+            drop(g);
+            let Some((x0, blocks, rows)) = built else {
+                return (503, "{\"status\":\"NO_WINDOW\"}".to_string());
+            };
+            let rows_j: Vec<String> = rows
+                .iter()
+                .map(|(id, r)| format!("{{\"id\":\"{}\",\"root\":\"{}\"}}", hex_encode(id), hex_encode(&crate::canon_chain::digest_bytes(&crate::canon_chain::of_lanes(r)))))
+                .collect();
+            let blocks_j: Vec<String> = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, (id, outs))| {
+                    let b: Vec<u8> = outs.iter().flat_map(|d| crate::canon_chain::digest_bytes(d)).collect();
+                    let d: Vec<u8> = dead.get(i).map(|v| v.iter().flat_map(|d| crate::canon_chain::digest_bytes(d)).collect()).unwrap_or_default();
+                    format!("{{\"id\":\"{}\",\"outs\":\"{}\",\"dead\":\"{}\"}}", hex_encode(id), hex_encode(&b), hex_encode(&d))
+                })
+                .collect();
+            (200, format!("{{\"status\":\"OK\",\"x0\":\"{}\",\"rows\":[{}],\"blocks\":[{}]}}", hex_encode(x0.as_bytes()), rows_j.join(","), blocks_j.join(",")))
+        }
+        ("POST", "/canon/records-v76") | ("GET", "/canon/records-v76") => {
+            // ⭐ A-F212 RESTORE HALF, P1 (lane eco, 2026-12-02; docs/UPGRADABILITY-DEEP-AUDIT-20261202.md) — THE BRIDGE CHAIN'S RECORDS TO
+            // ITS END, for a wallet restored after the handoff to make the carry kit the bridge wallet would have made (it follows them
+            // as the bridge wallet followed `/canon/records`, the same reply shape). `end_e` is the end every carry is judged against
+            // (`canon_chain` `carry_refusal`: `pre_solstice_end`); `next` is one past the bridge's last record, fixed at the handoff.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a CONSTANT broadcast — the bridge's public tag lanes and chain values every bridge node
+            // served, identical for every caller; nothing is keyed by a nullifier, a note or a key.
+            // SCALE: ≤ 64 fixed slots (~1 MB) read per call from files fixed at the handoff (`persist::pre_solstice_canon_page`): the ONE
+            // era any node keeps (S-ONE-TURNSTILE); nothing grows with height, callers or upgrades. A read route: it moves no value
+            // (docs/FUNDS-LOSS-KILL-LIST.md, its coverage note).
+            // §9.6: (1)-(4) n/a — a read route, nothing enters a block, no value moves; (5) ≤ 64 slots a call; (6) parity with
+            // `/canon/records`; (7) constant; (8) (a) every record it serves is checked link by link by the wallet's frozen carrier and
+            // the kit it makes by every node's frozen door, so a lying node gains nothing but a kit that is refused.
             let from = json_num_field(body, "from").unwrap_or(0);
             let want = json_num_field(body, "count").unwrap_or(64).clamp(1, 64) as usize;
             let g = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let n = g.node();
-            let recs = n.canon_recent.range(from, want);
-            let oldest = n.canon_recent.oldest().map_or(-1i128, i128::from);
-            let next = n.canon_index;
-            let genesis = hex_encode(&crate::canon_chain::digest_bytes(&crate::canon_chain::genesis()));
+            let end_e = g.node().pre_solstice_end;
             drop(g);
+            let page = crate::persist::pre_solstice_canon_page(&crate::persist::snapshot_path(crate::node_files::serving_port()), from, want);
+            let (Some(end_e), Some((next, oldest, recs))) = (end_e, page) else {
+                return (404, "{\"status\":\"NOT_KEPT\",\"records\":[]}".to_string());
+            };
             let mut items = Vec::with_capacity(recs.len());
             for (i, c, t, l, score) in recs {
                 let tags: Vec<u8> = t.iter().flat_map(|x| x.iter().copied()).collect();
@@ -6680,10 +7407,63 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             (
                 200,
                 format!(
-                    "{{\"status\":\"OK\",\"genesis\":\"{genesis}\",\"oldest\":{oldest},\"next\":{next},\"records\":[{}]}}",
+                    "{{\"status\":\"OK\",\"end_e\":\"{}\",\"oldest\":{oldest},\"next\":{next},\"records\":[{}]}}",
+                    hex_encode(&crate::canon_chain::digest_bytes(&end_e)),
                     items.join(",")
                 ),
             )
+        }
+        ("POST", "/canon/records") | ("GET", "/canon/records") => {
+            // ⭐ A-F114 2c — THE CANONICAL TAG CHAIN'S RECENT RECORDS, for a wallet's absence carrier: each record's chain
+            // index, its block's blue score (the coordinate a wallet's scan counts), its end value, its tag lane and its output
+            // leaves, oldest first, from `from`, at most 64 a page.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a CONSTANT broadcast — the tag lanes every block already carries on the wire
+            // and the chain values every node derives from them, identical for every caller; nothing is keyed by a
+            // nullifier, a note or a key, and the reply does not vary with who asks.
+            // SCALE: ≤ 64 records × ~16 KB a page; the window itself is canon_chain::CANON_RECENT_RECORDS records.
+            let from = json_num_field(body, "from").unwrap_or(0);
+            let want = json_num_field(body, "count").unwrap_or(64).clamp(1, 64) as usize;
+            // ⭐ SOLSTICE SC7: `shard` names a shard chain's ring (0: the one chain, today's answer); a shard this node does not keep
+            // answers no records, never another shard's
+            let shard = json_num_field(body, "shard").unwrap_or(0) as usize;
+            let page = match canonical_read(rt, snapshot, shard, from, want) {
+                Ok(Some(page)) => page,
+                Ok(None) => return (404, "{\"status\":\"NOT_KEPT\",\"records\":[]}".to_string()),
+                Err(response) => return response,
+            };
+            let CanonPage { oldest, next, spend_ready, settled, close_settled, records: recs } = page;
+            let genesis = hex_encode(&crate::canon_chain::digest_bytes(&crate::canon_chain::genesis()));
+            match canonical_page_json(&genesis, oldest, next, spend_ready, settled, close_settled, &recs) {
+                Ok(body) => (200, body),
+                Err(_) => (500, err_json("CANON_ENCODING_FAILED")),
+            }
+        }
+        ("POST", "/canon/combined") | ("GET", "/canon/combined") => {
+            // ⭐ SOLSTICE SC7 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "SC6/SC7") — THE COMBINED CLOSE OF AN EPOCH, for a carrier
+            // proving it at k > 1: every shard's close `(I_end, W, c'')` in shard order, the combined end, and the combined start
+            // before it (the close it steps from). 404 while the epoch is not stepped or no longer kept (`CombinedEpoch`).
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a CONSTANT broadcast of chain-derived roots, the same for every caller; nothing keyed
+            // by a note, a tag or a key. SCALE: k × 96 B + 64 B, k ≤ the carried width.
+            let e = json_num_field(body, "epoch").unwrap_or(0);
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g.node();
+            let words = |u: &[u32; 8]| -> String { hex_encode(&u.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()) };
+            let start = if e == 0 { None } else { n.combined.ends.iter().find(|(x, _)| *x + 1 == e).map(|(_, c)| words(c)) };
+            // the epoch's shard count as the chain noted it (a wallet waits for a k > 1 epoch's close, follows one chain at k = 1)
+            let k = n.combined.ks.iter().find(|(x, _)| *x == e).map(|(_, k)| *k).or_else(|| n.combined.epoch_inputs(e).map(|(i, _)| i.len() as u64)).unwrap_or_else(|| n.k_of_epoch(e));
+            let got = n.combined.epoch_inputs(e).map(|(ins, end)| {
+                let shards: Vec<String> = ins.iter().map(|(a, b, c)| format!("[\"{}\",\"{}\",\"{}\"]", words(a), words(b), words(c))).collect();
+                (shards.join(","), words(&end))
+            });
+            drop(g);
+            // ⭐⭐ U1e-i (d): `summary` asks the combined end and start alone (a constant 64 B + k), so a wallet stepping by its
+            // keepers or watches never downloads the k closes
+            let summary = body.contains("\"summary\":true");
+            match (got, start) {
+                (Some((_, end)), Some(start)) if summary => (200, format!("{{\"status\":\"OK\",\"epoch\":{e},\"start\":\"{start}\",\"end\":\"{end}\",\"k\":{k}}}")),
+                (Some((shards, end)), Some(start)) => (200, format!("{{\"status\":\"OK\",\"epoch\":{e},\"start\":\"{start}\",\"end\":\"{end}\",\"shards\":[{shards}]}}")),
+                _ => (404, format!("{{\"status\":\"NOT_HELD\",\"epoch\":{e},\"k\":{k}}}")),
+            }
         }
         ("GET", "/fold_unfolded_census") => {
             // ⛔ LIVE-GROWTH (docs/LIVE-GROWTH-DEEP-AUDIT-20261126.md) — what the unfolded set holds, as counts (`Node::unfolded_census`).
@@ -6816,6 +7596,34 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     limbs(&a_tip)
                 ),
             )
+        }
+        ("POST", "/oli_sources") | ("GET", "/oli_sources") => {
+            // ⭐ SC8-restore-by-part — the restore SOURCES beside this node: a wallet restores from this node (source 0) and each
+            // of `sources` more, every locator route taking `"source": i`. Carries no wallet data, identical for every caller.
+            let n = rt.lock().unwrap_or_else(|e| e.into_inner()).oli_source_count();
+            (200, format!("{{\"status\":\"OK\",\"sources\":{n}}}"))
+        }
+        ("POST", "/oli_params") | ("GET", "/oli_params") if json_num_field(body, "source").is_some_and(|s| s >= 1) => {
+            // ⭐ SC8-restore-by-part: a source's own index parameters, forwarded (503 while asked)
+            let src = json_num_field(body, "source").unwrap_or(0);
+            match rt.lock().unwrap_or_else(|e| e.into_inner()).oli_forward(src, 1, None) {
+                Ok(Some(j)) => (200, j),
+                Ok(None) => (503, "{\"status\":\"PENDING\",\"reason\":\"the restore source is being asked — ask again\"}".to_string()),
+                Err(e) => (404, err_json(e)),
+            }
+        }
+        ("POST", "/oli_table") | ("GET", "/oli_table") if json_num_field(body, "source").is_some_and(|s| s >= 1) => {
+            // ⭐ SC8-restore-by-part: one shard's whole table at a source, forwarded (503 while asked); a request that names no
+            // shard is refused, as locally
+            let src = json_num_field(body, "source").unwrap_or(0);
+            let Some(sid) = json_num_field(body, "shard") else {
+                return (400, err_json("OLI_TABLE_NAMES_NO_SHARD"));
+            };
+            match rt.lock().unwrap_or_else(|e| e.into_inner()).oli_forward(src, 2, Some(sid)) {
+                Ok(Some(j)) => (200, j),
+                Ok(None) => (503, "{\"status\":\"PENDING\",\"reason\":\"the restore source is being asked — ask again\"}".to_string()),
+                Err(e) => (404, err_json(e)),
+            }
         }
         ("POST", "/oli_params") | ("GET", "/oli_params") => {
             // The locator index's epoch parameters — everything a wallet needs to locate its shards and
@@ -7023,7 +7831,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let (Some(d_blind), Some(depositor)) = (d_blind, depositor) else {
                 return (200, err_json("BAD_FIELDS"));
             };
-            let leaf = rt.lock().unwrap_or_else(|e| e.into_inner()).node().deposit_leaf_for(&address, &d_blind, &depositor);
+            // ⛔ A-F236: the leaf under the vault that holds the address (a founder-free twin's included), never only this node's own
+            let leaf = rt.lock().unwrap_or_else(|e| e.into_inner()).node().deposit_leaf_routed(&address, &d_blind, &depositor);
             match leaf {
                 Some(l) => (
                     200,
@@ -7035,6 +7844,32 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     .to_string(),
                 ),
                 None => (200, err_json("NOT_OUR_DEPOSIT")),
+            }
+        }
+        ("POST", "/eth_deposit_vault") => {
+            // ⭐ B3-WALLET: the key row an ether deposit with this sealed blind goes to — its vault (the nonce's routing), the row's
+            // since_tick and its leaf inputs `(custody x, bond weight)` in id order. The wallet derives the vault's CREATE2 address
+            // and the deposit's one-time address from these itself (`eth_vault::key_vault`, `deposit_address(.., deposit_tag(nonce))`),
+            // as it re-derives a Bitcoin deposit's leaf; this node states only chain state.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: the custody vault's public leaf inputs (public chain structure); the blind is the
+            // asking wallet's own and is not kept.
+            let d_blind = json_str_field(body, "d_blind_hex").and_then(|h| hex_decode(&h)).and_then(|b| crate::spend_frontier::digest_from_lane_bytes(&b));
+            let Some(d_blind) = d_blind else { return (200, err_json("BAD_FIELDS")) };
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let node = g.node();
+            let vault = node.deposit_vault_for_kind(&crate::spend_frontier::digest_to_lane_bytes(&d_blind), crate::bridge_assets::AddressKind::Ethereum);
+            match node.peg().vault_key_current(vault) {
+                Some(row) => (
+                    200,
+                    serde_json::json!({
+                        "status": "OK",
+                        "vault": vault,
+                        "since_tick": row.since_tick,
+                        "members": row.btc.members.iter().map(|(x, w)| serde_json::json!([hex_encode(x), w.to_string()])).collect::<Vec<_>>(),
+                    })
+                    .to_string(),
+                ),
+                None => (200, err_json("NO_VAULT_KEY")),
             }
         }
         ("GET", "/chain_sources") | ("POST", "/chain_sources") => {
@@ -7075,8 +7910,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
         ("POST", "/btc_deposit_coin") => {
             let address = json_str_field(body, "address").unwrap_or_default();
             let _ = crate::btc_watch::watch_issued_reserve(&address);
-            let coins: Vec<serde_json::Value> = crate::btc_watch::coins_cached(&address)
-                .iter()
+            let observation = crate::btc_watch::coin_observation(&address);
+            let activity_seen = observation.as_ref().is_some_and(|(_, used)| *used);
+            let snapshot = observation.map(|(coins, _)| coins);
+            let coins: Vec<serde_json::Value> = snapshot.as_deref().unwrap_or_default().iter()
                 .map(|c| {
                     serde_json::json!({
                         "txid": crate::btc_tx::txid_display_hex(&c.txid),
@@ -7088,7 +7925,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     })
                 })
                 .collect();
-            (200, serde_json::json!({ "status": "OK", "coins": coins }).to_string())
+            (200, serde_json::json!({ "status": "OK", "observed": snapshot.is_some(), "activity_seen": activity_seen, "coins": coins }).to_string())
         }
         ("POST", "/btc_broadcast") => {
             let raw = json_str_field(body, "raw_hex").unwrap_or_default();
@@ -7117,14 +7954,42 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // the instant the deposit broadcasts, then to "confirmed" when it's mined — a true live mirror.
             // Reads the SELF-MAINTAINING cache (O(1) INSTANT) — a background watcher keeps every reserve address
             // warm over the onion pool, so this RPC never blocks on the slow hidden-service round-trip (which used
-            // to time out the wallet's mint poll). Registers the address so it stays watched from here on.
+            // to time out the wallet's mint poll).
+            // ⛔ A-F352 — A CALLER'S STRING BUYS NO SWEEP WORK, for any coin (D5's rule, which the ether, SOL and ZEC arms had lost:
+            // they registered whatever well-formed address was posted, a permanent row and two source reads every sweep). The read
+            // registers an address only when it re-derives as a vault's deposit address under the blind (and, Bitcoin, the depositor
+            // key) the asking wallet sends with it: then it is this node's own business, as at issuance (`Node::deposit_address_of`),
+            // and a node restarted since it issued the address watches it again from the wallet's next poll (no watch set outlives a
+            // restart, and the wallet gates its mint request on this read).
+            let d_blind = json_str_field(body, "d_blind_hex").and_then(|h| hex_decode(&h)).and_then(|b| crate::spend_frontier::digest_from_lane_bytes(&b));
+            let depositor = json_str_field(body, "depositor_x_hex")
+                .and_then(|h| hex_decode(&h))
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+            if let Some(d_blind) = d_blind.filter(|_| !address.is_empty()) {
+                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let derived = rt.node().vault_of_reserve_address(&address, &d_blind, depositor.as_ref()).is_some();
+                drop(rt);
+                if derived {
+                    let _ = crate::bridge_assets::by_address(&address).address_kind.watch(&address);
+                }
+            }
             // DB-121x: a Monero (integrated) address reads this node's own custody-wallet cache instead — a node
             // that holds no custody wallet has never read it and answers 0 (the custodians confirm the mint from
             // their wallets; the wallet's poll here is informational on such a node).
-            // the table decides which watcher reads the address (E3): a new kind does not compile here until it has one
-            let (confirmed_sats, pending_sats) = match crate::bridge_assets::by_address(&address).address_kind {
-                crate::bridge_assets::AddressKind::Monero => crate::xmr_watch::confirmed_pending_cached(&address).unwrap_or((0, 0)),
-                crate::bridge_assets::AddressKind::NativeRest => crate::btc_watch::confirmed_pending_cached(&address),
+            // the table decides which watcher reads the address (E3, B3-WALLET): a new kind does not compile here until it has one
+            // ⛔ A-F353 — `observed`: whether this node's own watcher holds a reading of the address at all. Only a node with the
+            // coin's source reads ether or SOL (a custodian's MONEROUSD_ETH/SOL_RPC_URL) and only a vault member reads ZEC (its view),
+            // so on any other node the read stays 0 for ever; it said 0 as if it had looked, and the wallet waited on it for good.
+            // The wallet gates its request on this read only where `observed` (`gates_on_local_read`).
+            let read = |r: Option<(u64, u64)>| (r.unwrap_or((0, 0)), r.is_some());
+            let ((confirmed_sats, pending_sats), observed) = match crate::bridge_assets::by_address(&address).address_kind {
+                crate::bridge_assets::AddressKind::Monero => read(crate::xmr_watch::confirmed_pending_cached(&address)),
+                crate::bridge_assets::AddressKind::Ethereum => read(crate::eth_watch::confirmed_pending_cached(&address)),
+                crate::bridge_assets::AddressKind::Solana => read(crate::sol_watch::confirmed_pending_cached(&address)),
+                crate::bridge_assets::AddressKind::Zcash => read(crate::zec_watch::confirmed_pending_cached(&address)),
+                crate::bridge_assets::AddressKind::NativeRest => {
+                    (crate::btc_watch::confirmed_pending_cached(&address), crate::btc_watch::coins_cached(&address).is_some())
+                }
             };
             let confirmed = min_sats > 0 && confirmed_sats >= min_sats;
             // Echo the address with JSON-punctuation stripped (a bech32 address is alphanumeric + length-bounded
@@ -7134,8 +7999,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 .filter(|c| c.is_ascii_alphanumeric())
                 .collect();
             (200, format!(
-                "{{\"status\":\"OK\",\"address\":\"{}\",\"confirmed_sats\":{},\"pending_sats\":{},\"reachable\":{},\"min_sats\":{},\"confirmed\":{}}}",
-                safe_addr, confirmed_sats, pending_sats, !address.is_empty(), min_sats, confirmed
+                "{{\"status\":\"OK\",\"address\":\"{}\",\"confirmed_sats\":{},\"pending_sats\":{},\"reachable\":{},\"min_sats\":{},\"confirmed\":{},\"observed\":{}}}",
+                safe_addr, confirmed_sats, pending_sats, !address.is_empty(), min_sats, confirmed, observed
             ))
         }
         ("POST", "/peg_in_confidential") => {
@@ -7198,6 +8063,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let Some(owner_clue) = owner_clue_field(body) else {
                 return (200, err_json("BAD_OWNER_CLUE"));
             };
+            // ⭐ MINT-CLAIM: the slot tag the attested recipient commits to (v3)
+            let Some(slot_tag) = mint_slot_tag_field(body) else {
+                return (200, err_json("BAD_SLOT_TAG"));
+            };
             // The mint-amount bind (connect-9f's USDm gate). Restored here after I removed it by
             // mistake while wiring the wrapped twin — the two routes each need their own parse.
             let mint_carrier = json_str_field(body, "mint_carrier_hex")
@@ -7219,6 +8088,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 &crate::pqauth::MlDsaVerifier,
                 &attestors,
                 &owner_clue,
+                slot_tag,
                 proposal_nonce,
                 None,
             );
@@ -7302,7 +8172,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 out1_cm,
                 leaf_commit,
                 reward_commit,
-                new_paid_commit: usdm_decider::poseidon2_compress::zero_digest(), // filled by the supply step
+                new_paid_commit: usdm_decider::poseidon2_compress::zero_digest(), // filled by the supply step,
+                tag_epoch: json_num_field(body, "tag_epoch").unwrap_or(0),
             };
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             // ⭐ §BR-3 17.6 — ON ANY NODE: a node that holds no stakers' pool opening (every wallet's own node that is not a
@@ -7319,7 +8190,9 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     owner_clue: clues[1].clone(),
                     d_blind: reward_blind,
                     pay_after: 0,
+                    slot_tag: [0u8; 32], // not a mint: no slot tag
                     sweep: None,
+                    refund: None,
                 };
                 let mut sealed = Vec::new();
                 for (id, ek) in rt.node().validators().bonded_custodian_eks() {
@@ -7343,6 +8216,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     membership_carrier: mem_carrier,
                     membership_tip: mem_tip,
                     leaf_commit,
+                    tag_epoch: json_num_field(body, "tag_epoch").unwrap_or(0),
                     sealed,
                     stamp: 0,
                     ticket: Vec::new(),
@@ -7353,14 +8227,20 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 if let Err(why) = rt.node().peg_request_verify_public(&req) {
                     return (200, format!("{{\"status\":\"OK\",\"published\":false,\"outcome\":\"BAD_REQUEST:{why}\"}}"));
                 }
+                // ⛔ NAMES-CANON-PEG (2026-11-27): the staked note's fresh wrapper passes on with the request, so the custodian that
+                // executes the stake can VERIFY the note's leg (`execute_stake` → `Node::canon_leg_holds`) under the constant chain
+                rt.relay_spender_wrappers(&[(nullifier, leaf_commit)]);
                 let now = rt.now_unix_ms();
                 if rt.publish_peg_request(&req, now).is_none() {
                     return (200, "{\"status\":\"OK\",\"published\":false,\"outcome\":\"BAD_REQUEST:NOT_ONE_ENCODING\"}".to_string());
                 }
                 // A-F78: the re-gossip tick seals it again to a custodian that joins before it settles
-                rt.node_mut().peg_request_own_secret(&req.slot_key(), secret);
+                rt.node_mut().peg_request_own_secret(&req.slot_key(), secret, None);
                 return (200, "{\"status\":\"OK\",\"published\":true,\"outcome\":\"REQUESTED\"}".to_string());
             }
+            // ⛔ NAMES-CANON-REST (2026-11-29): a custodian executing the stake INLINE holds the call's wrapper too, so `execute_stake` →
+            // `Node::canon_leg_holds` can verify the staked note's leg under the constant chain (the relayed branch above already did)
+            rt.relay_spender_wrappers(&[(nullifier, leaf_commit)]);
             let outcome = rt.node_mut().execute_stake(
                 stmt,
                 &stake_carrier,
@@ -7412,13 +8292,17 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let owner_clue = owner_clue_field(body);
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let mint_height = rt.node().tip_height();
-            if rt.node().peg().deposit_minted(&deposit_id) {
+            let credited = note_payload
+                .get(..32)
+                .and_then(|f| <[u8; 32]>::try_from(f).ok())
+                .map(|cm| !rt.node().records_containing_cm(&cm).is_empty())
+                .unwrap_or(false);
+            // ⭐ XMR-DEPOSIT-BOOK (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md): the minted book forgets a deposit once custody
+            // swept it into the reserve (A-F114), so "already minted" is ALSO the swap's own note standing on the chain: a wallet
+            // that polls its swap after the sweep (offline at the mint, or restored on another device) reads its mint, never
+            // "waiting for the deposit".
+            if rt.node().peg().deposit_minted(&deposit_id) || credited {
                 let mint_height = rt.node().peg_minted_height(&deposit_id);
-                let credited = note_payload
-                    .get(..32)
-                    .and_then(|f| <[u8; 32]>::try_from(f).ok())
-                    .map(|cm| !rt.node().records_containing_cm(&cm).is_empty())
-                    .unwrap_or(false);
                 return (
                     200,
                     format!(
@@ -7437,7 +8321,16 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 );
             }
             let gathered = rt.node().peg_attestations_for(&deposit_id).len();
-            if let Some(slot) = rt.node().peg_request_slot(&deposit_id) {
+            // ⭐ A-F244: a reclaim travels under its own request id (`peg_attest::reclaim_request_id`), so the mint request already
+            // filed under the deposit id never shadows it; the chain's answers above stay the deposit's own
+            let request_id = match json_str_field(body, "refund_s_hex") {
+                None => deposit_id,
+                Some(h) => match hex_decode(&h).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
+                    Some(s) => crate::peg_attest::reclaim_request_id(&deposit_id, &s),
+                    None => return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:REFUND\"}}")),
+                },
+            };
+            if let Some(slot) = rt.node().peg_request_slot(&request_id) {
                 // A slot recorded while this node had no seat holds no payload (nothing to act on). If it
                 // is a custodian NOW (bonded since, or the wallet's own node polling), fall through and
                 // note the request with the payload so the lane can act; otherwise the poll answers
@@ -7455,16 +8348,44 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let Some(owner_clue) = owner_clue else {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:OWNER\"}}"));
             };
+            let Some(slot_tag) = mint_slot_tag_field(body) else {
+                return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:SLOT_TAG\"}}"));
+            };
             // ⭐ DB-273 §17 condition 4: the recipient the quorum signs is COMPUTED here as a commitment to the clue,
-            // never taken from the caller — so the owner is under the signatures before anything mints.
-            let recipient = crate::peg::peg_in_recipient(&deposit_id, &owner_clue);
+            // never taken from the caller — so the owner is under the signatures before anything mints. ⭐ MINT-CLAIM: and to
+            // the slot tag (v3), so the mint's device-slot claim is signed with its owner.
+            let recipient = crate::peg::peg_in_recipient(&deposit_id, &owner_clue, &slot_tag);
             let Some(cm_limbs) = crate::spend_frontier::note_cm_of(&note_payload) else {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:NOTE\"}}"));
             };
             let Ok(mint_u64) = u64::try_from(mint) else {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:AMOUNT\"}}"));
             };
-            if mint == 0 || deposit_value == 0 || reserve_address.is_empty() {
+            // ⭐ A-F244 — A MONERO DEPOSIT'S WAY BACK rides this door as a ZERO mint of a ZERO deposit value carrying the refund leg
+            // (the depositor's swap secret, its own destination, the atomic units back). A zero mint without one, a minting
+            // request with one, a refund to anything but a Monero address, or one from a deposit address that is not Monero's,
+            // is refused here; every custodian re-checks all of it (`peg_attest::reclaim_leg_refusal`) and the blind binding
+            // below, from its own leg, before it signs.
+            let refund = match (json_str_field(body, "refund_s_hex"), json_str_field(body, "refund_to"), json_num_field(body, "refund_atomic")) {
+                (None, None, None) => None,
+                (Some(s), Some(to), Some(atomic)) => match hex_decode(&s).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
+                    Some(s) if atomic > 0 => Some(crate::peg_attest::RefundLeg { s, refund_to: to, release_atomic: atomic }),
+                    _ => return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:REFUND\"}}")),
+                },
+                _ => return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:REFUND\"}}")),
+            };
+            let monero_kind = crate::bridge_assets::AddressKind::Monero;
+            let fields_ok = match &refund {
+                None => mint > 0 && deposit_value > 0,
+                Some(r) => {
+                    mint == 0
+                        && deposit_value == 0
+                        && crate::bridge_assets::by_address(&reserve_address).address_kind == monero_kind
+                        && crate::bridge_assets::by_address(&r.refund_to).address_kind == monero_kind
+                        && json_str_field(body, "unit_part_hex").is_none()
+                }
+            };
+            if !fields_ok || reserve_address.is_empty() {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:FIELDS\"}}"));
             }
             // ⭐ §BR-4 B4-2: a debt unit's half (optional) — the unit binds the deposit: its base id is the reserve address's
@@ -7506,6 +8427,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             if delta_commit != crate::peg::PegLedger::mint_delta_commit(mint, d_blind) {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:DELTA_COMMIT_OPENING\"}}"));
             }
+            // ⭐ A-F244 §5c: a refund pays only the destination the deposit's own blind (and so its address) commits to
+            if refund.as_ref().is_some_and(|r| crate::peg_attest::refund_bound_blind(&r.s, &r.refund_to) != d_blind) {
+                return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:REFUND_NOT_BOUND\"}}"));
+            }
             // DB-123: the deposit address must be the reserve's OWN for this blind (the k-of-n custody leaf
             // over the chain's bonded set, tweaked by the blind). A wallet that deposited anywhere else learns
             // it here at once, instead of from a quorum that never gathers; every custodian re-checks it.
@@ -7515,8 +8440,11 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 Err(why) => return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:{why}\"}}")),
             };
             // SAFE AT SCALE: the address is under ONE vault's keys (`vault_of_reserve_address`; vault 0 — the whole bonded set —
-            // on a one-vault chain), and the request is sealed to that vault's custodians below.
-            let Some(deposit_vault) = rt.node().vault_of_reserve_address(&reserve_address, &d_blind, sweep.as_ref().map(|a| &a.depositor_x)) else {
+            // on a one-vault chain), and the request is sealed to that vault's custodians below. ⛔ A-F353: a ZEC address this node
+            // cannot judge (it holds no view seed of its vault) goes to the vault the request says it was cut under, whose members
+            // judge it (`request_vault`).
+            let issued_vault = request_issued_vault(body);
+            let Some(deposit_vault) = rt.node().request_vault(&reserve_address, &d_blind, sweep.as_ref().map(|a| &a.depositor_x), issued_vault) else {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:RESERVE_ADDRESS_NOT_OURS\"}}"));
             };
             if !usdm_decider::whir_rec_block::verify_mint_validity_committed_bytes(&mint_carrier, cm_limbs, delta_commit) {
@@ -7529,7 +8457,9 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 owner_clue,
                 d_blind,
                 pay_after: 0,
+                slot_tag, // ⭐ MINT-CLAIM: the custodians rebuild the v3 recipient from it
                 sweep,
+                refund, // ⭐ A-F244: a reclaim's way back (a Monero deposit never carries a sweep, so the one slot is free)
             };
             let mut sealed = Vec::new();
             for (id, ek) in rt.node().custodian_eks_of_vault(deposit_vault) {
@@ -7545,7 +8475,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 // ⛔ the unit class: a Monero deposit mints on Monero's own ledger, a Bitcoin one on the native — the ledger is the
                 // deposit address's chain, read by each custodian from its SEALED leg (§19.5b: asset 0 in public for both)
                 asset_id: crate::peg::NATIVE_PEG_ASSET_ID,
-                id: deposit_id,
+                id: request_id, // a mint's deposit id; a reclaim's own request id (A-F244)
                 recipient,
                 note_payload,
                 carrier: mint_carrier,
@@ -7555,6 +8485,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 membership_carrier: Vec::new(),
                 membership_tip: Vec::new(),
                 leaf_commit: usdm_decider::poseidon2_compress::zero_digest(),
+                tag_epoch: 0,
                 sealed,
                 stamp: 0,
                 ticket: Vec::new(),
@@ -7571,8 +8502,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let Some(req) = rt.publish_peg_request(&req, now) else {
                 return (200, format!("{{\"status\":\"OK\",\"minted\":false,\"published\":false,\"mint_height\":{mint_height},\"outcome\":\"BAD_REQUEST:PEG_REQUEST_NOT_ONE_ENCODING\"}}"));
             };
-            // A-F78: the re-gossip tick seals it again to a custodian that joins the vault before it settles
-            rt.node_mut().peg_request_own_secret(&req.slot_key(), secret.clone());
+            // A-F78: the re-gossip tick seals it again to a custodian that joins the vault before it settles — of the same vault
+            rt.node_mut().peg_request_own_secret(&req.slot_key(), secret.clone(), Some(deposit_vault));
             if is_custodian {
                 rt.custodian_act_on_request(&req, now);
             }
@@ -7711,8 +8642,12 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let Some(owner_clue) = owner_clue else {
                 return (200, answer(false, false, "BAD_REQUEST:OWNER", false));
             };
-            // ⭐ DB-273 §17 condition 4: the recipient the quorum signs COMMITS to the clue, computed here.
-            let recipient = crate::peg::peg_in_recipient(&deposit_id, &owner_clue);
+            let Some(slot_tag) = mint_slot_tag_field(body) else {
+                return (200, answer(false, false, "BAD_REQUEST:SLOT_TAG", false));
+            };
+            // ⭐ DB-273 §17 condition 4: the recipient the quorum signs COMMITS to the clue, computed here; ⭐ MINT-CLAIM: and
+            // to the slot tag (v3).
+            let recipient = crate::peg::peg_in_recipient(&deposit_id, &owner_clue, &slot_tag);
             let Some(cm_limbs) = crate::spend_frontier::note_cm_of(&note_payload) else {
                 return (200, answer(false, false, "BAD_REQUEST:NOTE", false));
             };
@@ -7744,8 +8679,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             if delta_commit != crate::peg::PegLedger::mint_delta_commit(mint, d_blind) {
                 return (200, answer(false, false, "BAD_REQUEST:DELTA_COMMIT_OPENING", false));
             }
-            let asset_tag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(asset_id);
-            if !usdm_decider::whir_rec_block::verify_asset_mint_validity_committed_bytes(&mint_carrier, cm_limbs, asset_tag, delta_commit) {
+            // ⭐⭐ NW1-KIND-a: the one verify (a coin's mint lays an order leaf, `peg::mint_kind_of`)
+            if !crate::peg::verify_wrapped_mint(&mint_carrier, cm_limbs, asset_id, delta_commit) {
                 return (200, answer(false, false, "BAD_REQUEST:MINT_CARRIER", false));
             }
             // §18.14: a coin note is funded like the bridge's own ledgers: the deposit's chain is the ledger's, the address the reserve's own for this blind, and a Bitcoin deposit
@@ -7762,7 +8697,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     Ok(a) => a,
                     Err(_) => return (200, answer(false, false, "BAD_REQUEST:SWEEP", false)),
                 };
-                deposit_vault = rt.node().vault_of_reserve_address(&reserve_address, &d_blind, sweep.as_ref().map(|a| &a.depositor_x));
+                deposit_vault = rt.node().request_vault(&reserve_address, &d_blind, sweep.as_ref().map(|a| &a.depositor_x), request_issued_vault(body)); // ⛔ A-F353
                 if deposit_vault.is_none() {
                     return (200, answer(false, false, "BAD_REQUEST:RESERVE_ADDRESS", false));
                 }
@@ -7774,7 +8709,9 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 owner_clue,
                 d_blind,
                 pay_after: 0,
+                slot_tag, // ⭐ MINT-CLAIM: the custodians rebuild the v3 recipient from it
                 sweep,
+                refund: None, // A-F244: a coin note's deposit comes back by its own lane, never this request
             };
             let mut sealed = Vec::new();
             let seal_to = match deposit_vault {
@@ -7802,6 +8739,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 membership_carrier: Vec::new(),
                 membership_tip: Vec::new(),
                 leaf_commit: usdm_decider::poseidon2_compress::zero_digest(),
+                tag_epoch: 0,
                 sealed,
                 stamp: 0,
                 ticket: Vec::new(),
@@ -7818,8 +8756,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             let Some(req) = rt.publish_peg_request(&req, now) else {
                 return (200, answer(false, false, "BAD_REQUEST:PEG_REQUEST_NOT_ONE_ENCODING", false));
             };
-            // A-F78: the re-gossip tick seals it again to a custodian that joins the vault before it settles
-            rt.node_mut().peg_request_own_secret(&req.slot_key(), secret.clone());
+            // A-F78: the re-gossip tick seals it again to a custodian that joins the vault before it settles — of the same vault
+            rt.node_mut().peg_request_own_secret(&req.slot_key(), secret.clone(), deposit_vault);
             if is_custodian {
                 rt.custodian_act_on_request(&req, now);
             }
@@ -7856,6 +8794,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // refuses it on a peer that folded past it. The epoch anchor is kept ~26 h, which covers every batch
             // wait. NOT_YET until the next anchor (≤ 10 min of chain time) holds the note — the wallet retries.
             // BORROWED: Zcash wallets' anchor depth (never the newest).
+            // ⭐ A-F240: under the constant chain the answer is OK with NO leg (empty carrier and tip) and the slot's own leaf
+            // commitment, at once — a slot carries no leg there (its absence wrapper is its membership; `Node::bare_slot_leaf_commit`).
             let leg = rt
                 .node()
                 .member_leg_at_epoch_anchor(&cm, binder, blind)
@@ -7923,8 +8863,9 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // pay-after and redeem blind under a fresh ticket key encapsulated ONCE to the final key of the piece's epoch (§BR-9a
             // step c); each custodian's sealed envelope holds only the destination KIND, the leg blind its opening advances by,
             // the burn amount and the change's clue. Returns the ticketed commitment (the wallet binds its burned output to it) and the parts.
-            // DIGITAL-CASH-PRIVACY-REVIEWED: answered to this node's own wallet over loopback; nothing is stored or gossiped
-            // here (the request carries the parts once the burn is proven).
+            // DIGITAL-CASH-PRIVACY-REVIEWED: answered to this node's own wallet over loopback; nothing is gossiped here (the
+            // request carries the parts once the burn is proven). ⭐ A-F343 part 2: the ticket key is kept on this node, sealed at rest,
+            // until the cash-out is paid: the owner's net when custody's epoch release does not open the ticket.
             let h32 = |k: &str| -> Option<[u8; 32]> {
                 json_str_field(body, k)
                     .and_then(|h| hex_decode(&h))
@@ -7939,7 +8880,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 return (200, err_json("BAD_FIELDS"));
             };
             let pay_after = json_num_field(body, "pay_after").unwrap_or(0);
-            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             if pay_after > rt.node().chain_time_ms().saturating_add(crate::peg::PAY_AFTER_MAX_MS) {
                 return (200, err_json("PAY_AFTER_PAST_CAP"));
             }
@@ -7966,7 +8907,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             } else {
                 ek.sealing_epoch(pay_after)
             };
-            let Some((_epoch, pk)) = sealed_to else {
+            let Some((epoch, pk)) = sealed_to else {
                 return (200, err_json("NO_EPOCH_KEY_YET"));
             };
             let (Some(m), Some(leg_blind)) = (
@@ -7976,17 +8917,19 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 return (200, err_json("NO_ENTROPY"));
             };
             let redeem_blind = rt.node().redeem_blind_for(&usdm_nullifier);
-            let Some((_key, epoch_ct, ticket, ticketed)) =
+            let Some((key, epoch_ct, ticket, ticketed)) =
                 crate::epoch_release::seal_ticket(&pk, &m, redeem_to.as_bytes(), pay_after, &redeem_blind)
             else {
                 return (200, err_json("TICKET"));
             };
-            // the table decides (E3): a coin note's burn names its own coin's kind
-            let row = crate::bridge_assets::by_address(&redeem_to);
-            let monero = row.address_kind == crate::bridge_assets::AddressKind::Monero;
-            // ⭐ §18.14: a coin note's burn names its coin kind in the sealed slot; it pays from its own ledger
+            // the table decides (E3, B3-WALLET): a coin note's burn names its own coin's kind; a USDm burn only a coin with a USDm ledger
+            // (USDM-ANY-COIN: its row's own USDm kind, never `ticket:btc` for an Ether, SOL or Zcash destination); a destination this
+            // node cannot pay is refused here, as `/peg_out` refuses it (Codex REVIEW of 0e4cb43a3): ONE door, `slot_for_destination`
             let coin_burn = json_num_field(body, "coin").is_some_and(|c| c == 1);
-            let slot = if coin_burn { row.coin_kind.to_string() } else { crate::cashout_ticket::request_slot(monero) };
+            let slot = match crate::cashout_ticket::slot_for_destination(&redeem_to, coin_burn) {
+                Ok(slot) => slot,
+                Err(code) => return (200, err_json(code)),
+            };
             let mut envelopes = Vec::new();
             for (id, ek) in &custodians {
                 let secret = crate::peg_attest::RequestSecret {
@@ -7996,12 +8939,21 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                     owner_clue: owner_clue.clone(),
                     d_blind: leg_blind,
                     pay_after,
+                    slot_tag: [0u8; 32], // a redeem: no slot tag
                     sweep: None,
+                    refund: None,
                 };
                 match crate::peg_attest::seal_request_to(ek, &secret) {
                     Some(blob) => envelopes.push((*id, blob)),
                     None => return (200, err_json("SEAL")),
                 }
+            }
+            // ⭐ A-F343 part 2 — the owner's net: K stays on this node until the cash-out is paid, and goes to the vault's custodians
+            // only if the release is still owed after the release hour of the epoch it sealed to. A ticket whose key could not be kept
+            // is not answered: custody's release would be its only opening.
+            // CACHE-ONLY: this node's own key for its own wallet's ticket; it moves no chain state.
+            if !rt.keep_ticket_hand(usdm_nullifier, key, vault, epoch, crate::unit_close_tx::ticket_pieces(&owner_clue, burn_amount)) {
+                return (200, err_json("TICKET_KEY_NOT_KEPT"));
             }
             let parts: crate::peg_out_tx::TicketParts = (ticket, envelopes, epoch_ct);
             let bytes = postcard::to_allocvec(&parts).unwrap_or_default();
@@ -8092,6 +9044,10 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 eprintln!("[peg-out] ⛔ BAD_REQUEST at gate {}: {}", 4, "membership leaf commit");
                 return (200, answer(false, false, "BAD_REQUEST:MEMBERSHIP", false, 0));
             };
+            // ⛔ NAMES-CANON-PEG (2026-11-27): under the constant chain each custodian judges the burned note's leg by its absence
+            // wrapper before it proposes or attests the release, so this node passes the requester's fresh wrapper on
+            // (`relay_spender_wrappers`; a receiving node keeps it only if it verifies there, `canon_wrappers_ingest`)
+            rt.relay_spender_wrappers(&[(usdm_nullifier, leaf_commit)]);
             if burn_amount == 0 || redeem_to.is_empty() || change_note.len() < 32 {
                 return (200, answer(false, false, "BAD_REQUEST:FIELDS", false, 0));
             }
@@ -8102,7 +9058,8 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // price (satoshis from the native ledger, piconero from Monero's) — refused HERE, before anything is burned
             // ⭐ §18.14: a coin note's burn is one rung of its own coin's ladder, atom for atom
             let coin_burn = json_num_field(body, "coin").is_some_and(|c| c == 1);
-            // the table decides (E3): a coin note's burn is its own coin's ledger, never "Monero's, else Bitcoin's"
+            // the table decides (E3, B3-ROW): a coin note's burn is its own coin's ledger, never "Monero's, else Bitcoin's" (an ether
+            // burn would have been released as Bitcoin)
             let coin_asset = if !coin_burn { crate::peg::NATIVE_PEG_ASSET_ID } else { crate::bridge_assets::by_address(&redeem_to).coin_ledger };
             if coin_burn {
                 if !u64::try_from(burn_amount).is_ok_and(|b| crate::peg_pool::coin_denoms(coin_asset).contains(&b)) {
@@ -8121,20 +9078,22 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
             // `script_pubkey_for_address` decodes); a Monero address once the Monero custody signer is live
             // (DB-121x). Without this the burn would destroy the USDm and leave the lane an obligation it can
             // never settle — the redeemer paid nothing, on testnet exactly as on mainnet.
-            match crate::btc_tx::script_pubkey_for_address(redeem_to.trim()) {
-                Some((net, _)) if net == crate::bridge::btc_net() => {}
-                Some(_) => return (200, answer(false, false, "BAD_REQUEST:REDEEM_TO_OTHER_BITCOIN_NETWORK", false, 0)),
-                None => {
-                    // DB-121x: a Monero destination is payable once the bonded set's custody wallet exists (its
-                    // address is known to this node) and the address is on this node's Monero network.
-                    let xmr_live = rt.node().xmr_custody_address_current().is_some();
-                    match crate::bridge::xmr_address_net(redeem_to.trim()) {
-                        Some(net) if net == crate::bridge::xmr_net_byte() && xmr_live => {}
-                        Some(net) if net == crate::bridge::xmr_net_byte() => return (200, answer(false, false, "BAD_REQUEST:XMR_CUSTODY_NOT_LIVE", false, 0)),
-                        Some(_) => return (200, answer(false, false, "BAD_REQUEST:REDEEM_TO_OTHER_MONERO_NETWORK", false, 0)),
-                        None => return (200, answer(false, false, "BAD_REQUEST:REDEEM_TO_UNPAYABLE", false, 0)),
-                    }
+            // ONE DECIDER: the network rule is `bridge::redeem_dest`, the same call the wallet's cash-out plan makes.
+            // DB-121x: a Monero destination is payable once the bonded set's custody wallet exists (its address is known here).
+            match crate::bridge::redeem_dest(&redeem_to) {
+                Ok(crate::bridge::RedeemDest::Bitcoin) => {}
+                Ok(crate::bridge::RedeemDest::Monero) if rt.node().xmr_custody_address_current().is_some() => {}
+                Ok(crate::bridge::RedeemDest::Monero) => return (200, answer(false, false, "BAD_REQUEST:XMR_CUSTODY_NOT_LIVE", false, 0)),
+                // ⭐ COIN TAKE-HOME (lane claude-bridge, 2026-12-13): an Ether, SOL or Zcash destination pays a burn of that coin's own
+                // note (its ledger was read from this address above, `coin_asset`, and the burned output is bound to it below), and —
+                // USDM-ANY-COIN — a USDm burn whose coin's row has a USDm ledger (priced above by `peg_out_release`); a USDm burn naming
+                // a coin held only as a coin is refused, since no USDm is minted against it
+                Ok(crate::bridge::RedeemDest::Ethereum | crate::bridge::RedeemDest::Solana | crate::bridge::RedeemDest::Zcash)
+                    if coin_burn || crate::bridge_assets::by_address(&redeem_to).psm_ledger.is_some() => {}
+                Ok(crate::bridge::RedeemDest::Ethereum | crate::bridge::RedeemDest::Solana | crate::bridge::RedeemDest::Zcash) => {
+                    return (200, answer(false, false, "BAD_REQUEST:REDEEM_TO_COIN_ONLY", false, 0));
                 }
+                Err(code) => return (200, answer(false, false, code, false, 0)),
             }
             eprintln!(
                 "[peg-out] request: owner=true membership={} spends_field=true burn_carrier={}B change_note={}B",
@@ -8176,6 +9135,7 @@ transaction, so NOTHING was burned or seated. Retry.\"}"
                 membership_carrier: mem_carrier,
                 membership_tip: mem_tip,
                 leaf_commit,
+                tag_epoch: json_num_field(body, "tag_epoch").unwrap_or(0),
                 sealed,
                 stamp: 0,
                 ticket,
@@ -8488,19 +9448,6 @@ fn read_request(s: &mut TcpStream) -> Option<(String, String, String, crate::loc
     Some((method, path, String::from_utf8_lossy(&body).to_string(), from))
 }
 
-/// Process-wide Letter state — the node's own ML-KEM identity (self-custodial; the decapsulation secret never
-/// leaves here) + the metadata-blind relay ring. Lazily initialised on first Letter request.
-static LETTER: std::sync::OnceLock<
-    std::sync::Mutex<(crate::letter::LetterIdentity, crate::letter::LetterRelay)>,
-> = std::sync::OnceLock::new();
-type LetterState = std::sync::Mutex<(crate::letter::LetterIdentity, crate::letter::LetterRelay)>;
-fn letter_state() -> &'static LetterState {
-    #[cfg(test)]
-    if let Some(dir) = crate::persist::thread_node_dir_for_test() {
-        return letter_state_of_simulated_process(dir);
-    }
-    LETTER.get_or_init(new_letter_state)
-}
 
 /// This node's own letter key pair, `(encapsulation key, secret)`: what a Veil payment notice is sealed to and opened
 /// with (`veil_lane`). The secret never leaves this process.
@@ -8509,27 +9456,8 @@ pub(crate) fn letter_identity_keys() -> (Vec<u8>, Vec<u8>) {
     (g.0.encap.clone(), g.0.secret().to_vec())
 }
 
-fn new_letter_state() -> LetterState {
-    std::sync::Mutex::new((crate::letter::LetterIdentity::generate(), crate::letter::LetterRelay::new()))
-}
 
-/// TEST BUILDS ONLY — each simulated PROCESS's own Letter state (the twin of `persist::set_thread_node_files_for_test`):
-/// a daemon is one process = one ring, but the journey simulator runs several nodes in one test process, where the one
-/// static was SHARED — a letter admitted on node 0 sat in node 2's ring with no wire leg, whichever producer drained
-/// `letter_pending_cms` first sealed it, and the identity's ML-KEM keygen ran on whichever node thread touched it first.
-/// MEASURED (lane b 2026-10-24, replay-r8.log): that first touch moved node 1's seeded entropy stream on one run and not
-/// the other, so one seed ran to two chains. Keyed by the simulated datadir; a boot ([`letter_new_process_for_test`])
-/// starts a new process's empty ring, as a restart does. O1-FOOTPRINT-REVIEWED: test scaffold, one leaked slot per
-/// simulated process boot.
-#[cfg(test)]
-fn letter_state_of_simulated_process(dir: std::path::PathBuf) -> &'static LetterState {
-    let mut map = LETTER_PER_PROCESS_FOR_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.entry(dir).or_insert_with(|| Box::leak(Box::new(new_letter_state())))
-}
 
-#[cfg(test)]
-static LETTER_PER_PROCESS_FOR_TEST: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, &'static LetterState>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// TEST BUILDS ONLY — the simulated process whose datadir this thread names boots: its Letter state is a new process's.
 #[cfg(test)]
@@ -8539,37 +9467,8 @@ pub(crate) fn letter_new_process_for_test() {
     }
 }
 
-/// ⭐ Admit a gossiped/relayed sealed letter blob into the shared metadata-blind ring, CONTENT-DEDUPED.
-/// Returns `true` iff NEW — the mesh handler re-gossips only new blobs (bounded flood). Shared by the
-/// `/letter/send` RPC and the `WireMsg::Letter` gossip handler so a letter reaches its recipient on ANY node
-/// and the recipient's wallet reads it from THIS node's `/letter/inbox`.
-pub(crate) fn letter_relay_admit(blob: Vec<u8>) -> bool {
-    let mut g = match letter_state().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(), // recover a poisoned lock; the ring is just opaque blobs
-    };
-    g.1.admit(blob)
-}
 
-/// The REAL letter commitments this node holds that still await a block ([`crate::letter::LetterRelay::
-/// drain_pending_cms`]) — what the producer seals into [`crate::block::Block::letter_set`]'s front slots.
-pub(crate) fn letter_pending_cms() -> Vec<[u8; 32]> {
-    let g = match letter_state().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    g.1.drain_pending_cms()
-}
 
-/// Retire every pending commitment an ACCEPTED block's carried `letter_set` anchored — produce and ingest
-/// both route here, so two producers never double-carry a letter and an echo is a no-op.
-pub(crate) fn letter_mark_carried(letter_set: &[u8]) {
-    let mut g = match letter_state().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    g.1.mark_carried(letter_set)
-}
 
 /// The still-fresh ring slice for a [`crate::protocol::WireMsg::LetterReq`] pull answer (non-consuming).
 pub(crate) fn letter_fresh_blobs() -> Vec<Vec<u8>> {
@@ -8591,15 +9490,6 @@ pub(crate) fn letter_flood_batch() -> Vec<Vec<u8>> {
     g.1.flood_batch()
 }
 
-/// The sealed blob committed to by `cm`, if this node's ring currently holds it — the by-commitment fetch a
-/// backfill answer and the record-lane writer read.
-pub(crate) fn letter_blob_of(cm: &[u8; 32]) -> Option<Vec<u8>> {
-    let g = match letter_state().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    g.1.blob_of(cm)
-}
 
 /// Process-wide faucet minter (crate::faucet) — TESTNET-ONLY. No held pool and nothing to fund: each request
 /// seals a fresh confidential note for exactly what it dispenses, recorded on the ordinary note path. A tool-owned
@@ -8673,12 +9563,12 @@ fn dir_read_page_len(asked: Option<u64>) -> usize {
 
 /// IonSwap pools — one pool's row as JSON. Amounts are decimal strings (they are 128-bit); `prices` is the row's own ring
 /// (`[seconds, price × 10^12]`), given whole for one pool and as its newest entry alone in a list.
-/// One pool's row as the pools routes answer it. `now_week`: the lock week of this node's chain clock, what the lock status
+/// One pool's row as the pools routes answer it. `now_unit`: the lock week of this node's chain clock, what the lock status
 /// is read at (spec §14.3); `supply`: the asset's whole supply as the chain recorded it, if it has.
 /// DIGITAL-CASH-PRIVACY-REVIEWED: every figure is the pool's own public row (balances, shares, the lock table by date)
 /// and the asset's public supply; no holder, wallet, note or order owner is named.
-fn ion_row_json(r: &crate::ion_pool_tx::IonRow, symbol: &str, name: &str, whole_ring: bool, now_week: u32, supply: Option<u64>) -> String {
-    use crate::ion_pool_tx::{lock_week_start_secs, IonState};
+fn ion_row_json(r: &crate::ion_pool_tx::IonRow, symbol: &str, name: &str, whole_ring: bool, now_unit: u32, supply: Option<u64>) -> String {
+    use crate::ion_pool_tx::{lock_unit_start_secs, IonState};
     let (kind, x, y, shares, locked, virtual_base) = match r.state {
         IonState::Curve(c) => ("curve", c.x, c.real, 0u128, 0u128, c.v),
         IonState::Pool(p) => ("pool", p.x, p.y, p.shares, p.locked, 0u128),
@@ -8695,17 +9585,17 @@ fn ion_row_json(r: &crate::ion_pool_tx::IonRow, symbol: &str, name: &str, whole_
     // ⭐ THE LIQUIDITY LOCK, as a page draws it: green (locked) when more than half of the pool cannot be taken out NOW
     // (shares locked until a later Monday, plus the shares no provider holds); orange (unlocked) otherwise. The exact
     // part and the first unlock date always ride beside it, so a dust lock never reads as a locked pool.
-    let (fixed, of) = r.unremovable_now(now_week);
+    let (fixed, of) = r.unremovable_now(now_unit);
     let pct_e2 = if of == 0 { 0 } else { fixed.saturating_mul(10_000) / of };
     let status = if of > 0 && fixed.saturating_mul(2) > of { "locked" } else { "unlocked" };
-    let first_unlock = r.locks.iter().find(|(w, _)| *w > now_week).map_or_else(|| "null".to_string(), |(w, _)| lock_week_start_secs(*w).to_string());
+    let first_unlock = r.locks.iter().find(|(w, _)| *w > now_unit).map_or_else(|| "null".to_string(), |(w, _)| lock_unit_start_secs(*w).to_string());
     let locks: Vec<String> = if whole_ring {
-        r.locks.iter().map(|(w, n)| format!("{{\"week\":{w},\"unlock_secs\":{},\"shares\":\"{n}\",\"passed\":{}}}", lock_week_start_secs(*w), *w <= now_week)).collect()
+        r.locks.iter().map(|(w, n)| format!("{{\"unit\":{w},\"unlock_secs\":{},\"shares\":\"{n}\",\"passed\":{}}}", lock_unit_start_secs(*w), *w <= now_unit)).collect()
     } else {
         Vec::new()
     };
     format!(
-        "{{\"token\":\"{}\",\"symbol\":\"{}\",\"name\":\"{}\",\"kind\":\"{kind}\",\"token_atomic\":\"{x}\",\"usdm_atomic\":\"{y}\",\"shares\":\"{shares}\",\"locked_shares\":\"{locked}\",\"virtual_usdm_atomic\":\"{virtual_base}\",\"liquidity_usdm_atomic\":\"{}\",\"price_e12\":{},\"batch\":{},\"settled_through\":{},\"creator_owed_token_atomic\":\"{}\",\"creator_owed_usdm_atomic\":\"{}\",\"burned_token_atomic\":\"{}\",\"supply\":{},\"lock\":{{\"status\":\"{status}\",\"fixed_shares\":\"{fixed}\",\"of_shares\":\"{of}\",\"pct_e2\":{pct_e2},\"first_unlock_secs\":{first_unlock},\"now_week\":{now_week},\"now_secs\":{}}},\"locks\":[{}],\"prices\":[{}],\"fee\":{{\"pool_bps\":{},\"creator_bps\":{},\"protocol_bps\":{},\"publisher_bps\":{},\"total_bps\":{}}}}}",
+        "{{\"token\":\"{}\",\"symbol\":\"{}\",\"name\":\"{}\",\"kind\":\"{kind}\",\"token_atomic\":\"{x}\",\"usdm_atomic\":\"{y}\",\"shares\":\"{shares}\",\"locked_shares\":\"{locked}\",\"virtual_usdm_atomic\":\"{virtual_base}\",\"liquidity_usdm_atomic\":\"{}\",\"price_e12\":{},\"batch\":{},\"settled_through\":{},\"creator_owed_token_atomic\":\"{}\",\"creator_owed_usdm_atomic\":\"{}\",\"burned_token_atomic\":\"{}\",\"supply\":{},\"lock\":{{\"status\":\"{status}\",\"fixed_shares\":\"{fixed}\",\"of_shares\":\"{of}\",\"pct_e2\":{pct_e2},\"first_unlock_secs\":{first_unlock},\"now_unit\":{now_unit},\"now_secs\":{}}},\"locks\":[{}],\"prices\":[{}],\"fee\":{{\"pool_bps\":{},\"creator_bps\":{},\"protocol_bps\":{},\"publisher_bps\":{},\"total_bps\":{}}}}}",
         hex_encode(&r.token),
         json_escape(symbol),
         json_escape(name),
@@ -8717,7 +9607,7 @@ fn ion_row_json(r: &crate::ion_pool_tx::IonRow, symbol: &str, name: &str, whole_
         r.owed_creator_y,
         r.burned_x,
         supply.map_or_else(|| "null".to_string(), |v| format!("\"{v}\"")),
-        lock_week_start_secs(now_week),
+        lock_unit_start_secs(now_unit),
         locks.join(","),
         ring.join(","),
         fee.pool_bps,
@@ -8771,6 +9661,34 @@ mod ion_fee_route_tests {
 
 fn err_json(code: &str) -> String {
     format!("{{\"status\":\"REJECTED\",\"reason\":\"{}\"}}", code)
+}
+
+/// `/defi_fill` — ⭐ §BR-15 where this node's wallet's order filled, when it missed its batch's outcome: the refund leaf or the buy
+/// leaf at a tick, among the notes this node's held records name. ⭐ EARN — an Earn batch's leaf and a deposit batch's leaf say so
+/// in their lanes; no leaf names an index (the order carries its own). ⭐ A-F304: the pair's last batches' ticks (its book's
+/// public price ring, `recent_batch_ticks`) are tried before the whole range, so a wallet that polls batches late is answered
+/// at once (MEASURED 413 s before).
+/// DIGITAL-CASH-PRIVACY-REVIEWED: answered to this node's own wallet over loopback; nothing is stored or gossiped; the ticks are
+/// the closed list the DeFi layer already publishes.
+fn defi_fill_answer<T: CellTransport>(rt: &Arc<Mutex<NodeRuntime<T>>>, body: &str) -> (u16, String) {
+    let lanes = |k: &str| json_str_field(body, k).and_then(|h| hex_decode(&h)).and_then(|b| crate::spend_frontier::digest_from_lane_bytes(&b));
+    let (Some(ac), Some(lc)) = (lanes("amount_commit_hex"), lanes("limit_commit_hex")) else {
+        return (200, err_json("BAD_FIELDS"));
+    };
+    let hint = json_str_field(body, "tick").and_then(|s| s.parse::<i64>().ok());
+    let pair = json_num_field(body, "pair").and_then(|p| u8::try_from(p).ok()).unwrap_or(0);
+    let (held, recent) = {
+        let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let recent = g.node().peg().defi_book_of(pair).map(crate::defi_batch::recent_batch_ticks).unwrap_or_default();
+        (g.node().held_note_cms(), recent)
+    };
+    match crate::defi_batch::find_fill_x(&held, &ac, &lc, hint, &recent) {
+        Some((None, _, _)) => (200, "{\"status\":\"OK\",\"refund\":true}".to_string()),
+        Some((Some((t, j, sells)), earn, dep)) => {
+            (200, format!("{{\"status\":\"OK\",\"refund\":false,\"tick\":{t},\"j_min\":{j},\"sells\":{sells},\"earn\":{earn},\"dep\":{dep}}}"))
+        }
+        None => (200, "{\"status\":\"NOT_YET\"}".to_string()),
+    }
 }
 
 // ── OLI locator index: the served build, keyed on the served-record frontier ──
@@ -9009,134 +9927,106 @@ fn oli_index_ready<T: CellTransport>(rt: &Arc<Mutex<NodeRuntime<T>>>) -> (Option
 /// performance: fail CLOSED and LEGIBLY, naming the real state"*. A probe that cannot be answered in 1 ms
 /// from values the node already has is not a lock problem, it is a publishing problem.
 ///
-/// So the runtime PUBLISHES these as it ticks — it already holds the lock there, the write is three
-/// atomic stores, and a reader takes them with no lock at all. This does not fix whatever holds the lock
-/// for seconds (that is measured separately); it makes the node able to answer regardless.
-///
-/// DIGITAL-CASH-PRIVACY-REVIEWED: chain height, block count and a mesh flag — the same public
-/// chain-progress figures `/get_info` already serves to everyone. No note, amount, key, owner or count of
-/// anything private.
-pub static LIVE_HEIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static LIVE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static LIVE_MESH_JOINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Set once the runtime has published at least one tick — before that the node genuinely has nothing to
-/// report and says so, rather than reporting a zero that looks like a stalled chain.
-pub static LIVE_PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// ⛔⛔⛔ THE WEDGE HAS TO RIDE THE LOCK-FREE PATH TOO. A node whose fold is stuck is exactly the node
-/// whose lock is held (its drain spends the whole tick budget going nowhere), so the busy answer is the
-/// one a reader is MOST likely to get from it — and without this the busy answer carries a perfectly
-/// current `height` and says nothing at all about the fold. That is precisely the state the live pair was
-/// in for ~2.5 days on 2026-09-24.
-pub static LIVE_FOLD_UNFOLDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static LIVE_FOLD_WEDGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Every listener reads only the view of its own runtime. Publishing replaces the
+/// previous tick or response. Nothing accumulates across forks, and restarting
+/// creates a fresh view with no prior height, finality or reserves.
+#[derive(Default)]
+pub(crate) struct LiveRpc {
+    canon_reads: Mutex<Vec<std::sync::Weak<CanonRead>>>,
+    pub(crate) solvency: LiveSolvency,
+    info: PublishedBody,
+    tip: PublishedBody,
+    status: Mutex<Option<Progress>>,
+}
 
-/// Publish the liveness snapshot. Called by the runtime tick, which already holds the lock.
-pub fn publish_live_status(
+#[derive(Default)]
+struct PublishedBody(Mutex<Option<String>>);
+
+impl PublishedBody {
+    fn publish(&self, body: &str) {
+        let next = body.to_owned();
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+    }
+
+    fn read(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Progress {
     height: u64,
     blocks: u64,
     mesh_joined: bool,
     fold_unfolded: u64,
     fold_wedged: bool,
-) {
-    use std::sync::atomic::Ordering::Relaxed;
-    LIVE_HEIGHT.store(height, Relaxed);
-    LIVE_BLOCKS.store(blocks, Relaxed);
-    LIVE_MESH_JOINED.store(mesh_joined, Relaxed);
-    LIVE_FOLD_UNFOLDED.store(fold_unfolded, Relaxed);
-    LIVE_FOLD_WEDGED.store(fold_wedged, Relaxed);
-    LIVE_PUBLISHED.store(true, Relaxed);
 }
 
-/// CONFIDENTIAL SOLVENCY (digital-cash pillar): value-hiding Poseidon commitments to the reserve + the circulating
-/// liability + the proven backing ratio — NEVER an amount / supply / count. An observer learns the reserve backs the
-/// liability at `ratio_bps`, never how much. `backed` holds BY CONSTRUCTION: every confidential mint required a
-/// `reserve_commit >= ratio * liability_commit` ZK proof, and a peg-out that would break the invariant is unprovable →
-/// rejected. Mirrors the `SolvencyProof` carrier's opaque commitment-only IO. ONE serializer for `/get_solvency`,
-/// whether the runtime published the answer or a cold process read it under the lock.
-pub fn solvency_body(
-    rc: crate::spend_frontier::Digest4,
-    mc: crate::spend_frontier::Digest4,
-    ratio: u32,
-) -> String {
-    let hex4 = |l: crate::spend_frontier::Digest4| {
-        let mut s = String::new();
-        for x in l {
-            s.push_str(&format!("{x:016x}"));
+impl LiveRpc {
+    // One copy under a separate lock prevents height, mesh and fold fields
+    // from different ticks appearing in the same response.
+    pub(crate) fn publish_status(&self, height: u64, blocks: u64, mesh_joined: bool, fold_unfolded: u64, fold_wedged: bool) {
+        let next = Progress { height, blocks, mesh_joined, fold_unfolded, fold_wedged };
+        *self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+    }
+
+    fn busy_info(view: Option<&Self>) -> String {
+        if let Some(body) = view.and_then(|v| v.info.read()) {
+            return body;
         }
-        s
-    };
-    format!(
-        "{{\"status\":\"OK\",\"model\":\"confidential-solvency\",\"backed\":true,\"ratio_bps\":{ratio},\"reserve_commit\":\"{}\",\"liability_commit\":\"{}\"}}",
-        hex4(rc),
-        hex4(mc)
-    )
+        let Some(p) = view.and_then(|v| *v.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) else {
+            return "{\"status\":\"OK\",\"busy\":true,\"warming\":true}".to_string();
+        };
+        format!(
+            "{{\"status\":\"OK\",\"busy\":true,\"height\":{},\"blocks\":{},\"blue_score\":{},\"mesh_joined\":{},\"fold_unfolded\":{},\"fold_wedged\":{}}}",
+            p.height, p.blocks, p.height, p.mesh_joined, p.fold_unfolded, p.fold_wedged,
+        )
+    }
 }
 
 /// ⛔ THE PUBLISHED SOLVENCY ANSWER: written by the runtime once per tick, while it already holds the lock, and read
 /// by `/get_solvency` without touching that lock.
 /// ROOT-LAYER: the value is PRODUCED by the writer that holds the peg ledger, at the moment it holds it (the tick's
-/// publish point, beside `publish_live_status`). Reading it there means no reader ever waits on a block apply.
+/// publish point, beside `publish_status`). Reading it there means no reader ever waits on a block apply.
 /// MEASURED: ecosystem gate 2026-09-28 20:28, step 7: `/api/reserves` answered 503. The sovereign loopback's 1.5 s
 /// read timed out while one block apply held the runtime lock 1.2-1.3 s; the same surface passed 9/9 at 20:09.
-/// MUST-STAY-GREEN: the solvency body is byte-identical (one serializer, `solvency_body`); every step-7 launchpad
-/// surface; `/get_info`'s DB-137 path is untouched. A poisoned mutex still holds a complete string (it is replaced
-/// whole under the lock), so reading through the poison serves a real published answer, never a partial one.
-static LIVE_SOLVENCY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// One tuple is copied under its own short lock. JSON is generated on request,
+/// outside both locks. A restarted peer starts cold, and no history is retained.
+#[derive(Default)]
+pub(crate) struct LiveSolvency {
+    latest: Mutex<Option<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, u32)>>,
+}
 
-/// Publish the solvency answer (see [`LIVE_SOLVENCY`]): one short string per tick, commitments only.
-pub fn publish_live_solvency(
-    rc: crate::spend_frontier::Digest4,
-    mc: crate::spend_frontier::Digest4,
-    ratio: u32,
-) {
-    let body = solvency_body(rc, mc, ratio);
-    match LIVE_SOLVENCY.lock() {
-        Ok(mut g) => *g = body,
-        Err(p) => *p.into_inner() = body,
+impl LiveSolvency {
+    pub(crate) fn publish(&self, rc: crate::spend_frontier::Digest4, mc: crate::spend_frontier::Digest4, ratio: u32) {
+        *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((rc, mc, ratio));
+    }
+
+    fn body(&self) -> Option<String> {
+        let (rc, mc, ratio) = (*self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        Some(solvency_body(rc, mc, ratio))
     }
 }
 
-/// The last published solvency answer, or `None` before the runtime's first tick (then `/get_solvency` reads it
-/// under the lock, once).
-fn published_solvency() -> Option<String> {
-    let g = match LIVE_SOLVENCY.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if g.is_empty() {
-        None
-    } else {
-        Some(g.clone())
+#[cfg(test)]
+mod solvency_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn solvency_snapshots_are_local() {
+        let first = LiveSolvency::default();
+        let second = LiveSolvency::default();
+        let a = [1; usdm_decider::poseidon2_compress::DIGEST_LANES];
+        let b = [2; usdm_decider::poseidon2_compress::DIGEST_LANES];
+        first.publish(a, b, 15000);
+        assert_eq!(second.body(), None);
+        second.publish(b, a, 17000);
+        assert_eq!(first.body(), Some(solvency_body(a, b, 15000)));
+        assert_eq!(second.body(), Some(solvency_body(b, a, 17000)));
+        first.publish(b, b, 16000);
+        assert_eq!(first.body(), Some(solvency_body(b, b, 16000)));
+        assert_eq!(LiveSolvency::default().body(), None);
     }
-}
-
-/// The busy answer, made HONEST: it carries the height the node actually holds.
-fn busy_info_json() -> String {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !LIVE_PUBLISHED.load(Relaxed) {
-        // Nothing published yet — the runtime has not completed a tick. Say that, do not invent a zero.
-        return "{\"status\":\"OK\",\"busy\":true,\"warming\":true}".to_string();
-    }
-    format!(
-        "{{\"status\":\"OK\",\"busy\":true,\"height\":{},\"blocks\":{},\"blue_score\":{},\"mesh_joined\":{},\"fold_unfolded\":{},\"fold_wedged\":{}}}",
-        LIVE_HEIGHT.load(Relaxed),
-        LIVE_BLOCKS.load(Relaxed),
-        LIVE_HEIGHT.load(Relaxed),
-        LIVE_MESH_JOINED.load(Relaxed),
-        LIVE_FOLD_UNFOLDED.load(Relaxed),
-        LIVE_FOLD_WEDGED.load(Relaxed),
-    )
-}
-
-/// TIP-OFF-LOCK — the last `/get_tip` body computed under the lock, served while the lock is busy (the `/get_info` shape).
-fn get_tip_cache() -> &'static std::sync::Mutex<String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(String::new()))
-}
-
-fn get_info_cache() -> &'static std::sync::Mutex<String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
 /// ⛔ DB-137 (2026-09-21): THE INFO CACHE REFRESHED ONLY WHEN A REQUEST WON `try_lock`, AND ON A BUSY NODE IT
@@ -9181,6 +10071,13 @@ fn versioned_ask(body: &str) -> Result<(u64, [u8; 32]), &'static str> {
     Ok((version, digest))
 }
 
+/// ⛔ A-F353 — the vault a deposit request says its address was cut under (`deposit_vault`: what the custodians who cut it named,
+/// kept by the wallet with the deposit). Only a routing hint for an address this node cannot judge (`Node::request_vault`): the
+/// vault's members re-derive the address before they attest. `None` when absent or not a vault number.
+pub(crate) fn request_issued_vault(body: &str) -> Option<u32> {
+    json_num_field(body, "deposit_vault").and_then(|n| u32::try_from(n).ok())
+}
+
 /// §BR-2 — a co-signed deposit's sweep authorization from a mint request: `depositor_x_hex`, `sweep_txid` (display hex),
 /// `sweep_vout`, `sweep_value_sats`, `sweep_fee_sats`, `sweep_sig_hex`. `Ok(None)` when the request names no depositor
 /// (a Monero or wrapped deposit); `Err` names the malformed field.
@@ -9195,51 +10092,374 @@ pub(crate) fn sweep_auth_from_json(body: &str) -> Result<Option<crate::peg_attes
     Ok(Some(crate::peg_attest::SweepAuth { depositor_x, txid, vout, value_sats, fee_sats, sig }))
 }
 
-pub(crate) fn json_str_field(body: &str, field: &str) -> Option<String> {
-    // REAL JSON decoding, not a scanner. The hand-rolled version consumed a backslash and pushed the next
-    // char VERBATIM, so every `\uXXXX` escape decoded wrong (`` → the literal text `u001f`). A wallet
-    // signs the true bytes, the node verified over the mangled ones, and the signature was refused — the
-    // profile lane's topic carries `\u{1f}` and hit this on its FIRST live submit (measured 2026-08-24:
-    // `[dir-submit] REFUSED — signature invalid`). serde_json gives the one canonical decode for the whole
-    // class: \uXXXX, \n, \t, \\, \" and surrogate pairs, on every endpoint that reads a string field.
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    Some(v.get(field)?.as_str()?.to_string())
+/// ⭐ SOLSTICE V8 p1 — THE `/submit_pq_tx` BODY AS A TRANSACTION: the ONE parser the submit door runs and a payer's wallet runs on
+/// its own body (so the leaf it proves after the tap is for exactly the transaction this door holds). `Err` is the door's own
+/// refusal response. Pure: no node state is read.
+/// ⭐ SOLSTICE V9 piece 2 — WRAPPERS STAGED AHEAD (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.1, the reach model's P8
+/// term "the wrapper unless it was staged at the node ahead"): a wallet proves its note's absence wrapper ahead (V9,
+/// `canon_carrier::prepare_one`) and puts its ~357 KB on its own node's link THEN, off the tap; the send names it by its content
+/// address (blake3 of the bytes) and the tap carries only the validity carrier. §9.6: (1)/(2) nothing is judged at staging — the
+/// bytes are judged at the send exactly as if they rode in it (`pq_tx_from_submit_body` substitutes them before any door);
+/// (3) nothing is created; (4) a reference is a content address, so it names exactly those bytes; (5) bounded: at most
+/// [`STAGE_MAX`] entries, the oldest evicted first, each ≤ the RPC body bound; a miss refuses only that send (STAGE_MISS) and
+/// the wallet resends the bytes; (6) parity: the send door is unchanged; (7) a constant store, nothing grows with height or the
+/// bonded set; (8) AI RESISTANT (b): the store holds bytes, never a verdict. PRIVACY: the node learns a prepared wrapper before
+/// the send that uses it — the same bytes it receives at the send, from the same wallet, earlier; nothing is logged.
+/// VOLATILE + NODE_LOCAL: a restart empties it and the next send misses once.
+/// cons: ≤ STAGE_MAX × ~357 KB ≈ 23 MB of RAM at most; a miss costs the send one round trip.
+pub const STAGE_MAX: usize = 64;
+
+static STAGED: std::sync::Mutex<std::collections::VecDeque<([u8; 32], Vec<u8>)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Stage `bytes` (a wrapper witness list) and return its reference.
+pub(crate) fn stage_absence(bytes: Vec<u8>) -> [u8; 32] {
+    let id = *blake3::Hasher::new_derive_key("MonerousD/stage-absence/v1").update(&bytes).finalize().as_bytes();
+    let mut g = STAGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !g.iter().any(|(k, _)| *k == id) {
+        g.push_back((id, bytes));
+        while g.len() > STAGE_MAX {
+            g.pop_front();
+        }
+    }
+    id
 }
 
-/// Extract a JSON unsigned-integer field. Sufficient for `"pow_stamp":<n>` in the fixed-shape body.
-/// Read a JSON boolean field. Used where a caller must NAME which coordinate space a number is in, rather
-/// than the node inferring it from magnitude (a heuristic that reads as a height gate and drifts as the chain
-/// grows).
-pub(crate) fn json_bool_field(body: &str, field: &str) -> Option<bool> {
-    let key = format!("\"{field}\"");
-    let at = body.find(&key)?;
-    let rest = &body[at + key.len()..];
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
+/// The staged bytes of `id`, if this node still holds them (a send may use a reference more than once only by resending the
+/// same bytes; the door refuses a replayed spend by its tag, never by this store).
+pub(crate) fn staged_absence(id: &[u8; 32]) -> Option<Vec<u8>> {
+    STAGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| k == id).map(|(_, b)| b.clone())
 }
 
-pub(crate) fn json_num_field(body: &str, field: &str) -> Option<u64> {
-    let key = format!("\"{}\"", field);
-    let after_key = &body[body.find(&key)? + key.len()..];
-    let after_colon = &after_key[after_key.find(':')? + 1..];
-    let digits: String = after_colon
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
+pub fn pq_tx_from_submit_body(body: &str) -> Result<PqTx, (u16, String)> {
+            // The node and the wallet reconstruct the same transaction. Decode the body once,
+            // including escaped keys and exact u64 fields, before touching any carrier bytes.
+            // No request cache. Each optional string belongs to this request only. Serde refuses
+            // duplicate known fields, partial numbers and non-string payloads.
+            #[derive(serde::Deserialize, Default)]
+            #[serde(default)]
+            struct Submit {
+                pow_stamp: u64,
+                clock_ms: u64,
+                membership_folded_through: u64,
+                tx_as_hex: Option<String>,
+                output_notes_hex: Option<String>,
+                nullifier_hex: Option<String>,
+                nullifiers_hex: Option<String>,
+                stake_notes_hex: Option<String>,
+                bond_notes_hex: Option<String>,
+                note_clues_hex: Option<String>,
+                spend_or_decoy_hex: Option<String>,
+                nullifier_witnesses_hex: Option<String>,
+                nullifier_absence_ref: Option<String>,
+                nullifier_absence_hex: Option<String>,
+                fee_cm_hex: Option<String>,
+                membership_carrier_hex: Option<String>,
+                membership_tip_hex: Option<String>,
+                membership_leaf_commit_hex: Option<String>,
+                pair_notes_hex: Option<String>,
+                member_carrier_hex: Option<String>,
+                member_tuple_hex: Option<String>,
+            }
+            let fields: Submit = serde_json::from_str(body).map_err(|_| (200, err_json("BAD_SUBMIT_BODY")))?;
+            let hex = match fields.tx_as_hex {
+                Some(h) => h,
+                None => return Err((200, err_json("MISSING_TX_AS_HEX"))),
+            };
+            let blob = match hex_decode(&hex) {
+                Some(b) if !b.is_empty() => b,
+                _ => return Err((200, err_json("BAD_HEX"))),
+            };
+            // The carrier blob IS the unit the light decider verifies. Build the mempool tx; the id is
+            // the content hash of the blob, so a tampered blob cannot masquerade as another tx. The
+            // client (wallet) grinds the #72 anti-spam stamp non-outsourceably and supplies it as
+            // `pow_stamp`; absent → 0, which the mempool's stamp gate rejects fail-closed.
+            let id = PqTx::content_id(&blob);
+            let weight = blob.len() as u32;
+            let pow_stamp = fields.pow_stamp;
+            // goods spec §9.1: the chain clock the spend's carrier was proven against (`PqTx::clock_ms`); absent → 0, the
+            // clock of a transaction whose statement binds none. The door refuses a value off the hour grid or ahead of
+            // the chain clock, and the carrier verifies under no other value.
+            let clock_ms = fields.clock_ms;
+            // The tx's CONFIDENTIAL OUTPUT notes (recipient + change), concatenated 1153-byte payloads. When
+            // this tx is grafted into a block they are recorded to the served note index (same generic path as
+            // cover/coinbase), so the recipient can locally scan its note. Absent for non-transfer carriers.
+            // FAIL CLOSED ON A PRESENT-BUT-UNDECODABLE FIELD. This used to be `.unwrap_or_default()`, which
+            // turned ANY decode failure into an EMPTY note set — and an empty note set is not an error anywhere
+            // downstream: the tx pools, gossips, is selected and settles perfectly, carrying NO recipient note.
+            // The sender gets `status OK`, the block is valid, nothing is ever logged, and the payment simply
+            // does not exist for its recipient. A silently-dropped field on the money path must be a REJECTION,
+            // never a default — if the caller sent notes we could not read, we must not pretend it sent none.
+            let output_notes = match fields.output_notes_hex {
+                None => Vec::new(), // genuinely absent: a non-transfer carrier legitimately has no notes
+                Some(h) => match hex_decode(&h) {
+                    Some(b) => b,
+                    None => return Err((200, err_json("BAD_OUTPUT_NOTES_HEX"))),
+                },
+            };
+            // ⭐ THE NOTES A SUBMIT ACTUALLY CARRIES — the first point at which a payment can become noteless.
+            //
+            // MEASURED: 175 of 175 produced blocks carried exactly 1,153 note bytes (the constant entropy
+            // note); a settling payment carries recipient + change = 2,306. I inferred the cause was cover
+            // out-ranking payments in `select_for_template` and built a regression test for it — then ran the
+            // NEGATIVE CONTROL twice, with the ordering reverted, and the test passed both times. The
+            // hypothesis is REFUTED: selection was never starving payments.
+            //
+            // So the question moves one hop earlier: does the tx carry output notes when it is ADMITTED? A tx
+            // that enters the pool noteless can never contribute notes to a block, and every downstream layer
+            // (target lookup, bucket filing, peer adopt, recipient detection) is then starved by construction.
+            // This is a fact to read, not another inference.
+            //
+            // Per-SUBMIT, a rare user-driven event — no per-block bytes. DIGITAL-CASH-PRIVACY-REVIEWED: a
+            // BYTE COUNT only. Never a note, cm, amount, key, address or owner.
+            eprintln!(
+                "[submit-notes] tx carries {} output-note byte(s) ({} whole note(s)); a settling transfer \
+                 needs recipient+change",
+                output_notes.len(),
+                output_notes.len() / 1153
+            );
+            // The spend's NULLIFIER (4 KoalaBear limbs packed as 32 bytes). The carrier PROVES this is the spent
+            // note's TRUE nullifier (welded public), so recording it in the tx lets the mempool + cross-block
+            // double-spend gates reject a second spend of the same note. Absent for non-transfer carriers.
+            let nullifier_bytes: Option<[u8; 32]> = fields.nullifier_hex
+                .and_then(|h| hex_decode(&h))
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+            // FULLY-PRIVATE MULTI-INPUT spend: the N spent notes' nullifiers, concatenated 32-byte packings. Present
+            // (≥2) ⇒ this is a single-tx consolidation of N confidential inputs → 2 outputs; the node records ALL N
+            // as spent (each input's double-spend is caught) and verifies via the multi-input carrier gate below.
+            let multi_nfs: Vec<[u8; 32]> = fields.nullifiers_hex
+                .and_then(|h| hex_decode(&h))
+                .map(|b| {
+                    b.chunks_exact(32)
+                        .map(|c| {
+                            let mut a = [0u8; 32];
+                            a.copy_from_slice(c);
+                            a
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // ⭐ ROW 0 IS THE SPEND'S NULLIFIER (link 62). The TX-level verdict (`Node::send_verdict`, shared with the gossip
+            // door) reads the nullifier from the transaction's own tag list — row 0, where the membership binder, the member
+            // tuple and the template's spend tuple already read it — so a `nullifier_hex` naming any other tag is a request
+            // this door cannot honour as written, refused by name rather than silently re-read.
+            if let (Some(nf), Some(row0)) = (nullifier_bytes, multi_nfs.first()) {
+                if nf != *row0 {
+                    eprintln!("[admit-gate] ⛔ REFUSED a tx whose nullifier_hex is not row 0 of its tag list");
+                    return Err((200, "{\"status\":\"REJECTED\",\"reason\":\"NULLIFIER_NOT_ROW_0\"}".to_string()));
+                }
+            }
+            // STAKE-to-earn: the 32-byte note_cm(s) of this tx's output notes being STAKED (locked into the
+            // stake accumulator to earn a fee-redistribution share). Empty for a plain transfer.
+            let stake_notes = fields.stake_notes_hex
+                .and_then(|h| hex_decode(&h))
+                .unwrap_or_default();
+            // ⛔ DB-327 — A STAKE-BEARING TRANSACTION IS REFUSED AT THIS DOOR, BEFORE ANY PROOF IS VERIFIED. Its
+            // `stake_notes` (`cm ‖ amount ‖ nullifier`) published the staked AMOUNT and the staked note's FUTURE spend
+            // nullifier to every node, so the unstake was linked to the stake; and the stake itself never landed
+            // (DB-313: evicted at template) and paid 0 (DB-237 §1). The pool/gossip door refuses the same predicate
+            // (`admit_tx_shared`, lane-db224); this arm fails fast and names the reason. The private stake (DB-237)
+            // re-opens staking as an ordinary constant-shape spend.
+            // ROOT-LAYER: this door is where a client's bytes first become a transaction, so a refusal here means the
+            // leaking field is never verified, pooled or gossiped from this node.
+            // MEASURED: READ (DB-327: the wallet no longer sends it; any other client still could); pin
+            // `db327_a_stake_bearing_submit_is_refused_at_the_door_before_any_proof`.
+            // MUST-STAY-GREEN: every body without `stake_notes_hex` reaches the gates it reached before; bonds unchanged.
+            if !stake_notes.is_empty() {
+                return Err((
+                    422,
+                    "{\"status\":\"ERROR\",\"error\":\"STAKE_PAUSED\",\"detail\":\"a stake publishes its amount and its \
+                     note's future nullifier, so staking is paused until the private stake (DB-237); nothing was \
+                     admitted\"}"
+                        .to_string(),
+                ));
+            }
+            // ⛔⛔⛔ VALIDATOR BONDS ARE SAT-ONLY (`Node::USDM_BOND_RETIRED`, 2026-10-07): a submit carrying a USDm bond
+            // statement (`bond_notes_hex`) is refused HERE, keyed on the field alone, before any proof is verified or any
+            // note pooled — legibly, so the wallet says why (the STAKE_PAUSED arm's shape just above). A validator bonds SAT
+            // through `/submit_sat_bond`. Privacy: a FIXED string.
+            if fields.bond_notes_hex.is_some_and(|h| !h.is_empty()) {
+                eprintln!("[admit-gate] ⛔ REFUSED a USDm bond: validator bonds are SAT (/submit_sat_bond)");
+                return Err((422, err_json(crate::node::Node::USDM_BOND_RETIRED)));
+            }
+            // Per-note DETECTION CLUES (oblivious cold-restore), read by THE one clue-list codec (DB-330): whole or
+            // not at all. They ride the transaction (`note_clues` below) and are FILED at admission, on this node and
+            // on every node that admits the gossiped transaction, under DB-330's rule — a record is filed only for a
+            // note this transaction carries as its own output. (The old comment here said "no griefing surface";
+            // there was one: nothing checked the cm, and first-writer-wins let a record for ANY note stand.)
+            let clue_records: Vec<([u8; 32], Vec<u8>)> = fields.note_clues_hex
+                .and_then(|h| hex_decode(&h))
+                .and_then(|bytes| crate::node::Node::parse_note_clue_records(&bytes))
+                .unwrap_or_default();
+            // ⭐ DB-273 §19.7 L4a (2026-09-30): THE ACCOUNT-TARGET INTAKE IS DELETED — `/submit` reads no
+            // `account_targets_hex`, carries none on the transaction and files none. A target was `note_cm ‖
+            // bucket_id ‖ ek`, and a bucket id is a per-WALLET constant: carried on the tx and the block, it published
+            // one wallet's id beside every payment it received and every change it made (`PqTx::account_targets`,
+            // `Block::account_targets`, both FILED_OPEN). No wallet reads a bucket since L5 and the wallet builds no
+            // target since this landing, so an honest transaction's targets are empty; the field, the header root and
+            // the store are deleted at the one re-genesis (L4b). A stale wallet's `account_targets_hex` is ignored.
+
+            // COUPLED-SWAP witness intake: the spender's SELF-BUILT non-membership `InsertWitness` per spent
+            // nullifier (postcard-encoded Vec), so `nullifier_witnesses_gate` verifies each against the O(1)
+            // `nullifier_acc` root — the node holds NO nullifier tree to consult. Absent / malformed ⇒ empty (a
+            // spend then fails the witness-mandatory gate fail-closed; a non-spend cover/coinbase carries none).
+            // ⭐ CONSTANT-WIDTH ADMISSION PROOF: one carrier proving EVERY carried tag is either a real spend's
+            // nullifier or a correctly-derived decoy (`nf_sparse_air::verify_spend_or_decoy_bytes`), WITHOUT
+            // revealing which. This is what lets a tx settle the constant per-tx width: the multi-input gate below
+            // asks the spend carrier to prove ALL carried tags are real spends, which a decoy-carrying tx can
+            // never satisfy, and telling the node the split would leak the real-input count.
+            let spend_or_decoy_proof: Vec<u8> = fields.spend_or_decoy_hex
+                .and_then(|h| hex_decode(&h))
+                .unwrap_or_default();
+            // ⭐ DB-223 — the spend input's member-path carrier and its public tuple, when the wallet proved one. ABSENT
+            // is the legacy membership door's case; PRESENT but undecodable is refused here, never silently dropped
+            // (a spend that sent a carrier must be judged by it). The pool door verifies it (`Node::ingest_tx`).
+            let member_field = |value: Option<String>| -> Result<Vec<u8>, ()> {
+                match value {
+                    None => Ok(Vec::new()),
+                    Some(h) => hex_decode(&h).ok_or(()),
+                }
+            };
+            let (member_carrier, member_tuple) = match (member_field(fields.member_carrier_hex), member_field(fields.member_tuple_hex)) {
+                (Ok(c), Ok(t)) if c.is_empty() == t.is_empty() => (c, t),
+                _ => return Err((422, err_json("MEMBER_CARRIER_MALFORMED"))),
+            };
+            let nullifier_witnesses_parsed: Vec<crate::nf_sparse::CompressedCopath> =
+                fields.nullifier_witnesses_hex
+                    .and_then(|h| hex_decode(&h))
+                    .and_then(|b| {
+                        crate::chain_object::decode_exact::<Vec<crate::nf_sparse::CompressedCopath>>(&b)
+                    })
+                    .unwrap_or_default();
+            // ⭐⭐⭐ FOLD-NOT-HOLD ABSENCE INTAKE (brick C3, O(1)) — the spender's SELF-MAINTAINED recursive absence
+            // carrier per spent nullifier: it maintains ONE self-overwriting proof, folding each new block in O(1)
+            // as it arrives (NEVER a genesis→tip walk), and attaches the O(1) proof here. `nullifier_witnesses_gate`
+            // verifies each against this node's O(1) A_tip (`verify_nf_absence_chain`) with NO copath and NO held
+            // tree. Absent / malformed ⇒ empty (a spend then fails the fold gate fail-closed; a cover/coinbase
+            // carries none). ([[project_fold_not_hold_produce_full_design]])
+            // ⭐ SOLSTICE V9 piece 2: a wrapper STAGED ahead (`/stage_absence`) rides as its 32-byte reference; a reference this
+            // node does not hold is refused STAGE_MISS before anything is judged (the wallet then sends the bytes themselves)
+            let absence_bytes: Option<Vec<u8>> = match fields.nullifier_absence_ref.filter(|r| !r.is_empty()) {
+                Some(r) => {
+                    let Some(id) = hex_decode(&r).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) else {
+                        return Err((200, err_json("BAD_ABSENCE_REF")));
+                    };
+                    match staged_absence(&id) {
+                        Some(b) => Some(b),
+                        None => return Err((200, err_json("STAGE_MISS"))),
+                    }
+                }
+                None => fields.nullifier_absence_hex.and_then(|h| hex_decode(&h)),
+            };
+            let nullifier_absence_parsed: Vec<crate::nf_sparse::NfAbsenceWitness> = absence_bytes
+                .and_then(|b| crate::chain_object::decode_exact::<Vec<crate::nf_sparse::NfAbsenceWitness>>(&b))
+                .unwrap_or_default();
+            // ⛔⛔⛔ THE OFF-LOCK `direct_ok` ARM IS DELETED. IT PROVED NOTHING ABOUT THIS TRANSACTION.
+            //
+            // It read `pqspend_direct_verify_carrier(&blob).is_some()`, i.e. `verify_spend_carrier_bytes` —
+            // ONE row-local AIR (`in - out - fee == 0`) whose ENTIRE public input is the CONSTANT
+            // `SPEND_CARRIER_DOMAIN`: one field element, with ZERO slots for the nullifier, the output
+            // commitments, the anchor root or the chain id. Nothing in that statement names THIS tx, so ONE
+            // carrier admitted EVERY transaction — measured with `nullifiers` empty, `output_notes`
+            // arbitrary, `bond_notes` / `stake_notes` / `account_targets` / `note_clues` /
+            // `membership_leaf_commit` / `membership_tip` all substituted, and across chain ids — all
+            // ADMITTED with the SAME proof, whose construction needs NO secret at all (three integers).
+            // A tx with EMPTY nullifiers clears the membership gate below vacuously, so this arm alone
+            // minted arbitrary `output_notes` out of nothing.
+            //
+            // ⛔ A DISJUNCTION IS AS STRONG AS ITS WEAKEST ARM. Beside it sat the SOUND arms —
+            // `spend_ok` / `multi_ok` / `bond_ok` / `stake_ok`, which weld the anchor root, BOTH output
+            // commitments, the nullifier and the membership cross-bind as PUBLIC inputs — so the sound
+            // gates never had to run. DELETED AT SOURCE rather than gated around: no honest sender ever
+            // produced this carrier (`build_spend_carrier`, the conservation-only producer, had no
+            // production caller — only its own tests), so removing the arm refuses exactly the forgeries.
+            //
+            // cons: the off-lock parallel pre-verify goes with it. That win was real (1-core → cores× on
+            // admission) and it is not worth one field element of statement: the arms that remain read
+            // `rt.node().spend_frontier_root()` and are therefore on-lock by construction. Recovering the
+            // parallelism means hoisting the root read, not restoring an empty proof.
+            // ([[project_launch_readiness_program]] · CHARTER §9.6 item 2 — PROOF, named where it runs.)
+            // ⭐⭐⭐ THE CLUES RIDE THE TX — see `PqTx::note_clues` for the measured race this removes.
+            // Encoded by the SAME codec the staging side parses (DB-330), so the wire form and the map can never drift.
+            let carried_clues: Vec<u8> = crate::node::Node::encode_note_clue_records(&clue_records);
+
+            // ⭐⭐ SC9-FEE-COMMIT: the send's fee commitment (`PqTx::fee_cm`), read as strictly as `pair_notes`: present and not 32
+            // bytes is refused, never defaulted; absent leaves it zero, which every spend door refuses (no commitment is zero)
+            let fee_cm: [u8; 32] = match fields.fee_cm_hex {
+                None => [0u8; 32],
+                Some(h) => match hex_decode(&h).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
+                    Some(a) => a,
+                    None => return Err((200, err_json("BAD_FEE_CM_HEX"))),
+                },
+            };
+            let tx = PqTx {
+                fee_cm,
+                clock_ms,
+                note_clues: carried_clues,
+                // DB-273 L4a: no account targets (the intake above is deleted); the field goes at the re-genesis (L4b).
+                account_targets: Vec::new(),
+                // ⭐⭐⭐ THE SPEND-OR-DECOY CARRIER RIDES THE TRANSACTION — cleared below unless it verified over this
+                // transaction's own tag set (`SendArms::cover`), so the producer holds it by construction.
+                spend_or_decoy: spend_or_decoy_proof,
+                member_carrier,
+                member_tuple,
+                id,
+                blob,
+                weight,
+                nullifiers: if !multi_nfs.is_empty() {
+                    // Multi-input: EVERY spent input's nullifier is recorded so each is protected from re-spend.
+                    multi_nfs
+                        .iter()
+                        .map(|nf| crate::hash::Hash32(*nf))
+                        .collect()
+                } else {
+                    match nullifier_bytes {
+                        Some(nf) => vec![crate::hash::Hash32(nf)],
+                        // A carrier that spends no note (cover, coinbase) states no tag; every spend-class gate below
+                        // requires `nullifier_bytes`, so this arm admits nothing by itself.
+                        None => Vec::new(),
+                    }
+                },
+                pow_stamp,
+                output_notes,
+                stake_notes,
+                bond_notes: Vec::new(),
+                // COUPLED-SWAP: the spender SELF-BUILT a non-membership `InsertWitness` per nullifier (from the
+                // replicated nullifier stream it fetched via /get_nullifier_stream, rebuilt an identical IMT LOCALLY,
+                // self-verified vs `nullifier_root()`) and attaches them here (postcard-encoded). The node holds NO
+                // nullifier tree for admission — `nullifier_witnesses_gate` verifies each carried witness against the
+                // O(1) `nullifier_acc` root. Empty ⇒ a non-spend carrier (cover / coinbase) with no nullifier to gate.
+                // ⭐ O(1) NOTE-MEMBERSHIP CARRIER, off the wire. The spender proves its note is a member of
+                // this chain in constant size; `membership_gate` below checks it against the node's OWN
+                // accumulator. `membership_leaf_commit` is a per-tx COMMITMENT to the spent note's leaf, never
+                // the leaf — publishing that would link this spend to the receive that created the note.
+                membership_carrier: fields.membership_carrier_hex
+                    .and_then(|h| hex_decode(&h))
+                    .unwrap_or_default(),
+                membership_tip: fields.membership_tip_hex
+                    .and_then(|h| hex_decode(&h))
+                    .unwrap_or_default(),
+                membership_folded_through: fields.membership_folded_through,
+                membership_leaf_commit: fields.membership_leaf_commit_hex
+                    .and_then(|h| hex_decode(&h))
+                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                    .unwrap_or([0u8; 32]),
+                nullifier_witnesses: nullifier_witnesses_parsed,
+                nullifier_absence: nullifier_absence_parsed, // brick C3: O(1) fold absence proofs, spender-self-maintained,
+                pair_notes: match fields.pair_notes_hex {
+                    // ⭐ SOLSTICE D6′ 3d: the send's pair-note outputs (`PqTx::pair_notes`), read as strictly as `output_notes`: a
+                    // field present and unreadable is refused, never defaulted (a silently-dropped field on the money path)
+                    None => Vec::new(),
+                    Some(h) => match hex_decode(&h) {
+                        Some(b) if b.len() % crate::faucet::PAIR_NOTE_BYTES == 0 => b,
+                        _ => return Err((200, err_json("BAD_PAIR_NOTES_HEX"))),
+                    },
+                },
+            };
+            Ok(tx)
 }
+
+
+
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -9257,40 +10477,232 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let mut i = 0;
-    while i < b.len() {
-        let hi = hex_val(b[i])?;
-        let lo = hex_val(b[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
+
+
+// A-F213f. Capture the records and both finality bounds from ONE state.
+// Never serve a previous tick's page. A request can also be answered by
+// its own node after a complete inbound drain while it still owns the lock.
+// Readers own the replies. The runtime keeps at most RPC_WORKERS weak
+// references, no page cache and no cursor across a reorg, restart or join.
+struct CanonPage {
+    oldest: i128,
+    next: u64,
+    spend_ready: u64,
+    settled: u64,
+    close_settled: u64,
+    records: Vec<crate::canon_chain::RecentRecord>,
 }
 
-fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
+impl CanonPage {
+    fn read(n: &crate::node::Node, shard: usize, from: u64, want: usize) -> Option<Self> {
+        let ring = n.shard_recent(shard)?;
+        let next = n.canon_index;
+        let settled = if shard == 0 { n.canon_settled_next().min(next) } else { next };
+        let spend_ready = if shard == 0 { n.canon_spend_ready_next().min(next).max(settled) } else { settled };
+        let close_settled = if shard == 0 { n.canon_close_settled_next().min(settled) } else { next };
+        Some(Self {
+            oldest: ring.oldest().map_or(-1i128, i128::from),
+            next,
+            spend_ready,
+            settled,
+            close_settled,
+            records: ring.range(from, want.clamp(1, 64)),
+        })
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
+struct CanonRead {
+    shard: usize,
+    from: u64,
+    want: usize,
+    reply: std::sync::mpsc::SyncSender<Option<CanonPage>>,
+}
+
+impl LiveRpc {
+    // Neither the reader nor a busy peer can hold the writer here. Only
+    // Arc handles to immutable record data cross to the encoding thread.
+    pub(crate) fn answer_canon_reads(&self, node: &crate::node::Node) {
+        let Ok(mut reads) = self.canon_reads.try_lock() else { return };
+        for request in reads.drain(..).filter_map(|w| w.upgrade()) {
+            let page = CanonPage::read(node, request.shard, request.from, request.want);
+            let _ = request.reply.try_send(page);
+        }
     }
-    out
+
+    fn request_canon_read(&self, shard: usize, from: u64, want: usize)
+        -> Option<(Arc<CanonRead>, std::sync::mpsc::Receiver<Option<CanonPage>>)>
+    {
+        let mut reads = self.canon_reads.try_lock().ok()?;
+        reads.retain(|w| w.strong_count() != 0);
+        if reads.len() >= RPC_WORKERS {
+            return None;
+        }
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        let request = Arc::new(CanonRead { shard, from, want, reply });
+        reads.push(Arc::downgrade(&request));
+        Some((request, rx))
+    }
+}
+
+fn canonical_read<T: CellTransport>(
+    rt: &Mutex<NodeRuntime<T>>, view: Option<&LiveRpc>, shard: usize, from: u64, want: usize,
+) -> Result<Option<CanonPage>, (u16, String)> {
+    use std::sync::TryLockError;
+    use std::time::{Duration, Instant};
+    let unavailable = || (503, err_json("CANON_UNAVAILABLE"));
+    match rt.try_lock() {
+        Ok(g) => return Ok(CanonPage::read(g.node(), shard, from, want)),
+        Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
+        Err(TryLockError::WouldBlock) => {}
+    }
+    let pending = view.and_then(|v| v.request_canon_read(shard, from, want));
+    // Leave room for encoding and delivery within the wallet's 450 ms
+    // re-read. Without a publisher keep the original short lock budget.
+    let bound = Duration::from_millis(if pending.is_some() { 160 } else { 16 });
+    let start = Instant::now();
+    loop {
+        let left = bound.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err((503, r#"{"status":"BUSY","reason":"CANON_UPDATING"}"#.to_string()));
+        }
+        if let Some((_, rx)) = &pending {
+            if let Ok(page) = rx.try_recv() {
+                return Ok(page);
+            }
+        }
+        match try_lock_within(rt, left.min(Duration::from_millis(4)), Duration::from_millis(1)) {
+            Ok(g) => return Ok(CanonPage::read(g.node(), shard, from, want)),
+            Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+}
+
+/// Serialize the exact public record page after releasing the node lock. At most
+/// 64 records, one response string and one reusable record of packed leaves.
+/// No page survives this request, including across a rewind or restart.
+fn canonical_page_json(
+    genesis: &str,
+    oldest: i128,
+    next: u64,
+    spend_ready: u64,
+    settled: u64,
+    close_settled: u64,
+    recs: &[crate::canon_chain::RecentRecord],
+) -> Result<String, std::fmt::Error> {
+    use std::fmt::Write;
+    let capacity = recs.iter().fold(256, |len, (_, _, tags, leaves, _)| len + 176 + 64 * (tags.len() + leaves.len()));
+    let mut out = String::with_capacity(capacity);
+    write!(out, "{{\"status\":\"OK\",\"genesis\":\"{genesis}\",\"oldest\":{oldest},\"next\":{next},\"spend_ready\":{spend_ready},\"settled\":{settled},\"close_settled\":{close_settled},\"records\":[")?;
+    let mut packed = Vec::new();
+    for (k, (i, end, tags, leaves, score)) in recs.iter().enumerate() {
+        if k != 0 {
+            out.push(',');
+        }
+        write!(out, "{{\"i\":{i},\"score\":{score},\"end\":\"")?;
+        data_encoding::HEXLOWER.encode_append(&crate::canon_chain::digest_bytes(end), &mut out);
+        out.push_str("\",\"tags\":\"");
+        data_encoding::HEXLOWER.encode_append(tags.as_slice().as_flattened(), &mut out);
+        out.push_str("\",\"leaves\":\"");
+        packed.clear();
+        packed.extend(leaves.iter().map(crate::canon_chain::digest_bytes));
+        data_encoding::HEXLOWER.encode_append(packed.as_slice().as_flattened(), &mut out);
+        out.push_str("\"}");
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn record_page_keeps_order_and_finality_bounds() {
+    let row = |i| (i, [i; 8], Arc::new(vec![[i as u8; 32]]), Arc::new(vec![[i; 8]]), i + 2);
+    let page = canonical_page_json("ab", 1, 3, 3, 2, 1, &[row(1), row(2)]).expect("serialize");
+    let v: serde_json::Value = serde_json::from_str(&page).expect("valid json");
+    assert_eq!(v["spend_ready"], 3);
+    assert_eq!(v["records"][0]["tags"], "01".repeat(32));
+    assert_eq!(v["records"][1]["leaves"], "02000000".repeat(8));
+    assert_eq!(v["records"][1]["i"], 2);
+    assert_eq!(v["records"][1]["score"], 4);
+    assert_eq!(v["settled"], 2);
+    assert_eq!(v["close_settled"], 1);
+    assert_eq!(v["next"], 3);
+}
+
+/// A-F120. A returning wallet parses next as a JSON number. Use JSON
+/// whitespace to fill the 20-byte field. Leading zeroes make the reply
+/// unreadable. Missing and unencodable proofs keep the same reply size.
+/// This only encodes the current keeper answer and stores no cursor.
+fn keeper_fetch_json(got: Option<(Vec<u8>, usdm_agg::absence_ssa::Lanes, u64)>) -> String {
+    let answer = got.and_then(|(proof, end, next)| {
+        let wire = crate::keeper::wire_proof(&proof)?;
+        let digest = crate::canon_chain::digest_bytes(&crate::canon_chain::of_lanes(&end));
+        Some((wire, digest, next))
+    });
+    let (status, wire, end, next) = match answer {
+        Some((wire, end, next)) => ("OK", wire, end, next),
+        None => ("NO", vec![0u8; crate::keeper::KEEPER_PROOF_WIRE], [0u8; 32], 0),
+    };
+    format!(
+        "{{\"status\":\"{status}\",\"proof\":\"{}\",\"end\":\"{}\",\"next\":{next:20}}}",
+        hex_encode(&wire),
+        hex_encode(&end)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn keeper_fetch_has_one_width_and_a_numeric_cursor_for_rejoining_wallets() {
+    let end = crate::canon_chain::genesis();
+    let proof = vec![1u8, 2, 3];
+    let answer = |p, n| keeper_fetch_json(Some((p, crate::canon_chain::to_lanes(&end), n)));
+    let missing = keeper_fetch_json(None);
+    let len = missing.len();
+    for next in [0, 512, 1536, 2048, u64::MAX] {
+        let body = answer(proof.clone(), next);
+        assert_eq!(body.len(), len);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("wallet reads the keeper reply");
+        assert_eq!(v["status"], "OK");
+        assert_eq!(v["next"].as_u64(), Some(next));
+        assert_eq!(v["end"], hex_encode(&crate::canon_chain::digest_bytes(&end)));
+        let wire = data_encoding::HEXLOWER.decode(v["proof"].as_str().unwrap().as_bytes()).unwrap();
+        assert_eq!(crate::keeper::unwire_proof(&wire), Some(proof.as_slice()));
+    }
+    for body in [missing, answer(vec![7u8; crate::keeper::KEEPER_PROOF_WIRE], 512)] {
+        assert_eq!(body.len(), len);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("wallet reads a pending reply");
+        assert_eq!(v["status"], "NO");
+        assert_eq!(v["next"].as_u64(), Some(0));
+        assert_eq!(v["end"], hex_encode(&[0u8; 32]));
+        assert_eq!(v["proof"], hex_encode(&vec![0u8; crate::keeper::KEEPER_PROOF_WIRE]));
+    }
+}
+
+/// The same lowercase, two-byte spelling for record pages and small fields.
+/// No payload is cached. Only the output string survives the call.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn wallet_rpc_hex_matches_the_wire_for_all_pairs_and_record_boundaries() {
+    use std::fmt::Write;
+    let mut input = Vec::new();
+    for word in 0..=u16::MAX {
+        input.extend_from_slice(&word.to_be_bytes());
+    }
+    let pair_bytes = input.len();
+    input.resize(256 * 1153, 0xff);
+    let mut expected = String::with_capacity(input.len() * 2);
+    for byte in &input {
+        write!(expected, "{byte:02x}").unwrap();
+    }
+    for n in [0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 255, 256, 257, 1153, pair_bytes, input.len()] {
+        let actual = hex_encode(&input[..n]);
+        assert_eq!(actual.len(), 2 * n);
+        assert!(actual == expected[..2 * n], "RPC byte spelling changed at {n} bytes");
+    }
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -9308,6 +10720,174 @@ mod unspent_wire_tests {
 
 #[cfg(test)]
 mod tests {
+    /// RPC-POOL — a connection handed to the bounded worker pool is answered by a worker: a real loopback socket, its request
+    /// written, its reply read whole (`/get_height`, the node's height as JSON); and several at once are each answered.
+    /// TWO-PARTY-REVIEWED: the other side is a plain TCP client on loopback, the wallet's own transport to its node.
+    /// LOCAL-STORAGE-REQUIRED: none on disk — the writes here are a loopback socket's request bytes, read by the worker.
+    /// bound: three requests of under 100 bytes each, on sockets closed at the test's end.
+    #[test]
+    fn a_connection_handed_to_the_rpc_pool_is_answered_by_a_worker() {
+        use std::io::{Read, Write};
+        let tx = super::rpc_pool(fresh());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("its address");
+        let ask = || {
+            std::thread::spawn(move || {
+                let mut c = std::net::TcpStream::connect(addr).expect("connects");
+                c.set_read_timeout(Some(std::time::Duration::from_secs(20))).expect("a read bound");
+                c.write_all(b"GET /get_height HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").expect("writes");
+                let mut reply = String::new();
+                let _ = c.read_to_string(&mut reply);
+                reply
+            })
+        };
+        let clients: Vec<_> = (0..3).map(|_| ask()).collect();
+        for _ in 0..3 {
+            let (s, _) = listener.accept().expect("accepts");
+            tx.send(s).expect("the pool takes the connection");
+        }
+        for c in clients {
+            let reply = c.join().expect("the client ends");
+            assert!(reply.starts_with("HTTP/1.1 200"), "⛔ a pooled connection was not answered: {:?}", reply.lines().next());
+            assert!(reply.contains("height"), "the answer is the route's: {reply}");
+        }
+    }
+
+    /// ⭐ SOLSTICE V9 piece 2 — a STAGED wrapper is the same evidence as the bytes: the submit door parses a reference to exactly
+    /// the staged bytes, refuses an unknown reference STAGE_MISS before anything is judged, and the store keeps at most
+    /// STAGE_MAX entries (the oldest evicted first).
+    #[test]
+    fn v9_a_staged_wrapper_is_the_same_evidence_as_its_bytes_and_a_miss_refuses_only_the_send() {
+        let w = vec![crate::nf_sparse::NfAbsenceWitness { proof: vec![0x5a; 40], ..Default::default() }];
+        let bytes = postcard::to_allocvec(&w).expect("encodes");
+        let id = super::stage_absence(bytes.clone());
+        assert_eq!(super::staged_absence(&id), Some(bytes.clone()), "⛔ the staged bytes do not come back under their reference");
+        let by_bytes = super::pq_tx_from_submit_body(&format!("{{\"tx_as_hex\":\"01\",\"nullifier_absence_hex\":\"{}\"}}", super::hex_encode(&bytes))).expect("CALIBRATION: a body with the bytes parses");
+        assert_eq!(by_bytes.nullifier_absence, w, "CALIBRATION: the bytes parse to the witness list");
+        let by_ref = super::pq_tx_from_submit_body(&format!("{{\"tx_as_hex\":\"01\",\"nullifier_absence_ref\":\"{}\"}}", super::hex_encode(&id))).expect("a body with the reference parses");
+        assert_eq!(by_ref.nullifier_absence, by_bytes.nullifier_absence, "⛔ a staged reference is not the evidence its bytes are");
+        let miss = super::pq_tx_from_submit_body(&format!("{{\"tx_as_hex\":\"01\",\"nullifier_absence_ref\":\"{}\"}}", "77".repeat(32)));
+        assert!(matches!(&miss, Err((_, e)) if e.contains("STAGE_MISS")), "⛔ an unknown reference was not refused STAGE_MISS: {:?}", miss.as_ref().map(|_| ()));
+        for k in 0..super::STAGE_MAX as u64 {
+            let _ = super::stage_absence(postcard::to_allocvec(&vec![crate::nf_sparse::NfAbsenceWitness { proof: k.to_le_bytes().to_vec(), ..Default::default() }]).expect("encodes"));
+        }
+        assert_eq!(super::staged_absence(&id), None, "⛔ the store kept more than STAGE_MAX entries (the oldest was not evicted)");
+    }
+
+    /// ⛔⛔ HOLD-TWO-LEGS (lane o1, 2026-12-02; Solstice run 31 `pay` RED on cf04bf9d2) — A WALLET'S TWO-LEG PAYMENT IS ONE A NODE CAN
+    /// HOLD FOR AGGREGATION. Saved bytes: the payer's own submit body from that run (`netw_payer_gcmn0bhj/pending-pays.json`, its one
+    /// entry's `body`; node 0 admitted it, "[submit] accepted … payload digest de6fb5644911d3e6"). On that rig node 0 pooled it, every
+    /// template selected it and `lay_pads` dropped it ("[spends-unlaid] … kept 1 → … → after pads 0", 64 fold steps in 1,142 s),
+    /// because the hold's precondition refused it: "[agg] ⛔ a payment pooled past the fold depth cannot be held for aggregation:
+    /// does not carry exactly one canonical spend wrapper". SAT-PRIV step 4 gave every payment TWO wrappers (leg A, leg B), and the
+    /// precondition (`Node::agg_unholdable_why`) still counted one, while the conversion it guards (`tree_form_of` →
+    /// `canon_payment_legs`) reads two. The pin asks both halves of the hold that are pure functions of the payment: the precondition
+    /// and the conversion (its carriers verified, its statement formed). The stamp floor is 0 here: the stamp is not this pin's subject.
+    /// Negative control: the same payment with leg B's wrapper removed is no payment's two legs, and the precondition names it.
+    /// TWO-PARTY-REVIEWED: the two parties are real and apart — the bytes were made by the shipped wallet-harness, a separate process on
+    /// run 31's rig, and saved as it submitted them; this pin is the node's side judging them. What it does not cover (a second node
+    /// holding and laying it, a peer folding it) is the rig's `pay` check, re-run on the fix.
+    #[test]
+    fn satpriv_hold_two_legs_the_wallets_saved_payment_is_holdable_and_converts_to_tree_form() {
+        let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/satpriv_fixtures/run31-pay-submit-body.json"))
+            .expect("the saved submit body of run 31's payment");
+        let tx = super::pq_tx_from_submit_body(&body).expect("CALIBRATION: the wallet's saved submit body parses at the submit door");
+        let ws = tx.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default();
+        assert_eq!(ws.len(), 2, "CALIBRATION: the saved payment carries its two legs' wrappers");
+        assert!(crate::canon_chain::canon_live(), "CALIBRATION: the constant chain is live in this build");
+        assert!(crate::canon_chain::canon_payment_legs(&tx).is_some(), "CALIBRATION: the one reading of a payment's legs accepts it");
+        assert_eq!(
+            crate::node::Node::agg_unholdable_why(&tx),
+            None,
+            "⛔⛔ a wallet's honest two-leg payment is refused by the aggregation hold's precondition: no node holds it, no padded block lays it"
+        );
+        let converted = crate::spend_evidence::tree_form_of(&tx, 0);
+        assert!(converted.is_some(), "⛔⛔ the hold's conversion refused the wallet's honest two-leg payment (its carriers or its statement)");
+        let (tree, _st) = converted.expect("checked above");
+        assert!(crate::spend_evidence::tree_evidence_refusal(&tree).is_none(), "⛔ the tree form is refused at the tree-form door: {:?}", crate::spend_evidence::tree_evidence_refusal(&tree));
+        // negative control: leg A alone is no payment
+        let mut one = tx.clone();
+        let a_only = postcard::to_allocvec(&vec![ws[0].clone()]).expect("encodes");
+        one.nullifier_absence[0].proof = a_only;
+        assert!(crate::node::Node::agg_unholdable_why(&one).is_some(), "⛔ NEGATIVE CONTROL: leg A's wrapper alone passed the hold's precondition");
+        assert!(crate::spend_evidence::tree_form_of(&one, 0).is_none(), "⛔ NEGATIVE CONTROL: leg A's wrapper alone converted to tree form");
+    }
+
+    /// ⛔⛔ LF-PIN-2LEG (lane o1, 2026-12-02; docs/LOCK-FINAL-DEEP-AUDIT-20261202.md) — A LOCK BINDS BOTH LEGS OF A SAT-PRIV PAYMENT. On the
+    /// payer's saved run-31 payment: its lock statement's tags (`Node::lock_statement_of`: the spend tuple's nullifier and claim tag) are
+    /// exactly its two legs' tags (`canon_chain::canon_payment_legs`: leg A's spend tag, leg B's t1), so a committee member that locked
+    /// it can sign NO other statement spending either leg — the fee stamp (leg B) spent twice is refused like the note itself. The
+    /// write-ahead guard (`spend_lock::LockGuard`) is the key's own rule; control: an unrelated payment is still admitted.
+    /// TWO-PARTY-REVIEWED: one key's own signing rule over one payment's bytes; the bytes came from the shipped wallet (a separate process
+    /// on run 31's rig). The two-party proof — a certificate forming across a committee and binding at a peer's fold — is `fin-lock` and
+    /// `fin-conflict` on real nodes (LF-4).
+    #[test]
+    fn lock_final_a_two_leg_payments_lock_binds_both_legs_and_a_reused_leg_is_refused() {
+        let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/satpriv_fixtures/run31-pay-submit-body.json"))
+            .expect("the saved submit body of run 31's payment");
+        let tx = super::pq_tx_from_submit_body(&body).expect("CALIBRATION: the saved body parses");
+        let legs = crate::canon_chain::canon_payment_legs(&tx).expect("CALIBRATION: a two-leg payment");
+        let (statement, tags) = crate::node::Node::lock_statement_of(&tx).expect("⛔ a two-leg payment has no lock statement");
+        assert_eq!(tags, vec![legs[0].0, legs[1].0], "⛔⛔ the lock does not name both legs' tags: one leg could be spent again under a certificate");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("lf-pin-2leg-{}-{nanos}.lck", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut g = crate::spend_lock::LockGuard::open(path.clone());
+        assert!(g.reserve(&tags, &statement, u64::MAX), "CALIBRATION: a fresh guard reserves the payment's lock");
+        let other_b = vec![[7u8; 32], legs[1].0];
+        let st_b = crate::spend_lock::statement_of(&other_b, &[1u8; 32], &[2u8; 32]);
+        assert!(!g.admits(&other_b, &st_b), "⛔⛔ a key that locked this payment would sign another statement spending its leg B (the fee stamp twice)");
+        let other_a = vec![legs[0].0, [9u8; 32]];
+        let st_a = crate::spend_lock::statement_of(&other_a, &[3u8; 32], &[4u8; 32]);
+        assert!(!g.admits(&other_a, &st_a), "⛔⛔ a key that locked this payment would sign another statement spending its leg A (the note twice)");
+        let unrelated = vec![[5u8; 32], [6u8; 32]];
+        assert!(g.admits(&unrelated, &crate::spend_lock::statement_of(&unrelated, &[1u8; 32], &[2u8; 32])), "⛔ CONTROL: an unrelated payment is refused");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ⛔⛔ A-F203-UNTIED (lane o1, 2026-12-02) — NO TEMPLATE LAYS AN UNHELD FULL-FORM TWO-LEG PAYMENT, and the one kept back STAYS POOLED.
+    /// The same saved payment (run 31's), seeded raw into a fresh node's pool (`ingest_tx_unverified`: the pool's own rules, no carrier
+    /// verify — the subject is selection), is handed to `Node::keep_full_payments_pooled` beside a cover id: the payment leaves the
+    /// selection, the cover id passes, and the pool still holds the payment for the HELD-BY-NONE sweep. Negative control: the same
+    /// payment with one wrapper (no two-leg payment) passes the filter unchanged, so the filter keys on the two-leg shape only.
+    /// No value moves here (a selection rule over one node's own pool). The two-party proof of the path — a held payment laid in tree
+    /// form and a peer that never saw it holding it — is the agg-tree pin cited in the body (RED BEFORE TOO on 2d4d893a0 at "A produces",
+    /// NODE-AGGTREE-PRE) and, decisively, the rig's `pay` check on real nodes.
+    #[test]
+    fn satpriv_hold_two_legs_no_template_lays_an_unheld_full_form_payment() {
+        // CROSS-NODE-REVIEWED: tree_a_peer_fed_only_the_block_derives_the_statement_judges_the_root_and_holds_the_payment
+        let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/satpriv_fixtures/run31-pay-submit-body.json"))
+            .expect("the saved submit body of run 31's payment");
+        let tx = super::pq_tx_from_submit_body(&body).expect("CALIBRATION: the saved body parses");
+        let rt = fresh();
+        let mut g = rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // the stamp is ground for THIS pool's floor (FIXTURE: the rig's floor was lower — MEASURED `InsufficientStampWork { got: 2, need: 8 }`
+        // on the saved stamp; the stamp is not this pin's subject)
+        let need = g.node().mempool().required_stamp_bits();
+        let grind = |t: &mut PqTx| {
+            while t.stamp_work() < need {
+                t.pow_stamp += 1;
+            }
+        };
+        let mut tx = tx;
+        grind(&mut tx);
+        let id = g.node_mut().ingest_tx_unverified(tx.clone()).expect("CALIBRATION: a fresh pool admits the saved payment (its stamp, its id)");
+        let cover = crate::hash::Hash32::hash(b"a-f203 not pooled");
+        let kept = g.node().keep_full_payments_pooled(vec![id, cover]);
+        assert_eq!(kept, vec![cover], "⛔⛔ a template kept an unheld full-form two-leg payment (or dropped another id)");
+        assert!(g.node().mempool().get(&id).is_some(), "⛔ the payment kept out of the template left the pool: it must wait to be held");
+        // negative control: one wrapper is no two-leg payment, and passes
+        let mut one = tx.clone();
+        let ws = one.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default();
+        one.nullifier_absence[0].proof = postcard::to_allocvec(&vec![ws[0].clone()]).expect("encodes");
+        one.blob.push(0); // a distinct id (content_id of the blob)
+        one.id = PqTx::content_id(&one.blob);
+        g.node_mut().mempool_mut().remove(&[id]); // the variant spends the same tag: the pool holds one spend of it at a time
+        grind(&mut one);
+        let id1 = g.node_mut().ingest_tx_unverified(one).expect("CALIBRATION: the pool admits the one-wrapper variant");
+        assert_eq!(g.node().keep_full_payments_pooled(vec![id1]), vec![id1], "⛔ NEGATIVE CONTROL: the filter dropped a spend that is no two-leg payment");
+    }
+
     use super::*;
     use crate::hash::Hash32;
     use crate::node::Node;
@@ -9396,6 +10976,52 @@ mod tests {
         assert!(!body.contains("loc"), "⛔ the recipient read answered more than the public key and the counter: {body}");
     }
 
+    /// ⭐ COIN TAKE-HOME DOOR (lane claude-bridge, 2026-12-13): the shipped wallet's "Take home" of a held Ether, SOL or Zcash coin
+    /// (`defi_buy::coin_withdraw_blocking` → `advance_payouts` → `burn_coin_rung`) posts `/peg_out_execute` with `coin: 1` and the
+    /// coin's own address. READ (base f4259d365): the door asked `bridge::redeem_dest`, which knew Bitcoin and Monero only, so each
+    /// such burn was refused `BAD_REQUEST:REDEEM_TO_UNPAYABLE` before any request existed, and the ether, SOL and Zcash payout lanes
+    /// (`node_runtime` B3-E4/B4-SIGN/B5-PAYOUT) were unreachable from a wallet. Each coin's burn must now pass the destination gate
+    /// and stop only at the next one (no ticket in this body), and a USDm burn to such an address is still refused (USDm
+    /// mints against Bitcoin and Monero only). RED PLAN: the destination match without its coin arm answers REDEEM_TO_UNPAYABLE.
+    #[test]
+    fn a_coin_burn_to_its_own_ether_sol_or_zcash_address_passes_the_destination_gate() {
+        use zcash_address::unified::Encoding as _;
+        let ua = zcash_address::unified::Address::try_from_items(
+            zcash_address::unified::Revision::R0,
+            vec![zcash_address::unified::Uitem::Data(zcash_address::unified::Receiver::Orchard([7u8; 43]))],
+        )
+        .expect("an Orchard-only unified address")
+        .encode(&crate::bridge::zec_net()); // the node's own Zcash network (another network's is refused by name)
+        let coins = [
+            ("ETH", format!("0x{}", "ab".repeat(20)), crate::peg::COIN_ETH_ASSET_ID),
+            ("SOL", bs58::encode([9u8; 32]).into_string(), crate::peg::COIN_SOL_ASSET_ID),
+            ("ZEC", ua, crate::peg::COIN_ZEC_ASSET_ID),
+        ];
+        let rt = fresh_testnet();
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        for (i, (name, to, ledger)) in coins.iter().enumerate() {
+            assert_eq!(crate::bridge_assets::by_address(to).coin_ledger, *ledger, "CALIBRATION: the {name} address is read as {name}'s");
+            let rung = *crate::peg_pool::coin_denoms(*ledger).first().expect("CALIBRATION: the coin has ladder rungs");
+            let body = |coin: u8, amount: u64| {
+                format!(
+                    "{{\"usdm_nullifier\":\"{}\",\"note_clue_hex\":\"{}\",\"membership_leaf_commit\":\"{}\",\"burn_amount\":{amount},\"redeem_to\":\"{to}\",\"change_note_payload\":\"{}\",\"coin\":{coin}}}",
+                    hex(&[0x40 + i as u8; 32]),
+                    hex(&[1u8; 16]),
+                    hex(&[0u8; 32]),
+                    hex(&[2u8; 40]),
+                )
+            };
+            let (_, json) = route(&rt, "POST", "/peg_out_execute", &body(1, rung));
+            assert!(!json.contains("REDEEM_TO_UNPAYABLE"), "⛔ the {name} take-home was refused at the destination gate: {json}");
+            assert!(json.contains("BAD_REQUEST:TICKET"), "the {name} burn stops at the next gate (no ticket in this body): {json}");
+            // ⭐ USDM-ANY-COIN (owner 2026-12-13): USDm cashes out to the coin it was minted against — priced on the coin's own
+            // ledger and admitted at the destination gate, so it too stops only at the ticket
+            let (_, usdm) = route(&rt, "POST", "/peg_out_execute", &body(0, crate::peg_pool::USD_DENOMS[0]));
+            assert!(!usdm.contains("REDEEM_TO_COIN_ONLY") && !usdm.contains("NO_PRICE_MARK"), "⛔ a USDm cash-out to a {name} address was refused: {usdm}");
+            assert!(usdm.contains("BAD_REQUEST:TICKET"), "the USDm cash-out to {name} stops at the next gate (no ticket in this body): {usdm}");
+        }
+    }
+
     pub(super) fn fresh_testnet() -> Arc<Mutex<NodeRuntime<LoopbackTransport>>> {
         let node = crate::node::Node::with_params(
             crate::persist::real_v27_fixture_tests::testnet_genesis(),
@@ -9425,6 +11051,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: BlockHeader {
             note_commitments_root: crate::hash::Hash32::hash(&[]),
@@ -9438,6 +11067,23 @@ mod tests {
                 transitions_root: crate::block::empty_transitions_root(),
                 cover_seed_commit: crate::hash::Hash32::ZERO,
                 member_ring_commit: crate::hash::Hash32::ZERO,
+                solstice_root: crate::hash::Hash32::ZERO,
+                solstice_pay: 0,
+                solstice_objects: crate::hash::Hash32::ZERO,
+                solstice_ledger_bind: 0,
+                pair_notes_root: crate::hash::Hash32::ZERO,
+                solstice_part_ios: Vec::new(),
+                solstice_part_ledger_ios: Vec::new(),
+                solstice_parts_root: Hash32::ZERO,
+                solstice_sidecars_root: Hash32::ZERO,
+                solstice_parts: 0,
+                solstice_ledger_tree_io: Hash32::ZERO,
+                solstice_part_da_roots: Vec::new(),
+                solstice_part_bodies: Vec::new(),
+                solstice_spacing_ms: 0,
+                solstice_part_sidecars: Vec::new(),
+                solstice_part_counts: Vec::new(),
+                solstice_held: 0,
                 account_targets_root: crate::block::da_sidecar_root_of(&[]),
                 bond_set_root: crate::block::da_sidecar_root_of(&[]),
                 dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -9473,6 +11119,12 @@ mod tests {
             tag_evidence: Vec::new(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         };
         let (ta, _tb) = LoopbackTransport::pair();
         Arc::new(Mutex::new(NodeRuntime::new(Node::with_params(g, params).unwrap(), ta)))
@@ -9747,15 +11399,32 @@ mod tests {
     /// the record each ordinal names on A with the same ADDRESS on B and never B's ordinal of it.
     #[test]
     fn db223_q2_a_by_ordinal_ask_resolves_ordinals_only_and_names_the_record_address() {
-        let node = fresh_testnet();
-        let note = vec![0x5Au8; 1153];
-        let (_blk, seq) = node.lock().unwrap().node_mut().carry_notes_in_a_block_for_test(5_000, &note);
-        let mut filler = vec![0u8; 1153];
-        filler[31] = 0xD3;
-        node.lock().unwrap().node_mut().carry_notes_in_a_block_for_test(6_000, &filler);
-        let ord = node.lock().unwrap().node().da_record_ordinal(seq).expect("the carried record folded at the tip");
+        let note = vec![0x5Au8; crate::cover::PQ_NOTE_BYTES];
+        // Only the producer thread uses simulated proving. Construct its hasher there
+        // and return the folded state to the caller for the actual RPC assertions.
+        let (node, seq, ord) = std::thread::scope(|scope| scope.spawn(|| {
+            crate::start_simulated_block_provers();
+            let node = fresh_testnet();
+            let (seq, ord) = {
+                let mut rt = node.lock().unwrap();
+                let n = rt.node_mut();
+                assert!(n.ledger_double(), "the fixture requires a bound test ledger");
+                let (_, seq) = n.carry_notes_in_a_block_for_test(5_000, &note);
+                let mut filler = vec![0u8; crate::cover::PQ_NOTE_BYTES];
+                filler[31] = 0xD3;
+                let (_, next) = n.carry_notes_in_a_block_for_test(6_000, &filler);
+                if crate::params::canon_live() && crate::node::locks::FIN_WINDOW_LEVELS > 1 {
+                    assert_eq!(n.da_record_ordinal(seq), None, "an unfolded record cannot have an ordinal");
+                }
+                n.fold_past_for_test(&mut [], 6_000, b"db223-ordinal");
+                let first = n.da_record_ordinal(seq).expect("the first carried record folded");
+                assert_eq!(n.da_record_ordinal(next), Some(first + 1), "the next carried record follows in order");
+                (seq, first)
+            };
+            (node, seq, ord)
+        }).join().expect("the record producer finished"));
         assert_ne!(ord, seq, "premise: the two coordinates differ, or this pin cannot tell them apart");
-        // The first ordinal no record holds yet — past every folded record (the filler folded at `ord + 1`).
+        // The first ordinal past every folded record, including the look-ahead blocks.
         let absent = node.lock().unwrap().node().da_highest_record_ordinal().expect("records folded") + 1;
         let body = format!(
             "{{\"by_ordinal\":true,\"positions\":[{{\"id\":{ord},\"slot\":0}},{{\"id\":{absent},\"slot\":0}},{{\"id\":{seq},\"slot\":0}}]}}"
@@ -10285,7 +11954,7 @@ mod tests {
         for (s, (_, id, members)) in served.iter().zip(&direct) {
             assert_eq!(s["id"].as_str(), Some(hex_encode(id.as_bytes()).as_str()), "entries in the node's order");
             let Some(members) = members.as_ref() else {
-                // An entry whose notes this node does not hold (genesis carries none as data) waits: both fields null.
+                // An entry whose notes this node does not hold waits: both fields null. (The genesis is held, empty: A-F172.)
                 assert!(s["members"].is_null() && s["notes_hex"].is_null(), "⛔ an unheld entry was served as notes: {s}");
                 continue;
             };
@@ -11217,7 +12886,7 @@ mod tests {
             asset_b: USDM_ASSET_TAG,
             expires_at_height: crate::order_book::snap_expiry(500_000),
         };
-        let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[41, 42, 43, 44])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[51, 52, 53, 54]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+        let mw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[41, 42, 43, 44])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[51, 52, 53, 54]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
         let (maker_bytes, maker) = prove_order_maker_half(&mw, &t).expect("maker half proves");
         // ⭐ DB-330c: DB-150 made the maker's membership cross-bind a REQUIRED post field, and this fixture never planted
         // the maker's input note — so `/post_order` answered 400 and nothing after it ever ran (measured on testbin-c7).
@@ -11323,7 +12992,7 @@ mod tests {
             value_in: t.pay_b + 40_000,
             change_opening: usdm_decider::poseidon2_compress::lanes_of(&[71, 72, 73, 74]),
             payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[81, 82, 83, 84]),
-            lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+            lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
         };
         let (taker_bytes, taker) = prove_order_taker_half(&tw, &t, crate::params::ORDER_FILL_FEE_BPS_DEFAULT)
             .expect("taker half proves");
@@ -11476,7 +13145,7 @@ mod tests {
             asset_b: USDM_ASSET_TAG,
             expires_at_height: crate::order_book::snap_expiry(500_000),
         };
-        let bmw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[21, 22, 23, 24])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[31, 32, 33, 34]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+        let bmw = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[21, 22, 23, 24])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[31, 32, 33, 34]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
         let (mbytes, maker) = prove_order_maker_half(&bmw, &t).expect("maker half proves");
         // ⭐ DB-330c: DB-150 made the maker's membership cross-bind a REQUIRED post field; this pin died at its first
         // honest post (400) from then on (measured on testbin-c7). The maker's input note is planted on A and bound.
@@ -11936,6 +13605,36 @@ mod tests {
     }
 
     #[test]
+    fn submit_reads_one_typed_payment_and_preserves_exact_bytes() {
+        let body = r#"{"tx_as_hex":"ab\u0030F","clock_ms":3600000,"pow_stamp":18446744073709551615,
+            "membership_folded_through":9007199254740993,"output_notes_hex":"00fF","other":"ignored",
+            "member_carrier_hex":"ff","member_tuple_hex":"02","fee_cm_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}"#;
+        let tx = super::pq_tx_from_submit_body(body).expect("wallet fields decode");
+        assert_eq!(tx.blob, [0xab, 15]);
+        assert_eq!(tx.output_notes, [0, 255]);
+        assert_eq!(tx.clock_ms, 3_600_000);
+        assert_eq!(tx.pow_stamp, u64::MAX);
+        assert_eq!(tx.membership_folded_through, 9_007_199_254_740_993);
+        assert_eq!(tx.member_carrier, [255]);
+        assert_eq!(tx.member_tuple, [2]);
+        assert_eq!(tx.fee_cm, std::array::from_fn(|i| i as u8));
+        let minimal = super::pq_tx_from_submit_body(r#"{"tx_as_hex":"aa"}"#).expect("minimal carrier");
+        assert_eq!((minimal.pow_stamp, minimal.clock_ms, minimal.membership_folded_through), (0, 0, 0));
+        assert!(minimal.output_notes.is_empty());
+    }
+
+    #[test]
+    fn submit_refuses_malformed_payment_fields_without_partial_numbers_or_missing_notes() {
+        for extra in [r#""clock_ms":5.5"#, r#""pow_stamp":18446744073709551616"#,
+            r#""membership_folded_through":-1"#, r#""output_notes_hex":123"#,
+            r#""pow_stamp":1,"pow_stamp":2"#, r#""output_notes_hex":"0g""#,
+            r#""pair_notes_hex":"01""#, r#""member_tuple_hex":"ff""#, r#""fee_cm_hex":"01""#] {
+            let body = format!(r#"{{"tx_as_hex":"ab",{extra}}}"#);
+            assert!(super::pq_tx_from_submit_body(&body).is_err(), "accepted {extra}");
+        }
+    }
+
+    #[test]
     fn submit_bad_hex_is_rejected_not_a_panic() {
         let rt = fresh();
         let (code, json) = route(
@@ -12208,7 +13907,7 @@ mod tests {
         // DB-80b: the amount rides COMMITTED — the requester's blind, its commitment, the committed carrier
         let wdb = usdm_decider::poseidon2_compress::lanes_of(&[0xdbu64, 0x80, 0xb, 0x2]);
         let (wcarrier, wcm, wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, &note_sk, &wdb)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(2000, wtag, crate::peg::mint_kind_of(7), &note_sk, &wdb)
                 .expect("an authorized amount proves its own commitment in its own asset");
         let mut wnote = vec![0u8; 1153];
         wnote[..crate::spend_frontier::NOTE_CM_BYTES]
@@ -12691,14 +14390,85 @@ mod status_door_tests {
     use super::*;
 
     #[test]
+    fn a_wallet_can_read_a_fresh_canonical_page_during_a_busy_drain() {
+        let rt = tests::fresh();
+        let other = tests::fresh();
+        let endpoint = RpcEndpoint::new(rt.clone());
+        let mut held = rt.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = route_with_snapshot(&endpoint.rt, Some(&endpoint.view), "POST", "/canon/records", r#"{"from":1,"count":1}"#);
+            tx.send(result).unwrap();
+        });
+        let view = held.live_rpc.clone();
+        let start = std::time::Instant::now();
+        while view.canon_reads.lock().unwrap().is_empty() && start.elapsed() < std::time::Duration::from_millis(500) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let second = other.lock().unwrap();
+        second.live_rpc.answer_canon_reads(second.node());
+        if let Ok((code, _)) = rx.try_recv() {
+            panic!("no reply before this node publishes, received {code}");
+        }
+        let n = held.node_mut();
+        for i in 0..3 {
+            n.canon_recent.push(i, [i; 8], Arc::new(vec![]), Arc::new(vec![]), i + 5);
+        }
+        n.canon_index = 3;
+        let expected = (n.canon_settled_next().min(3), n.canon_close_settled_next().min(n.canon_settled_next()).min(3));
+        let ready = n.canon_spend_ready_next().min(3).max(expected.0);
+        view.answer_canon_reads(held.node());
+        let (code, body) = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1);
+        assert_eq!(v["records"][0]["i"], 1);
+        assert_eq!(v["next"], 3);
+        assert_eq!(v["spend_ready"], ready);
+        assert_eq!(v["settled"], expected.0);
+        assert_eq!(v["close_settled"], expected.1);
+        reader.join().unwrap();
+        assert!(view.canon_reads.lock().unwrap().is_empty());
+        // A later request cannot reuse even the page just returned.
+        let (code, body) = route_with_snapshot(&rt, Some(&view), "GET", "/canon/records", "{}");
+        assert_eq!(code, 503);
+        assert!(!body.contains("\"records\""));
+        view.answer_canon_reads(held.node());
+        assert!(view.canon_reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_busy_canonical_read_never_queues_or_invents_a_receipt() {
+        let rt = tests::fresh();
+        for method in ["POST", "GET"] {
+            let held = rt.lock().expect("hold a fold in progress");
+            let node = Arc::clone(&rt);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let _ = tx.send(route(&node, method, "/canon/records", "{}"));
+            });
+            let response = rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(held);
+            reader.join().expect("the reader completes");
+            let (code, body) = response.expect("a wallet must receive an answer during a fold");
+            assert_eq!(code, 503);
+            assert!(body.contains("\"BUSY\"") && !body.contains("\"records\""));
+            let (code, body) = route(&rt, method, "/canon/records", "{}");
+            assert_eq!(code, 200);
+            assert!(body.contains("\"settled\"") && body.contains("\"records\""));
+        }
+    }
+
+    #[test]
     fn get_info_answers_with_a_real_height_while_the_runtime_lock_is_held() {
         let rt = tests::fresh();
         // Publish one tick's worth of state, exactly as the runtime does at the end of its drain.
-        publish_live_status(41, 40, true, 0, false);
+        let endpoint = RpcEndpoint::new(rt.clone());
+        endpoint.view.publish_status(41, 40, true, 0, false);
         // Hold the runtime lock: every `try_lock` in the handler now loses, which is the state a probe
         // meets on a busy node.
         let _held = rt.lock().expect("the runtime lock");
-        let (code, body) = route(&rt, "GET", "/get_info", "");
+        let (code, body) = route_with_snapshot(&endpoint.rt, Some(&endpoint.view), "GET", "/get_info", "");
         assert_eq!(code, 200, "a status probe is answered, never queued: {body}");
         assert!(
             body.contains("\"height\":41"),
@@ -12716,14 +14486,32 @@ mod status_door_tests {
         // ⛔ A ZERO HEIGHT IS NOT AN HONEST UNKNOWN. Reporting 0 before the runtime has published
         // anything reads as a stalled chain — the opposite of the truth on a node that is still coming
         // up. This arm is what stops the fix above from trading one lie for another.
-        use std::sync::atomic::Ordering::Relaxed;
-        let had = LIVE_PUBLISHED.swap(false, Relaxed);
-        let json = busy_info_json();
-        LIVE_PUBLISHED.store(had, Relaxed);
+        let json = LiveRpc::busy_info(Some(&LiveRpc::default()));
         assert!(
             json.contains("\"warming\":true") && !json.contains("\"height\""),
             "⛔ an unpublished node must say it is warming, not claim a height it does not have: {json}"
         );
+    }
+
+    #[test]
+    fn busy_progress_stays_with_the_publishing_runtime() {
+        let a = LiveRpc::default();
+        let b = LiveRpc::default();
+        a.publish_status(41, 40, true, 1, false);
+        b.publish_status(66, 65, false, 9, true);
+        let first = LiveRpc::busy_info(Some(&a));
+        assert!(first.contains("\"height\":41") && first.contains("\"fold_wedged\":false"));
+        let second = LiveRpc::busy_info(Some(&b));
+        assert!(second.contains("\"height\":66") && second.contains("\"fold_wedged\":true"));
+        a.info.publish("a info");
+        b.info.publish("b info");
+        a.tip.publish("a tip");
+        b.tip.publish("b tip");
+        assert_eq!(LiveRpc::busy_info(Some(&a)), "a info");
+        assert_eq!(LiveRpc::busy_info(Some(&b)), "b info");
+        assert_eq!(a.tip.read().as_deref(), Some("a tip"));
+        assert_eq!(b.tip.read().as_deref(), Some("b tip"));
+        assert!(LiveRpc::default().tip.read().is_none());
     }
 }
 

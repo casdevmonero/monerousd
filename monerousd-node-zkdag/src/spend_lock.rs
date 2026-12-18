@@ -74,18 +74,230 @@ pub fn lock_msg(genesis: &[u8], statement: &[u8; 32], expiry: u64) -> Vec<u8> {
     m
 }
 
+/// ⭐⭐ FIN-CERT-DIRECT D2 (lane speed5-b4, 2026-11-25) — THE LOCK ASK: a payer's node asks each member of its payment's lock committee,
+/// aimed at the member's own onion (`mix_request_to`, a kept stream), for the locks it holds on ONE statement: exactly 33 bytes
+/// `[BULK_REQ_KIND_LOCK][statement]`. The answer is `LOCK_PAGE_TAG ‖ postcard(Vec<SpendLock>)` (at most `CERT_LOCKS_MAX`), the tag
+/// alone when it holds none. No lock is gossiped to every node (D3): a payment's locks cross only its committee's links and the
+/// asker's. What protects it (a): every answered lock is verified at the asker's lock door (`Node::ingest_spend_lock`); a member that
+/// answers nothing or lies costs the asker one ask. SCALE: one ask a member a payment, on the PAYER's link only.
+pub const BULK_REQ_KIND_LOCK: u8 = 40;
+/// The answer page's tag.
+pub const LOCK_PAGE_TAG: &[u8; 8] = b"LOCKPGE1";
+
+/// ⭐⭐ LF-6 (lane o1, 2026-12-02; docs/LOCK-FINAL-DEEP-AUDIT-20261202.md LF-6) — A LOCK ASK OVER OUR OWN NETWORK: the kind-40 ask's
+/// exact bytes under kind 46, answered with the member's OWN lock only (`Node::lock_ask_serve_own`), so the answer fits the one
+/// single-use reply block it returns on (`pqmix::runtime::SERVICE_PAGE_MAX`: one ML-DSA-65 lock is ≈ 5.3 KB, two are not). The payer
+/// asks every member of the committee, so nothing is lost. AI RESISTANT (a): the lock is verified at the payer's lock door as any.
+pub const BULK_REQ_KIND_LOCK_OWN: u8 = 46;
+
+/// The own-lock ask for `a`: [`lock_ask`]'s bytes under [`BULK_REQ_KIND_LOCK_OWN`].
+#[must_use]
+pub fn lock_ask_own(a: &LockAsk) -> Vec<u8> {
+    let mut v = lock_ask(a);
+    v[0] = BULK_REQ_KIND_LOCK_OWN;
+    v
+}
+
+/// The ask an own-lock request states (`None` for any other request or length).
+#[must_use]
+pub fn parse_lock_ask_own(req: &[u8]) -> Option<LockAsk> {
+    if req.len() != LOCK_ASK_BYTES || req[0] != BULK_REQ_KIND_LOCK_OWN {
+        return None;
+    }
+    parse_lock_ask(&lock_ask_from_own(req))
+}
+
+/// The kind-40 bytes of an own-lock request (the same ask under the kind every lock door reads).
+#[must_use]
+pub fn lock_ask_from_own(req: &[u8]) -> Vec<u8> {
+    let mut v = req.to_vec();
+    if let Some(k) = v.first_mut() {
+        *k = BULK_REQ_KIND_LOCK;
+    }
+    v
+}
+
+/// ⭐⭐ FIN-ASK-PREP (lane speed5-b4, 2026-11-25) — THE KEEPALIVE of a PREPARED lock-ask stream: exactly one byte `[41]`, answered with
+/// silence (an empty frame) and no other effect, so a stream a payer's node opened BEFORE its tap (`arti_transport` prepared lock
+/// streams) stays open under the member's read guard (`BULK_READ_GUARD`, 60 s) until the ONE ask it carries. It states nothing: no
+/// statement, no tag, no time a payment is coming. AI RESISTANT (b): it moves nothing and is answered by nothing.
+pub const BULK_REQ_KIND_LOCK_KEEP: u8 = 41;
+
+/// ⭐⭐ FIN-ASK-HUB (lane speed5-b4, 2026-11-25; design doc 'FIN-ASK-HUB — DECIDED ON MEASURED LEGS') — A COLLECT at a committee's
+/// HUB (its first-drawn member, `Node::lock_hub_of`): the lock ask's own bytes with kind 45 and one stripe byte after them. The hub
+/// answers with a STREAM of frames on that stream — each `LOCK_PAGE_TAG ‖ postcard(Vec<SpendLock>)` of the stripe's locks not sent
+/// yet (a lock's stripe is its voter id's first byte mod [`HUB_STRIPES`], fixed, so stripes never reshuffle), then
+/// [`LOCK_COLLECT_END`] once 2/3 of the committee's weight is held (or its hold runs out). The payer holds one collect on each of
+/// its [`HUB_STRIPES`] prepared streams, so a quorum's ≈ 142 KB of signatures crosses as the locks arrive.
+/// AI RESISTANT (a): every lock is its member's own signature, checked again at the payer's lock door; a hub can delay (the payer
+/// then asks the members directly) but never forge. SCALE: [`HUB_STRIPES`] streams a payment, constant in the committee and the nodes.
+pub const BULK_REQ_KIND_LOCK_COLLECT: u8 = 45;
+/// The stripes a payer collects a quorum's locks on (MEASURED shape: 4 stripes give P9 p50 1,737 ms on 740 live Tor round trips).
+pub const HUB_STRIPES: u8 = 4;
+/// What the node's collect serve answers the transport: this tag, `done u8`, then `postcard(Vec<SpendLock>)` of the stripe's held locks.
+pub const LOCK_COLLECT_TAG: &[u8; 8] = b"LOCKCOL1";
+/// The stream's last frame for one collect.
+pub const LOCK_COLLECT_END: &[u8; 8] = b"LOCKEND1";
+
+/// The collect for stripe `stripe` of `a`'s statement.
+#[must_use]
+pub fn lock_collect(a: &LockAsk, stripe: u8) -> Vec<u8> {
+    let mut v = lock_ask(a);
+    v[0] = BULK_REQ_KIND_LOCK_COLLECT;
+    v.push(stripe);
+    v
+}
+
+/// The ask and stripe a collect states (`None` for any other request, length or stripe).
+#[must_use]
+pub fn parse_lock_collect(req: &[u8]) -> Option<(LockAsk, u8)> {
+    if req.len() != LOCK_ASK_BYTES + 1 || req[0] != BULK_REQ_KIND_LOCK_COLLECT || req[LOCK_ASK_BYTES] >= HUB_STRIPES {
+        return None;
+    }
+    let mut a = req[..LOCK_ASK_BYTES].to_vec();
+    a[0] = BULK_REQ_KIND_LOCK;
+    Some((parse_lock_ask(&a)?, req[LOCK_ASK_BYTES]))
+}
+
+/// A lock's stripe: its voter id's first byte mod [`HUB_STRIPES`].
+#[must_use]
+pub fn lock_stripe_of(voter: &[u8; 32]) -> u8 {
+    voter[0] % HUB_STRIPES
+}
+
+/// Is `req` a prepared stream's keepalive?
+#[must_use]
+pub fn is_lock_keep(req: &[u8]) -> bool {
+    req == [BULK_REQ_KIND_LOCK_KEEP]
+}
+
+/// ⭐⭐ FIN-PROMISE P1 (design doc 'DECIDED FIN-PROMISE') — what a lock ask states: the spend's two real tags, its two output
+/// commitments and the lock's expiry; the statement is recomputed from them ([`statement_of`]), never taken. No payment bytes: the
+/// committee PROMISES ("no other statement for these tags"), the payee verifies validity, and the fold counts a certificate only
+/// with its payment carried (FIN-PROMISE-FOLD).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockAsk {
+    pub tags: [[u8; 32]; 2],
+    pub out0_cm: [u8; 32],
+    pub out1_cm: [u8; 32],
+    pub expiry: u64,
+}
+
+/// The exact length of a lock ask: `[40] ‖ tag0 ‖ tag1 ‖ out0 ‖ out1 ‖ expiry (u64 LE)`.
+pub const LOCK_ASK_BYTES: usize = 1 + 4 * 32 + 8;
+
+impl LockAsk {
+    #[must_use]
+    pub fn statement(&self) -> [u8; 32] {
+        statement_of(&self.tags, &self.out0_cm, &self.out1_cm)
+    }
+}
+
+/// The lock ask's bytes.
+#[must_use]
+pub fn lock_ask(a: &LockAsk) -> Vec<u8> {
+    let mut v = Vec::with_capacity(LOCK_ASK_BYTES);
+    v.push(BULK_REQ_KIND_LOCK);
+    v.extend_from_slice(&a.tags[0]);
+    v.extend_from_slice(&a.tags[1]);
+    v.extend_from_slice(&a.out0_cm);
+    v.extend_from_slice(&a.out1_cm);
+    v.extend_from_slice(&a.expiry.to_le_bytes());
+    v
+}
+
+/// The ask a request states (`None` for any other request or length).
+#[must_use]
+pub fn parse_lock_ask(req: &[u8]) -> Option<LockAsk> {
+    if req.len() != LOCK_ASK_BYTES || req[0] != BULK_REQ_KIND_LOCK {
+        return None;
+    }
+    let w = |i: usize| -> Option<[u8; 32]> { req[1 + 32 * i..33 + 32 * i].try_into().ok() };
+    Some(LockAsk { tags: [w(0)?, w(1)?], out0_cm: w(2)?, out1_cm: w(3)?, expiry: u64::from_le_bytes(req[129..137].try_into().ok()?) })
+}
+
 /// One validator's lock on one statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpendLock {
-    /// The validator's ML-DSA-65 public key (its id is `pqauth::pubkey_id` of this).
+    /// The validator's ML-DSA-65 public key (its id is `pqauth::pubkey_id` of this) — or, for a ROUND lock, its 32-byte id itself: the
+    /// round vote is verified against the vote key the chain bound to that id (`Class::VoteKey`, RL1), so the lock need not carry the
+    /// 1,952-byte identity key.
     pub pubkey: Vec<u8>,
     pub statement: [u8; 32],
     /// The fold step at which the locked payment's anchor leaves the ring: the lock means nothing after it.
     pub expiry: u64,
+    /// The ML-DSA-65 signature over `lock_msg` (empty for a round lock).
     pub sig: Vec<u8>,
+    /// ⭐ CERT-SETTLE-HASHSIG RL2/RL3 — the ROUND form: the spend's fields and the round lock (`usdm_decider::vote_sig::RoundLock`), or
+    /// `None` for an ML-DSA lock. Both forms are valid (a validator signs ML-DSA until its vote key is generated and delegated, RL5).
+    pub round: Option<RoundProof>,
+}
+
+/// ⭐ RL6 — the most bytes one round lock encodes to: a 32-byte id, the statement and expiry, and the round proof (two tags, two outputs,
+/// the vote: 7 + 46·8 + 8·24 field elements, the round path: 8·16, each element at most 5 postcard bytes). A round lock past it is
+/// refused at the door before any hashing, so a certificate's work stays `CERT_LOCKS_MAX` verifies of ≈ 172 + 3·24 + 3·16 + 5 permutations.
+pub const ROUND_LOCK_WIRE_MAX: usize = 32 + 32 + 10 + 4 * 32 + 5 * (8 + 7 + 46 * 8 + 8 * 24 + 8 * 16) + 64;
+// a certificate of `CERT_LOCKS_MAX` round locks fits the class's byte cap
+const _: () = assert!(CERT_LOCKS_MAX * ROUND_LOCK_WIRE_MAX + 4_096 <= crate::chain_object::LOCK_CERT_MAX_BYTES);
+
+/// ⭐ RL2 — what a round lock carries besides its vote: the spend's two real tags and two outputs (the round leaf is built from them,
+/// `vote_sig::round_leaf`, and they must hash to the lock's statement), and the round lock itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundProof {
+    pub tags: [[u8; 32]; 2],
+    pub out0_cm: [u8; 32],
+    pub out1_cm: [u8; 32],
+    pub lock: usdm_decider::vote_sig::RoundLock,
+}
+
+/// The network's field tag in a round leaf: the genesis commitment hashed into a 30-bit field element, so a round lock never replays on
+/// another network (the role `genesis` plays in `lock_msg`).
+#[must_use]
+pub fn network_fe(genesis: &[u8]) -> usdm_decider::hiding_decider::Fa4 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"musdm.lock.round.network.v1");
+    h.update(genesis);
+    let d = h.finalize();
+    let b = d.as_bytes();
+    <usdm_decider::hiding_decider::Fa4 as p3_field::PrimeCharacteristicRing>::from_u32(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x3fff_ffff)
 }
 
 impl SpendLock {
+    /// The voter this lock counts for: `H(pubkey)` for an ML-DSA lock, the 32 bytes themselves for a round lock (`None` for a round
+    /// lock whose id is not 32 bytes).
+    #[must_use]
+    pub fn voter(&self) -> Option<[u8; 32]> {
+        match self.round {
+            None => Some(crate::pqauth::pubkey_id(&self.pubkey)),
+            Some(_) => self.pubkey.as_slice().try_into().ok(),
+        }
+    }
+
+    /// ⭐ RL3 — THE ONE VERIFICATION OF A LOCK, either form, used by the lock door and the certificate's door alike: an ML-DSA lock's
+    /// signature over `lock_msg(genesis, statement, expiry)`; a round lock's empty signature, its fields hashing to its statement, and its
+    /// round lock verifying (`vote_sig::verify_round_lock`) for the round leaf of those fields under the vote key `vote_key_of(voter)`
+    /// (the chain's, RL1). Fail-closed: a round lock for a voter with no registered vote key verifies nothing.
+    #[must_use]
+    pub fn verifies(
+        &self,
+        genesis: &[u8],
+        verifier: &dyn crate::pqauth::PqVerifier,
+        vote_key_of: &dyn Fn(&[u8; 32]) -> Option<usdm_decider::vote_sig::VotePk>,
+    ) -> bool {
+        match &self.round {
+            None => verifier.verify(&self.pubkey, &lock_msg(genesis, &self.statement, self.expiry), &self.sig),
+            Some(r) => {
+                let Some(voter) = self.voter() else { return false };
+                if !self.sig.is_empty() || statement_of(&r.tags, &r.out0_cm, &r.out1_cm) != self.statement {
+                    return false;
+                }
+                let Some(pk) = vote_key_of(&voter) else { return false };
+                let leaf = usdm_decider::vote_sig::round_leaf(network_fe(genesis), &r.tags, &r.out0_cm, &r.out1_cm, self.expiry);
+                usdm_decider::vote_sig::verify_round_lock(&pk, &leaf, &r.lock)
+            }
+        }
+    }
+
     #[must_use]
     pub fn to_wire(&self) -> Vec<u8> {
         postcard::to_allocvec(self).unwrap_or_default()
@@ -176,6 +388,7 @@ impl LockCertificate {
         genesis: &[u8],
         fold_step: u64,
         verifier: &dyn crate::pqauth::PqVerifier,
+        vote_key_of: &dyn Fn(&[u8; 32]) -> Option<usdm_decider::vote_sig::VotePk>,
         weight_of: &dyn Fn(&[u8; 32]) -> u128,
         total: u128,
     ) -> Result<[u8; 32], CertRefusal> {
@@ -186,18 +399,17 @@ impl LockCertificate {
             return Err(CertRefusal::Expired);
         }
         let statement = self.statement();
-        let msg = lock_msg(genesis, &statement, self.expiry);
         let mut signers: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
         let mut have: u128 = 0;
         for l in &self.locks {
             if l.statement != statement || l.expiry != self.expiry {
                 return Err(CertRefusal::ForeignLock);
             }
-            let voter = crate::pqauth::pubkey_id(&l.pubkey);
+            let Some(voter) = l.voter() else { return Err(CertRefusal::Shape) };
             if !signers.insert(voter) {
                 return Err(CertRefusal::DuplicateSigner);
             }
-            if !verifier.verify(&l.pubkey, &msg, &l.sig) {
+            if !l.verifies(genesis, verifier, vote_key_of) {
                 return Err(CertRefusal::BadSignature);
             }
             have = have.saturating_add(weight_of(&voter));
@@ -216,6 +428,8 @@ pub struct LockCandidate {
     /// O1-FOOTPRINT-REVIEWED: at most `MAX_TAGS` entries, a protocol constant.
     pub tags: Vec<[u8; 32]>,
     pub expiry: u64,
+    /// ⭐ RL4 — the spend's two output commitments (the round leaf is built from the tags, these and the expiry).
+    pub outs: [[u8; 32]; 2],
 }
 
 /// ⛔ THE VALIDATOR'S WRITE-AHEAD LOCK TABLE — which statement each tag is locked to, on disk BEFORE a signature for it
@@ -385,10 +599,13 @@ impl LockGuard {
         }
         buf.extend_from_slice(rows);
         f.write_all(&buf)?; // one write: a crash leaves the record without these rows or, at worst, torn — and a torn record locks
-        f.sync_all()?;
+        // SIM-FLUSH: `sync_all` in a node binary, exactly as before; the write itself is unchanged.
+        // LOCAL-STORAGE-REQUIRED: the same write-ahead record as before (the declaration above); only how its flush is called moves.
+        // bound: unchanged, 2 × `LOCK_TABLE_MAX_ROWS` × 72 B + 8 B.
+        crate::node_files::sync_durably(&f)?;
         if fresh {
             if let Some(dir) = path.parent() {
-                std::fs::File::open(dir)?.sync_all()?;
+                crate::node_files::sync_durably(&std::fs::File::open(dir)?)?;
             }
         }
         Ok(())
@@ -398,11 +615,23 @@ impl LockGuard {
     /// fold has reached `fold_step`. The record is rewritten (to a sibling, synced, renamed) once the dropped rows
     /// outnumber the live ones, so it never grows with height.
     pub fn expire(&mut self, fold_step: u64) {
+        self.expire_beyond(fold_step, u64::MAX);
+    }
+
+    /// ⛔⛔ CANON-LOCK-CLOCK-HANDOFF (A-F179, lane o1, 2026-12-01) — [`Self::expire`], and also drop every lock whose expiry lies past
+    /// `latest`, the furthest expiry the lock clock can state now. Under the constant chain a lock's expiry is its payment's stated
+    /// epoch + 1 (`Node::lock_expiry_of`), so no live lock lies past the open epoch + 1; a row past it was written in the RETIRED clock's
+    /// coordinates (fold steps, tens of thousands on the live chain) by the binary before the upgrade, and its payment's spend form is
+    /// refused under the switch. Kept, such rows never expire under the epoch clock and fill the table (`LOCK_TABLE_MAX_ROWS`), and a
+    /// full table reserves nothing (`reserve` → false): no lock is ever signed again, a finality halt. TWO COORDINATE SPACES SHARING
+    /// ONE NAME (AGENTS.md §6). SOUND: a dropped row only frees a tag of a spend no door admits any more; a live canon lock is never
+    /// past `latest`. cons: none — the record is compacted by the same rule as an expiry.
+    pub fn expire_beyond(&mut self, fold_step: u64, latest: u64) {
         if self.locked {
             return;
         }
         let before = self.by_tag.len();
-        self.by_tag.retain(|_, (_, exp)| *exp > fold_step);
+        self.by_tag.retain(|_, (_, exp)| *exp > fold_step && *exp <= latest);
         self.dead_rows += before - self.by_tag.len();
         if self.dead_rows > self.by_tag.len() && self.dead_rows > 0 {
             match self.rewrite_durably() {
@@ -427,11 +656,14 @@ impl LockGuard {
         {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&buf)?;
-            f.sync_all()?;
+            // SIM-FLUSH: `sync_all` in a node binary, exactly as before; the write itself is unchanged.
+            // LOCAL-STORAGE-REQUIRED: the same compaction of the write-ahead record as before; only how its flush is called moves.
+            // bound: unchanged, `LOCK_TABLE_MAX_ROWS` × 72 B + 8 B.
+            crate::node_files::sync_durably(&f)?;
         }
         std::fs::rename(&tmp, &self.path)?;
         if let Some(dir) = self.path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
+            crate::node_files::sync_durably(&std::fs::File::open(dir)?)?;
         }
         Ok(())
     }
@@ -448,49 +680,23 @@ impl LockGuard {
     }
 }
 
-/// The validator's lock tick, beside its vote tick: sign a lock for each pool payment this node may lock
-/// (`Node::lockable_payments`: its own pool door passed it, no tag is spent in a block it holds, the anchor has half
-/// its ring left), write-ahead first, then hand the lock to the runtime, which counts it and gossips it.
-/// ROOT-LAYER: the one site that signs a lock. cons: one ML-DSA-65 signature (about 3.3 KB + the 1.95 KB key on the
-///   wire) per payment per validator; at most `LOCKS_PER_TICK` signatures per tick.
-/// Returns how many locks were signed.
-pub fn lock_tick<T: crate::transport::CellTransport>(
-    rt: &std::sync::Mutex<crate::node_runtime::NodeRuntime<T>>,
-    guard: &mut LockGuard,
-    pk: &[u8],
-    sk: &[u8],
-) -> usize {
-    if guard.is_locked() {
-        return 0;
-    }
-    let me = crate::pqauth::pubkey_id(pk);
-    let (genesis, fold_step, cands) = {
-        let r = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let n = r.node();
-        if !n.lock_signer_has_weight(&me) {
-            return 0; // an unbonded key's lock weighs nothing: sign nothing
-        }
-        (n.params().genesis_parity_commit.clone(), n.lock_fold_step(), n.lock_work_for(&me, guard, LOCKS_PER_TICK))
-    };
-    guard.expire(fold_step);
-    let mut signed = 0;
-    for c in cands {
-        // The tags reach the disk bound to this statement BEFORE a signature for it exists.
-        if !guard.reserve(&c.tags, &c.statement, c.expiry) {
-            continue;
-        }
-        let sig = match crate::pqauth::ml_dsa_sign(&lock_msg(&genesis, &c.statement, c.expiry), sk) {
-            Some(s) if !s.is_empty() => s,
-            _ => continue,
-        };
-        let lock = SpendLock { pubkey: pk.to_vec(), statement: c.statement, expiry: c.expiry, sig };
-        let mut r = rt.lock().unwrap_or_else(|e| e.into_inner());
-        if r.submit_spend_lock(lock) {
-            signed += 1;
-        }
-    }
-    signed
+/// ⭐⭐ FIN-STAGE S3 (lane speed5-b4, 2026-11-25) — THE ONE LOCK SIGNER: this node's write-ahead lock table and its vote key, owned by the
+/// runtime (`NodeRuntime::lock_signer`) so the 200 ms lock tick AND a payer's lock ask sign through the same table — one owner of
+/// the write-ahead record, never two (a second holder could promise one tag to two statements). Signing on the ask takes the tick
+/// and the payer's poll off the path to finality (design doc 'FIN-STAGE').
+pub struct LockSigner {
+    pub guard: LockGuard,
+    pub pk: Vec<u8>,
+    pub sk: Vec<u8>,
+    /// ⭐ RL4 — this validator's round signer (its own vote key), once generated (RL5); locks are signed as round votes while the chain
+    /// holds its public key as this validator's vote key, as ML-DSA locks otherwise.
+    pub round: Option<usdm_decider::vote_sig::RoundSigner>,
+    /// The serial of the key `round` signs with (its epoch write-ahead record is that serial's, `lock_vote::write_next_epoch`).
+    pub round_serial: u64,
 }
+
+/// Locks signed a tick at most (the tick's work bound).
+pub const LOCKS_A_TICK: usize = LOCKS_PER_TICK;
 
 #[cfg(test)]
 mod tests {
@@ -528,7 +734,7 @@ mod tests {
 
     #[test]
     fn a_lock_survives_the_wire_and_trailing_bytes_are_refused() {
-        let l = SpendLock { pubkey: vec![1, 2, 3], statement: t(5), expiry: 42, sig: vec![9; 40] };
+        let l = SpendLock { pubkey: vec![1, 2, 3], statement: t(5), expiry: 42, sig: vec![9; 40], round: None };
         let w = l.to_wire();
         assert_eq!(SpendLock::from_wire(&w), Some(l));
         let mut longer = w.clone();
@@ -586,6 +792,27 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    /// ⛔ CANON-LOCK-CLOCK-HANDOFF — a record written in the retired clock's coordinates (fold-step expiries) is dropped by the epoch
+    /// clock's expiry, so a full table of such rows cannot stop every later lock; a live canon lock (expiry = open epoch + 1) stays.
+    /// RED on `expire` alone: the fold-step rows outlive every epoch and the table stays full.
+    #[test]
+    fn canon_lock_clock_handoff_rows_of_the_retired_clock_leave_and_free_the_table() {
+        let p = tmp("handoff");
+        let mut g = LockGuard::open(p.clone());
+        for i in 0..8u8 {
+            assert!(g.reserve(&[t(i)], &t(0xA0 + i), 80_000 + u64::from(i)), "CALIBRATION: rows of the fold-step clock");
+        }
+        assert!(g.reserve(&[t(0x40)], &t(0xC0), 4), "a live canon lock: the open epoch 3's payment");
+        g.expire(3);
+        assert_eq!(g.len(), 9, "CALIBRATION: by the plain expiry every fold-step row outlives epoch 3");
+        g.expire_beyond(3, 4);
+        assert_eq!(g.len(), 1, "⛔ a row of the retired clock outlived the switch");
+        assert_eq!(g.statement_for(&t(0x40)), Some(t(0xC0)), "⛔ the live canon lock was dropped");
+        assert!(g.reserve(&[t(0)], &t(0xEE), 4), "the freed tag may be locked to a payment of the open epoch");
+        drop(g);
+        let _ = std::fs::remove_file(p);
+    }
+
     #[test]
     fn an_expired_lock_frees_its_tag_and_the_record_does_not_grow() {
         let p = tmp("expire");
@@ -628,10 +855,12 @@ mod tests {
             statement: *st,
             expiry: exp,
             sig: crate::pqauth::ml_dsa_sign(&lock_msg(net, st, exp), &keys[i].1).expect("signs"),
+            round: None,
         };
         let lock = |i: usize| lock_over(i, b"net", &st, exp);
         let cert = |locks: Vec<SpendLock>| LockCertificate { tags: tags.clone(), out0_cm: o0, out1_cm: o1, expiry: exp, locks };
-        let check = |c: &LockCertificate| c.verify(b"net", 100, &v, &weight, 6000);
+        let no_vote_key = |_: &[u8; 32]| None;
+        let check = |c: &LockCertificate| c.verify(b"net", 100, &v, &no_vote_key, &weight, 6000);
 
         let good = cert(vec![lock(0), lock(1)]);
         assert_eq!(check(&good), Ok(st), "two of three equal validators on one statement are a certificate");
@@ -659,10 +888,10 @@ mod tests {
             Err(CertRefusal::BadSignature),
             "⛔ a lock signed for another network was counted"
         );
-        assert_eq!(good.verify(b"net", 500, &v, &weight, 6000), Err(CertRefusal::Expired), "⛔ an expired certificate passed");
+        assert_eq!(good.verify(b"net", 500, &v, &no_vote_key, &weight, 6000), Err(CertRefusal::Expired), "⛔ an expired certificate passed");
         // a key with no stake signs a perfectly good lock: it adds nothing
         let (spk, ssk) = crate::pqauth::ml_dsa_keypair();
-        let stranger = SpendLock { pubkey: spk, statement: st, expiry: exp, sig: crate::pqauth::ml_dsa_sign(&lock_msg(b"net", &st, exp), &ssk).expect("signs") };
+        let stranger = SpendLock { pubkey: spk, statement: st, expiry: exp, sig: crate::pqauth::ml_dsa_sign(&lock_msg(b"net", &st, exp), &ssk).expect("signs"), round: None };
         assert_eq!(check(&cert(vec![lock(0), stranger])), Err(CertRefusal::BelowTwoThirds), "⛔ a key with no stake made up the two thirds");
         // the same two locks under a certificate that states another spend do not verify for it
         let mut restated = good.clone();
@@ -693,5 +922,85 @@ mod tests {
         g.expire(10);
         assert!(g.reserve(&[t(3), t(4)], &t(0xB), 20), "lapsed rows make room again");
         let _ = std::fs::remove_file(p);
+    }
+
+    /// ⭐ RL3 PIN — A CERTIFICATE OF ROUND LOCKS IS TWO THIRDS OF STAKE, AND EVERY LIE IS REFUSED: three validators each with its own vote
+    /// key close one round over the spend's leaf; two of their round locks certify the statement under the chain's vote keys; LYING — a
+    /// lock whose fields name another output (they no longer hash to the statement), a round lock that also carries a signature, a voter
+    /// with no registered vote key, a lock credited to another validator's id, a lock signed for another network, and a voter id that is
+    /// not 32 bytes — each refused; an ML-DSA lock and a round lock count side by side.
+    #[test]
+    fn rl3_a_certificate_of_round_locks_is_two_thirds_and_every_lie_is_refused() {
+        use usdm_decider::vote_sig::{round_leaf, RoundSigner, VoteKey};
+        let v = crate::pqauth::MlDsaVerifier;
+        let (tags, o0, o1, exp) = ([t(1), t(2)], t(3), t(4), 500u64);
+        let st = statement_of(&tags, &o0, &o1);
+        let ids: Vec<[u8; 32]> = (0..3u8).map(|i| [0x40 + i; 32]).collect();
+        let mut signers: Vec<RoundSigner> = (0..3u8).map(|i| RoundSigner::new(VoteKey::generate([i + 1; 32], 2).expect("a key"), [i + 7; 32])).collect();
+        let pks: Vec<usdm_decider::vote_sig::VotePk> = signers.iter().map(RoundSigner::public).collect();
+        let vote_key_of = |id: &[u8; 32]| ids.iter().position(|x| x == id).map(|i| pks[i].clone());
+        let weight = |id: &[u8; 32]| if ids.contains(id) { 2000u128 } else { 0 };
+        let leaf = |net: &[u8]| round_leaf(network_fe(net), &tags, &o0, &o1, exp);
+        let round_lock = |i: usize, net: &[u8], signers: &mut Vec<RoundSigner>| {
+            let l = signers[i].close_round(&[leaf(net)], 1_000).expect("a round closes").remove(0);
+            SpendLock { pubkey: ids[i].to_vec(), statement: st, expiry: exp, sig: Vec::new(), round: Some(RoundProof { tags, out0_cm: o0, out1_cm: o1, lock: l }) }
+        };
+        let a = round_lock(0, b"net", &mut signers);
+        let b = round_lock(1, b"net", &mut signers);
+        let cert = |locks: Vec<SpendLock>| LockCertificate { tags: tags.to_vec(), out0_cm: o0, out1_cm: o1, expiry: exp, locks };
+        let check = |c: &LockCertificate| c.verify(b"net", 100, &v, &vote_key_of, &weight, 6000);
+        assert_eq!(check(&cert(vec![a.clone(), b.clone()])), Ok(st), "two of three round locks certify");
+        assert!(a.verifies(b"net", &v, &vote_key_of), "a round lock verifies on its own");
+        // LYING round locks
+        let mut moved = b.clone();
+        if let Some(r) = moved.round.as_mut() {
+            r.out0_cm = t(9);
+        }
+        assert_eq!(check(&cert(vec![a.clone(), moved])), Err(CertRefusal::BadSignature), "⛔ a lock whose fields name another output counted");
+        let mut signed_too = b.clone();
+        signed_too.sig = vec![1; 8];
+        assert!(!signed_too.verifies(b"net", &v, &vote_key_of), "⛔ a round lock carrying a signature verified");
+        let no_keys = |_: &[u8; 32]| None;
+        assert!(!a.verifies(b"net", &v, &no_keys), "⛔ a round lock verified with no registered vote key");
+        let mut stolen = b.clone();
+        stolen.pubkey = ids[2].to_vec();
+        assert!(!stolen.verifies(b"net", &v, &vote_key_of), "⛔ a lock credited to another validator's id verified");
+        let other_net = round_lock(2, b"other-net", &mut signers);
+        assert!(!other_net.verifies(b"net", &v, &vote_key_of), "⛔ a lock signed for another network verified");
+        let mut long_id = a.clone();
+        long_id.pubkey.push(0);
+        assert_eq!(long_id.voter(), None, "⛔ a round lock with a 33-byte id named a voter");
+        assert_eq!(check(&cert(vec![a.clone(), long_id])), Err(CertRefusal::Shape), "⛔ a lock with no voter counted");
+        // an ML-DSA lock and a round lock side by side
+        let (mpk, msk) = crate::pqauth::ml_dsa_keypair();
+        let mid = crate::pqauth::pubkey_id(&mpk);
+        let ml = SpendLock { pubkey: mpk, statement: st, expiry: exp, sig: crate::pqauth::ml_dsa_sign(&lock_msg(b"net", &st, exp), &msk).expect("signs"), round: None };
+        let weight2 = |id: &[u8; 32]| if *id == mid || *id == ids[0] { 3000u128 } else { 0 };
+        assert_eq!(cert(vec![a, ml]).verify(b"net", 100, &v, &vote_key_of, &weight2, 6000), Ok(st), "an ML-DSA lock and a round lock certify together");
+        // RL6: the largest round lock (every element at its widest, the deepest key and round) encodes within the door's bound
+        let m = -<usdm_decider::hiding_decider::Fa4 as p3_field::PrimeCharacteristicRing>::ONE;
+        let widest = SpendLock {
+            pubkey: vec![0xff; 32],
+            statement: [0xff; 32],
+            expiry: u64::MAX,
+            sig: Vec::new(),
+            round: Some(RoundProof {
+                tags: [[0xff; 32]; 2],
+                out0_cm: [0xff; 32],
+                out1_cm: [0xff; 32],
+                lock: usdm_decider::vote_sig::RoundLock {
+                    epoch: u32::MAX,
+                    root: [m; 8],
+                    vote: usdm_decider::vote_sig::Vote {
+                        rand: [m; usdm_decider::vote_sig::RAND_LEN],
+                        hashes: vec![[m; 8]; usdm_decider::vote_sig::DIMENSION],
+                        path: vec![[m; 8]; usdm_decider::vote_sig::MAX_DEPTH],
+                    },
+                    index: u32::MAX,
+                    path: vec![[m; 8]; usdm_decider::vote_sig::ROUND_MAX_DEPTH],
+                },
+            }),
+        };
+        assert!(widest.to_wire().len() <= ROUND_LOCK_WIRE_MAX, "⛔ the widest round lock ({} B) passes the door's bound", widest.to_wire().len());
     }
 }

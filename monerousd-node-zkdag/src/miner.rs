@@ -150,9 +150,11 @@ pub fn adaptive_work_checked(dag: &Dag, selected_tip: Option<BlockId>) -> (u128,
     // PINS: `one_block_stamped_at_the_drift_bound_does_not_cut_the_next_blocks_work`,
     // `one_block_stamped_at_the_median_floor_does_not_raise_the_next_blocks_work`,
     // `six_of_eleven_stamped_blocks_do_move_the_work_so_the_median_is_not_decorative`, `h10_clock_skew…`.
-    let (blocks_in_window, actual_ms, _, _) = daa_span(dag, &sample);
-    let target_ms = blocks_in_window * dag.params().target_spacing_ms as u128;
-    // ⛔ A-F110 (lane speed5, 2026-11-19) — ASERT, anchored at the window's oldest sample (docs/CONSENSUS-WEIGHT-DEEP-AUDIT-20261119.md
+    let (span, anchor) = daa_span(dag, &sample);
+    // ⭐ SC8: the window's target spacing (today's when every block states 0)
+    let spacing = window_spacing(dag, tip);
+    let target_ms = span.blocks * spacing;
+    // ⛔ A-F110 (lane speed5, 2026-11-19) — ASERT, anchored to the work measured by the window (docs/CONSENSUS-WEIGHT-DEEP-AUDIT-20261119.md
     // W6-W9). The window rule (`avg × target / actual`, 4× clamp) reacted over a 60-sample average: with production found by the
     // grind it let a 1,000-node crowd run the mesh over its target long enough for a 467 s download wait (W5). ASERT moves the work
     // by how far the window ran ahead of or behind its schedule, exponentially with a fixed half-life (BORROWED: Bitcoin Cash's
@@ -163,27 +165,26 @@ pub fn adaptive_work_checked(dag: &Dag, selected_tip: Option<BlockId>) -> (u128,
     // What protects it: (b) code — the rule every node computes from the same window. SCALE: a constant in nodes, items and height.
     // cons: a different difficulty path than the window rule: a consensus change, at height 1 with the testnet reset. `complete`
     // says only whether the samples it was computed from ARE the chain's.
-    // NETWORK UPGRADE 1 (params::upgrade1_active): ASERT for a block whose selected parent is `tip`, from the activation height on;
-    // below it the window rule, byte-identical to every block the chain already holds, so the chain's history keeps its work.
-    let child_blue = dag.get(&tip).map_or(0, |n| n.blue_score).saturating_add(1);
-    if !crate::params::upgrade1_active(dag.params(), child_blue) {
-        let count = sample.len() as u128;
-        let sum_work: u128 = sample.iter().map(|(_, w, _)| *w).sum();
-        let avg = (sum_work / count).max(1);
-        let mut next = avg.saturating_mul(target_ms) / actual_ms;
-        let lo = (avg / DAA_CLAMP).max(1);
-        let hi = avg.saturating_mul(DAA_CLAMP);
-        if next < lo {
-            next = lo;
-        }
-        if next > hi {
-            next = hi;
-        }
-        return (next.max(1), complete);
-    }
-    let anchor = sample.last().map_or(1, |(_, w, _)| *w).max(1);
-    let half_ms = (ASERT_HALF_LIFE_TARGETS as u128).saturating_mul(dag.params().target_spacing_ms as u128).max(1);
-    (asert_work(anchor, target_ms, actual_ms, half_ms, ASERT_AHEAD_HALVES).max(1), complete)
+    // SOLSTICE: ASERT from genesis on every network (`params::upgrade1_height`); the window rule is deleted with its timer.
+    let half_ms = (ASERT_HALF_LIFE_TARGETS as u128).saturating_mul(spacing).max(1);
+    // ⛔ A-F145: the parent's own work (the sample runs newest first) bounds one block's rise
+    let parent = sample.first().map_or(1, |(_, w, _)| *w).max(1);
+    (asert_step(anchor, parent, target_ms, span.ms, half_ms), complete)
+}
+
+/// ⛔⛔ A-F145 (lane speed5-b4, 2026-11-27) — ONE BLOCK RAISES THE WORK AT MOST `DAA_CLAMP` TIMES ITS PARENT'S. MEASURED (live origin
+/// 27780, main): blocks 12,790-12,794 landed within ~2 s at work 1 (a chain block merging a backlog of 50-hour-old side blocks
+/// lifts the window's blue count in seconds), and ASERT set 12,794 to 1,140 and 12,795 to 25,017 (`/dag_recent`): a 661 s grind at
+/// the origin's hash rate, and the chain stood at 12,795 for 35+ min. ASERT's ahead clamp bounds the debt against the window's
+/// OLDEST work, an anchor that itself rises block by block, so consecutive blocks compound. The window rule this replaced held
+/// one block to `DAA_CLAMP` either way; this restores that bound on the way UP only — a falling work stays unclamped (running
+/// behind is what restores production, NO CHAIN HALTS), so any one grind is at most `DAA_CLAMP` times the last and a burst can
+/// never lift the target past every producer's reach in one step. Every door computes it from the tip header it already holds
+/// (no new data, no divergence between a door that holds a mergeset and one that does not). BORROWED: the per-block clamp of the
+/// window DAA (and Bitcoin's 4x retarget bound). What protects it: (b) code, the rule every node computes. SCALE: one comparison.
+#[must_use]
+pub fn asert_step(anchor: u128, parent_work: u128, target_ms: u128, actual_ms: u128, half_ms: u128) -> u128 {
+    asert_work(anchor, target_ms, actual_ms, half_ms, ASERT_AHEAD_HALVES).max(1).min(parent_work.max(1).saturating_mul(DAA_CLAMP))
 }
 
 /// A-F110: the ASERT half-life, in targets (the model's measured choice, W6-W9: 4 targets halted, 8 and 16 held every steady size).
@@ -265,6 +266,31 @@ pub fn asert_work(anchor: u128, target_ms: u128, actual_ms: u128, half_ms: u128,
 /// The DAA's sample at `tip`: up to `daa_sample_len` selected-chain `(timestamp, work, blue score)`, newest first, and whether
 /// the walk is this node's own complete reading of the chain. ONE walk, read by [`adaptive_work_checked`] and by
 /// [`measured_mesh_span`].
+/// ⭐ SOLSTICE SC8 — THE WINDOW'S TARGET SPACING: the MEDIAN of the stated spacings (`BlockHeader::solstice_spacing_ms`) of the
+/// selected-chain blocks the DAA's window holds (a carried run below an anchor takes the anchor's statement), a 0 statement read as
+/// today's target. A lying producer moves one sample of the median, as a lying timestamp does (DB-394). Returns `target_spacing_ms`
+/// on a chain whose every block states 0 (one part: today's figure, byte for byte).
+fn window_spacing(dag: &Dag, tip: BlockId) -> u128 {
+    let base = dag.params().target_spacing_ms as u128;
+    let len = dag.params().daa_sample_len;
+    let mut v: Vec<u128> = Vec::new();
+    let mut cur = Some(tip);
+    while let Some(c) = cur {
+        if v.len() as u64 >= len {
+            break;
+        }
+        let Some(n) = dag.get(&c) else { break };
+        let sp = u128::from(n.header.solstice_spacing_ms);
+        v.push(if sp == 0 { base } else { sp });
+        cur = n.selected_parent;
+    }
+    if v.is_empty() {
+        return base;
+    }
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
 fn daa_sample_at(dag: &Dag, tip: BlockId) -> (Vec<crate::dag::DaaSample>, bool) {
     let mut complete = false;
     // ⛔ SET WHEN THE WALK HAD TO READ SAMPLES A PEER SUPPLIED RATHER THAN BLOCKS THIS NODE HOLDS.
@@ -340,10 +366,18 @@ fn daa_sample_at(dag: &Dag, tip: BlockId) -> (Vec<crate::dag::DaaSample>, bool) 
     (sample, complete)
 }
 
-/// DB-394's window over a sample of at least two (see the comment in [`adaptive_work_checked`]): `(blue blocks the window
-/// spans, its measured milliseconds, the oldest end's blue score, the newest end's blue score)`, each end the median of a
-/// group of `mtp_sample_len`. ONE definition, read by the DAA and by [`measured_mesh_span`].
-fn daa_span(dag: &Dag, sample: &[crate::dag::DaaSample]) -> (u128, u128, u64, u64) {
+/// DB-394. The median clock interval and the mean work of the corresponding selected
+/// headers. Both callers hold at least two samples. A timestamp is taken at the start
+/// of production, so the oldest endpoint contributes work and the newest does not.
+/// Using the work of one block outside this interval fed a delay back into the target
+/// once per full window even after block times recovered. As in Bitcoin Cash's CW-144,
+/// measure work over the timed span. Here the mean seeds ASERT, with the DAG's blue
+/// count still deciding the target duration. No extra chain state. Each restart or
+/// reorg derives the same result from the same bounded selected ancestry.
+///
+/// NETWORK-UPGRADE: Solstice genesis only. Revised work is incompatible with prior
+/// difficulty histories. The completeness flag and all header checks still apply.
+fn daa_span(dag: &Dag, sample: &[crate::dag::DaaSample]) -> (MeshSpan, u128) {
     let n = sample.len();
     let ends = dag.params().mtp_sample_len.max(1).min(n / 2).max(1);
     let group_median = |range: std::ops::Range<usize>, newest: bool, key: fn(&crate::dag::DaaSample) -> u64| -> u64 {
@@ -357,7 +391,9 @@ fn daa_span(dag: &Dag, sample: &[crate::dag::DaaSample]) -> (u128, u128, u64, u6
     let newest_blue = group_median(0..ends, true, |s| s.2);
     let oldest_ts = group_median(n - ends..n, false, |s| s.0);
     let oldest_blue = group_median(n - ends..n, false, |s| s.2);
-    let (newest_idx, oldest_idx) = (ends / 2, n - ends + (ends - 1) / 2);
+    // The sample is newest first. An even pair selects its outer endpoints.
+    let newest_idx = (ends - 1) / 2;
+    let oldest_idx = n - 1 - newest_idx;
     let actual_ms = newest_ts.saturating_sub(oldest_ts).max(1) as u128;
     // ⭐⭐⭐ DAG-WIDE (2026-09-18): the window's block count is every BLUE block between its two chain
     // points — the blue-score difference — not the number of chain steps. With one producer the two are
@@ -368,7 +404,18 @@ fn daa_span(dag: &Dag, sample: &[crate::dag::DaaSample]) -> (u128, u128, u64, u6
     // targets the NETWORK's rate. Kaspa's rule for a block-DAG, borrowed.
     let blue_span = newest_blue.saturating_sub(oldest_blue) as u128;
     let blocks_in_window = blue_span.max((oldest_idx - newest_idx) as u128).max(1);
-    (blocks_in_window, actual_ms, oldest_blue, newest_blue)
+    let span = MeshSpan { blocks: blocks_in_window, ms: actual_ms, oldest_blue, newest_blue };
+    let interval = &sample[newest_idx + 1..=oldest_idx];
+    let count = interval.len() as u128;
+    // Sum quotients and remainders to round once without overflowing even for
+    // u128::MAX work. The remainder sum is less than count squared (at most 60²).
+    let (mut whole, mut remainder) = (0u128, 0u128);
+    for &(_, work, _) in interval {
+        whole += work / count;
+        remainder += work % count;
+    }
+    let anchor = whole + (remainder + count / 2) / count;
+    (span, anchor.max(1))
 }
 
 /// The DAA's window as a producer's timer reads it ([`measured_mesh_span`]).
@@ -392,10 +439,7 @@ pub struct MeshSpan {
 #[must_use]
 pub fn measured_mesh_span(dag: &Dag) -> Option<MeshSpan> {
     let (sample, _) = daa_sample_at(dag, dag.selected_tip()?);
-    (sample.len() >= 2).then(|| {
-        let (blocks, ms, oldest_blue, newest_blue) = daa_span(dag, &sample);
-        MeshSpan { blocks, ms, oldest_blue, newest_blue }
-    })
+    (sample.len() >= 2).then(|| daa_span(dag, &sample).0)
 }
 
 /// A binary merkle root over the block's tx ids (blake3; odd node duplicates the last). Empty = 0.
@@ -459,6 +503,7 @@ pub fn build_template(
         sparse_root,
         crate::mempool::TemplateReserve::NONE,
         draw,
+        &|_| false,
     )
 }
 
@@ -476,9 +521,11 @@ pub fn build_template_reserving(
     sparse_root: Hash32,
     reserve: crate::mempool::TemplateReserve,
     draw: &[u8; 32],
+    // ⛔ A-F123: the blocks this node holds only as shells (`Node::shell_predicate`); never a parent
+    shell: &dyn Fn(&BlockId) -> bool,
 ) -> BlockTemplate {
     // DB-361: the tips whose merge keeps this block inside its merge depth (Kaspa `pick_virtual_parents`).
-    let parents = dag.template_parents();
+    let parents = dag.template_parents_whole(shell);
     // ⛔ THE BLOCK'S OWN SELECTED PARENT, never `dag.selected_tip()`: the work and the chain accumulator are functions of the
     // parents this block names, read through the one function the contextual door reads (`Dag::selected_parent_of`). The
     // selected tip's key leads with this node's FINALITY verdict, so when the floor demoted the heaviest tip the template
@@ -512,6 +559,23 @@ pub fn build_template_reserving(
         transitions_root: crate::block::empty_transitions_root(),
         cover_seed_commit: crate::hash::Hash32::ZERO,
         member_ring_commit: crate::hash::Hash32::ZERO,
+        solstice_root: crate::hash::Hash32::ZERO,
+        solstice_pay: 0,
+        solstice_objects: crate::hash::Hash32::ZERO,
+        solstice_ledger_bind: 0,
+        pair_notes_root: crate::hash::Hash32::ZERO,
+        solstice_part_ios: Vec::new(),
+        solstice_part_ledger_ios: Vec::new(),
+        solstice_parts_root: Hash32::ZERO,
+        solstice_sidecars_root: Hash32::ZERO,
+        solstice_parts: 0,
+        solstice_ledger_tree_io: Hash32::ZERO,
+        solstice_part_da_roots: Vec::new(),
+        solstice_part_bodies: Vec::new(),
+        solstice_spacing_ms: 0,
+        solstice_part_sidecars: Vec::new(),
+        solstice_part_counts: Vec::new(),
+        solstice_held: 0,
         account_targets_root: crate::block::da_sidecar_root_of(&[]),
         // Same lifecycle: `produce` re-seals this from the block's real bond set BEFORE the mine.
         bond_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -546,6 +610,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: hdr(parents, nonce, ts, work),
             tx_ids: vec![],
@@ -562,6 +629,12 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         };
         let mut dag = Dag::new();
         let g = dag.add_block(blk(vec![], 0, 0)).unwrap();
@@ -575,14 +648,41 @@ mod tests {
         (dag, prev)
     }
     // Build a linear selected chain with fixed spacing (ms) and fixed per-block work.
+    /// The spacing a fixture chain is ON TARGET at: the chain's own target, read from the DAG the fixtures build.
+    /// FIXTURE-DEFECT (lane o1, 2026-11-30): four pins stamped their "on target" chains 500 ms apart, the target until
+    /// A-F60 derived it from the network (1,953 ms today), so every such chain read as 3.9 times too fast and the DAA
+    /// hardened it (MEASURED on main 075a941f and on the upgrade branch: work 3906 and 1845 against the 1000 the pins
+    /// assert). "On target" is the target, whatever it is. No assertion is changed.
+    fn on_target_ms() -> u64 {
+        Dag::new().params().target_spacing_ms
+    }
+
+    /// A chain under NETWORK UPGRADE 1 from its genesis, as a property of THAT chain: the rig network names the upgrade at
+    /// height 0 (`params::upgrade1_height`). FIXTURE-DEFECT (lane o1, 2026-11-30, TEST-SWITCH-GLOBAL): two pins set
+    /// `params::UPGRADE1_AT_GENESIS_FOR_TEST`, ONE process-wide switch they never cleared, so which difficulty rule every
+    /// other pin in the process met depended on test order (MEASURED, o1-20261130T015804: daa_counts_every_blue_block… and
+    /// one_block_stamped_at_the_median_floor… green alone, red beside them). A pin that states ASERT's figures builds its
+    /// chain here; no pin in this module touches the switch.
+    fn upgrade1_params() -> crate::params::ChainParams {
+        let prefix = crate::params::network_genesis_prefix("rig");
+        crate::params::ChainParams { net_prefix_len: prefix.len(), genesis_parity_commit: prefix, ..crate::params::ChainParams::default() }
+    }
+
     fn linear_chain(len: usize, spacing_ms: u64, work: u128) -> (Dag, BlockId) {
-        let mut dag = Dag::new();
+        linear_chain_on(crate::params::ChainParams::default(), len, spacing_ms, work)
+    }
+
+    fn linear_chain_on(params: crate::params::ChainParams, len: usize, spacing_ms: u64, work: u128) -> (Dag, BlockId) {
+        let mut dag = Dag::with_params(params);
         let g = dag
             .add_block(Block {
             cover_key: None,
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
                 header: hdr(vec![], 0, 0, work),
                 tx_ids: vec![],
@@ -600,6 +700,12 @@ mod tests {
                 nullifier_proof: crate::block::NfBlockProof::default(),
                 cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+                solstice_ledgers: Vec::new(),
             })
             .unwrap();
         let mut prev = g;
@@ -610,6 +716,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
                     header: hdr(vec![prev], i as u64, i as u64 * spacing_ms, work),
                     tx_ids: vec![],
@@ -627,6 +736,12 @@ mod tests {
                     nullifier_proof: crate::block::NfBlockProof::default(),
                     cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+                    solstice_ledgers: Vec::new(),
                 })
                 .unwrap();
             prev = b;
@@ -646,6 +761,23 @@ mod tests {
             transitions_root: crate::block::empty_transitions_root(),
             cover_seed_commit: crate::hash::Hash32::ZERO,
             member_ring_commit: crate::hash::Hash32::ZERO,
+            solstice_root: crate::hash::Hash32::ZERO,
+            solstice_pay: 0,
+            solstice_objects: crate::hash::Hash32::ZERO,
+            solstice_ledger_bind: 0,
+            pair_notes_root: crate::hash::Hash32::ZERO,
+            solstice_part_ios: Vec::new(),
+            solstice_part_ledger_ios: Vec::new(),
+            solstice_parts_root: Hash32::ZERO,
+            solstice_sidecars_root: Hash32::ZERO,
+            solstice_parts: 0,
+            solstice_ledger_tree_io: Hash32::ZERO,
+            solstice_part_da_roots: Vec::new(),
+            solstice_part_bodies: Vec::new(),
+            solstice_spacing_ms: 0,
+            solstice_part_sidecars: Vec::new(),
+            solstice_part_counts: Vec::new(),
+            solstice_held: 0,
             account_targets_root: crate::block::da_sidecar_root_of(&[]),
             bond_set_root: crate::block::da_sidecar_root_of(&[]),
             dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -672,30 +804,69 @@ mod tests {
     use crate::hash::Hash32;
 
     // Build a linear selected chain with fixed spacing (ms) and fixed per-block work.
+    #[test]
+    fn measured_interval_owns_its_work_across_delays_and_short_windows() {
+        let dag = Dag::new();
+        let spacing = dag.params().target_spacing_ms;
+        let mut samples: Vec<crate::dag::DaaSample> = (0u64..60).rev().map(|i| (i * spacing, 49, i)).collect();
+        let (span, base) = daa_span(&dag, &samples);
+        assert_eq!((span.blocks, span.ms, base), (49, 49 * u128::from(spacing), 49));
+        samples[59].1 = 10_000;
+        samples[5].1 = 500;
+        assert_eq!(daa_span(&dag, &samples).1, 49);
+        samples[54].1 += 49;
+        assert_eq!(daa_span(&dag, &samples).1, 50);
+        for n in 2..=60 {
+            let mut rows = samples[..n].to_vec();
+            for row in &mut rows { row.1 = u128::MAX; }
+            assert_eq!(daa_span(&dag, &rows).1, u128::MAX);
+        }
+        assert_eq!(daa_span(&dag, &[(4, 100, 3), (3, 2, 2), (2, 3, 1), (1, 7, 0)]).1, 4);
+    }
+
+    #[test]
+    fn one_slow_interval_does_not_recur_as_bursts_of_fast_blocks() {
+        let dag = Dag::new();
+        let spacing = dag.params().target_spacing_ms;
+        let mut rows: Vec<crate::dag::DaaSample> = (0u64..60).rev().map(|i| (i * spacing, 49, i)).collect();
+        let mut clock = 60 * spacing;
+        for score in 60..660 {
+            let (span, anchor) = daa_span(&dag, &rows);
+            let half = u128::from(ASERT_HALF_LIFE_TARGETS * spacing);
+            let work = asert_step(anchor, rows[0].1, span.blocks * u128::from(spacing), span.ms, half);
+            if score >= 560 { assert_eq!(work, 49, "a single delayed interval persisted at {score}"); }
+            rows.pop();
+            rows.insert(0, (clock, work, score));
+            let elapsed = if score == 60 { 2 * spacing } else { (u128::from(spacing) * work / 49) as u64 };
+            clock += elapsed;
+        }
+    }
+
     /// A-F110 (lane af110, 2026-11-19): the DAA is ASERT — `anchor × 2^((target − actual) / half)` over the window, the ahead
     /// exponent clamped at `ASERT_AHEAD_HALVES`. The window rule this replaced answered 1000 / 2000 / 500 here (`avg × target /
     /// actual`); the figures below are ASERT's, computed from its definition, so the pin states the rule, not a remembered number.
     #[test]
     fn daa_holds_on_target_and_hardens_when_fast() {
-        crate::params::UPGRADE1_AT_GENESIS_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(crate::params::upgrade1_active(&upgrade1_params(), 0), "CALIBRATION: the fixture chain is under network upgrade 1 from genesis");
         let expect = |spacing: u64| {
-            let (dag, tip) = linear_chain(30, spacing, 1000);
+            let (dag, tip) = linear_chain_on(upgrade1_params(), 30, spacing, 1000);
             let (sample, _) = daa_sample_at(&dag, tip);
-            let (blocks, actual, _, _) = daa_span(&dag, &sample);
+            let (MeshSpan { blocks, ms: actual, .. }, _) = daa_span(&dag, &sample);
             let target = blocks as f64 * dag.params().target_spacing_ms as f64;
             let half = ASERT_HALF_LIFE_TARGETS as f64 * dag.params().target_spacing_ms as f64;
             let ex = ((target - actual as f64) / half).min(ASERT_AHEAD_HALVES as f64);
             (adaptive_work(&dag, Some(tip)), 1000.0 * 2f64.powf(ex))
         };
-        // On target (500 ms, the fixture's `target_spacing_ms`): the work stays at the anchor's.
-        let (on, _) = expect(500);
+        // On target (the fixture DAG's own `target_spacing_ms`): the work stays at the anchor's.
+        let t = on_target_ms();
+        let (on, _) = expect(t);
         assert_eq!(on, 1000, "on target the work is the anchor's");
         // Twice too fast: harder, by exactly ASERT's factor (within the cubic's 0.1 %); twice too slow: easier, the same way.
-        for spacing in [250u64, 1000] {
+        for spacing in [t / 2, 2 * t] {
             let (got, want) = expect(spacing);
             assert!(((got as f64) - want).abs() <= want * 0.001 + 1.0, "spacing {spacing}: ASERT gives {want:.1}, the DAA answered {got}");
         }
-        assert!(expect(250).0 > 1000 && expect(1000).0 < 1000, "fast hardens, slow eases");
+        assert!(expect(t / 2).0 > 1000 && expect(2 * t).0 < 1000, "fast hardens, slow eases");
         // No tip => bootstrap.
         assert_eq!(adaptive_work(&Dag::new(), None), BOOTSTRAP_WORK);
     }
@@ -725,7 +896,7 @@ mod tests {
     /// a chain far behind its schedule keeps easing (falling work is what restores production; NO CHAIN HALTS).
     #[test]
     fn af110_asert_matches_its_definition_and_clamps_only_ahead() {
-        crate::params::UPGRADE1_AT_GENESIS_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        // `asert_work` is a pure function of its arguments: no chain and no switch is read here
         let half = 16_000u128;
         for d in [-200_000i128, -48_000, -8_000, -1, 0, 1, 7_999, 8_000, 40_000, 127_999] {
             let (target, actual) = if d >= 0 { (200_000u128 + d as u128, 200_000u128) } else { (200_000u128, 200_000u128 + (-d) as u128) };
@@ -739,6 +910,43 @@ mod tests {
         assert_eq!(far_behind, 1u128 << 10, "⛔ running behind is never clamped: 30 half-lives behind is 2^-30 of the anchor");
     }
 
+    /// ⛔ A-F145 RELIEF PIN — inside one DAA window of its parent a block meets the window's work exactly; past it the work halves
+    /// every `RELIEF_HALF_TARGETS` of the block's own wait, down to 1; the live stall (work 27,313 after a 2,602,644 ms gap) is
+    /// relieved to 1, and a gap a drift-bounded stamp can fake (30 s) relieves nothing.
+    #[test]
+    fn af145_relief_the_work_falls_with_the_blocks_own_wait_and_a_short_gap_keeps_it() {
+        let spacing = crate::params::ChainParams::default().target_spacing_ms;
+        let grace = RELIEF_GRACE_TARGETS * spacing;
+        let half = RELIEF_HALF_TARGETS * spacing;
+        let w = 27_313u128;
+        assert_eq!(relieved_work(w, 1_000, 1_000 + grace, spacing), w, "⛔ a block inside the grace was relieved");
+        assert_eq!(relieved_work(w, 1_000, 1_000 + 30_000, spacing), w, "⛔ a drift-sized gap (30 s) relieved the work");
+        assert_eq!(relieved_work(w, 1_000, 1_000 + grace + half, spacing), w >> 1, "⛔ one half-life past the grace is not half the work");
+        assert_eq!(relieved_work(w, 1_000, 1_000 + grace + 3 * half, spacing), w >> 3, "⛔ three half-lives past the grace");
+        assert_eq!(relieved_work(w, 0, 2_602_644, spacing), 1, "⛔ the live stall's gap did not relieve the work to 1");
+        assert_eq!(relieved_work(w, 5_000, 1_000, spacing), w, "⛔ a stamp before its parent relieved the work");
+    }
+
+    /// ⛔ A-F145 PIN — one block raises the work at most `DAA_CLAMP` times its parent's, however far ahead the window reads, so a
+    /// burst cannot lift the target past every producer in one step (MEASURED live: work 1 → 1,140 → 25,017 in two blocks); the
+    /// compounding the live run took (each block's anchor the last one's result) stays within `DAA_CLAMP` a step; and a falling
+    /// work is never clamped.
+    #[test]
+    fn af145_one_block_raises_the_work_at_most_the_clamp_and_a_fall_is_never_clamped() {
+        let half = 16_000u128;
+        let far_ahead = (10_000_000u128, 1_000u128); // (target, actual): the window reads far ahead of its schedule
+        assert_eq!(asert_work(1, far_ahead.0, far_ahead.1, half, ASERT_AHEAD_HALVES), 1 << ASERT_AHEAD_HALVES, "CALIBRATION: unclamped, one step is 2^8");
+        let mut work = 1u128;
+        for step in 0..6 {
+            let next = asert_step(work, work, far_ahead.0, far_ahead.1, half);
+            assert!(next <= work * DAA_CLAMP, "⛔ step {step}: {work} → {next}, past {DAA_CLAMP}x its parent");
+            work = next;
+        }
+        assert_eq!(work, DAA_CLAMP.pow(6), "the burst climbs one clamp a block, never 2^8 a block");
+        let falling = asert_step(1u128 << 40, 1u128 << 40, 1_000, 1_000 + 30 * half, half);
+        assert_eq!(falling, 1u128 << 10, "⛔ a falling work was clamped (running behind must restore production at once)");
+    }
+
     /// ⭐⭐⭐ H10 — CLOCK SKEW AND TIMESTAMP MANIPULATION, MEASURED (2026-10-05, the register's network row). The rules
     /// in `consensus.rs`: a header stamped past `now + max_ts_drift_ms` (30 s) is REFUSED structurally
     /// (`TimestampTooFarFuture`); one stamped at or below the median-time-past of its selected parent is REFUSED
@@ -747,7 +955,7 @@ mod tests {
     /// cannot drive the work down (or up) faster than the clamp. The bound is measured here, never quoted.
     #[test]
     fn h10_clock_skew_a_stamp_past_the_drift_bound_is_refused_and_one_at_the_bound_moves_the_work_by_at_most_the_clamp() {
-        let (mut dag, tip) = linear_chain(30, 500, 1000);
+        let (mut dag, tip) = linear_chain(30, on_target_ms(), 1000);
         let params = dag.params().clone();
         let tip_ts = dag.get(&tip).unwrap().header.timestamp;
         let base = adaptive_work(&dag, Some(tip));
@@ -762,7 +970,7 @@ mod tests {
             "⛔ a header stamped past now + max_ts_drift_ms must be refused"
         );
         // 2. PAST: at or below the median-time-past is refused
-        let too_early = hdr(vec![tip], 31, tip_ts.saturating_sub(5 * 500), base);
+        let too_early = hdr(vec![tip], 31, tip_ts.saturating_sub(5 * on_target_ms()), base);
         assert!(
             matches!(crate::consensus::validate_contextual(&dag, &too_early), Err(crate::consensus::ConsensusError::TimestampTooEarly { .. })),
             "⛔ a header stamped at or below its parent's median-time-past must be refused"
@@ -775,6 +983,14 @@ mod tests {
                 wide_objects: Vec::new(),
                 tx_bodies: Vec::new(),
                 agg_tables: Vec::new(),
+                solstice_object_items: Vec::new(),
+                solstice_payouts: Vec::new(),
+                pair_notes: Vec::new(),
+                da_bundle: Vec::new(),
+                da_fronts: Vec::new(),
+                held_parts: Vec::new(),
+                part_paths: Vec::new(),
+                part_ties: Vec::new(),
                 note_commitments: Vec::new(),
                 header: at_bound,
                 tx_ids: vec![],
@@ -791,6 +1007,7 @@ mod tests {
                 nullifier_proof: crate::block::NfBlockProof::default(),
                 cover_transition: None,
                 member_transition: None,
+                solstice_ledgers: Vec::new(),
             })
             .unwrap();
         let w = adaptive_work(&dag, Some(b));
@@ -814,6 +1031,9 @@ mod tests {
                 wide_objects: Vec::new(),
                 tx_bodies: Vec::new(),
                 agg_tables: Vec::new(),
+                solstice_object_items: Vec::new(),
+                solstice_payouts: Vec::new(),
+                pair_notes: Vec::new(),
                 note_commitments: Vec::new(),
                 header: hdr(vec![tip], nonce, ts_of(tip_ts), work),
                 tx_ids: vec![],
@@ -830,6 +1050,12 @@ mod tests {
                 nullifier_proof: crate::block::NfBlockProof::default(),
                 cover_transition: None,
                 member_transition: None,
+                da_bundle: Vec::new(),
+                da_fronts: Vec::new(),
+                held_parts: Vec::new(),
+                part_paths: Vec::new(),
+                part_ties: Vec::new(),
+                solstice_ledgers: Vec::new(),
             })
             .expect("the child grafts");
         (dag, child, tip_ts)
@@ -918,6 +1144,14 @@ mod tests {
                     wide_objects: Vec::new(),
                     tx_bodies: Vec::new(),
                     agg_tables: Vec::new(),
+                    solstice_object_items: Vec::new(),
+                    solstice_payouts: Vec::new(),
+                    pair_notes: Vec::new(),
+                    da_bundle: Vec::new(),
+                    da_fronts: Vec::new(),
+                    held_parts: Vec::new(),
+                    part_paths: Vec::new(),
+                    part_ties: Vec::new(),
                     note_commitments: Vec::new(),
                     header: hdr(vec![prev], 9_100 + i as u64, prev_ts, work),
                     tx_ids: vec![],
@@ -934,6 +1168,7 @@ mod tests {
                     nullifier_proof: crate::block::NfBlockProof::default(),
                     cover_transition: None,
                     member_transition: None,
+                    solstice_ledgers: Vec::new(),
                 })
                 .expect("grafts");
             w_after.push(adaptive_work(&dag, Some(prev)));
@@ -958,8 +1193,8 @@ mod tests {
     /// N-fold and the mesh keeps one block rate.
     #[test]
     fn daa_counts_every_blue_block_so_two_producers_share_one_block_rate() {
-        let (lone, lone_tip) = linear_chain(30, 500, 1000);
-        let (braid, braid_tip) = braided_chain(30, 500, 1000);
+        let (lone, lone_tip) = linear_chain(30, on_target_ms(), 1000);
+        let (braid, braid_tip) = braided_chain(30, on_target_ms(), 1000);
         let bs_lone = lone.get(&lone_tip).unwrap().blue_score;
         let bs_braid = braid.get(&braid_tip).unwrap().blue_score;
         assert!(bs_braid > bs_lone, "the braid's siblings are blue: {bs_braid} vs {bs_lone}");
@@ -1025,7 +1260,7 @@ mod tests {
 
     #[test]
     fn template_builds_on_tips_with_adaptive_work() {
-        let (dag, _tip) = linear_chain(10, 500, 1000); // on-target spacing (500ms) => template work stays 1000
+        let (dag, _tip) = linear_chain(10, on_target_ms(), 1000); // on-target spacing => template work stays 1000
         let mp = Mempool::new();
         let fr = Hash32::hash(b"frontier");
         let nr = Hash32::hash(b"nullifier");
@@ -1065,6 +1300,14 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
             note_commitments: Vec::new(),
             header: hdr(parents, nonce, ts, 1000),
             tx_ids: vec![],
@@ -1081,6 +1324,7 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            solstice_ledgers: Vec::new(),
         };
         let mut dag = Dag::new();
         let g = dag.add_block(blk(vec![], 0, 0)).unwrap();

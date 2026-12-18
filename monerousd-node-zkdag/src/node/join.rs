@@ -84,6 +84,33 @@ fn memo_put<V>(m: &Memo<V>, k: [u8; 32], v: V) {
     }
 }
 
+/// ⛔⛔ A-F213b (lane eco, 2026-12-06; docs/AF213-FOLD-OFF-LOCK-DEEP-AUDIT-20261206.md) — THE DIGEST IS REMEMBERED WHERE IT WAS
+/// ALREADY PAID FOR, OFF THE RUNTIME LOCK. A block's witness IS the PoUW digest of its header's preimage (`pow::verify_block_pow`:
+/// `pi == hasher.hash(&header.preimage())`), and its id is `blake3(header.preimage())` (`BlockHeader::id`), so the pair (id, pi) is
+/// exactly the entry [`Node::header_digest_of`] would compute. Called only where the digest was just computed by the node's own
+/// hasher kind: `preverify_block` after the witness checked equal to it (a peer's block, on the preverify worker), and the
+/// producer's grind on success (its own block). MEASURED before (lap 4b, n0 sample): `join_note_fold_step` re-ran the PoUW hash of
+/// the block it folds under the lock, ~350 ms of the own-block graft's hold. A witness of any other length is not remembered (the
+/// fold step computes it as before). Decides nothing: a cache of a pure function, bounded by `MEMO_KEPT`, empty after a restart.
+pub(crate) fn remember_header_digest(id: &BlockId, pi: &[u8]) {
+    if let Ok(d) = <[u8; 32]>::try_from(pi) {
+        memo_put(digest_memo(), *id.as_bytes(), Hash32(d));
+    }
+}
+
+// Cache age belongs to the runtime that received the request. A future
+// timestamp (e.g. after a clock reset) cannot extend the cache lifetime.
+fn join_wire_fresh(now_ms: u64, saved_ms: u64) -> bool {
+    now_ms.checked_sub(saved_ms).is_some_and(|age| age < 60_000)
+}
+
+#[test]
+fn join_cache_expires_on_the_request_clock() {
+    assert!(join_wire_fresh(60_009, 10));
+    assert!(!join_wire_fresh(60_010, 10));
+    assert!(!join_wire_fresh(9, 10));
+}
+
 impl Node {
     fn header_digest(&self, h: &crate::block::BlockHeader) -> Option<Hash32> {
         self.pow_miner.as_ref().map(|m| m.hasher().hash(&h.preimage()))
@@ -142,7 +169,7 @@ impl Node {
     }
 
     /// What a block this node mines commits to. Called wherever the parents are fixed, before the grind.
-    pub(crate) fn stamp_join_fields(&self, header: &mut crate::block::BlockHeader) {
+    pub fn stamp_join_fields(&self, header: &mut crate::block::BlockHeader) {
         let mut made = std::collections::HashMap::new();
         header.level_root = match self.level_array_of_parents(&header.parents, &mut made, 0) {
             Some(a) => jp::level_root(&a),
@@ -159,7 +186,7 @@ impl Node {
     }
 
     /// A fold step: its level array goes in the store, and it waits for its batch's end to join the commit chain.
-    pub(crate) fn join_note_fold_step(&mut self, b: &BlockId, ordinal: u64, admitted: Option<&[[u8; 32]]>) {
+    pub fn join_note_fold_step(&mut self, b: &BlockId, ordinal: u64, admitted: Option<&[[u8; 32]]>) {
         let hash = match admitted {
             Some(tags) => jp::admitted_hash(tags),
             None => UNKNOWN_ADMITTED,
@@ -168,7 +195,8 @@ impl Node {
         let mut made = std::collections::HashMap::new();
         let Some(array) = self.level_array_of(b, &mut made, 0) else { return };
         let Some(header) = self.relay.dag().get(b).map(|n| n.header.clone()) else { return };
-        let Some(digest) = self.header_digest(&header) else { return };
+        // A-F213b: the memoised digest (filled off the lock by preverify and the grind), never a fresh PoUW hash under the lock.
+        let Some(digest) = self.header_digest_of(b, &header) else { return };
         self.join.note_array(*b.as_bytes(), array.clone(), LEVEL_ARRAYS_KEPT);
         if jp::level_root(&array) == header.level_root {
             self.join.levels.note(&header, jp::level_of(&digest), array);
@@ -183,7 +211,7 @@ impl Node {
         crate::sync::state_digest(&frontier, &self.state_snapshot(), &ring, &members)
     }
 
-    pub(crate) fn frontier_snapshot_for_join(&self) -> FrontierSnapshot {
+    pub fn frontier_snapshot_for_join(&self) -> FrontierSnapshot {
         FrontierSnapshot {
             root: *self.note_frontier_root().as_bytes(),
             height: self.note_frontier_count(),
@@ -193,7 +221,7 @@ impl Node {
 
     /// The anchor ring and member ring history at a fold position, only when this node holds all of them. One definition, read by the
     /// bundle and by the commit, so the two cannot differ.
-    pub(crate) fn join_rings(&self, anchor_ordinal: Option<u64>) -> (Vec<(u64, crate::spend_frontier::Digest4)>, Vec<(u64, Hash32)>) {
+    pub fn join_rings(&self, anchor_ordinal: Option<u64>) -> (Vec<(u64, crate::spend_frontier::Digest4)>, Vec<(u64, Hash32)>) {
         let ring = if self.anchor_ring_is_complete() && self.spine_recent_roots.back().map(|(o, _)| *o) == anchor_ordinal {
             self.anchor_ring()
         } else {
@@ -208,7 +236,7 @@ impl Node {
     }
 
     /// A batch ended: its steps join the commit chain, the last carrying the state a joiner can stand on.
-    pub(crate) fn join_batch_end(&mut self) {
+    pub fn join_batch_end(&mut self) {
         let steps = std::mem::take(&mut self.join_step_buf);
         let Some(last) = steps.last().map(|(o, _, _)| *o) else { return };
         let state = self.own_state_digest();
@@ -232,7 +260,7 @@ impl Node {
         self.join_sync_band();
     }
 
-    pub(crate) fn join_sync_band(&mut self) {
+    pub fn join_sync_band(&mut self) {
         let empty = self.band_door.evidence_root_at(0).map(|r| jp::root_hash(&r));
         // The tail is enough: the door moves a few steps between calls, and a rewind stays inside the fold's own reach.
         let held = self.band_door.ring_steps().count();
@@ -248,7 +276,7 @@ impl Node {
     }
 
     /// Freeze a bundle now and then. Nothing here proves anything, so a bundle exists as soon as the fold has moved.
-    pub(crate) fn maybe_freeze_join_bundle(&mut self) {
+    pub fn maybe_freeze_join_bundle(&mut self) {
         let frontier = self.frontier_snapshot_for_join();
         if self.serve_waits_mid_batch(&frontier) {
             return freeze_skipped("the fold stands mid-batch");
@@ -277,8 +305,9 @@ impl Node {
             return freeze_skipped("due, but the fold tip has no level array");
         }
         let Some(array) = self.join.arrays.get(anchor.as_bytes()).cloned() else { return };
-        freeze_skipped("due, but the bundle draft failed"); // cleared by the freeze line below when the draft succeeds
-        let Some(mut bundle) = self.draft_sync_bundle(frontier) else { return };
+        let Some(mut bundle) = self.draft_sync_bundle(frontier) else {
+            return freeze_skipped("due, but the bundle draft failed");
+        };
         let genesis = self.relay.dag().genesis().map_or(jp::NO_BLOCK, |g| *g.as_bytes());
         let (level, links) = self.join.levels.best_walk(&array, &genesis);
         let history = self.band_door.join_history(crate::nf_evidence::EVIDENCE_WINDOW_STEPS).into_iter().map(|(ordinal, root, admitted)| jp::HistoryStep { ordinal, root, admitted }).collect();
@@ -357,7 +386,7 @@ impl Node {
     }
 
     /// The door. Every bundle passes here before anything it carries is installed.
-    pub(crate) fn join_verdict(&self, bundle: &SyncBundle) -> Result<JoinVerdict, JoinRefusal> {
+    pub fn join_verdict(&self, bundle: &SyncBundle) -> Result<JoinVerdict, JoinRefusal> {
         let Some(m) = self.pow_miner.as_ref() else { return Err(JoinRefusal::NotMined) };
         let hasher = m.hasher();
         // ⛔ U-LOCK (2026-11-27): a header's work hash is a pure function of its preimage, and this verdict runs under the runtime lock
@@ -424,13 +453,11 @@ impl Node {
         // ⭐ A-F56: the cut keeps every header's path back to the anchor (`jp::path_closed_suffix`): cutting the vouchers' parents
         // away made this node's own door refuse every bundle it froze after a fold reorg (`Suffix`), so a stopped fold asked
         // for a bundle and none was ever served. Listed parents first, as the door reads them.
-        let candidates: Vec<jp::SuffixCandidate<'_>> = above
-            .iter()
-            .map(|n| jp::SuffixCandidate { id: *n.header.id().as_bytes(), parents: &n.header.parents, blue_score: n.blue_score, vouches: vouches(n) })
-            .collect();
-        let chosen = jp::path_closed_suffix(anchor.as_bytes(), &candidates, jp::MAX_SUFFIX);
-        let by_id: std::collections::HashMap<[u8; 32], &crate::dag::BlockNode> = above.iter().map(|n| (*n.header.id().as_bytes(), *n)).collect();
-        let suffix: Vec<crate::block::BlockHeader> = chosen.iter().filter_map(|id| by_id.get(id)).map(|n| n.header.clone()).collect();
+        let genesis = self.relay.dag().genesis().map_or(jp::NO_BLOCK, |g| *g.as_bytes());
+        let suffix = jp::serving_suffix(
+            anchor.as_bytes(), &frozen.join.links, &genesis,
+            above.iter().map(|n| (&n.header, n.blue_score, vouches(n))),
+        );
         let mut bundle = frozen.clone();
         let oldest_named = bundle.nullifier.band_awaiting.iter().map(|(o, _, _)| *o).chain(bundle.join.history.iter().map(|h| h.ordinal)).min();
         let first_step = oldest_named.map_or(bundle.anchor_ordinal, |o| o.min(bundle.anchor_ordinal));
@@ -520,7 +547,7 @@ impl Node {
                 // SCALE: one entry per carried anticone body (≤ 2 × dag_width); nothing grows with nodes or height.
                 // cons: the bundle grows by those bodies' wide objects and spends, which a body that folds needs anyway.
                 if b.cover_key.is_some() || !b.wide_objects.is_empty() || !b.tx_bodies.is_empty() {
-                    bundle.fold_carry.sidecars.push((*b.id().as_bytes(), b.cover_key, b.wide_objects.clone(), b.tx_bodies.clone()));
+                    bundle.fold_carry.sidecars.push((*b.id().as_bytes(), b.cover_key, b.wide_objects.clone(), b.tx_bodies.clone(), b.agg_tables.clone())); // ⛔ ROOT-TABLES
                 }
                 bundle.fold_carry.unfolded.push((b, *work, *score));
                 added += 1;
@@ -551,16 +578,20 @@ impl Node {
     }
 
     /// The newest frozen bundle that passes the very door a joiner runs. `None`: nothing to serve yet, and a young chain is walked by lanes.
-    pub(crate) fn serve_join_bundle(&self) -> Option<Vec<u8>> {
-        // ⛔ DSYNC-SERVE-OFF-LOCK: the bundle chosen from THIS frozen set within the last minute is served again without
-        // re-finishing and re-judging it under the runtime lock (`join_serve_cache` says why, with the measurement). A new frozen
-        // bundle, or a minute, rebuilds it; every asker re-verifies what it receives.
-        const JOIN_SERVE_CACHE_MS: u64 = 60_000;
+    pub fn serve_join_bundle(&self) -> Option<Vec<u8>> {
+        // A caller with no runtime clock gets a fresh, verified answer.
+        // Bare node reads must never seed a simulator cache with wall time.
+        self.serve_join_bundle_fresh()
+    }
+
+    /// Both runtime request paths share one entry. New frozen data or
+    /// one minute on the requesting runtime's clock requires rebuilding.
+    /// Cache hits still pass the receiving node's complete verification.
+    pub fn serve_join_bundle_at(&self, now: u64) -> Option<Vec<u8>> {
         let key = (self.join_frozen.len(), self.join_frozen.back().map_or(0, |b| b.anchor_ordinal));
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         if let Ok(g) = self.join_serve_cache.lock() {
             if let Some((k, at, wire)) = g.as_ref() {
-                if *k == key && now.saturating_sub(*at) < JOIN_SERVE_CACHE_MS {
+                if *k == key && join_wire_fresh(now, *at) {
                     return Some(wire.clone());
                 }
             }
@@ -574,7 +605,7 @@ impl Node {
 
     /// [`Self::serve_join_bundle`] without its cache: the newest frozen bundle that passes the joiner's own door.
     fn serve_join_bundle_fresh(&self) -> Option<Vec<u8>> {
-        let mut last_refusal = None;
+        let mut newest_refusal = None;
         // JOIN-NOTHING-TO-SERVE: a bundle `finish_join_bundle` cannot finish (its anchor left this DAG, or too few blocks stand above
         // it) is counted, so "nothing to serve" says why instead of `None`.
         let mut unfinished = 0usize;
@@ -607,7 +638,7 @@ impl Node {
                         // DIGITAL-CASH-PRIVACY-REVIEWED: public positions; a temporary trace.
                         eprintln!("[join-try] anchor {} fold_start {} steps {} band {:?} suffix {} {:?} refused {:?}", bundle.anchor_ordinal, bundle.join.fold_start, bundle.join.fold_steps.len(), bundle.join.band_steps.first().map(|(o, _)| *o), ords.len(), &ords[..ords.len().min(12)], r);
                     }
-                    last_refusal = Some(r);
+                    newest_refusal.get_or_insert(r);
                 }
             }
         }
@@ -616,7 +647,7 @@ impl Node {
             "[join-serve] nothing to serve: {} bundle(s) frozen, {unfinished} unfinishable (anchor not in this DAG or too few blocks above it), \
              the newest door refusal {:?}",
             self.join_frozen.len(),
-            last_refusal
+            newest_refusal
         );
         None
     }
@@ -625,7 +656,7 @@ impl Node {
     /// moves a fold forward, so a hostile peer gains nothing it could not gain with any other verified bundle. MEASURED 2026-11-06: a joined node at the
     /// tip with its fold 90 steps behind refused 11 served bundles as "inside the catch-up depth". The block lanes can never close that gap: the blocks
     /// are already here. cons: one bundle, about 1 MB, per restart of a stopped fold.
-    pub(crate) fn fold_stuck_behind(&self, anchor_ordinal: u64) -> bool {
+    pub fn fold_stuck_behind(&self, anchor_ordinal: u64) -> bool {
         // Both counters: each names a different way a pass ends with nothing folded, and a wait on one block counts only in the second.
         let waited_on_one_block = self.fold_wait_on.is_some_and(|(_, passes)| passes >= FOLD_STUCK_PASSES);
         // ⛔⛔ J14 (lane speed5, 2026-11-17, docs/JOIN-FINALITY-DEEP-AUDIT-20261117.md J14) — A FOLD WAITING ON THE BAND'S PROOF LANE IS NOT
@@ -662,13 +693,13 @@ impl Node {
     }
 
     /// Give the band door the steps before its position, once it stands where the bundle says.
-    pub(crate) fn join_install_history(&mut self) {
+    pub fn join_install_history(&mut self) {
         let steps: Vec<(u64, crate::spend_frontier::Digest4, Vec<[u8; 32]>)> = self.join.history.iter().map(|h| (h.ordinal, h.root, h.admitted.clone())).collect();
         self.band_door.install_history(&steps);
     }
 
     /// A joiner took a bundle: it can now commit and serve from where the bundle stands.
-    pub(crate) fn join_take_adopted(&mut self, bundle: &SyncBundle) {
+    pub fn join_take_adopted(&mut self, bundle: &SyncBundle) {
         let p = &bundle.join;
         self.join.seed_fold(p.fold_start, p.fold_prev, &p.fold_steps, bundle.anchor_ordinal);
         let at_band = p.band_steps.iter().rposition(|(o, _)| *o < bundle.nullifier.band_next_ordinal).map_or(0, |i| i + 1);
@@ -677,5 +708,54 @@ impl Node {
         self.join.note_array(*bundle.anchor_block.id().as_bytes(), p.anchor_array.clone(), LEVEL_ARRAYS_KEPT);
         self.join.levels.inherit(p);
         self.join_last_freeze = bundle.anchor_ordinal;
+    }
+}
+
+#[cfg(test)]
+mod af213b_header_digest_memo_pins {
+    use super::*;
+
+    /// ⛔⛔ A-F213b: the digest the fold step reads from the memo is exactly the header's PoUW digest, remembered only where it was
+    /// checked or ground. A mined block through `preverify_block` is remembered under its id as `hasher.hash(&preimage)`; a block whose
+    /// 32-byte witness is NOT its digest is refused there (InvalidPoW) and nothing is remembered under its id (CONTROL: the memo is not
+    /// a door around the PoW check); the producer's `remember_ground_digest` remembers its own ground digest the same way; a witness of
+    /// any other length is never remembered.
+    /// TWO-PARTY-REVIEWED: a pure function's memo within one process; the parties that must agree on a block's level (the fold step's
+    /// `level_of(digest)`) are the two rig nodes, whose fold commits the cash checks (pay, change, double-spend) read on the build that
+    /// carries it.
+    #[test]
+    fn af213b_a_checked_witness_is_remembered_as_exactly_the_headers_digest() {
+        let m = crate::pow::PowMiner::new().expect("the PoUW epoch hasher builds");
+        let g = crate::node::tests::genesis_block();
+        let mut b = g.clone();
+        b.header.parents = vec![g.id()];
+        b.header.timestamp = g.header.timestamp + 1;
+        b.pow_proof = m.mine(&mut b.header).expect("the block mines");
+        let id = b.id();
+        let want = m.hasher().hash(&b.header.preimage());
+        assert_eq!(b.pow_proof.as_slice(), want.as_bytes(), "the witness is the header's digest");
+        let _ = Node::preverify_block(Some(m.hasher()), &b, false, false);
+        assert_eq!(memo_get(digest_memo(), id.as_bytes()), Some(want), "preverify remembered the checked digest under the id");
+
+        let mut forged = b.clone();
+        forged.header.timestamp += 1;
+        forged.pow_proof = want.as_bytes().to_vec(); // 32 bytes, but another header's digest
+        let fid = forged.id();
+        assert!(matches!(
+            Node::preverify_block(Some(m.hasher()), &forged, false, false),
+            Err(crate::consensus::ConsensusError::InvalidPoW)
+        ));
+        assert_eq!(memo_get(digest_memo(), fid.as_bytes()), None, "CONTROL: a refused witness is never remembered");
+
+        let mut own = b.clone();
+        own.header.timestamp += 2;
+        let pi = m.mine(&mut own.header).expect("the own block mines");
+        Node::remember_ground_digest(&own.header, &pi);
+        assert_eq!(memo_get(digest_memo(), own.id().as_bytes()), Some(m.hasher().hash(&own.header.preimage())));
+
+        let mut short = b.clone();
+        short.header.timestamp += 3;
+        Node::remember_ground_digest(&short.header, &[7u8; 31]);
+        assert_eq!(memo_get(digest_memo(), short.id().as_bytes()), None, "a witness of another length is never remembered");
     }
 }

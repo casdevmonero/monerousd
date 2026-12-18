@@ -493,6 +493,42 @@ pub enum WireMsg {
     /// keeps its tag (a node without it drops the frame, `transport.rs` `from_wire`).
     /// DIGITAL-CASH-PRIVACY-REVIEWED: the burns' nullifiers, as the Monero round already carries them; never an address or amount.
     EthPayout(Vec<u8>),
+    /// ⭐ B4-LANE (Solstice) — A KEY-GENERATION MESSAGE (`crate::frost_lane::GenMsg`): a vault member's round-1 packages, or its
+    /// round-2 packages sealed to one other member, signed by its validator key. Appended after every earlier variant.
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: a custody vault's key generation (public chain structure); every secret share is sealed to
+    /// its recipient's ML-KEM key; no user, note or amount.
+    CoinKeyGen(Vec<u8>),
+    /// ⭐ B4-SIGN (Solstice) — A SOL SIGNING ROUND (`crate::sol_payout::Round`): burns or one deposit's sweep, a blockhash, the fee, and
+    /// the members' signed FROST commitments and shares. No destination or payout amount rides in it. Appended after every variant.
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: nullifiers and a public vault's signing parts; never an address or a payout amount.
+    SolRound(Vec<u8>),
+    /// ⭐ B5-PAYOUT (Solstice) — A ZEC SIGNING ROUND (`crate::zec_payout::Round`): the burn it pays, the fee, the PCZT's digest, the
+    /// PCZT SEALED to each vault member (ML-KEM), and the members' signed FROST commitments and shares. Appended after every variant.
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: a nullifier, a fee and a digest in clear; the payout's destination and amount only inside the
+    /// sealed copies, which only the vault's members open.
+    ZecRound(Vec<u8>),
+    /// ⭐⭐ LF-6 (lane o1, 2026-12-02) — A NODE'S HIDDEN SERVICE ON OUR OWN NETWORK (`crate::peer_directory::MixServiceGossip`): its
+    /// hidden address, ML-KEM key and intro relays, signed by its node key; adopted once and re-gossiped only when new, as `Peer` is.
+    /// Appended after every earlier variant, so each keeps its wire tag (a node without it drops the frame).
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: a public node's hidden service address, KEM key and relay ids; never an IP, a user or a note.
+    MixService(Vec<u8>),
+    /// ⭐ A-F336 (lane claude-bridge, 2026-12-14) — A ZEC HAND-OVER DESTINATION ATTESTATION (`crate::zec_payout::DestNote`): a
+    /// current-row member's signed statement of the hand-over address of a replaced row's key on the current key, for that row's
+    /// members that keep no current-row package (they cannot derive it). Appended after every earlier variant, so each keeps its wire
+    /// tag (a node without it drops the frame).
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: a custody vault's own receiving address and its key rows (public vault structure); no user, note
+    /// or amount.
+    ZecDest(Vec<u8>),
+    /// ⭐ A-F334 (lane claude-bridge, 2026-12-14) — AN ETHER HAND-OVER (`crate::eth_payout::Handover`): a replaced key row's contract
+    /// paying all of its free ether, read at one finalized block, to the current row's contract, signed by the replaced row's own set.
+    /// Appended after every earlier variant, so each keeps its wire tag (a node without it drops the frame).
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: two custody vault contracts, a block number and the vault's own balance (public on Ethereum);
+    /// no user, note or burn.
+    EthHandover(Vec<u8>),
+    /// ⭐ A-F343 part 2 — the owner's ticket key, sealed to each custodian of the paying vault (`btc_payout::TicketKeyMsg`), handed
+    /// once a cash-out's release is still owed after its epoch's release hour. Appended variant — wire-compatible with older peers
+    /// (unknown variants are ignored).
+    TicketKey(Vec<u8>),
 }
 
 /// ⭐ §14 — the bundles one [`WireMsg::BundleInv`] names at most (one cell: `1 + 64 × 33 = 2,113` payload bytes).
@@ -621,6 +657,11 @@ mod tests {
             WireMsg::BundleInv(vec![1u8; 34]),
             WireMsg::ClueDigest(vec![2u8; 2048]),
             WireMsg::EthPayout(vec![3u8; 64]),
+            WireMsg::CoinKeyGen(vec![4u8; 64]),
+            WireMsg::SolRound(vec![5u8; 64]),
+            WireMsg::ZecRound(vec![6u8; 64]),
+            WireMsg::ZecDest(vec![7u8; 64]),
+            WireMsg::EthHandover(vec![8u8; 64]),
         ] {
             let bytes = m.to_wire();
             assert!(!bytes.is_empty());
@@ -718,10 +759,44 @@ pub struct LedgerRecord {
 }
 
 impl LedgerRecord {
+    fn wire_fields(&self) -> [&[u8]; 6] {
+        [&self.notes, &self.targets, &self.oli_tags, &self.nf_tags, &self.letters, &self.cover_key]
+    }
+
+    /// Record address and each length-prefixed field in encoder order.
+    pub fn encoded_len(&self) -> usize {
+        self.wire_fields().iter().fold(8usize, |bytes, field|
+            bytes.saturating_add(4).saturating_add(field.len()))
+    }
+
     /// §20.2 — the carried cover key, when the page carries one (32 B); `None` otherwise.
     #[must_use]
     pub fn key(&self) -> Option<crate::cover::CoverKey> {
-        self.cover_key.as_slice().try_into().ok()
+        if self.cover_key.len() < 32 || (self.cover_key.len() - 32) % 2 != 0 {
+            return None;
+        }
+        self.cover_key[..32].try_into().ok()
+    }
+
+    /// ⭐ B6 piece 1 — the record's REFUSED SLOTS, carried after its key (2 B each, LE): the units of its committed payload the
+    /// graft door found unjustified, read as the empty leaf (`Node::leaves_of_fronts`). Empty on every honest record.
+    #[must_use]
+    pub fn refused(&self) -> Vec<u16> {
+        if self.key().is_none() {
+            return Vec::new();
+        }
+        self.cover_key[32..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    /// The record with its refused slots carried after its key (a record without a key carries none).
+    #[must_use]
+    pub fn with_refused(mut self, refused: &[u16]) -> Self {
+        if self.cover_key.len() == 32 {
+            for r in refused {
+                self.cover_key.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+        self
     }
 
     /// THE ONE constructor every page-builder uses (private letters column ⇒ no struct literal outside this
@@ -755,21 +830,14 @@ impl LedgerRecord {
 /// be updated in lockstep with the parser — the exact drift shape that has cost this codebase a payment more
 /// than once, so there is now one definition and no second place to forget.
 ///
-/// Each entry writes the record address as 8 little-endian bytes, then each of the four payload fields in a
-/// fixed order (notes, targets, locator tags, nullifier tags) as a 4-byte little-endian length followed by
+/// Each entry writes the record address as 8 little-endian bytes, then each of the six payload fields in a
+/// fixed order (notes, targets, locator tags, nullifier tags, letters, cover data) as a 4-byte little-endian length followed by
 /// that many bytes. Every field is length-prefixed, so a reader that stops early stops CLEANLY.
 pub fn encode_ledger_page(entries: &[LedgerRecord]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for e in entries {
         out.extend_from_slice(&e.rid.to_le_bytes());
-        for field in [
-            &e.notes,
-            &e.targets,
-            &e.oli_tags,
-            &e.nf_tags,
-            &e.letters,
-            &e.cover_key,
-        ] {
+        for field in e.wire_fields() {
             out.extend_from_slice(&(field.len() as u32).to_le_bytes());
             out.extend_from_slice(field);
         }
@@ -972,6 +1040,7 @@ mod ledger_page_tests {
             },
         ];
         let wire = encode_ledger_page(&entries);
+        assert_eq!(entries.iter().map(LedgerRecord::encoded_len).sum::<usize>(), wire.len());
         let back = decode_ledger_page(&wire);
         assert_eq!(back.len(), 2, "both entries must survive the round trip");
         for (a, b) in entries.iter().zip(back.iter()) {
@@ -1261,6 +1330,90 @@ pub const DA_CHUNK_REQ_KIND: u8 = 10;
 
 /// The answer's magic, so a page of one kind can never be read as another.
 pub const DA_CHUNK_RESP_MAGIC: &[u8; 7] = b"DACHUNK";
+/// ⭐ PERFECT-CHAIN B6 piece 3/4 (docs/PERFECT-CHAIN-B6-DA-WHIR-DEEP-AUDIT-20261123.md, layer 9) — a RANGE of a record's codeword
+/// rows, the ask a reconstructing node sends each peer: `[34][addr u64 LE][from u32 LE][count u16 LE]` (15 bytes, constant).
+/// Selector-independent like the record pages: the range a node asks is a page of the codeword, never which note it wants.
+pub const DA_ROWS_REQ_KIND: u8 = 34;
+/// The rows answer's magic.
+pub const DA_ROWS_RESP_MAGIC: &[u8; 7] = b"DAROWS1";
+
+#[must_use]
+pub fn encode_da_rows_req(addr: u64, from: u32, count: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(15);
+    out.push(DA_ROWS_REQ_KIND);
+    out.extend_from_slice(&addr.to_le_bytes());
+    out.extend_from_slice(&from.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out
+}
+
+#[must_use]
+pub fn decode_da_rows_req(b: &[u8]) -> Option<(u64, u32, u16)> {
+    if b.len() != 15 || b[0] != DA_ROWS_REQ_KIND {
+        return None;
+    }
+    Some((u64::from_le_bytes(b[1..9].try_into().ok()?), u32::from_le_bytes(b[9..13].try_into().ok()?), u16::from_le_bytes(b[13..15].try_into().ok()?)))
+}
+
+/// `DAROWS1 ‖ [addr u64][key_len u8 (0|32)][key][n u16] ‖ n × ([index u32][len u32][opening])`. The cover key rides beside the
+/// rows on this node-to-node route as it rides beside the reals on every record page (§20.2); the root is never in the frame
+/// (the asker checks every row against the header root its own accepted block committed).
+#[must_use]
+pub fn encode_da_rows_resp(addr: u64, key: Option<crate::cover::CoverKey>, rows: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(DA_ROWS_RESP_MAGIC);
+    out.extend_from_slice(&addr.to_le_bytes());
+    match key {
+        Some(k) => {
+            out.push(32);
+            out.extend_from_slice(&k);
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(rows.len() as u16).to_le_bytes());
+    for (i, r) in rows {
+        out.extend_from_slice(&(*i as u32).to_le_bytes());
+        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        out.extend_from_slice(r);
+    }
+    out
+}
+
+/// Inverse of [`encode_da_rows_resp`]; every length checked against what remains, `None` on any other shape.
+#[must_use]
+#[allow(clippy::type_complexity)]
+pub fn decode_da_rows_resp(b: &[u8]) -> Option<(u64, Option<crate::cover::CoverKey>, Vec<(usize, Vec<u8>)>)> {
+    let m = DA_ROWS_RESP_MAGIC.len();
+    if b.len() < m + 8 + 1 + 2 || &b[..m] != DA_ROWS_RESP_MAGIC.as_slice() {
+        return None;
+    }
+    let mut j = m;
+    let addr = u64::from_le_bytes(b[j..j + 8].try_into().ok()?);
+    j += 8;
+    let kl = b[j] as usize;
+    j += 1;
+    let key = match kl {
+        0 => None,
+        32 => {
+            let k: crate::cover::CoverKey = b.get(j..j + 32)?.try_into().ok()?;
+            j += 32;
+            Some(k)
+        }
+        _ => return None,
+    };
+    let n = u16::from_le_bytes(b.get(j..j + 2)?.try_into().ok()?) as usize;
+    j += 2;
+    let mut rows = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        let i = u32::from_le_bytes(b.get(j..j + 4)?.try_into().ok()?) as usize;
+        let len = u32::from_le_bytes(b.get(j + 4..j + 8)?.try_into().ok()?) as usize;
+        j += 8;
+        rows.push((i, b.get(j..j + len)?.to_vec()));
+        j += len;
+    }
+    (j == b.len()).then_some((addr, key, rows))
+}
+
 
 /// `[10][addr u64 LE][index u32 LE]` — 13 bytes, constant, independent of the record's size.
 #[must_use]

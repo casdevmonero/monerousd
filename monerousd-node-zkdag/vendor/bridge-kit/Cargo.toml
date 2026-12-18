@@ -1,0 +1,21 @@
+[package]
+name = "bridge-kit-v76"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+description = "A-F212 restore half P2 (A-F237, A-F238): the bridge release's absence carrier, frozen, so an upgraded wallet makes the carry kit the bridge wallet would have made, and every party pads the bridge end to one span close."
+
+[lib]
+name = "bridge_kit_v76"
+
+[dependencies]
+usdm-agg = { path = "../Plonky3-v76/usdm-agg", package = "usdm-agg-v76" }
+usdm-decider = { path = "../Plonky3-v76/usdm-decider", package = "usdm-decider-v76" }
+p3-field = { path = "../Plonky3-v76/field", package = "p3-field-v76" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+
+[dev-dependencies]
+blake3 = "1"
+bridge-carry-v76 = { path = "../bridge-carry" }

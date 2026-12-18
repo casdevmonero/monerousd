@@ -189,15 +189,34 @@ pub fn encode_segwit(hrp: &str, witver: u8, program: &[u8]) -> String {
 /// `bcrt` addresses; absent that, it follows the MonerousD network exactly as before (a testnet chain bridges
 /// Bitcoin testnet4, mainnet bridges mainnet), so a launch flips ONE switch.
 pub fn btc_net() -> crate::btc_tx::BtcNet {
-    match std::env::var("MONEROUSD_BTC_NET").as_deref() {
+    match crate::penv::var("MONEROUSD_BTC_NET").as_deref() {
         Ok("regtest") => return crate::btc_tx::BtcNet::Regtest,
         Ok("testnet") | Ok("testnet4") | Ok("test") => return crate::btc_tx::BtcNet::Testnet,
         Ok("mainnet") | Ok("main") => return crate::btc_tx::BtcNet::Mainnet,
         _ => {}
     }
-    match std::env::var("MONEROUSD_NET").as_deref() {
+    match crate::penv::var("MONEROUSD_NET").as_deref() {
         Ok("testnet") | Ok("test") | Ok("regtest") => crate::btc_tx::BtcNet::Testnet,
         _ => crate::btc_tx::BtcNet::Mainnet,
+    }
+}
+
+/// ⭐ USDM-ANY-COIN (Codex REVIEW 2026-12-13): the Zcash network this node pays on — `MONEROUSD_ZEC_NET` (the rigs name their zebrad's,
+/// as they pass `--network` to zec-light), else the chain's own `MONEROUSD_NET`, like [`btc_net`]. A destination on another network
+/// is refused by name at [`redeem_dest`] (a mainnet `u1…` on a testnet node would burn USDm into a payout no lane can make).
+#[must_use]
+pub fn zec_net() -> zcash_protocol::consensus::NetworkType {
+    use zcash_protocol::consensus::NetworkType;
+    match crate::penv::var("MONEROUSD_ZEC_NET").as_deref() {
+        Ok("regtest") => return NetworkType::Regtest,
+        Ok("testnet") | Ok("test") => return NetworkType::Test,
+        Ok("mainnet") | Ok("main") => return NetworkType::Main,
+        _ => {}
+    }
+    match crate::penv::var("MONEROUSD_NET").as_deref() {
+        Ok("regtest") => NetworkType::Regtest,
+        Ok("testnet") | Ok("test") => NetworkType::Test,
+        _ => NetworkType::Main,
     }
 }
 
@@ -370,7 +389,7 @@ pub struct CharterMember {
 /// EMPTY always and says so once if the env is still set, so an operator with it in a launch script learns
 /// why nothing is being seated from it.
 pub fn charter_members_from_env() -> Vec<CharterMember> {
-    if !std::env::var("MONEROUSD_CHARTER_QUORUM").unwrap_or_default().trim().is_empty() {
+    if !crate::penv::var("MONEROUSD_CHARTER_QUORUM").unwrap_or_default().trim().is_empty() {
         eprintln!(
             "[charter] ⛔ MONEROUSD_CHARTER_QUORUM is set and IGNORED — a charter read from the \
              environment is LOCAL state, and two nodes with different env disagree about who may \
@@ -560,16 +579,68 @@ pub fn monero_wallet_from_key(key: &[u8; 32], net_byte: u8) -> ([u8; 32], [u8; 3
 /// `mainnet` | `regtest` (a regtest daemon uses mainnet address bytes) → 18 ("4…"), `stagenet` → 24 ("5…"),
 /// `testnet` → 53 ("9…"); unset, it follows `MONEROUSD_NET` (testnet → 53, else 18).
 pub fn xmr_net_byte() -> u8 {
-    match std::env::var("MONEROUSD_XMR_NET").as_deref() {
+    match crate::penv::var("MONEROUSD_XMR_NET").as_deref() {
         Ok("mainnet") | Ok("main") | Ok("regtest") => return 18,
         Ok("stagenet") | Ok("stage") => return 24,
         Ok("testnet") | Ok("test") => return 53,
         _ => {}
     }
-    match std::env::var("MONEROUSD_NET").as_deref() {
+    match crate::penv::var("MONEROUSD_NET").as_deref() {
         Ok("testnet") | Ok("test") | Ok("regtest") => 53,
         Ok("stagenet") => 24,
         _ => 18,
+    }
+}
+
+/// A cash-out destination the custody can pay on THIS node's networks: a Bitcoin address on [`btc_net`], a Monero address on
+/// [`xmr_net_byte`], or the address of a coin the bridge holds as a coin only (Ether, SOL, a Zcash unified address with an Orchard
+/// receiver), recognised by the coin table's own rule (`bridge_assets::AddressKind::claims`). A coin-only destination pays a burn
+/// of that coin's own note, never a USDm cash-out (no USDm is minted against it); the door decides that by the burn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedeemDest {
+    Bitcoin,
+    Monero,
+    Ethereum,
+    Solana,
+    Zcash,
+}
+
+/// ⭐ ONE DECIDER (DB-121, A-F241; lane speed5-tests, 2026-12-09) — can the reserve's custody pay `address` on this node's own
+/// networks? `Ok` names the chain; `Err` is the door's refusal code. The node's `/peg_out_execute` door and the wallet's cash-out
+/// plan both call this, so a destination the door would refuse for ever is refused at the plan, before any piece is set aside.
+/// MEASURED why (ui-live-btc-exit quick proof, 677d3001b and 229ba597b, 12-09): the wallet staged a redeem to a regtest `bcrt`
+/// address on a testnet node (its plan checked only that the address parses); the door answered
+/// REDEEM_TO_OTHER_BITCOIN_NETWORK, and the piece retried behind a 60 s, then 120 s backoff for ever with the USDm set aside.
+/// Reads only the address and this process's network settings; moves nothing.
+pub fn redeem_dest(address: &str) -> Result<RedeemDest, &'static str> {
+    let a = address.trim();
+    match crate::btc_tx::script_pubkey_for_address(a) {
+        Some((net, _)) if net == btc_net() => Ok(RedeemDest::Bitcoin),
+        Some(_) => Err("BAD_REQUEST:REDEEM_TO_OTHER_BITCOIN_NETWORK"),
+        None => match xmr_address_net(a) {
+            Some(net) if net == xmr_net_byte() => Ok(RedeemDest::Monero),
+            Some(_) => Err("BAD_REQUEST:REDEEM_TO_OTHER_MONERO_NETWORK"),
+            // ⭐ COIN TAKE-HOME (lane claude-bridge, 2026-12-13): the coin-only kinds, by the coin table's own rule. READ why: the
+            // wallet's "Take home" of an Ether, SOL or Zcash coin posts the coin's own address, and this decider answered UNPAYABLE
+            // for each, so their payout lanes were unreachable from any wallet.
+            None => {
+                use crate::bridge_assets::AddressKind;
+                // a Zcash unified address states its network (ZIP 316's HRP): one on another network than this node's is refused
+                // by name, as Bitcoin's and Monero's are (Codex REVIEW 2026-12-13)
+                if AddressKind::Zcash.claims(a) {
+                    use zcash_address::unified::Encoding as _;
+                    return match zcash_address::unified::Address::decode(a) {
+                        Ok((net, ..)) if net == zec_net() => Ok(RedeemDest::Zcash),
+                        _ => Err("BAD_REQUEST:REDEEM_TO_OTHER_ZCASH_NETWORK"),
+                    };
+                }
+                [(AddressKind::Ethereum, RedeemDest::Ethereum), (AddressKind::Solana, RedeemDest::Solana), (AddressKind::Zcash, RedeemDest::Zcash)]
+                    .into_iter()
+                    .find(|(k, _)| k.claims(a))
+                    .map(|(_, d)| d)
+                    .ok_or("BAD_REQUEST:REDEEM_TO_UNPAYABLE")
+            }
+        },
     }
 }
 
@@ -797,6 +868,27 @@ mod tests {
     use super::*;
     use crate::hash::Hash32;
     use crate::pqauth::mint_attest_msg;
+
+    /// ⭐ ONE DECIDER (DB-121, A-F241; 12-09) — `redeem_dest` pays a Bitcoin address only on this node's network and names every
+    /// other case by the door's own code: another Bitcoin network, text that is no address. RED PLAN: drop the `net == btc_net()`
+    /// guard and the other-network address is accepted.
+    #[test]
+    fn redeem_dest_pays_only_this_nodes_bitcoin_network_and_names_every_refusal() {
+        let (x, _) = crate::btc_tx::vault_single_key_output(&[0x5D; 32]).expect("a key"); // CLASSICAL-CRYPTO-EXEMPT: a Bitcoin address fixture (bridge endpoint)
+        let own = crate::btc_tx::reserve_address(btc_hrp(), &x);
+        assert_eq!(redeem_dest(&own), Ok(RedeemDest::Bitcoin), "this node's own network is payable");
+        assert_eq!(redeem_dest(&format!("  {own} ")), Ok(RedeemDest::Bitcoin), "surrounding space is not part of the address");
+        for hrp in ["bc", "tb", "bcrt"].into_iter().filter(|h| *h != btc_hrp()) {
+            let other = crate::btc_tx::reserve_address(hrp, &x);
+            assert_eq!(redeem_dest(&other), Err("BAD_REQUEST:REDEEM_TO_OTHER_BITCOIN_NETWORK"), "⛔ a {hrp} address was payable on a {} node", btc_hrp());
+        }
+        assert_eq!(redeem_dest("None"), Err("BAD_REQUEST:REDEEM_TO_UNPAYABLE"), "text that is no address is unpayable");
+        // ⭐ COIN TAKE-HOME (lane claude-bridge, 2026-12-13): the coin-only kinds are named, each by the coin table's own rule
+        assert_eq!(redeem_dest(&format!("0x{}", "ab".repeat(20))), Ok(RedeemDest::Ethereum), "an Ethereum account is the ether lane's");
+        assert_eq!(redeem_dest(&bs58::encode([9u8; 32]).into_string()), Ok(RedeemDest::Solana), "a 32-byte Base58 account is the SOL lane's");
+        assert_eq!(redeem_dest(&format!("0x{}", "ab".repeat(19))), Err("BAD_REQUEST:REDEEM_TO_UNPAYABLE"), "a short hex string is no account");
+        assert_eq!(redeem_dest(&own), Ok(RedeemDest::Bitcoin), "a Bitcoin address is still Bitcoin's, never read as another kind");
+    }
     use crate::psm::{authorize_mint, BondQuorum, MintOutcome, MintRequest};
     use crate::solvency::{SolvencyProof, SolvencyVerifier};
     use crate::validator::ValidatorSet;

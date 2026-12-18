@@ -83,6 +83,17 @@ impl Node {
             synced: None,
             last_served_block: Vec::new(),
             da_mem: std::collections::BTreeMap::new(),
+            da_refused_mem: std::collections::BTreeMap::new(),
+            pending_page_refused: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            da_custody_mem: std::collections::BTreeMap::new(),
+            da_custody_order: std::collections::VecDeque::new(),
+            da_rebuild_mem: std::collections::BTreeMap::new(),
+            da_custody_want: std::collections::BTreeMap::new(),
+            part_wait: std::collections::VecDeque::new(),
+            part_wait_overflow: Vec::new(),
+            part_early: std::collections::VecDeque::new(),
+            own_onion: None,
+            oli_forward: std::collections::VecDeque::new(),
             da_wanted: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             // ⛔⛔⛔ THE CURSOR'S FLOOR IS 1 — ORDINAL 0 IS GENESIS AND OWES NO SIDECAR, EVER.
             //
@@ -110,6 +121,7 @@ impl Node {
             wanted_ladder: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             own_validator_id: None,
             da_tags_mem: std::collections::BTreeMap::new(),
+            da_pair_lane_tags: std::collections::BTreeMap::new(),
             da_targets_mem: std::collections::HashMap::new(),
             da_ord_mem: std::collections::HashMap::new(),
             da_leafstart_mem: std::collections::HashMap::new(),
@@ -135,7 +147,24 @@ impl Node {
             pending_equivocations: Vec::new(),
             pooled_votes: std::collections::BTreeMap::new(),
             deferred_votes: std::collections::BTreeMap::new(),
+            roster_tally: crate::roster_attest_tx::RosterTally::default(),
+            certified_rosters: std::collections::BTreeMap::new(),
+            roster_attested: 0,
+            certified_ring: std::collections::VecDeque::new(),
+            certs_pooled: std::collections::BTreeSet::new(),
+            certs_held: std::collections::BTreeMap::new(),
+            cert_tags: std::collections::HashMap::new(),
+            own_lock_wants: std::collections::VecDeque::new(),
+            own_locks_kept: std::collections::VecDeque::new(),
+            watched_notes: std::collections::BTreeMap::new(),
+            carried_statements: std::collections::VecDeque::new(),
+            fin_ahead_certs: Vec::new(),
+            fin_ahead_statements: std::collections::HashSet::new(),
+            cert_out0: std::collections::HashMap::new(),
             fold_landing_blue: None,
+            fold_step_reds: std::collections::HashSet::new(),
+            fold_red_now: false,
+            fold_sat_due: None,
             pending_credit_justifiers: Vec::new(),
             account_buckets: std::collections::HashMap::new(),
             payment_receipts: Vec::new(),
@@ -149,7 +178,17 @@ impl Node {
             targets_claimed_total: 0,
             inflight_tx_ids: Vec::new(),
             agg_held: std::collections::HashMap::new(),
+            pad_secrets: std::collections::HashMap::new(),
+            pad_epoch: u64::MAX,
+            pad_made_ms: std::collections::HashMap::new(),
+            pad_weight: 0,
+            pad_held: 0,
+            pending_tie_lane: None,
+            pad_shape_ring: std::collections::VecDeque::new(),
+            pad_statement_ring: std::collections::VecDeque::new(),
+            hub_locks: std::collections::VecDeque::new(),
             agg_bundles: Vec::new(),
+            agg_market_jobs: Vec::new(),
             bundle_worker: false,
             wanted_record_ids: std::collections::BTreeSet::new(),
             wanted_block_slots: [None; crate::protocol::TX_REQ_FIXED_COUNT],
@@ -159,7 +198,15 @@ impl Node {
             fold_chain_tip: None,
             deep_fork_sweep_n: 0,
             outside_dag_since: std::collections::HashMap::new(),
+            unplaced_row_since: std::collections::HashMap::new(),
+            unplaced_row_cursor: 0,
             da_sample_pending: std::collections::BTreeMap::new(),
+            canon_index_records: std::collections::VecDeque::new(),
+            pre_solstice_rows: std::collections::HashSet::new(),
+            pair_history: Default::default(),
+            da_pair_rows: std::collections::BTreeMap::new(),
+            pre_solstice_end: None,
+            carried_nfs: std::collections::BTreeSet::new(),
             chain_cert: usdm_decider::whole_chain_cert::WholeChainCert::new(),
             certified_blue_work: 0,
             spine_stale: false,
@@ -170,8 +217,13 @@ impl Node {
             fold_waits: 0,
             fold_wait_on: None,
             fold_wait_since_len: 0,
+            fold_wait_why: "",
+            fold_wait_none: 0,
             fold_no_progress_passes: 0,
             fold_progress_since_len: 0,
+            root_warm_gate: false,
+            root_warmed: (std::collections::HashSet::new(), std::collections::VecDeque::new()),
+            root_warm_wanted: Vec::new(),
             da_want_stall_passes: 0,
             record_ask_nonce: std::sync::atomic::AtomicU64::new(0),
             da_want_fingerprint: 0,
@@ -210,6 +262,7 @@ impl Node {
             #[cfg(test)]
             band_autoprove_for_test: false,
             mesh_size_override_for_test: None,
+            record_budget_mb: crate::penv::var("MONEROUSD_RECORD_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()),
             #[cfg(test)]
             template_double_for_test: false,
             #[cfg(test)]
@@ -281,14 +334,41 @@ impl Node {
             //
             // Same shape as `unspent_note_root` below, which already seeds from `process_network_id()`.
             nf_unspent_acc: Self::nf_unspent_acc_genesis(),
-            canon_c: crate::canon_chain::genesis(),
-            canon_recent: crate::canon_chain::CanonRecent::default(),
+            // ⭐ B1b: under the switch every chain begins with its idle genesis epoch (`canon_chain::genesis_epoch`), so the
+            // fold's first real record is index EPOCH and a carrier's first claim exists from it on
+            canon_c: if crate::canon_chain::canon_live() {
+                crate::canon_chain::genesis_epoch().last().map_or_else(crate::canon_chain::genesis, |e| e.1)
+            } else {
+                crate::canon_chain::genesis()
+            },
+            canon_recent: if crate::canon_chain::canon_live() { crate::canon_chain::CanonRecent::genesis() } else { crate::canon_chain::CanonRecent::default() },
+            succinct: {
+                // ⭐ SOLSTICE V2-g: the block door's object-tags check, installed with the node's first state
+                let _ = crate::consensus::SOLSTICE_OBJECTS_CHECK.set(crate::node::solstice_objects_holds);
+                crate::node::objects::span_proof_tx::Succinct::at_genesis()
+            },
+            canon_imt: usdm_agg::epoch_imt::EpochImt::new(),
+            succinct_shards: crate::canon_chain::ShardMap::default(),
+            combined: crate::node::objects::span_proof_tx::CombinedEpoch::at_genesis(),
+            fold_step_epoch_payers: 0,
+            span_prover: crate::node::span_prover::SpanProver::default(),
+            own_recent: std::collections::VecDeque::new(),
+            span_merger: crate::node::span_prover::SpanMerger::default(),
+            subnet_merge: crate::node::span_prover::SubnetMerge::default(),
+            take_ring: crate::canon_chain::ShardMap::default(),
             canon_missing: 0,
-            canon_index: 0,
+            canon_index: if crate::canon_chain::canon_live() { crate::canon_chain::genesis_epoch().len() as u64 } else { 0 },
+            canon_k: crate::canon_chain::GENESIS_K,
+            canon_shards: crate::canon_chain::ShardMap::default(),
+            canon_shard_provers: crate::canon_chain::ShardMap::default(),
             canon_decoy_seq: 0,
             canon_fill: None,
             canon_rewind: std::collections::VecDeque::new(),
+            canon_prefix: std::collections::VecDeque::new(),
             canon_saved_top: std::sync::Arc::new(crate::canon_chain::CanonSaved::default()),
+            canon_shard_saved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            canon_shard_fills: crate::canon_chain::ShardMap::default(),
+            canon_shard_takes: crate::canon_chain::ShardMap::default(),
             canon_resume_rewind: None,
             work_final: None,
             floor_final: None,
@@ -298,10 +378,15 @@ impl Node {
             canon_held_wrappers: Vec::new(),
             release_book: std::collections::BTreeMap::new(),
             release_own_pending: Vec::new(),
+            release_kept: Vec::new(),
+            release_kept_fold: Vec::new(),
+            release_kept_unread: false,
+            deposit_keys_booked: Vec::new(),
+            payout_gaps: 0,
 
             // Deterministic genesis seed for the confidential real-spend-blob accumulator (same on every node).
             // Early-chain residual: until the first real spend folds in, this is a known constant, so a zero-spend
-            // block before ANY spend is still recomputable — negligible in steady state (documented follow-on).
+            // block before ANY spend is still recomputable; from the first real spend on, the accumulator holds it and is not.
             nf_cover_conf_acc: *Hash32::hash(b"MUSD-nf-cover-conf-acc-genesis-v1").as_bytes(),
             nf_conf_advances: 0,
             // 150% over-collateralization (the Buy-USDm reserve default); the LIVE governance ratio still gates
@@ -325,14 +410,16 @@ impl Node {
             defi_intake: std::collections::VecDeque::new(),
             reserve_solvency_hold: false,
             xmr_reserve_solvency_hold: false,
+            coin_reserve_solvency_holds: std::collections::BTreeMap::new(),
             custody_leaf_ring: std::collections::VecDeque::new(),
             xmr_custody_ring: std::collections::VecDeque::new(),
             custodian_opening_history: std::collections::VecDeque::new(),
-            xmr_opening_history: std::collections::VecDeque::new(),
+            wrapped_opening_history: Default::default(),
             // §BR-3 17.6: the stakers' pool paid-out opening starts at the public genesis (zero under its genesis blind)
             custodian_paid_seal: super::seal_paid(0, crate::peg::GENESIS_STAKE_PAID_BLIND),
             custodian_paid_history: std::collections::VecDeque::new(),
             epoch_seed_shares: std::collections::BTreeMap::new(),
+            epoch_dealt_seeds: std::collections::BTreeMap::new(),
             unapplied_shell_floor: None,
             unapplied_shell_ceiling: 0,
             unapplied_shell_count: 0,
@@ -360,6 +447,8 @@ impl Node {
                 crate::peg::XMR_PEG_ASSET_ID,
                 genesis_opening_seal(crate::peg::XMR_PEG_ASSET_ID),
             )]),
+            twin_ctx: None,
+            acting_vault: None,
             pool_openings: std::collections::HashMap::new(),
             pool_close_openings: std::collections::HashMap::new(),
             liquidation_book: std::collections::BTreeMap::new(),
@@ -370,6 +459,8 @@ impl Node {
             rebalance_relayed: std::collections::VecDeque::new(),
             vault_key_coin_view: None,
             xmr_reserve_whole: None,
+            replaced_coin_view: std::collections::BTreeMap::new(),
+            xmr_custody_wallet_lost: None,
             theft_repay_book: std::collections::BTreeMap::new(),
             pot_book: std::collections::BTreeMap::new(),
             unit_close_book: std::collections::BTreeMap::new(),
@@ -519,7 +610,7 @@ impl Node {
     /// without a carrying block (a late clue, the fold's unbond release) are not in any block and are not re-derived here.
     /// Returns `(records re-tagged, tags filed, window blocks refused)`.
     /// DIGITAL-CASH-PRIVACY-REVIEWED: counts only in the log line; tags are written beside records this node holds.
-    pub(crate) fn restore_tags_from_block_window(&mut self) -> (usize, usize, usize) {
+    pub fn restore_tags_from_block_window(&mut self) -> (usize, usize, usize) {
         // ⛔ G1 (lane b 2026-10-24): every block this node HOLDS — its DAG and the window's bodies the DAG never held (a
         // joiner's fold-span bodies of the adopted past, now left out of the restored DAG as the live process leaves them).
         // Walking the DAG alone dropped their records' tags across the restart (joiner restart census `da_tags_mem` 66,560 →
@@ -534,11 +625,12 @@ impl Node {
             if !self.da_ord_mem.contains_key(&seq) {
                 continue; // not folded: the record loop files its tags when it folds
             }
-            let Some(blk) = self.block_window.get(&id) else { continue };
+            let Some(blk) = self.block_window.locator_block(&id) else { continue };
             let Some(carried) = Self::window_block_carried_tags(&blk, &id) else {
                 refused += 1;
                 continue;
             };
+            tags += self.restore_bound_pair_row(seq, &id, &blk);
             if carried.is_empty() {
                 continue;
             }
@@ -550,6 +642,191 @@ impl Node {
         eprintln!(
             "[resume] OLI locator tags re-derived from the block window: {tags} tag(s) on {records} record(s), {refused} window \
              block(s) refused (not the DAG's id or not their header's tag root)"
+        ); // DIGITAL-CASH-PRIVACY-REVIEWED: counts only.
+        (records, tags, refused)
+    }
+
+    /// Restore a change locator only from the locally held body. A page can
+    /// complete the address mapping but supplies no pair bytes or authority.
+    /// A join can learn the ordinal before the live body enters the window.
+    /// Use the bounded body resolver first, retaining stripped window rows.
+    // All three inputs can arrive in any order. A record and its ordinal
+    // must still name each other and the same local DAG block on every retry.
+    fn local_pair_block(&self, seq: u64) -> Option<Hash32> {
+        if !crate::canon_chain::canon_live() { return None; }
+        let ord = self.da_ord_mem.get(&seq)?;
+        if self.da_ord_rev_mem.get(ord) != Some(&seq) { return None; }
+        let id = self.block_for_record_addr(seq)?;
+        (self.record_addr_for_block(&id) == Some(seq)).then_some(id)
+    }
+
+    /// Pick a missing compact row from public history, independent of wallets.
+    /// The descending cursor is a scheduling hint. Recheck the current mapping
+    /// even after a rewind. A restart just begins at the most recent record.
+    pub fn next_pair_body(&self, cursor: &mut Option<u64>) -> Option<(Hash32, Option<Vec<u8>>)> {
+        if !crate::canon_chain::canon_live() { return None; }
+        let top = self.da_record_ordinal_top().checked_sub(1)?;
+        let span = (crate::canon_chain::CANON_RECENT_RECORDS + crate::canon_chain::CANON_SERVE_MARGIN) as u64;
+        let floor = top.saturating_sub(span.saturating_sub(1));
+        let mut ord = cursor.filter(|p| (floor..=top).contains(p)).unwrap_or(top);
+        // Cap both local work and the number of bodies requested. An
+        // unavailable block cannot monopolize the next turn.
+        for _ in 0..16 {
+            *cursor = ord.checked_sub(1).filter(|p| *p >= floor);
+            if let Some(seq) = self.da_ord_rev_mem.get(&ord).copied() {
+                if !self.da_pair_rows.contains_key(&seq) && self.da_ord_mem.get(&seq) == Some(&ord) {
+                    if let Some(id) = self.local_pair_block(seq) {
+                        if self.dag().get(&id).is_some_and(|b| {
+                            b.header.pair_notes_root != Hash32::default()
+                                && b.header.pair_notes_root != crate::cover::pair_notes_root_of(&[])
+                        }) {
+                            // A retained local body can validate a single
+                            // lane even after a peer drops the block proofs.
+                            // A header alone must still obtain the full body.
+                            if self.pair_source(&id).is_some_and(|b| {
+                                b.header.solstice_parts <= 1 && b.pair_notes.is_empty()
+                                    && Self::window_block_carried_tags(&b, &id).is_some()
+                                    && Self::pair_leaf_fronts_of(&b).is_some()
+                            }) {
+                                return Some((id, Some(crate::node::part_fetch::ask(&id.0, 0))));
+                            }
+                            if self.holds_only_a_shell(&id) {
+                                return Some((id, None));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(next) = *cursor else { break };
+            ord = next;
+        }
+        None
+    }
+
+    // A verified body can arrive after the main row and the fold. Repair
+    // only its derived lookup, even when the shell no longer needs replay.
+    // No body is retained and the row expires with the main record.
+    pub(super) fn restore_arriving_pair_row(&mut self, id: &Hash32, blk: &Block) {
+        if blk.pair_notes.is_empty() || !crate::canon_chain::canon_live() { return; }
+        let Some(seq) = self.record_addr_for_block(id) else { return };
+        if self.local_pair_block(seq).as_ref() != Some(id)
+            || Self::window_block_carried_tags(blk, id).is_none() { return; }
+        self.restore_bound_pair_row(seq, id, blk);
+    }
+
+    fn pair_source(&self, id: &Hash32) -> Option<Block> {
+        match self.full_block_by_id(id) {
+            Some(b) if !b.pair_notes.is_empty() => Some(b),
+            stripped => self.block_window.locator_block(id).or(stripped),
+        }
+    }
+
+    pub(super) fn restore_local_pair_row(&mut self, seq: u64) {
+        let Some(id) = self.local_pair_block(seq) else { return };
+        let Some(mut blk) = self.pair_source(&id) else { return };
+        // A single verified lane may have arrived independently. Reassemble
+        // only a local copy. The main tags, pair root and the block's actual
+        // candidate leaves still determine whether anything is indexed.
+        if blk.pair_notes.is_empty() && blk.header.solstice_parts <= 1 {
+            let Some(lane) = self.part_lane_held(&id, 0) else { return };
+            blk.pair_notes = lane;
+        }
+        if Self::window_block_carried_tags(&blk, &id).is_some() {
+            self.restore_bound_pair_row(seq, &id, &blk);
+        }
+    }
+
+    /// Join and restart keep the locator and its payload together. Both callers
+    /// checked the local body ID and main tag root. Check each held lane against
+    /// its header and derive candidate leaves before indexing. The payload is
+    /// pruned with its main row. Repeated reads cannot shrink a fuller cache.
+    fn restore_bound_pair_row(&mut self, seq: u64, id: &Hash32, blk: &Block) -> usize {
+        if !crate::canon_chain::canon_live() || blk.pair_notes.is_empty() { return 0; }
+        let pair_bound = if crate::block::wide_lanes(blk) {
+            crate::block::wide_lane_root(crate::block::WIDE_PAIR, &crate::block::lane_sidecars(&blk.header)) == blk.header.pair_notes_root
+                && crate::block::held_part_list(blk).iter().all(|&j| {
+                    crate::block::sidecar_holds(&blk.header, j, crate::block::carried_path(blk, j), &crate::block::part_sidecar_digest(blk, j))
+                })
+        } else {
+            crate::cover::pair_notes_root_of(&blk.pair_notes) == blk.header.pair_notes_root
+        };
+        if !pair_bound { return 0; }
+        let fronts = Self::pair_leaf_fronts_of(blk);
+        let parts = crate::block::held_part_list(blk);
+        if !self.da_pair_rows.contains_key(&seq) {
+            self.keep_pair_rows(seq, id, &blk.pair_notes, &parts);
+        }
+        self.file_folded_pair_tags(id, &blk.pair_notes, &parts, fronts.as_ref())
+    }
+
+    /// Canonical fold, join and restart keep the header-bound row for the
+    /// lifetime of its main record. Only a derived leaf can make a slot
+    /// discoverable. A later window read can index the row once the part
+    /// builder succeeds, without creating another copy of the note.
+    pub(super) fn file_folded_pair_tags(
+        &mut self,
+        id: &Hash32,
+        pair_notes: &[u8],
+        parts: &[usize],
+        fronts: Option<&std::collections::HashSet<[u8; 32]>>,
+    ) -> usize {
+        let Some(fronts) = fronts else { return 0 };
+        self.file_pair_lanes_of(id, pair_notes, parts, Some(fronts))
+    }
+
+    /// ⭐ SH5-TAGS-CARRY (A-F169 L2, lane o1 2026-11-30) — THE PRE-SOLSTICE ROWS' LOCATOR TAGS CROSS THE HANDOFF WITH THE ROWS.
+    /// The rows themselves cross in the snapshot (`[uns-resume] restored … circulating-note record(s)`), but their tags are RAM
+    /// only and a restart re-derives them from the block window ([`Self::restore_tags_from_block_window`]), which SH5d moved aside
+    /// in the old encoding, so every pre-H row came back untagged. MEASURED (real nodes, 2026-11-30 15:2x, from the saved bridge
+    /// halt): `0 tag(s) on 0 record(s)`, and a restored operator's SAT sweep searched locator indices [0,8), matched 0 and stopped,
+    /// while the node's reward recipient stood at index 101+ — every post-handoff reward sat past a gap of 101 pre-H locators the
+    /// index no longer held, so no reward after H was ever found. Same door as the window re-derive, read through the frozen
+    /// layout: each `.blk` of the moved-aside window decodes its block (`legacy_v76::BlockV76`, the first field of every window
+    /// entry version), its id (the old header hashes as the release that mined it) must be the id its file is named by, its tag
+    /// list must reproduce its header's `oli_tags_root`, and the tags file beside the record this node restored for it
+    /// (`record_addr_for_block`), at each note's fixed slot, first write wins. It runs at EVERY boot (the old window is kept beside
+    /// the snapshot for good, `.pre-solstice`), exactly as the window re-derive runs for the window's own rows, and the rows it
+    /// files are named in `pre_solstice_rows`, which the checkpoint's `unwindowed_tags` leaves out: the snapshot never grows by them.
+    /// What accumulates: nothing after H (the old window is fixed at the handoff). What can disagree: nothing (each node files
+    /// from its own copy of the old blocks, each bound by its header). What repairs it: the next boot re-files it whole.
+    /// §9.6: (1) PoW n/a — no block enters the DAG; (2) the header-root bind and the id-from-name check; (3) no value moves (a
+    /// tag finds a position); (4) first write wins per slot; (5) one file read per moved-aside block, once, at the migrating boot
+    /// (the old window's fixed span); (6) parity with the window re-derive: the same TAG_REC check and cm-must-be-a-record-note
+    /// match (`file_tags_at_fixed_slots`); (7) scale: the old window's span, once; (8) (b) code: a tag only locates a note the
+    /// owner then opens with its own key.
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: counts only in the log line; tags are written beside records this node already holds.
+    pub fn refile_pre_solstice_tags(&mut self, snapshot: &std::path::Path) -> (usize, usize, usize) {
+        let Some(dir) = crate::persist::pre_solstice_window_dir(snapshot) else { return (0, 0, 0) };
+        let Ok(rd) = std::fs::read_dir(&dir) else { return (0, 0, 0) };
+        let mut files: Vec<std::path::PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "blk")).collect();
+        files.sort();
+        let (mut records, mut tags, mut refused) = (0usize, 0usize, 0usize);
+        for p in files {
+            let named = p.file_name().and_then(|n| n.to_str()).and_then(crate::block_window::BlockWindow::parse_name).map(|(_, id, _, _)| id);
+            let Ok(bytes) = std::fs::read(&p) else { continue };
+            let Ok((old, _)) = postcard::take_from_bytes::<crate::legacy_v76::BlockV76>(&bytes) else {
+                refused += 1;
+                continue;
+            };
+            let blk = crate::legacy_v76::Up::up(old);
+            let id = blk.id();
+            if named != Some(id) || crate::block::da_sidecar_root_of(&blk.oli_tags) != blk.header.oli_tags_root {
+                refused += 1;
+                continue;
+            }
+            if blk.oli_tags.is_empty() {
+                continue;
+            }
+            let Some(seq) = self.record_addr_for_block(&id) else { continue };
+            self.pre_solstice_rows.insert(seq);
+            if let Some((_, added)) = self.file_tags_at_fixed_slots(seq, &blk.oli_tags) {
+                records += usize::from(added > 0);
+                tags += added;
+            }
+        }
+        eprintln!(
+            "[upgrade] SH5-TAGS-CARRY: {tags} pre-Solstice locator tag(s) re-filed on {records} restored record(s) from the moved-aside \
+             window; {refused} old block(s) refused (not the id their file names, or not their header's tag root)"
         ); // DIGITAL-CASH-PRIVACY-REVIEWED: counts only.
         (records, tags, refused)
     }
@@ -575,7 +852,7 @@ impl Node {
     /// Open a roots-run span: the spine this node holds on its own (`before`) and the certified spine it
     /// must reach (`target`). The fold cursor restarts at `before`. Called at a DSYNC adopt and at a
     /// resume that is short of rows.
-    pub(crate) fn open_roots_run_span(
+    pub fn open_roots_run_span(
         &mut self,
         before: crate::spend_frontier::PoseidonSpendFrontier,
         target: crate::spend_frontier::PoseidonSpendFrontier,
@@ -591,7 +868,7 @@ impl Node {
     /// spine this node just restored: dense ascending ordinals, within the reach, and its newest root equal to the
     /// restored spine's own root. Anything else installs nothing (the live fold refills it; a spend whose anchor
     /// predates the restart then waits, never passes on a ring this node cannot vouch for). Returns whether it installed.
-    pub(crate) fn install_anchor_ring(&mut self, ring: &[(u64, crate::spend_frontier::Digest4)]) -> bool {
+    pub fn install_anchor_ring(&mut self, ring: &[(u64, crate::spend_frontier::Digest4)]) -> bool {
         let Some((_, newest)) = ring.last() else {
             return false;
         };
@@ -621,7 +898,7 @@ impl Node {
     /// dense history within reach whose newest entry is the ring's newest step AND equals the commit this node computes
     /// from the ring it now holds. Anything else installs nothing (the live fold refills it; a header naming an older ring
     /// then waits, never passes). Returns whether it installed.
-    pub(crate) fn install_member_ring_commits(&mut self, commits: &[(u64, crate::hash::Hash32)]) -> bool {
+    pub fn install_member_ring_commits(&mut self, commits: &[(u64, crate::hash::Hash32)]) -> bool {
         let dense = commits.windows(2).all(|w| w[1].0 == w[0].0.saturating_add(1));
         let newest_ok = commits.last().is_some_and(|(k, c)| {
             self.spine_recent_roots.back().map(|(o, _)| *o) == Some(*k) && self.current_member_ring_commit() == Some(*c)
@@ -871,17 +1148,50 @@ impl Node {
         let opened = open(&path);
         let wrapped_path = path.with_extension("wrapped.bin");
         let opened_wrapped = open(&wrapped_path);
+        let wrapped_history = open(&wrapped_path.with_extension("wrappedhistory.bin"));
+        let legacy_history = if wrapped_history.is_none() { open(&wrapped_path.with_extension("xmrhistory.bin")) } else { None };
+        // ⭐ A-F224: inside a twin (`node::vault_ctx`) only that vault's own files are read — the pool openings, the stakers'
+        // pool opening and the epoch shares are this custodian's, not a vault's, and stay the seated files' alone
+        let per_custodian = self.acting_vault.is_none();
         let pool_path = path.with_extension("pool.bin");
-        let opened_pool = open(&pool_path);
+        let opened_pool = if per_custodian { open(&pool_path) } else { None };
         let history_path = path.with_extension("history.bin");
         let opened_history = open(&history_path);
         let paid_path = path.with_extension("paid.bin");
-        let opened_paid = open(&paid_path);
+        let opened_paid = if per_custodian { open(&paid_path) } else { None };
         let shares_path = path.with_extension("epochshares.bin");
-        let opened_shares = open(&shares_path);
-        if locked {
+        let opened_shares = if per_custodian { open(&shares_path) } else { None };
+        let seeds_path = path.with_extension("epochseeds.bin");
+        let opened_seeds = if per_custodian { open(&seeds_path) } else { None };
+        if locked { return false; }
+        if opened.as_ref().is_some_and(|s| s.len() != OPENING_SEAL_BYTES) {
+            eprintln!("[custody] unexpected opening file length, leaving the stored files untouched");
             return false;
         }
+        // Read before enabling writes. An unreadable history must survive this boot unchanged.
+        let history = match Self::decode_wrapped_history(wrapped_history.as_deref(), legacy_history.as_deref()) {
+            Some(rows) => rows,
+            None => {
+                eprintln!("[custody] could not restore opening history, leaving the stored files untouched");
+                return false;
+            }
+        };
+        // Each sibling can survive a different write. A missing primary
+        // file must not erase the last usable rewind ring on the next save.
+        let rewind = if let Some(bytes) = opened_history {
+            if let Some(rows) = crate::chain_object::decode_exact::<Vec<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, Vec<u8>)>>(&bytes) {
+                let mut ring: std::collections::VecDeque<_> = rows
+                    .into_iter()
+                    .filter(|(r, m, seal)| seal.len() == OPENING_SEAL_BYTES && Self::opening_commits(seal) == (*r, *m))
+                    .collect();
+                while ring.len() > crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX {
+                    ring.pop_front();
+                }
+                Some(ring)
+            } else {
+                return false;
+            }
+        } else { None };
         // §BR-9a: this custodian's epoch seed shares ride their own sibling file. DOOR: only 33-byte shares, at most the held
         // epochs' bound — a tampered or oversize row is dropped, never installed.
         if let Some(bytes) = opened_shares {
@@ -897,6 +1207,15 @@ impl Node {
                 }
             }
         }
+        // A-F227: the seeds this custodian dealt ride their own sibling file too. DOOR: at most the held epochs' bound and
+        // `DEALT_SEEDS_MAX` seeds a round; an undecodable file is dropped (a round whose seed is lost is simply not re-dealt).
+        if let Some(bytes) = opened_seeds {
+            if let Some(rows) = crate::chain_object::decode_exact::<Vec<(u64, Vec<[u8; 32]>)>>(&bytes) {
+                for (epoch, seeds) in rows.into_iter().take(crate::epoch_deal_tx::DEAL_LEAD_EPOCHS as usize + 2) {
+                    self.epoch_dealt_seeds.insert(epoch, seeds.into_iter().take(crate::epoch_deal_tx::DEALT_SEEDS_MAX).collect());
+                }
+            }
+        }
         // LIQUIDATION §10: the pool openings ride their own sibling file; a restarted custodian resumes them.
         if let Some(bytes) = opened_pool {
             if let Some((live, closed)) = crate::chain_object::decode_exact::<PoolOpeningsFile>(&bytes) {
@@ -904,7 +1223,9 @@ impl Node {
                 self.pool_close_openings.extend(closed);
             }
         }
-        self.pool_opening_path = Some(pool_path);
+        if per_custodian {
+            self.pool_opening_path = Some(pool_path);
+        }
         let loaded = match opened {
             Some(bytes) if bytes.len() == OPENING_SEAL_BYTES => {
                 // G1g: the loaded opening is the one HELD; recording it here gave a boot a ring entry the live
@@ -918,20 +1239,7 @@ impl Node {
         // live process held. DOOR: a row is admitted only if its stored commitments are the ones its own seal opens
         // (re-derived here, never trusted), its seal is OPENING_SEAL_BYTES, and the file holds at most the ring's bound
         // (the newest rows kept) — a tampered, oversize or foreign row is dropped, never installed.
-        if loaded {
-            if let Some(bytes) = opened_history {
-                if let Some(rows) = crate::chain_object::decode_exact::<Vec<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, Vec<u8>)>>(&bytes) {
-                    let mut ring: std::collections::VecDeque<_> = rows
-                        .into_iter()
-                        .filter(|(r, m, seal)| seal.len() == OPENING_SEAL_BYTES && Self::opening_commits(seal) == (*r, *m))
-                        .collect();
-                    while ring.len() > crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX {
-                        ring.pop_front();
-                    }
-                    self.custodian_opening_history = ring;
-                }
-            }
-        }
+        if let Some(ring) = rewind { self.custodian_opening_history = ring; }
         // §BR-3 17.6: the stakers' pool paid-out opening and its ring ride their own sibling file; each row's commitment is
         // re-derived from its seal at the door.
         if let Some(bytes) = opened_paid {
@@ -960,24 +1268,17 @@ impl Node {
                 }
             }
         }
-        // §19.5b: the Monero opening's rewind ring — each row's commitments re-derived from its seal at the door
-        if let Ok(bytes) = crate::keystore::read_key_file(&wrapped_path.with_extension("xmrhistory.bin")) {
-            type Ring = Vec<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, Vec<u8>)>;
-            if let Some(rows) = crate::chain_object::decode_exact::<Ring>(&bytes) {
-                self.xmr_opening_history = rows
-                    .into_iter()
-                    .filter(|(_, _, seal)| seal.len() == OPENING_SEAL_BYTES)
-                    .map(|(_, _, seal)| {
-                        let (r, m) = Self::opening_commits(&seal);
-                        (r, m, seal)
-                    })
-                    .take(crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX)
-                    .collect();
-            }
+        self.wrapped_opening_history.clear();
+        for (asset, seal) in history {
+            self.remember_wrapped_opening(asset, seal);
+        }
+        let before = self.custodian_opening_seal.clone();
+        if loaded || !self.custodian_opening_history.is_empty() || !self.wrapped_opening_history.is_empty() {
+            let _ = self.restore_custody_pairs(false);
         }
         self.wrapped_opening_path = Some(wrapped_path);
         self.custody_opening_path = Some(path);
-        if !loaded {
+        if !loaded || self.custodian_opening_seal != before {
             self.persist_custody_opening();
         }
         self.persist_wrapped_openings();
@@ -1010,15 +1311,17 @@ impl Node {
             }
             // G1g: the rewind ring (DB-5) beside the seal — bounded CUSTODY_OPENING_HISTORY_MAX rows, the same private
             // witness at rest (keystore-sealed if the operator opted in); never chain state.
-            // §BR-3 17.6: the stakers' pool paid-out opening and its ring beside it
+            // §BR-3 17.6: the stakers' pool paid-out opening and its ring beside it — beside the SEATED file only (A-F224: it is
+            // this custodian's, not a vault's; a twin's files never hold a copy a later load could read back)
             let paid: (Vec<u8>, Vec<(crate::spend_frontier::Digest4, Vec<u8>)>) =
                 (self.custodian_paid_seal.clone(), self.custodian_paid_history.iter().cloned().collect());
             match postcard::to_stdvec(&paid) {
-                Ok(bytes) => {
+                Ok(bytes) if self.acting_vault.is_none() => {
                     if let Err(e) = crate::keystore::write_key_file(&p.with_extension("paid.bin"), &bytes) {
                         eprintln!("[custody] ⛔ could not persist this custodian's stakers' pool opening: {e}");
                     }
                 }
+                Ok(_) => {}
                 Err(e) => eprintln!("[custody] ⛔ could not encode this custodian's stakers' pool opening: {e}"),
             }
             let rows: Vec<&(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, Vec<u8>)> =
@@ -1053,7 +1356,7 @@ impl Node {
     /// named at the epoch's release (§19.1 item 2).
     /// CHAIN-PUBLISH-REVIEWED: the custodian's PRIVATE key material, mirrored from a share sealed to it on the chain; it
     /// authors nothing and travels nowhere.
-    pub(crate) fn capture_epoch_share(&mut self, t: &crate::epoch_deal_tx::EpochKeyDealTx) {
+    pub fn capture_epoch_share(&mut self, t: &crate::epoch_deal_tx::EpochKeyDealTx) {
         let Some((my_id, dk)) = self.bonded_custodian_identity() else { return };
         let Some(s) = t.shares.iter().find(|s| s.to == *my_id) else { return };
         let opened = crate::epoch_deal_tx::open_share(dk, &s.sealed)
@@ -1067,8 +1370,57 @@ impl Node {
         self.persist_epoch_seed_shares();
     }
 
+    /// ⭐⭐ A-F227: KEEP a seed this custodian is about to deal for `epoch` (before the deal is pooled, so a crash between the
+    /// two never loses it), persist. At most `DEALT_SEEDS_MAX` a round; the oldest try goes first, zeroed.
+    /// CHAIN-PUBLISH-REVIEWED: the custodian's PRIVATE key material; it authors nothing and travels nowhere.
+    pub fn keep_dealt_seed(&mut self, epoch: u64, seed: [u8; 32]) {
+        let seeds = self.epoch_dealt_seeds.entry(epoch).or_default();
+        if !seeds.contains(&seed) {
+            seeds.push(seed);
+        }
+        while seeds.len() > crate::epoch_deal_tx::DEALT_SEEDS_MAX {
+            let mut old = seeds.remove(0);
+            old.fill(0);
+            std::hint::black_box(&old);
+        }
+        self.persist_epoch_dealt_seeds();
+    }
+    /// ⭐⭐ A-F227: the seed this custodian re-deals for `epoch` (`epoch_deal_tx::redeal_seed`), or `None` when it dealt
+    /// nothing that round or holds no seed whose public part is the one recorded.
+    #[must_use]
+    pub fn epoch_key_redeal_seed(&self, vid: &[u8; 32], epoch: u64) -> Option<[u8; 32]> {
+        let rec = self.peg.epoch_keys().epochs.get(&epoch)?.dealers.get(vid)?;
+        let kept = self.epoch_dealt_seeds.get(&epoch).map_or(&[][..], Vec::as_slice);
+        let own = self.epoch_seed_shares.get(&epoch).and_then(|d| d.get(vid)).map(Vec::as_slice);
+        crate::epoch_deal_tx::redeal_seed(epoch, rec, kept, own)
+    }
+    fn persist_epoch_dealt_seeds(&self) {
+        let Some(p) = self.seated_opening_path() else { return };
+        let rows: Vec<(u64, Vec<[u8; 32]>)> = self.epoch_dealt_seeds.iter().map(|(e, s)| (*e, s.clone())).collect();
+        match postcard::to_stdvec(&rows) {
+            Ok(bytes) => {
+                if let Err(e) = crate::keystore::write_key_file(&p.with_extension("epochseeds.bin"), &bytes) {
+                    eprintln!("[custody] ⛔ could not persist the seeds this custodian dealt: {e}");
+                }
+            }
+            Err(e) => eprintln!("[custody] ⛔ could not encode the seeds this custodian dealt: {e}"),
+        }
+    }
+
     /// ⭐ §BR-9a, §19 item 6 — ERASE this custodian's shares of every epoch before `epoch` (zeroed, then dropped), persist.
-    pub(crate) fn erase_epoch_seed_shares_before(&mut self, epoch: u64) {
+    /// A-F227: the seeds it dealt for those epochs go with them.
+    pub fn erase_epoch_seed_shares_before(&mut self, epoch: u64) {
+        let keep_seeds = self.epoch_dealt_seeds.split_off(&epoch);
+        let gone_seeds = std::mem::replace(&mut self.epoch_dealt_seeds, keep_seeds);
+        if !gone_seeds.is_empty() {
+            for mut seeds in gone_seeds.into_values() {
+                for s in &mut seeds {
+                    s.fill(0);
+                }
+                std::hint::black_box(&seeds);
+            }
+            self.persist_epoch_dealt_seeds();
+        }
         let keep = self.epoch_seed_shares.split_off(&epoch);
         let gone = std::mem::replace(&mut self.epoch_seed_shares, keep);
         if gone.is_empty() {
@@ -1090,7 +1442,8 @@ impl Node {
     }
 
     fn persist_epoch_seed_shares(&self) {
-        let Some(p) = self.custody_opening_path.as_ref() else { return };
+        // A-F224: the shares are this custodian's, written beside the SEATED file whichever vault acts
+        let Some(p) = self.seated_opening_path() else { return };
         let rows: Vec<(u64, Vec<([u8; 32], Vec<u8>)>)> =
             self.epoch_seed_shares.iter().map(|(e, d)| (*e, d.iter().map(|(k, v)| (*k, v.clone())).collect())).collect();
         match postcard::to_stdvec(&rows) {
@@ -1169,28 +1522,53 @@ impl Node {
     // is `Node::execute_stake`, which frames the object and pools it.
     /// DB-77: every writer of a wrapped opening goes through here so the seal is persisted (§CZ-b for wrapped).
     pub(super) fn set_wrapped_opening_seal(&mut self, asset_id: u32, seal: Vec<u8>) {
-        let xmr = asset_id == crate::peg::XMR_PEG_ASSET_ID;
-        if xmr {
-            self.record_xmr_opening_in_history(); // §19.5b: the opening being LEFT — the one a jump may rewind to
+        if let Some(previous) = self.wrapped_opening_seals.insert(asset_id, seal.clone()) {
+            self.remember_wrapped_opening(asset_id, previous);
         }
-        self.wrapped_opening_seals.insert(asset_id, seal);
-        if xmr {
-            self.record_xmr_opening_in_history(); // the one now held
-        }
+        self.remember_wrapped_opening(asset_id, seal);
         self.persist_wrapped_openings();
     }
 
-    /// §19.5b — push this custodian's current Monero-ledger opening onto its rewind ring (deduped, bounded).
-    fn record_xmr_opening_in_history(&mut self) {
-        let Some(seal) = self.wrapped_opening_seals.get(&crate::peg::XMR_PEG_ASSET_ID).cloned() else { return };
-        let (r, m) = Self::opening_commits(&seal);
-        if self.xmr_opening_history.iter().any(|(hr, hm, _)| *hr == r && *hm == m) {
+    /// Exclude temporary merge/rebalance slots and all non-custody assets. Move a revisited
+    /// pair to the newest position so a rewind cannot immediately evict the restored state.
+    fn remember_wrapped_opening(&mut self, asset: u32, seal: Vec<u8>) {
+        if asset == crate::peg::NATIVE_PEG_ASSET_ID || !crate::peg::CUSTODY_LEDGER_KINDS.contains(&asset) || seal.len() != OPENING_SEAL_BYTES {
             return;
         }
-        self.xmr_opening_history.push_back((r, m, seal));
-        while self.xmr_opening_history.len() > crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX {
-            self.xmr_opening_history.pop_front();
+        let ring = self.wrapped_opening_history.entry(asset).or_default();
+        if ring.back().is_some_and(|(_, _, held)| held == &seal) {
+            return;
         }
+        let (r, m) = Self::opening_commits(&seal);
+        ring.retain(|(hr, hm, _)| (*hr, *hm) != (r, m));
+        ring.push_back((r, m, seal));
+        while ring.len() > crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX {
+            ring.pop_front();
+        }
+    }
+
+    /// The local file stores only the asset and seal. Derive both commitments again on load.
+    /// Migrate the former Monero-only format when the new file is absent, leaving the old file intact.
+    fn decode_wrapped_history(bytes: Option<&[u8]>, legacy: Option<&[u8]>) -> Option<Vec<(u32, Vec<u8>)>> {
+        let rows = if let Some(bytes) = bytes {
+            crate::chain_object::decode_exact::<Vec<(u32, Vec<u8>)>>(bytes)?
+        } else if let Some(bytes) = legacy {
+            type Ring = Vec<(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, Vec<u8>)>;
+            crate::chain_object::decode_exact::<Ring>(bytes)?.into_iter()
+                .map(|(_, _, seal)| (crate::peg::XMR_PEG_ASSET_ID, seal)).collect()
+        } else {
+            return Some(Vec::new());
+        };
+        let mut counts = [0usize; crate::peg::CUSTODY_LEDGER_KINDS.len()];
+        for (asset, seal) in &rows {
+            let slot = crate::peg::CUSTODY_LEDGER_KINDS.iter().position(|id| id == asset)?;
+            counts[slot] += 1;
+            if *asset == crate::peg::NATIVE_PEG_ASSET_ID || seal.len() != OPENING_SEAL_BYTES
+                || counts[slot] > crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX {
+                return None;
+            }
+        }
+        Some(rows)
     }
 
     pub(super) fn persist_wrapped_openings(&self) {
@@ -1202,15 +1580,16 @@ impl Node {
             if let Err(e) = crate::keystore::write_key_file(p, &bytes) {
                 eprintln!("[custody] ⛔ could not persist this custodian's wrapped openings: {e}");
             }
-            // §19.5b: the Monero opening's rewind ring beside them
-            let ring: Vec<&(crate::spend_frontier::Digest4, crate::spend_frontier::Digest4, Vec<u8>)> = self.xmr_opening_history.iter().collect();
-            match postcard::to_stdvec(&ring) {
+            let history: Vec<_> = self.wrapped_opening_history.iter()
+                .flat_map(|(&asset, ring)| ring.iter().map(move |(_, _, seal)| (asset, seal)))
+                .collect();
+            match postcard::to_stdvec(&history) {
                 Ok(bytes) => {
-                    if let Err(e) = crate::keystore::write_key_file(&p.with_extension("xmrhistory.bin"), &bytes) {
-                        eprintln!("[custody] ⛔ could not persist this custodian's Monero opening rewind ring: {e}");
+                    if let Err(e) = crate::keystore::write_key_file(&p.with_extension("wrappedhistory.bin"), &bytes) {
+                        eprintln!("[custody] could not persist the wrapped opening history: {e}");
                     }
                 }
-                Err(e) => eprintln!("[custody] ⛔ could not encode this custodian's Monero opening rewind ring: {e}"),
+                Err(e) => eprintln!("[custody] could not encode the wrapped opening history: {e}"),
             }
         }
     }
@@ -1299,6 +1678,21 @@ impl Node {
             }
         }
         self.xmr_reserve_solvency_hold = hold;
+    }
+
+    /// A-F319: DB-122 F6 for one other coin (keyed by its row's coin ledger): that coin's payout lane's verdict from its own source.
+    /// Loud on every change. CACHE-ONLY: an observation of the foreign chain; it gates only this node's attestation of NEW issuance
+    /// on that coin's ledgers (`peg::solvency_hold_of`), never a redemption. A ledger no row names is ignored.
+    pub fn set_coin_reserve_solvency_hold(&mut self, coin_ledger: u32, hold: bool) {
+        let Some(row) = crate::bridge_assets::COINS.iter().find(|c| c.coin_ledger == coin_ledger) else { return };
+        let before = self.coin_reserve_solvency_holds.insert(coin_ledger, hold);
+        if before.is_none_or(|b| b != hold) {
+            if hold {
+                eprintln!("[reserve] ⛔ {} SOLVENCY HOLD — this node's {} source shows less than the reserve its ledgers commit to; NEW {} issuance is refused until it is seen (redemptions continue)", row.ticker, row.name, row.ticker);
+            } else if before.is_some() {
+                eprintln!("[reserve] {} solvency hold lifted — its vault holds the reserve again", row.ticker);
+            }
+        }
     }
 
     /// Install the PQ verifier that authenticates finality votes (the ML-DSA verifier from the PQ
@@ -1392,6 +1786,10 @@ impl Node {
         self.set_decider_verifier(Box::new(crate::whir_decider::WhirDecider));
         self.enable_block_window(files.window.clone());
         let resumed = self.enable_persist(files.snapshot.clone())?;
+        // ⛔ A-F245 (lane eco, 2026-12-07): the load above moves a pre-Solstice block window aside at the handoff (SH5d), AFTER the
+        // window was opened on it — the window opens its directory again, empty, keeping the checkpoint's reconciliation, so every
+        // block folded from here is stored and served (`BlockWindow::reopen_if_gone`; `keep` checks the same on every block)
+        self.block_window.reopen_if_gone();
         let mut report = BootReport { resumed, ..BootReport::default() };
         if resumed {
             report.swept = self.sweep_unreferenced_record_bytes();
@@ -1573,6 +1971,11 @@ impl Node {
         if restored {
             let _ = self.restore_nf_view(&path); // DB-397 fix A: verified against the resumed acc root, or ignored
             let _ = self.restore_da_records(&path); // DB-397 fix A part 2: each record against its block's header root
+            // PAIR-ROWS (A-F171): the pair lanes' rows beside their held records. cons: none — one read of one file at boot, the
+            // rows the last checkpoint held, no growth term. O1-INFINITY-REVIEWED: the held-row class (each row installs only beside
+            // a main record this resume restored), 65 B per real pair note, never a term in height; no authority is read back (a row
+            // is a note's bytes, which its owner opens and its spend proves).
+            let _ = self.restore_pair_rows(&path);
             // A-F32: the unfolded bodies the checkpoint carried without their notes take them from the rows just restored.
             // cons: none — nothing is written to disk or to state; a serde-skipped RAM field is set on blocks this node
             // already holds (the unfolded set, bounded by protocol constants), once per boot.
@@ -1590,10 +1993,37 @@ impl Node {
             // before; this re-derives a FINDABILITY index from the owner-approved block window (block_window.rs, Kaspa's
             // pruning-window store), each list bound by its block's header `oli_tags_root`; bounded by the window's span.
             let _ = self.restore_tags_from_block_window();
+            // SH5-TAGS-CARRY (A-F169 L2): the pre-Solstice rows' tags, from the old release's own window kept beside the
+            // snapshot since the handoff. cons: none — read at every boot as the window is (a fixed span: the old window's
+            // depth, ~21 KB a block) and never written to the snapshot (`unwindowed_tag_rows` leaves these rows out), so it is
+            // f(fixed constants): no growth term in height, records or spends.
+            let _ = self.refile_pre_solstice_tags(&path);
+            // SH5-CARRY (A-F169): the bridge chain's final end and the carried set, back beside the snapshot. cons: none — two
+            // reads at boot; one constant value and a set closed at the handoff (f(fixed constants)). O1-INFINITY-REVIEWED: the
+            // carried set is bounded by the pre-H note count, the end is one value; neither is a term in height.
+            self.pre_solstice_end = crate::persist::load_bridge_end(&path).map(|(_, c)| c);
+            self.carried_nfs = crate::persist::load_carried(&path).unwrap_or_default().into_iter().collect();
             let _ = self.restore_window_index(&path); // T1.7: every window folded before the stop, bound to the spine
             let anchor = crate::persist::load_window_anchor(&path);
-            let _ = self.rebuild_windows_from_records(anchor); // the witness windows a wallet needs, from the records held
-            self.restore_canon(&path); // A-F114 phase 1: the canonical accumulator and the record MMR
+            // ⭐ A-F217: the checkpoint's stream ring (its own cache file, `persist::load_stream_ring`, never longer than the anchor
+            // ring), judged against the index just restored, spares the ring-reach replay (the origin's 03:56 restart on 2026-12-03
+            // spent ~40 min of a 44-min outage in it under load, 232 s with memory free). A ring the index does not confirm, or none,
+            // is dropped and the replay runs exactly as before.
+            // O1-INFINITY-REVIEWED: a restart CACHE of at most anchor_ring_len() ordinals (a fixed constant, never the total), believed
+            // only when every root equals the index bound to the restored spine (`stream_ring_restored_whole`); it decides nothing.
+            if let Some(ring) = crate::persist::load_stream_ring(&path, self.anchor_ring_len()) {
+                self.completed_windows = ring.into_iter().collect();
+            }
+            if self.stream_ring_restored_whole() {
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a count of public spine windows.
+                eprintln!(
+                    "[resume] A-F217: the stream ring came back with the checkpoint ({} ordinal(s), every window equal to the index): no replay",
+                    self.completed_windows.len()
+                );
+            } else {
+                self.completed_windows.clear();
+                let _ = self.rebuild_windows_from_records(anchor); // the witness windows a wallet needs, from the records held
+            }
         }
         // ⛔⛔⛔ CORRUPT-LOAD REFUSES, NEVER WIPES (the no-regenesis cardinal, enforced at the exact
         // site it was violated). A snapshot FILE exists but no decode door accepted it ⇒ this binary
@@ -1733,10 +2163,13 @@ impl Node {
         let Some(checkpoint) = self.persist_path.as_ref().map(|t| t.path.clone()) else {
             return RestoreOutcome::NoFile;
         };
-        match crate::persist::load_with_fold(&checkpoint) {
-            Some((snap, fold)) => self.derive_resumed(snap, fold),
+        let outcome = match crate::persist::load_with_fold(&checkpoint) {
+            Some((snap, fold)) => self.resume_checkpoint_at(snap, fold, Some(&checkpoint)),
             None => RestoreOutcome::Undecodable,
-        }
+        };
+        // ⭐ A-F375: the releases this custodian queued and the chain had not folded come back with the chain state they belong to
+        self.release_kept_load(outcome == RestoreOutcome::Restored);
+        outcome
     }
 
     /// v47 (G1d) — re-enter the DA samples that were in flight at the checkpoint. Each goes through `begin_da_sample` (bound,
@@ -1755,7 +2188,7 @@ impl Node {
             let header_root = self
                 .block_for_record_addr(addr)
                 .and_then(|b| self.relay.dag().get(&b).map(|n| n.header.output_notes_root));
-            if header_root != Some(root) || root == Hash32::hash(&[]) || self.da_record_notes(addr).is_some() {
+            if header_root != Some(root) || root == Hash32::hash(&[]) || self.da_record_held(addr) {
                 continue;
             }
             if !self.begin_da_sample(addr, root, Self::da_record_chunk_count()) {
@@ -1890,7 +2323,15 @@ impl Node {
     /// [`Self::restore_snapshot`]; `fold_carry` false leaves the carry placed but unfolded — the checkpoint resume
     /// folds once, after it has installed the folded floor and the window span the fold's walk reads.
     pub(super) fn restore_snapshot_folding(&mut self, mut snap: crate::persist::NodeSnapshot, fold_carry: bool) -> bool {
+        // Every refusal NAMES its reason (lane eco, 2026-12-06): the caller prints "see the refusal above", and these two
+        // branches printed nothing. MEASURED (lap4a, 10:56): a rig stage raised with no launch, resumed on a build started
+        // with a one-seat launch (MONEROUSD_LOCAL_LAUNCH), was refused here with no line saying which check refused it.
         if snap.schema != crate::persist::SNAPSHOT_SCHEMA {
+            eprintln!(
+                "[persist] ⛔ snapshot refused: its schema is {} and this build reads schema {} only",
+                snap.schema,
+                crate::persist::SNAPSHOT_SCHEMA
+            );
             return false;
         }
         // GENESIS-PARITY RESUME: genesis identity is a deterministic per-network constant, so this node and its
@@ -1899,6 +2340,12 @@ impl Node {
         // REFUSED (anti chain-split: never load another chain's state). Fail-closed; the node stays on its own
         // genesis, /get_info `chain_id` unchanged across the restart.
         if snap.genesis_commit != self.params().genesis_parity_commit {
+            eprintln!(
+                "[persist] ⛔ snapshot refused: its genesis commit {} is not this node's {} (another network, or a chain \
+                 raised on a different launch: MONEROUSD_LOCAL_LAUNCH / LAUNCH_DIR)",
+                snap.genesis_commit.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>(),
+                self.params().genesis_parity_commit.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+            );
             return false;
         }
         // ⛔⛔⛔ CHAIN-IDENTITY RESUME (v29) — the anti-chain-split check the resume path never really had.
@@ -2114,9 +2561,11 @@ impl Node {
             snap.departed_custody_seats,
             snap.departed_finality_seats,
         );
+        self.validators.import_voted_epochs(snap.finality_voted_epochs.clone()); // FIN-JAIL: the roster's participation resumes with it
         self.validators.import_seat_words(snap.seat_words.clone()); // v55 §BR-3 17.3
         // v66 (T3/T2): the custody key table the checkpoint held, after the seats it names (`import_kem_eks` keeps only seated ids)
         self.validators.import_kem_eks(snap.validator_kem_eks.clone());
+        self.validators.import_vote_keys(snap.validator_vote_keys.clone()); // v78 (RL1): the seats' lock vote keys
         // v67 (SAFE AT SCALE): each custodian's custody seat, after the seats and their activation heights
         self.validators.import_custody_seats(snap.custody_seat_numbers.clone());
         self.spend_frontier = snap.spend_frontier;
@@ -2140,6 +2589,10 @@ impl Node {
             // Pinned by idle_record_presence_across_restart_tests.
             // §20.2: the saved cover keys, by record
             let snap_keys: std::collections::BTreeMap<u64, crate::cover::CoverKey> = snap.record_cover_keys.iter().copied().collect();
+            // B6 piece 1: the saved refused slots return with their rows (a slot the restored row does not hold is dropped)
+            for (rid, slots) in &snap.record_refused {
+                self.da_refused_mem.insert(*rid, slots.clone());
+            }
             let provisional: std::collections::HashSet<u64> = snap.provisional_records.iter().copied().collect();
             if !snap.circulating_records.is_empty() {
                 let mut restored = 0usize;
@@ -2538,8 +2991,21 @@ impl Node {
         // cons: none — nothing new is persisted or retained; one count read plus one map read per
         // walked block (the walk is bounded by the chain segment above the last folded block, exactly
         // as before); no term in height, blocks or notes.
-        let spine_supported =
-            self.spend_frontier.count() / crate::cover::BLOCK_FIXED_NOTE_COUNT as u64;
+        // ⛔⛔ CANON-RESUME-SPINE (lane speed5-b4, 2026-11-28; ledger RESTART-SETTLED): under the constant chain the old spend
+        // frontier is not maintained (its count stays 0: "[resume] … 21248 vs 0 leaves"), so every resumed cursor read as
+        // unsupported — MEASURED (restart_probe.py, own-network rig on efdec9aa): "[uns-resume] ⛔ the resumed cursor claims position
+        // 55 but the restored spine supports only 0", then `spine_stale`, and the fold never moved again (record_top frozen, height
+        // 86 -> 156, finality stopped): every restart wedged a Solstice node's fold, and the bridge proof's custody bond waited on a
+        // carrier that got no record. Under the switch the authority is the CANONICAL RING the resume restores and verifies
+        // ("[resume] canonical chain at record …", "[fold-span] restored span VERIFIED"), and A-F139 re-folds from this node's own
+        // blocks when that ring stands before the checkpoint (`canon_resume_rewind`); the saved cursor's own position is what it
+        // supports. The old frontier stays the authority on a chain before the switch. AI RESISTANT (b): a node's own checkpoint;
+        // consensus is still every block's proof and the fold's own verdicts.
+        let spine_supported = if crate::params::canon_live() {
+            snap.fold_chain_ordinal
+        } else {
+            self.spend_frontier.count() / crate::cover::BLOCK_FIXED_NOTE_COUNT as u64
+        };
         self.fold_chain_tip = match snap.fold_chain_tip.map(crate::hash::Hash32) {
             Some(c) => Some(c),
             None if self.served_seq > 0 => {
@@ -3174,7 +3640,7 @@ impl Node {
     /// every clean shutdown. cons: shutdown blocks for one serialize+write (~ms at supply scale); a hard
     /// kill (-9/power loss) still falls back to the last autosave — mesh replication covers that case.
     /// ⭐⭐⭐ DB-397 fix A — write the view's spent tags beside the snapshot (see `persist::save_nf_view`).
-    pub(crate) fn persist_nf_view(&self, snapshot: &std::path::PathBuf) {
+    pub fn persist_nf_view(&self, snapshot: &std::path::PathBuf) {
         if let Some(view) = self.sparse_work.as_ref() {
             if crate::persist::save_nf_view(snapshot, &view.leaves_sorted()).is_err() {
                 eprintln!("[persist] ⛔ the nullifier view cache was not written beside the snapshot");
@@ -3188,7 +3654,7 @@ impl Node {
     }
 
     /// A-F114 phase 2: the canonical tag chain and its recent window beside the snapshot, in the same capture.
-    pub(crate) fn persist_canon(&self, snapshot: &std::path::PathBuf) {
+    pub fn persist_canon(&self, snapshot: &std::path::PathBuf) {
         if !crate::canon_chain::canon_live() {
             return; // off until the network upgrade: nothing written on today's chain
         }
@@ -3199,6 +3665,14 @@ impl Node {
             eprintln!("[persist] W8: the snapshot was refused as a rollback — the canonical ring is not written past it either");
             return;
         }
+        // ⭐ SC2 — the shard-count ring beside it (consensus: every restart resumes the k the chain fixed)
+        if crate::persist::save_canon_k(snapshot, &self.canon_k).is_err() {
+            eprintln!("[persist] ⛔ the chain's shard counts were not written beside the snapshot");
+        }
+        // ⭐ B4b — the keeper's book beside it (it must survive the restart, `keeper::save`)
+        if crate::keeper::save(snapshot).is_err() {
+            eprintln!("[persist] ⛔ the keeper's book was not written beside the snapshot");
+        }
         // A-F114 U5: the same ring file every checkpoint writes (the slots since the last write, then the head)
         if let Some((head, slots, saved, epoch, top)) = self.capture_canon_ring() {
             match crate::persist::save_canon_ring(snapshot, &head, &slots) {
@@ -3206,14 +3680,67 @@ impl Node {
                 Err(_) => eprintln!("[persist] ⛔ the canonical chain was not written beside the snapshot"),
             }
         }
+        // ⭐ SOLSTICE SC3b: each shard chain's ring beside it (the slots since its last write, then its head)
+        {
+            let mut saved = self.canon_shard_saved.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            saved.retain(|j, _| self.canon_shards.get(*j).is_some()); // ⭐ U1e-d3c: a top for a held shard only
+            for (shard, sh) in self.canon_shards.iter() {
+                let (Some(r), Some(c)) = (sh.recent.as_ref(), sh.c) else { continue }; // ⭐ U1e-d3: only a shard folded here
+                let from = saved.get(&shard).copied().unwrap_or(0);
+                let slots: Vec<(u64, Vec<u8>)> = r
+                    .range(from, usize::MAX)
+                    .iter()
+                    .filter_map(|(i, c, t, l, sc)| crate::persist::canon_slot(&(*i, *c, t.as_ref().clone(), l.as_ref().clone(), *sc)).map(|b| (*i, b)))
+                    .collect();
+                // O1-INFINITY-REVIEWED: one ring file a HELD shard of CANON_RING_SLOTS fixed slots rewritten in place (persist::save_shard_ring), the same file as before this edit; cons: none — ≈ 25 MB a held shard (CANON_RING_SLOTS × CANON_SLOT_BYTES, canon_chain.rs restore doc), f(fixed constants), never f(height)
+                // O1-INFINITY-REVIEWED: the same one ring file a held shard as above (keyed by the SHARD, of which a node holds its custody run — never by an item, a record or a height); its top is one u64 a held shard
+                match crate::persist::save_shard_ring(snapshot, shard, &(self.canon_index, c), &slots) {
+                    Ok(()) => {
+                        saved.insert(shard, self.canon_index);
+                    }
+                    Err(_) => eprintln!("[persist] ⛔ shard {shard}'s chain was not written beside the snapshot"),
+                }
+            }
+        }
+        // ⭐ SOLSTICE V2: the succinct state beside it
+        if crate::canon_chain::canon_live() && crate::node::objects::span_proof_tx::save(snapshot, &self.succinct).is_err() {
+            eprintln!("[persist] ⛔ the succinct state was not written beside the snapshot");
+        }
+        // ⭐ SC5 (d): and each shard chain's
+        if crate::canon_chain::canon_live() && crate::node::objects::span_proof_tx::save_shards(snapshot, &self.succinct_shards).is_err() {
+            eprintln!("[persist] ⛔ the shards' succinct states were not written beside the snapshot");
+        }
+        // ⭐ SC6 (a′): and the combined epoch chain
+        if crate::canon_chain::canon_live() && crate::node::objects::span_proof_tx::save_combined(snapshot, &self.combined).is_err() {
+            eprintln!("[persist] ⛔ the combined epoch chain was not written beside the snapshot");
+        }
     }
 
     /// A-F114 phase 2: resume the canonical tag chain and its window from their sidecar.
-    pub(crate) fn restore_canon(&mut self, snapshot: &std::path::PathBuf) {
+    pub fn restore_canon(&mut self, snapshot: &std::path::PathBuf) {
         if !crate::canon_chain::canon_live() {
             return;
         }
-        if self.restore_canon_ring(snapshot) {
+        crate::keeper::load(snapshot); // ⭐ B4b: the kept notes resume with the chain
+        if let Some(st) = crate::node::objects::span_proof_tx::load(snapshot) {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a span number only.
+            eprintln!("[resume] succinct state: next span {}", st.next_span);
+            self.succinct = st; // ⭐ SOLSTICE V2
+        }
+        if let Some(sh) = crate::node::objects::span_proof_tx::load_shards(snapshot) {
+            self.succinct_shards = sh; // ⭐ SC5 (d)
+        }
+        if let Some(cs) = crate::node::objects::span_proof_tx::load_combined(snapshot) {
+            self.combined = cs; // ⭐ SC6 (2)
+        }
+        if let Some(k) = crate::persist::load_canon_k(snapshot) {
+            self.canon_k = k; // ⭐ SC2: before either restore path re-adopts the chain
+        }
+        let restored = self.restore_canon_ring(snapshot);
+        self.restore_shard_rings(snapshot); // ⭐ SC3b: every shard chain the epoch's k names, after shard 0's
+        if restored {
+            self.keeper_refill_from_ring();
+            self.rebuild_canon_imt(); // ⭐ SOLSTICE V2-f
             return; // A-F114 U5: the ring file every checkpoint writes
         }
         match crate::persist::load_canon(snapshot) {
@@ -3223,6 +3750,7 @@ impl Node {
                 eprintln!("[resume] canonical tag chain: a window pull to record {} resumes", fill.index);
             }
             Some((index, c, recent, missing, (decoy_seq, bounty_seq, theft_seq), None, rewind)) => {
+                self.canon_prefix.clear();
                 self.canon_rewind = rewind.into_iter().take(Self::REWIND_RETAIN).collect();
                 self.canon_theft_seq = theft_seq;
                 self.canon_index = index;
@@ -3234,14 +3762,14 @@ impl Node {
                     self.canon_recent.push(i, e, std::sync::Arc::new(tags), std::sync::Arc::new(leaves), score);
                 }
                 self.canon_missing = missing;
-                // DIGITAL-CASH-PRIVACY-REVIEWED: counts and the chain's own record index only.
+                self.rebuild_canon_imt(); // ⭐ SOLSTICE V2-f
                 eprintln!("[resume] canonical tag chain at record index {index} ({} recent records, {missing} missing)", self.canon_recent.len());
             }
             None => eprintln!("[resume] canonical tag chain: no sidecar — it starts at the upgrade height (a header commitment adopts it later)"),
         }
     }
 
-    pub(crate) fn persist_mined_tx_nfs(&self, snapshot: &std::path::PathBuf) {
+    pub fn persist_mined_tx_nfs(&self, snapshot: &std::path::PathBuf) {
         if crate::persist::save_mined_tx_nfs(snapshot, &self.mined_tx_nfs_rows_to_persist()).is_err() {
             eprintln!("[persist] ⛔ the mined-tx nullifier cache was not written beside the snapshot");
         }
@@ -3251,7 +3779,7 @@ impl Node {
     /// a row installs only when a block the DAG holds names its tx and that block is held WHOLE with every cached tag in
     /// its lane; a row no held block names, a row its block's lane does not carry, and a row whose naming blocks are all
     /// header shells are dropped. Returns (rows read, rows installed).
-    pub(crate) fn restore_mined_tx_nfs(&mut self, snapshot: &std::path::PathBuf) -> (usize, usize) {
+    pub fn restore_mined_tx_nfs(&mut self, snapshot: &std::path::PathBuf) -> (usize, usize) {
         let Some(rows) = crate::persist::load_mined_tx_nfs(snapshot) else { return (0, 0) };
         let total = rows.len();
         let (mut installed, mut unnamed, mut shells, mut refused) = (0usize, 0usize, 0usize, 0usize);
@@ -3292,7 +3820,7 @@ impl Node {
     }
 
     /// T1.7 — the window-index files a fold or rewind changed since the last checkpoint (see `persist::save_window_files`).
-    pub(crate) fn persist_window_index(&self, snapshot: &std::path::PathBuf) {
+    pub fn persist_window_index(&self, snapshot: &std::path::PathBuf) {
         let failed = crate::persist::save_window_files(snapshot, &self.window_index.take_dirty_files());
         if !failed.is_empty() {
             eprintln!("[persist] ⛔ {} window-index file(s) not written beside the snapshot; the next checkpoint retries", failed.len());
@@ -3304,7 +3832,7 @@ impl Node {
     /// restored spine (`WindowIndex::bound_to`): a stale, foreign or tampered file contributes nothing that is not the
     /// chain's. Files whose bound content differs from what is on disk are rewritten at the next checkpoint. Returns
     /// (windows read, windows kept). Runs before `rebuild_windows_from_records`, which merges the replayed tail on top.
-    pub(crate) fn restore_window_index(&mut self, snapshot: &std::path::PathBuf) -> (usize, usize) {
+    pub fn restore_window_index(&mut self, snapshot: &std::path::PathBuf) -> (usize, usize) {
         let t0 = std::time::Instant::now();
         let mut index = crate::persist::load_window_index(snapshot);
         index.forget_changes(); // read from its files: nothing differs from them yet
@@ -3317,8 +3845,18 @@ impl Node {
         (read, kept)
     }
 
+    /// ⭐ A-F217 — the stream ring, written beside the snapshot (see `persist::save_stream_ring`; judged at the boot by
+    /// `stream_ring_restored_whole` before it is believed). cons: none — f(fixed constants): one file of ≈ 216 KB, overwritten whole,
+    /// no history term.
+    pub fn persist_stream_ring(&self, snapshot: &std::path::PathBuf) {
+        let ring: crate::persist::StreamRing = self.completed_windows.iter().cloned().collect();
+        if !ring.is_empty() && crate::persist::save_stream_ring(snapshot, &ring).is_err() {
+            eprintln!("[persist] ⛔ the stream ring was not written beside the snapshot (the next restart replays it)");
+        }
+    }
+
     /// The window anchor, written beside the snapshot (see `rebuild_windows_from_records`).
-    pub(crate) fn persist_window_anchor(&self, snapshot: &std::path::PathBuf) {
+    pub fn persist_window_anchor(&self, snapshot: &std::path::PathBuf) {
         if let Some((ordinal, peaks)) = self.window_anchor() {
             if crate::persist::save_window_anchor(snapshot, ordinal, &peaks).is_err() {
                 eprintln!("[persist] ⛔ the window anchor was not written beside the snapshot");
@@ -3326,14 +3864,54 @@ impl Node {
         }
     }
 
-    pub(crate) fn persist_da_records(&self, snapshot: &std::path::PathBuf) {
+    pub fn persist_da_records(&self, snapshot: &std::path::PathBuf) {
         let rows = self.committed_real_records();
         if crate::persist::save_da_records(snapshot, &rows).is_err() {
             eprintln!("[persist] ⛔ the real-note record cache was not written beside the snapshot");
         }
+        // ⭐ PAIR-ROWS (A-F171): the pair lanes' rows whose main record is held, beside it. cons: no growth term the node did not
+        // already carry — 65 B per real pair note in the held-row class (the release before Solstice kept the same change note
+        // there at 1,153 B), dropped with its main row; one file rewritten whole per checkpoint.
+        let pair: Vec<crate::persist::PairRow> = self
+            .da_pair_rows
+            .iter()
+            .filter(|(a, _)| self.da_mem.contains_key(*a) || self.da_ord_mem.contains_key(*a))
+            .map(|(a, (rid, lanes))| (*a, *rid, lanes.clone()))
+            .collect();
+        if !pair.is_empty() && crate::persist::save_pair_rows(snapshot, &pair).is_err() {
+            eprintln!("[persist] ⛔ the pair-note rows were not written beside the snapshot");
+        }
+        // SH5-CARRY: the carried set beside it. cons: none — a set closed at the handoff (at most the pre-H notes, 32 B each),
+        // f(fixed constants), no growth term in height. O1-INFINITY-REVIEWED: bounded by the pre-H note count.
+        if !self.carried_nfs.is_empty() {
+            let set: Vec<[u8; 32]> = self.carried_nfs.iter().copied().collect();
+            if crate::persist::save_carried(snapshot, &set).is_err() {
+                eprintln!("[persist] ⛔ the carried set was not written beside the snapshot");
+            }
+        }
     }
 
-    pub(crate) fn restore_da_records(&mut self, snapshot: &std::path::PathBuf) -> usize {
+    /// ⭐ PAIR-ROWS (A-F171) — the pair rows this node kept, back from beside its snapshot: each row whose main record this resume
+    /// restored, with every slot whole (`faucet::PAIR_NOTE_BYTES`); a row whose main record is not held, or a slot of another width,
+    /// installs nothing (this node's own held rows, the snapshot's class: no fetched or foreign bytes enter here). cons: none —
+    /// one read of one file at boot, no growth term (the rows are the ones the last checkpoint already held).
+    pub fn restore_pair_rows(&mut self, snapshot: &std::path::PathBuf) -> usize {
+        let Some(rows) = crate::persist::load_pair_rows(snapshot) else { return 0 };
+        let w = crate::faucet::PAIR_NOTE_BYTES;
+        let mut installed = 0usize;
+        for (a, rid, lanes) in rows {
+            if !(self.da_mem.contains_key(&a) || self.da_ord_mem.contains_key(&a)) || lanes.iter().any(|(_, s)| s.is_empty() || s.len() % w != 0) {
+                continue;
+            }
+            self.da_pair_rows.insert(a, (rid, lanes));
+            installed += 1;
+        }
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a count only.
+        eprintln!("[resume] PAIR-ROWS: {installed} pair-lane row(s) restored beside their held records");
+        installed
+    }
+
+    pub fn restore_da_records(&mut self, snapshot: &std::path::PathBuf) -> usize {
         let Some(rows) = crate::persist::load_da_records(snapshot) else { return 0 };
         let total = rows.len();
         let mut installed = 0usize;
@@ -3371,7 +3949,7 @@ impl Node {
 
     /// ⭐⭐⭐ DB-397 fix A — on resume, re-insert the cached tags through the TRUSTLESS rebuild: installed only when the
     /// rebuilt root equals the resumed O(1) acc root (chain-bound, C1); otherwise ignored and the peer warm runs as before.
-    pub(crate) fn restore_nf_view(&mut self, snapshot: &std::path::PathBuf) -> bool {
+    pub fn restore_nf_view(&mut self, snapshot: &std::path::PathBuf) -> bool {
         // ⭐ A-F114 U1 — under the constant chain this whole path returns before any file is opened: no spent set is held.
         // O1-INFINITY-REVIEWED: this line REMOVES a read — under the switch the boot reads nothing here and holds nothing (zero bytes at any height).
         if crate::canon_chain::canon_live() {
@@ -3494,6 +4072,14 @@ impl Node {
                     Ok(true) => {
                         crate::block_window::BlockWindow::flush_unlinks(&unlink);
                         self.persist_nf_view(&path); // DB-397 fix A: the view beside the snapshot it belongs to
+                        // ⭐ A-F217: the window index, its anchor and the stream ring beside THIS snapshot, in the autosave's
+                        // order (the ring after the index it is judged against). Without them a clean shutdown left the
+                        // files of the last autosave, older than this snapshot, so the next boot could confirm no ring and
+                        // replayed the ring reach (the launchd restart path, `touch shutdown-<port>`). cons: none —
+                        // f(fixed constants): the same bounded files the autosave already writes, no history term.
+                        self.persist_window_index(&path);
+                        self.persist_window_anchor(&path);
+                        self.persist_stream_ring(&path);
                         eprintln!("[persist] shutdown snapshot WRITTEN (blocking) — circulating records + map saved")
                     }
                     Ok(false) => {
@@ -3527,4 +4113,261 @@ impl Node {
         true
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn wrapped_openings_follow_the_served_vault_and_asset() {
+    use crate::peg::{COIN_LEDGERS, PegLedger, vault_ledger};
+    let twin = crate::custody_vaults::twin_index(0).unwrap();
+    for vault in [0, twin] {
+        for asset in COIN_LEDGERS {
+            for seeded in [false, true] {
+                let mut n = Node::new(crate::block::genesis_block()).unwrap();
+                if vault != 0 { n.acting_vault = Some(vault); }
+                n.wrapped_opening_seals.remove(&asset);
+                if seeded { n.wrapped_opening_seals.insert(asset, genesis_opening_seal(asset)); }
+                let id = vault_ledger(vault, asset);
+                let (r, m) = crate::peg::psm_genesis_blinds(id);
+                let mut before = (0, r, 0, m);
+                for step in 1..=2 {
+                    let leg = [step; 8];
+                    let after = PegLedger::opening_after_wrapped_mint(before.0, before.1, before.2, before.3, 17, 17, &leg);
+                    let (reserve, minted) = PegLedger::commits_of_opening(after.0, after.1, after.2, after.3);
+                    let other = vault_ledger(2, asset);
+                    n.peg.adopt_certified_wrapped_assets(&[(id, reserve, minted, 15_000, reserve),
+                                                         (other, reserve, minted, 15_000, reserve)]);
+                    let original = n.wrapped_opening_seals.clone();
+                    let history = n.wrapped_opening_history.clone();
+                    let key = [step as u8; 32];
+                    n.advance_wrapped_opening_from_block(other, &key, Some((17, 17, leg)));
+                    n.advance_wrapped_opening_from_block(id, &key, Some((16, 17, leg)));
+                    assert_eq!(n.wrapped_opening_seals, original);
+                    assert_eq!(n.wrapped_opening_history, history);
+                    n.advance_wrapped_opening_from_block(id, &key, Some((17, 17, leg)));
+                    assert_eq!(n.fresh_opening_for_asset(asset), Some(after));
+                    assert_eq!(n.wrapped_opening_history[&asset].back().map(|r| (r.0, r.1)), Some((reserve, minted)));
+                    if id != asset { assert!(!n.wrapped_opening_seals.contains_key(&id)); }
+                    before = after;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn custody_boot_rewinds_two_vaults_and_preserves_an_unreadable_history() {
+    use crate::peg::{COIN_BTC_ASSET_ID, XMR_PEG_ASSET_ID, vault_ledger};
+    let dir = std::env::temp_dir().join(format!("musd-boot-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let seated = dir.join("opening.bin");
+    let twin = crate::custody_vaults::twin_index(0).unwrap();
+    let assets = [XMR_PEG_ASSET_ID, COIN_BTC_ASSET_ID];
+    let seal = |v, asset, advance: u128| {
+        let (r, m) = crate::peg::psm_genesis_blinds(vault_ledger(v, asset));
+        seal_opening(30 + advance, r, 20 + advance, m)
+    };
+    let checkpoint = |v| {
+        let mut n = Node::new(crate::block::genesis_block()).unwrap();
+        if v != 0 { n.acting_vault = Some(v); }
+        let mut rows = Vec::new();
+        for vault in [0, twin] {
+            for asset in assets {
+                let (r, m) = Node::opening_commits(&seal(vault, asset, 0));
+                rows.push((vault_ledger(vault, asset), r, m, 15_000, r));
+            }
+        }
+        n.peg.adopt_certified_wrapped_assets(&rows);
+        assert!(n.peg.vault_ledger_moved(v, COIN_BTC_ASSET_ID));
+        n
+    };
+    let paths = [(0, seated.clone()), (twin, crate::node::vault_ctx::vault_file(&seated, twin))];
+    for (v, path) in &paths {
+        let mut n = checkpoint(*v);
+        assert!(!n.enable_custody_opening_persist(path.clone()));
+        for step in [0, 1] {
+            for asset in assets {
+                n.set_wrapped_opening_seal(asset, seal(*v, asset, step));
+            }
+        }
+    }
+    for (v, path) in &paths {
+        for _ in 0..2 {
+            let mut n = checkpoint(*v);
+            assert!(n.enable_custody_opening_persist(path.clone()));
+            for asset in assets {
+                assert_eq!(n.wrapped_opening_seals.get(&asset), Some(&seal(*v, asset, 0)));
+                assert_eq!(Some(Node::opening_commits(&n.wrapped_opening_seals[&asset])), n.peg.vault_pair(*v, asset));
+                assert!(n.wrapped_opening_history[&asset].iter().any(|(_, _, s)| *s == seal(*v, asset, 1)));
+            }
+        }
+    }
+    // Interrupted write between sibling files. Recover the wrapped ledgers
+    // independently, while still reporting that the primary file was absent.
+    let path = &paths[1].1;
+    let mut n = checkpoint(twin);
+    assert!(n.enable_custody_opening_persist(path.clone()));
+    for asset in assets { n.set_wrapped_opening_seal(asset, seal(twin, asset, 1)); }
+    std::fs::rename(path, dir.join("saved.bin")).unwrap();
+    let mut resumed = checkpoint(twin);
+    assert!(!resumed.enable_custody_opening_persist(path.clone()));
+    for asset in assets {
+        assert_eq!(resumed.wrapped_opening_seals.get(&asset), Some(&seal(twin, asset, 0)));
+    }
+    // An interrupted primary and a malformed sibling must each refuse
+    // persistence independently, with the complete file set unchanged.
+    let history = path.with_extension("wrapped.wrappedhistory.bin");
+    let snapshot = || std::fs::read_dir(&dir).unwrap().map(|f| {
+        let p = f.unwrap().path();
+        (p.clone(), std::fs::read(p).unwrap())
+    }).collect::<std::collections::BTreeMap<_, _>>();
+    let refuses = || {
+        let disk = snapshot();
+        let mut stopped = checkpoint(twin);
+        let before = stopped.wrapped_opening_seals.clone();
+        assert!(!stopped.enable_custody_opening_persist(path.clone()));
+        assert!(stopped.custody_opening_path.is_none() && stopped.wrapped_opening_path.is_none());
+        assert_eq!(stopped.wrapped_opening_seals, before);
+        assert!(stopped.wrapped_opening_history.is_empty());
+        assert_eq!(snapshot(), disk);
+    };
+    crate::keystore::write_key_file(path, &[0; OPENING_SEAL_BYTES - 1]).unwrap();
+    refuses();
+    std::fs::rename(dir.join("saved.bin"), path).unwrap();
+    crate::keystore::write_key_file(&history, &[255]).unwrap();
+    refuses();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn public_genesis_seals_do_not_make_an_observer_a_custodian() {
+    let mut observer = Node::new(crate::block::genesis_block()).unwrap();
+    assert!(!observer.resync_custodian_opening_to_chain());
+    assert!(observer.wrapped_opening_history.is_empty());
+    assert!(observer.custodian_opening_history.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn wrapped_rewind_history_is_bounded_per_asset_and_reads_legacy_rows() {
+    let mut node = Node::new(crate::block::genesis_block()).unwrap();
+    let asset = crate::peg::XMR_PEG_ASSET_ID;
+    let genesis = genesis_opening_seal(asset);
+    let (r, m) = Node::opening_commits(&genesis);
+    let legacy = postcard::to_stdvec(&vec![(r, m, genesis.clone())]).unwrap();
+    let rows = Node::decode_wrapped_history(None, Some(&legacy)).unwrap();
+    assert_eq!(rows, vec![(asset, genesis.clone())]);
+    let bytes = postcard::to_stdvec(&rows).unwrap();
+    assert_eq!(Node::decode_wrapped_history(Some(&bytes), None), Some(rows));
+    assert!(Node::decode_wrapped_history(Some(&bytes[..bytes.len() - 1]), Some(&legacy)).is_none());
+    let max = crate::peg_attest::CUSTODY_OPENING_HISTORY_MAX;
+    for invalid in [vec![(u32::MAX, genesis.clone())], vec![(asset, vec![])], vec![(asset, genesis.clone()); max + 1]] {
+        let bytes = postcard::to_stdvec(&invalid).unwrap();
+        assert!(Node::decode_wrapped_history(Some(&bytes), None).is_none());
+    }
+    node.wrapped_opening_history.clear();
+    for &id in crate::peg::CUSTODY_LEDGER_KINDS {
+        if id != crate::peg::NATIVE_PEG_ASSET_ID {
+            node.set_wrapped_opening_seal(id, genesis_opening_seal(id));
+            node.set_wrapped_opening_seal(id, genesis_opening_seal(id));
+            assert_eq!(node.wrapped_opening_history[&id].len(), 1);
+        }
+    }
+    for v in 1..=max + 1 {
+        node.remember_wrapped_opening(asset, seal_opening(v as u128, r, 0, m));
+    }
+    assert_eq!(node.wrapped_opening_history[&asset].len(), max);
+    assert_eq!(node.wrapped_opening_history.len(), crate::peg::CUSTODY_LEDGER_KINDS.len() - 1);
+}
+
+#[cfg(test)]
+#[test]
+fn an_unfolded_change_becomes_readable_when_its_ordinal_arrives() {
+    use crate::{block, cover, faucet, node, oli};
+    let mut b=block::genesis_block();
+    let cm=crate::spend_frontier::leaf_to_cm_bytes(crate::spend_frontier::note_leaf_of(&[3u8;32]));
+    b.solstice_object_items=vec![block::ObjectItem {tags:vec![],outputs:vec![cm]}];
+    b.header.solstice_objects=node::solstice_objects_hash(&b.solstice_object_items);
+    b.header.oli_tags_root=block::da_sidecar_root_of(&b.oli_tags);
+    let mut lane=vec![0;cover::PAIR_LANE_BYTES];
+    lane[..32].copy_from_slice(&cm);
+    lane[faucet::PAIR_NOTE_BYTES..faucet::PAIR_NOTE_BYTES+32].fill(4);
+    let at=cover::BLOCK_FIXED_PAIR_COUNT*faucet::PAIR_NOTE_BYTES;
+    lane[at..at+2].copy_from_slice(&2u16.to_le_bytes());
+    for (i,tag) in lane[at+2..].chunks_exact_mut(cover::PAIR_TAG_REC).enumerate(){
+        tag[0]=if i<2{i as u8}else{255};
+        tag[1..].fill(if i==0 {7} else {8});
+    }
+    b.pair_notes=lane;
+    b.header.pair_notes_root=cover::pair_notes_root_of(&b.pair_notes);
+    let id = b.id();
+    let main = Node::da_record_id_for_block(&id, 0);
+    let pair = Node::pair_record_id(&id);
+    let expected = b.pair_notes[..faucet::PAIR_NOTE_BYTES].to_vec();
+    // M main record, O ordinal, P single-part answer. A repeated answer
+    // must leave exactly the one locator with a matching candidate leaf.
+    let reply = crate::node::part_fetch::encode_answer(&id.0, &block::PartBody {
+        part: 0, tags: Vec::new(), oli: Vec::new(), pair: b.pair_notes.clone(),
+        ledger: None, bodies: Vec::new(), path: None, tie: None,
+    });
+    for order in ["MOP", "MPO", "OMP", "OPM", "PMO", "POM"] {
+        let mut stripped = b.clone();
+        stripped.pair_notes.clear();
+        let mut joined = Node::new(stripped.clone()).unwrap();
+        joined.unfolded_blocks.push(stripped.into());
+        for (step, action) in order.bytes().enumerate() {
+            match action {
+                b'M' => joined.record_note_payload_at(main, &vec![6; cover::PQ_NOTE_BYTES], Some([3; 32])),
+                b'O' => assert!(joined.adopt_sidecar_row(17, main)),
+                _ => assert!(joined.apply_part_answer(&reply)),
+            }
+            if step < 2 { assert!(joined.da_load_tags(pair).is_empty()); }
+            if order == "MOP" && step == 1 {
+                let (asked, Some(req)) = joined.next_pair_body(&mut None).expect("missing pair") else {
+                    panic!("a retained source should need only the lane");
+                };
+                assert_eq!(asked, id);
+                assert_eq!(crate::node::part_fetch::parse_ask(&req), Some((id.0, 0)));
+            }
+        }
+        assert_eq!(joined.next_pair_body(&mut None), None);
+        assert_eq!(joined.da_load_tags(pair), vec![(0, [7; oli::K_BYTES])], "{order}");
+        assert_eq!(joined.pair_row_note(main, 0, 0), Some((pair, expected.clone())));
+        assert!(joined.apply_part_answer(&reply));
+        assert_eq!(joined.da_load_tags(pair).len(), 1);
+    }
+    // The main row and its ordinal arrived before the verified body.
+    // A folded block has no pending slot. Filling it must still report
+    // no new ingestion while making its exact change discoverable once.
+    let mut late = Node::new(b.clone()).expect("synthetic genesis");
+    late.record_note_payload_at(main, &vec![6; cover::PQ_NOTE_BYTES], Some([3; 32]));
+    assert!(late.adopt_sidecar_row(17, main));
+    assert!(late.pair_row_note(main, 0, 0).is_none());
+    let mut cursor = None;
+    assert_eq!(late.next_pair_body(&mut cursor), Some((id, None)));
+    assert_eq!(late.next_pair_body(&mut cursor), None);
+    let mut whole = b.clone();
+    whole.pow_proof.push(1); // this unit starts at the preverified callback
+    let mut wrong = whole.clone();
+    wrong.pair_notes[0] ^= 1;
+    assert!(!late.fill_shell_body_preverified(wrong));
+    assert!(late.pair_row_note(main, 0, 0).is_none());
+    for _ in 0..2 {
+        assert!(!late.fill_shell_body_preverified(whole.clone()));
+        assert_eq!(late.da_load_tags(pair), vec![(0, [7; oli::K_BYTES])]);
+        assert_eq!(late.next_pair_body(&mut None), None);
+        assert_eq!(late.pair_row_note(main, 0, 0), Some((pair, expected.clone())));
+    }
+    let mut n = Node::new(b.clone()).expect("synthetic genesis");
+    n.unfolded_blocks.push(b.into());
+    assert!(n.block_window.get(&id).is_none());
+    n.record_note_payload_at(main, &vec![6; cover::PQ_NOTE_BYTES], Some([3; 32]));
+    assert!(n.pair_row_note(main, 0, 0).is_none());
+    assert!(n.adopt_sidecar_row(17, main));
+    assert!(n.block_window.get(&id).is_none());
+    assert_eq!(n.da_load_tags(pair), vec![(0, [7; oli::K_BYTES])]);
+    assert_eq!(n.pair_row_note(main, 0, 0), Some((pair, expected)));
 }

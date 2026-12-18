@@ -111,33 +111,39 @@ pub const ION_LAUNCH: u8 = 4;
 /// is owed. It carries [`IonCreatorAuth`]: the key the token's id binds signed THIS order (so its payout notes).
 pub const ION_CLAIM: u8 = 5;
 /// ⭐ LOCK (spec §14, user 2026-11-12: "the optional ability to lock their liquidity … with the ability to select the
-/// amount of time/unlock date"). Hands back `shares` of this pool's PLAIN shares (`lock_from == 0`) or of its shares
-/// locked until week `lock_from` (an EXTENSION: `lock_until > lock_from`, so a lock is never shortened), and is paid the
-/// same number of shares LOCKED until week `lock_until` ([`locked_share_tag`]). Settled beside the batch: it trades
+/// amount of time/unlock date"; user 2026-11-29: "locked liquidity should be able to have a custom amount of time locked that
+/// can be any time"). Hands back `shares` of this pool's PLAIN shares (`lock_from == 0`) or of its shares locked until unit
+/// `lock_from` (an EXTENSION: `lock_until > lock_from`, so a lock is never shortened), and is paid the same number of shares
+/// LOCKED until unit `lock_until` ([`locked_share_tag`]). A LOCK UNIT is one minute of the chain clock ([`lock_unit_of`]), so
+/// an unlock time is any minute a person picks, from the next one to four years on. Settled beside the batch: it trades
 /// nothing and prices nothing, and a locked share earns and is worth what a plain share is.
 pub const ION_LOCK: u8 = 6;
-/// UNLOCK: from week `lock_from` on, hands back shares locked until it and is paid plain shares (a provider who stays).
+/// UNLOCK: from unit `lock_from` on, hands back shares locked until it and is paid plain shares (a provider who stays).
 pub const ION_UNLOCK: u8 = 7;
-/// The furthest unlock date a lock may name, in weeks from the settling block's week: four years.
-pub const ION_LOCK_WEEKS_MAX: u32 = 208;
-/// The most unlock dates one pool's row may list at once (78 years of weekly entries; spec §14.2): a lock that would pass
-/// it is handed back.
+/// The furthest unlock a lock may name, in lock units (minutes) from the settling block's unit: four years.
+pub const ION_LOCK_UNITS_MAX: u32 = 4 * 365 * 24 * 60;
+/// The most distinct unlock units one pool's row may list at once (spec §14.2): a lock that would open a further entry past
+/// it is handed back whole, as the same shares. AI RESISTANT (b): filling a pool's table costs its filler 4,096 orders and
+/// their network fees, and closes only NEW unlock minutes on that pool — never a removal, an unlock on its minute, or a trade;
+/// a locker then picks a minute the table already lists. SCALE: a bound on one row, never f(providers) or f(height).
 // PRODUCTION-SCALE-REVIEWED: a bound on one row's table, production's own figure; no test runs at a reduced value of it.
 pub const ION_LOCK_ENTRIES_MAX: usize = 4_096;
-/// A lock week is seven days, and week 0 begins on Monday 5 January 1970, 00:00 UTC (the epoch was a Thursday).
-const LOCK_WEEK_SECS: u64 = 604_800;
-const LOCK_WEEK_ZERO_SECS: u64 = 345_600;
+/// A lock unit is one minute of the chain clock (the selected chain's median time past, BIP113); unit 0 is the Unix epoch.
+/// Before 2026-11-29 the unit was a week beginning on a Monday, so a lock could end only on a Monday and a test of a lock's
+/// end waited a week of chain time (user: "it doesnt make sense to wait a week for a test"). FORMAT: a locked share's tag
+/// names its unit ([`locked_share_tag`]); the Solstice upgrade (SH5) is the one chain this ships on.
+const LOCK_UNIT_SECS: u64 = 60;
 
-/// The lock week a chain clock (seconds) stands in: every unlock date is the Monday 00:00 UTC that week `w` begins on.
+/// The lock unit a chain clock (seconds) stands in.
 #[must_use]
-pub fn lock_week_of(secs: u64) -> u32 {
-    u32::try_from(secs.saturating_sub(LOCK_WEEK_ZERO_SECS) / LOCK_WEEK_SECS).unwrap_or(u32::MAX)
+pub fn lock_unit_of(secs: u64) -> u32 {
+    u32::try_from(secs / LOCK_UNIT_SECS).unwrap_or(u32::MAX)
 }
 
-/// The chain clock (seconds) week `w` begins at: from this instant on, shares locked until `w` may leave the pool.
+/// The chain clock (seconds) unit `u` begins at: from this instant on, shares locked until `u` may leave the pool.
 #[must_use]
-pub fn lock_week_start_secs(week: u32) -> u64 {
-    LOCK_WEEK_ZERO_SECS + u64::from(week) * LOCK_WEEK_SECS
+pub fn lock_unit_start_secs(unit: u32) -> u64 {
+    u64::from(unit) * LOCK_UNIT_SECS
 }
 
 /// The asset id of a pool's shares locked until week `week` (never a created asset's id, nor a pool's plain shares').
@@ -259,8 +265,8 @@ pub struct IonRow {
     /// sum never above the shares a provider can hold (`shares − locked`). Exact: a LOCK adds, a removal or an unlock of
     /// locked shares subtracts, an entry at zero is deleted. An entry stays past its week while its shares are
     /// outstanding, so every node can name a locked share for as long as it exists ([`locked_share_tag`] is a plain hash).
-    /// O1-FOOTPRINT-REVIEWED: at most [`ION_LOCK_ENTRIES_MAX`] (`well_formed`); at most [`ION_LOCK_WEEKS_MAX`] future
-    /// entries, and one new entry a pool a week, each opened by an order that paid the network fee (spec §14.2).
+    /// O1-FOOTPRINT-REVIEWED: at most [`ION_LOCK_ENTRIES_MAX`] (`well_formed`), whatever the unit: an entry is opened only by
+    /// an order that paid the network fee, and a lock that would open one past the bound is handed back (spec §14.2).
     pub locks: Vec<(u32, u128)>,
     /// The token's units a launch curve BURNED when it became this pool (`ion_pool::CurveStep::Graduated`): destroyed, so
     /// no wallet holds them. What a pool's tokenomics subtract from the supply (spec §14.3); 0 for a pool no curve made.
@@ -669,7 +675,7 @@ impl IonOrderTx {
             }
         }
         for f in &t.legs {
-            if f.carrier.is_empty() || f.membership_carrier.is_empty() || f.membership_tip.is_empty() {
+            if !f.carriers_present() {
                 return None;
             }
             if f.change_clue.is_empty() || f.change_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX {
@@ -712,8 +718,8 @@ impl IonOrderTx {
             let tag = ion_tag(&self.token, *asset);
             let out0 = ion_burn_cm(&bind, k, *amount, tag);
             match asset {
-                IonAsset::Usdm => usdm_decider::verify_bond_validity_carrier_with_commit_bytes(&f.carrier, out0, change, nf, *amount, lc, PROTOCOL_FEE_ATOMIC),
-                _ => usdm_decider::whir_rec_block::verify_asset_bond_validity_carrier_bytes(&f.carrier, out0, change, nf, lc, *amount, tag),
+                IonAsset::Usdm => usdm_decider::verify_bond_validity_carrier_with_commit_bytes(&f.carrier, out0, change, nf, *amount, lc, PROTOCOL_FEE_ATOMIC, f.tag_epoch),
+                _ => usdm_decider::whir_rec_block::verify_asset_bond_validity_carrier_bytes(&f.carrier, out0, change, nf, lc, *amount, tag, f.tag_epoch),
             }
         })
     }
@@ -910,8 +916,8 @@ fn settle_batch(token: &[u8; 32], pre: Option<&IonRow>, orders: &[IonPending], c
     // A CLAIM, a LOCK and an UNLOCK are no part of the batch: they trade nothing and price nothing. Nor is a REMOVAL of
     // shares locked until a week the settling block has not reached (spec §14): it is handed back whole, as the same
     // locked shares. The batch is every other order; a step with none of those leaves the pool's balances as they were.
-    let week = lock_week_of(secs);
-    let early = |o: &IonPending| o.core.kind == ION_REMOVE && o.core.lock_from != 0 && week < o.core.lock_from;
+    let unit = lock_unit_of(secs);
+    let early = |o: &IonPending| o.core.kind == ION_REMOVE && o.core.lock_from != 0 && unit < o.core.lock_from;
     let traded: Vec<usize> = (0..orders.len())
         .filter(|i| !matches!(orders[*i].core.kind, ION_CLAIM | ION_LOCK | ION_UNLOCK) && !early(&orders[*i]))
         .collect();
@@ -961,7 +967,7 @@ fn settle_batch(token: &[u8; 32], pre: Option<&IonRow>, orders: &[IonPending], c
             ION_LOCK => {
                 // a date on the grid: after the settling block's week and at most four years on; a pool that has shares
                 // a provider can hold; and the shares handed back are on the table (plain: what no lock holds yet)
-                let date_ok = o.core.lock_until > week && o.core.lock_until <= week.saturating_add(ION_LOCK_WEEKS_MAX);
+                let date_ok = o.core.lock_until > unit && o.core.lock_until <= unit.saturating_add(ION_LOCK_UNITS_MAX);
                 let held = match row.state {
                     IonState::Pool(p) if o.core.lock_from == 0 => {
                         let locked: u128 = row.locks.iter().map(|(_, n)| *n).sum();
@@ -982,7 +988,7 @@ fn settle_batch(token: &[u8; 32], pre: Option<&IonRow>, orders: &[IonPending], c
                 paid[i] = crate::ion_pool::Paid { shares: s, returned: !moved, ..Default::default() };
             }
             ION_UNLOCK => {
-                let moved = week >= o.core.lock_from && row.locked_until(o.core.lock_from) >= s && row.lock_sub(o.core.lock_from, s).is_some();
+                let moved = unit >= o.core.lock_from && row.locked_until(o.core.lock_from) >= s && row.lock_sub(o.core.lock_from, s).is_some();
                 if moved {
                     share_out[i] = IonAsset::Share;
                 }
@@ -1692,17 +1698,17 @@ mod tests {
     /// `a_pool_is_opened_traded_and_left_by_its_provider_on_two_nodes`, and the real-node check `pool` drives it.
     #[test]
     fn a_lock_holds_shares_until_its_monday_and_every_early_door_hands_them_back() {
-        let at = |week: u32, day: u64| lock_week_start_secs(week) + day * 86_400 + 3_600; // a moment inside `week`
-        let w0 = lock_week_of(1_794_787_200); // the week of Monday 16 November 2026
-        assert_eq!(lock_week_start_secs(w0), 1_794_787_200, "CALIBRATION: a week begins on its Monday 00:00 UTC");
-        assert_eq!((lock_week_of(at(w0, 6)), lock_week_of(lock_week_start_secs(w0 + 1))), (w0, w0 + 1), "CALIBRATION: the week turns at Monday 00:00");
+        let at = |unit: u32, secs_in: u64| lock_unit_start_secs(unit) + secs_in; // a moment inside `unit` (secs_in < 60)
+        let w0 = lock_unit_of(1_794_787_200); // the minute of Monday 16 November 2026, 00:00 UTC
+        assert_eq!(lock_unit_start_secs(w0), 1_794_787_200, "CALIBRATION: a unit begins on its minute");
+        assert_eq!((lock_unit_of(at(w0, 59)), lock_unit_of(lock_unit_start_secs(w0 + 1))), (w0, w0 + 1), "CALIBRATION: the unit turns at the next minute");
         let s1 = settle(&TOKEN, None, &[pend(1, 1, core(ION_ADD, 1_000 * U, 2_000 * U, 0, 0, 1))], 1, at(w0, 0)).expect("opens");
         let shares = sum(&s1, IonAsset::Share, 0);
         let half = shares / 2;
         let lock = |from: u32, until: u32, n: u64, who: u8| IonOrderCore { lock_from: from, lock_until: until, ..core(ION_LOCK, 0, 0, n, 0, who) };
         // ── a lock until w0+2, and two that are refused on their dates
         let early_date = lock(0, w0, 10, 2);
-        let far_date = lock(0, w0 + ION_LOCK_WEEKS_MAX + 1, 10, 3);
+        let far_date = lock(0, w0 + ION_LOCK_UNITS_MAX + 1, 10, 3);
         assert!(lock(0, w0 + 2, half, 1).legs().is_some() && early_date.legs().is_some() && far_date.legs().is_some(), "CALIBRATION: all three are well-formed orders (their dates are judged at the settlement)");
         let s2 = settle(&TOKEN, Some(&s1.row), &[pend(2, 1, lock(0, w0 + 2, half, 1)), pend(2, 2, early_date), pend(2, 3, far_date)], 2, at(w0, 1)).expect("settles");
         assert_eq!(sum(&s2, IonAsset::Locked(w0 + 2), 0), half, "⛔ the lock was not paid in shares locked until its Monday");

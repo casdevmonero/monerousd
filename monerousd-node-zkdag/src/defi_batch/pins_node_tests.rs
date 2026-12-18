@@ -142,6 +142,10 @@ impl TestCustody {
             owner: [[0; 8]; 3],
             lc_blind: [0; 8],
             cover: None,
+            tag_epoch: 0,
+            order_leaf: false,
+            change: 0,
+            change_seed: core::array::from_fn(|_| prg(s) & 0x3FFF_FFFF),
         }
     }
 }
@@ -174,7 +178,8 @@ fn order_from_note(a: &Node, custody: &mut TestCustody, k: u64) -> (DefiOrderTx,
     let (epoch_pk, _) = crate::epoch_release::test_epoch_keypair();
     let (epoch_k, epoch_ct) = crate::epoch_key::encapsulate(&epoch_pk, &[k as u8; 32]);
     let sealed = crate::defi_custody::seal_dealing(&dealing, &custody.eks(), &epoch_k).expect("the shares seal");
-    dealing.binding = sealed_binding(0, &epoch_ct, &sealed);
+    let (change_note, change_clue) = crate::defi_custody::noise_change(&dealing, &[k as u8; 32]).expect("the change of 0 is laid");
+    dealing.binding = sealed_binding(0, &epoch_ct, &sealed, &change_note, &change_clue);
     let (r1cs, io, w) = ba::order_share_circuit(&dealing).expect("the share proof builds");
     let share_proof = usdm_decider::spartan_ccs::prove_committed(&r1cs, &io, &w).expect("the share proof proves");
     let (cm, nf, lc) = dealing.spend_publics();
@@ -196,7 +201,9 @@ fn order_from_note(a: &Node, custody: &mut TestCustody, k: u64) -> (DefiOrderTx,
         leaf_commit: lc,
         member_carrier: carrier,
         member_tuple: tip,
-        index: dealing.index,
+        index: dealing.index, tag_epoch: 0,
+        change_note,
+        change_clue,
     };
     (t, dealing)
 }
@@ -260,7 +267,7 @@ fn claim(a: &Node, dealing: &ba::OrderDealing, p_num: u128, p_den: u128, j_min: 
         s_den,
         out: 0,
         out_blind: [0x0B, 1, 2, 3, 4, 5, 6, 7],
-        lc_blind: [0x1C, 7, 6, 5, 4, 3, 2, 1],
+        lc_blind: [0x1C, 7, 6, 5, 4, 3, 2, 1], tag_epoch: 0,
     };
     // Earn step 1: what the claim mints at its own terms (a filled buy less its fee), plus the tamper
     cw.out = cw.paid().expect("fits") + over;
@@ -275,7 +282,7 @@ fn claim(a: &Node, dealing: &ba::OrderDealing, p_num: u128, p_den: u128, j_min: 
     crate::member_transition::write_tuple(&tuple, &mut tip);
     let owner = usdm_decider::whir_rec_block::NoteOwner::from_test_key([0xC1; 8]);
     let asset = if pays_y { pair_y_tag(0) } else { crate::satoshi::asset_tag() };
-    let (mint, cm, dc) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(out, asset, &owner.opening(), &cw.out_blind)
+    let (mint, cm, dc) = usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(out, asset, claim_mint_kind(pays_y), &owner.opening(), &cw.out_blind)
         .expect("the mint proves");
     assert_eq!(dc, oc, "the mint's committed delta is the claim's output commitment");
     let mut note = vec![0x7Au8; crate::cover::PQ_NOTE_BYTES];
@@ -291,7 +298,7 @@ fn claim(a: &Node, dealing: &ba::OrderDealing, p_num: u128, p_den: u128, j_min: 
         member_tuple: tip,
         mint_carrier: mint,
         note,
-        owner_clue: vec![0xC2; crate::peg_in_tx::OWNER_CLUE_MAX],
+        owner_clue: vec![0xC2; crate::peg_in_tx::OWNER_CLUE_MAX], tag_epoch: 0,
     }
 }
 
@@ -618,7 +625,7 @@ fn af114_under_the_switch_a_batch_of_covers_carries_its_own_wrappers_and_slots_o
     a.autoprove_band_for_test();
     b.autoprove_band_for_test();
     let mut ts = 5_000u64;
-    let span = crate::canon_carrier_core::SPAN;
+    let span = crate::canon_carrier_core::EPOCH;
     let mut grown = 0u64;
     // an ALIGNED span (closing a global multiple of SPAN, with its predecessor) needs about two spans of records in the window
     while a.canon_recent.len() <= 2 * span {
@@ -653,8 +660,8 @@ fn af114_under_the_switch_a_batch_of_covers_carries_its_own_wrappers_and_slots_o
         a.canon_hold_wrappers(*nf, w.clone());
     }
     for p in &parts {
-        for (nf, lc) in p.orders.iter().map(|o| (o.nullifier, o.leaf_commit)).chain(p.claims.iter().map(|c| (c.nullifier, c.leaf_commit))) {
-            let state = a.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &lc);
+        for (nf, lc, e) in p.orders.iter().map(|o| (o.nullifier, o.leaf_commit, o.tag_epoch)).chain(p.claims.iter().map(|c| (c.nullifier, c.leaf_commit, c.tag_epoch))) {
+            let state = a.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &lc, e);
             assert_eq!(state, crate::canon_chain::CanonSlot::Live, "⛔ a cover's wrapper is not Live at the canonical door");
         }
     }
@@ -673,7 +680,7 @@ fn af114_under_the_switch_a_committee_members_cover_share_is_live_at_the_canonic
     a.autoprove_band_for_test();
     b.autoprove_band_for_test();
     let mut ts = 5_000u64;
-    let span = crate::canon_carrier_core::SPAN;
+    let span = crate::canon_carrier_core::EPOCH;
     let mut grown = 0u64;
     while a.canon_recent.len() <= 2 * span {
         grown += 1;
@@ -696,9 +703,9 @@ fn af114_under_the_switch_a_committee_members_cover_share_is_live_at_the_canonic
     for (nf, _, w) in &ws {
         a.canon_hold_wrappers(*nf, w.clone());
     }
-    for (nf, lc) in claims.iter().map(|c| (c.nullifier, c.leaf_commit)).chain(orders.iter().map(|o| (o.nullifier, o.leaf_commit))) {
+    for (nf, lc, e) in claims.iter().map(|c| (c.nullifier, c.leaf_commit, c.tag_epoch)).chain(orders.iter().map(|o| (o.nullifier, o.leaf_commit, o.tag_epoch))) {
         assert_eq!(
-            a.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &lc),
+            a.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &lc, e),
             crate::canon_chain::CanonSlot::Live,
             "⛔ a share's cover is not Live at the canonical door"
         );
@@ -708,6 +715,65 @@ fn af114_under_the_switch_a_committee_members_cover_share_is_live_at_the_canonic
             && orders.iter().all(|o| o.member_carrier.is_empty() && o.member_tuple.is_empty()),
         "⛔ a share's cover carries a member leg"
     );
+    crate::params::set_canon_live_for_test(None);
+}
+
+/// ⛔ SLOT-PAIR (lane eco, 2026-12-07) — A WRAPPER OF ANOTHER SEND OF A SLOT LEAVES THE SLOT WAITING, NEVER DROPPED; A LYING ONE IS
+/// STILL REFUSED. Two sends of one slot share its published tag and differ in their cross-bind (a fresh blind each send); the
+/// custodian's stores keep the latest order and the latest wrapper apart. On a real window (the A-F114 set-up), two legs of ONE
+/// note under two blinds: the slot's own pair reads `Live`; send 1's slot beside send 2's wrapper reads `Pending` (it was
+/// `Refused`, and the intake dropped the slot for good: lap 16b's XMR seed order, rig eco-trade16); a wrapper that states send 1's
+/// cross-bind (or any other) without proving under it reads `Refused`.
+#[test]
+fn slot_pair_a_wrapper_of_another_send_of_the_slot_leaves_it_waiting_and_a_lying_one_is_refused() {
+    crate::params::set_canon_live_for_test(Some(true));
+    let mut a = crate::node::tests::testnet_party_folding_at_tip();
+    let mut b = crate::node::tests::testnet_party_folding_at_tip();
+    a.autoprove_band_for_test();
+    b.autoprove_band_for_test();
+    let mut ts = 5_000u64;
+    let span = crate::canon_carrier_core::EPOCH;
+    let mut grown = 0u64;
+    while a.canon_recent.len() <= 2 * span {
+        grown += 1;
+        assert!(grown < 400, "⛔ the window never held two spans");
+        step(&mut a, &mut b, &mut ts, &grown.to_le_bytes());
+    }
+    let lane = crate::btc_payout::PayoutLane::new();
+    let window = {
+        use crate::defi_lane::DefiHost;
+        crate::defi_lane::NodeHost { pair: 0, node: &mut a, payout: &lane }.canon_cover_window().expect("⛔ no aligned cover window")
+    };
+    let e = window.open_epoch();
+    let nf: [u64; 8] = [11, 12, 13, 14, 15, 16, 17, 18];
+    let word = usdm_decider::whir_rec_block::key_word_of(0x0123_4567);
+    let (_, (tag1, lc1, _w1)) = crate::defi_lane::canon_cover_leg(&window, 0, nf, [1; 8], word).expect("⛔ send 1's leg did not build");
+    let (_, (tag2, lc2, w2)) = crate::defi_lane::canon_cover_leg(&window, 0, nf, [2; 8], word).expect("⛔ send 2's leg did not build");
+    assert_eq!(tag1, tag2, "⛔ two sends of one note under one epoch and word publish two tags");
+    assert_ne!(lc1, lc2, "⛔ two blinds gave one cross-bind");
+    let tag = tag2;
+    a.canon_hold_wrappers(tag, w2.clone());
+    assert_eq!(a.canon_slot_state(&tag, &lc2, e), crate::canon_chain::CanonSlot::Live, "⛔ a slot beside its own send's wrapper is not Live");
+    assert_eq!(
+        a.canon_slot_state(&tag, &lc1, e),
+        crate::canon_chain::CanonSlot::Pending,
+        "⛔ a slot beside ANOTHER send's wrapper is not left waiting (the intake drops it for good)"
+    );
+    // a wrapper that names send 1's cross-bind, or a made-up one, without proving under it is refused as before
+    let mut lying: Vec<crate::nf_sparse::CanonAbsence> = postcard::from_bytes(&w2).expect("send 2's wrapper decodes");
+    for (stated, what) in [(lc1, "send 1's"), ([9u64; 8], "a made-up")] {
+        lying[0].lc = stated;
+        a.canon_hold_wrappers(tag, postcard::to_allocvec(&lying).expect("encodes"));
+        assert_eq!(
+            a.canon_slot_state(&tag, &lc1, e),
+            crate::canon_chain::CanonSlot::Refused,
+            "⛔ a wrapper stating {what} cross-bind it does not prove under left the slot waiting"
+        );
+    }
+    // a wrapper that states no cross-bind is judged as before (refused for a slot it does not prove)
+    lying[0].lc = [0; 8];
+    a.canon_hold_wrappers(tag, postcard::to_allocvec(&lying).expect("encodes"));
+    assert_eq!(a.canon_slot_state(&tag, &lc1, e), crate::canon_chain::CanonSlot::Refused, "⛔ a wrapper that states no cross-bind left a slot waiting");
     crate::params::set_canon_live_for_test(None);
 }
 
@@ -733,7 +799,7 @@ fn af114_under_the_switch_a_real_order_slots_with_covers_at_one_end_on_two_parti
     let _ = b.fold_canonical_records();
     ts += 600;
     let leaf = crate::spend_frontier::note_leaf_of(&note_cm);
-    let span = crate::canon_carrier_core::SPAN as u64;
+    let span = crate::canon_carrier_core::EPOCH as u64;
     // the note's record, the global span holding it, and that span closed with its predecessor held
     let mut start: Option<(u64, crate::spend_frontier::Digest4)> = None;
     for g in 0..400u64 {
@@ -762,14 +828,14 @@ fn af114_under_the_switch_a_real_order_slots_with_covers_at_one_end_on_two_parti
     let (cm, nf, lc) = dealing.spend_publics();
     let nf_b = crate::spend_frontier::leaf_to_cm_bytes(nf);
     let mut car = crate::canon_carrier_core::CanonCarrier::starting_at(crate::canon_chain::to_lanes(&start_end), b0);
-    car.pending = vec![(crate::canon_chain::tag_lanes(&nf_b), crate::canon_chain::to_lanes(&cm))];
+    car.pending = vec![(crate::canon_chain::tag_lanes(&nf_b), crate::canon_chain::to_lanes(&cm), <usdm_decider::hiding_decider::Fa4 as p3_field::PrimeCharacteristicRing>::ZERO)];
     for (ord, _, tags, leaves, _) in a.canon_recent.range(b0, span as usize) {
         car.absorb(ord, &crate::canon_chain::record(&tags, &leaves, ord)).expect("the aligned carrier follows the span");
     }
-    let (proof, end) = car.spend(0, crate::canon_chain::to_lanes(&nf), crate::canon_chain::to_lanes(&dealing.lc_blind)).expect("the order's wrapper proves");
-    let end = crate::canon_chain::of_lanes(&end);
-    a.canon_hold_wrappers(nf_b, postcard::to_allocvec(&vec![crate::nf_sparse::CanonAbsence { proof, end }]).expect("encodes"));
-    assert_eq!(a.canon_slot_state(&nf_b, &lc), crate::canon_chain::CanonSlot::Live, "⛔ the real order's wrapper is not Live");
+    let (proof, end, now, r, epoch) = car.spend(0, crate::canon_chain::to_lanes(&dealing.lc_blind)).expect("the order's wrapper proves");
+    let (end, now, r) = (crate::canon_chain::of_lanes(&end), crate::canon_chain::of_lanes(&now), crate::canon_chain::of_lanes(&r));
+    a.canon_hold_wrappers(nf_b, postcard::to_allocvec(&vec![crate::nf_sparse::CanonAbsence { proof, end, now, r, epoch, window_of: [0; 32], lc: [0; 8] }]).expect("encodes"));
+    assert_eq!(a.canon_slot_state(&nf_b, &lc, epoch), crate::canon_chain::CanonSlot::Live, "⛔ the real order's wrapper is not Live");
     let book = a.peg().defi_book().clone();
     let lane = crate::btc_payout::PayoutLane::new();
     let window = {
@@ -793,4 +859,23 @@ fn af114_under_the_switch_a_real_order_slots_with_covers_at_one_end_on_two_parti
         assert!(n.canon_recent.holds(&nf_b), "⛔ {who}'s canonical chain does not carry the real order's nullifier: the buyer's note was not spent");
     }
     crate::params::set_canon_live_for_test(None);
+}
+
+/// ⛔ A-F306 S-REASON-DROPPED (lane speed5-tests, 2026-12-10): the node's own lane host hands an EarnEpoch to its pool through the
+/// one publish helper, so a refusal is said at the EarnEpoch's door with the pool's own cause — never reduced to a boolean, as it
+/// was before c55c56cd0. A malformed EarnEpoch (no custodian's part, a raise no book holds) is refused, and the door has said that
+/// cause: saying it again is no first time. TWO-PARTY-REVIEWED: the cause is read from the pool's own second refusal, never assumed.
+#[test]
+fn af306_the_node_hosts_earn_epoch_publish_says_the_pools_refusal_at_its_door() {
+    use crate::defi_lane::DefiHost;
+    let mut a = crate::node::tests::testnet_party_folding_at_tip();
+    let lane = crate::btc_payout::PayoutLane::new();
+    let t = DefiEarnEpochTx { raise: 999, dg: 0, phase1: Vec::new(), first: 0, parts: Vec::new() };
+    let pooled = crate::defi_lane::NodeHost { pair: 0, node: &mut a, payout: &lane }.publish_epoch(&t);
+    assert!(!pooled, "⛔ a malformed EarnEpoch entered the node's pool");
+    let cause = a.publish_defi_earn_epoch(&t).expect_err("⛔ the pool took a malformed EarnEpoch on the second try").cause();
+    assert!(
+        !crate::refusal_said::once("a pool's EarnEpoch is refused by this node's pool", cause),
+        "⛔ A-F306: the host's EarnEpoch publish did not say the pool's refusal ({cause}) at its door"
+    );
 }

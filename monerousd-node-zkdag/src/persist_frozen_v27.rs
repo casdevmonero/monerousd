@@ -149,6 +149,23 @@ impl BlockHeaderV27 {
             transitions_root: crate::block::empty_transitions_root(),
             cover_seed_commit: crate::hash::Hash32::ZERO,
             member_ring_commit: crate::hash::Hash32::ZERO,
+            solstice_root: crate::hash::Hash32::ZERO,
+            solstice_pay: 0,
+            solstice_objects: crate::hash::Hash32::ZERO,
+            solstice_ledger_bind: 0,
+            pair_notes_root: crate::hash::Hash32::ZERO,
+            solstice_part_ios: Vec::new(),
+            solstice_part_ledger_ios: Vec::new(),
+            solstice_parts_root: Hash32::ZERO,
+            solstice_sidecars_root: Hash32::ZERO,
+            solstice_parts: 0,
+            solstice_ledger_tree_io: Hash32::ZERO,
+            solstice_part_da_roots: Vec::new(),
+            solstice_part_bodies: Vec::new(),
+            solstice_spacing_ms: 0,
+            solstice_part_sidecars: Vec::new(),
+            solstice_part_counts: Vec::new(),
+            solstice_held: 0,
             account_targets_root: Hash32(self.account_targets_root),
             bond_set_root: Hash32(self.bond_set_root),
             dir_set_root: Hash32(self.dir_set_root),
@@ -184,6 +201,9 @@ impl BlockV27 {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: self.header.into_live(),
             tx_ids: self.tx_ids.into_iter().map(Hash32).collect(),
@@ -203,8 +223,14 @@ impl BlockV27 {
             dir_set: self.dir_set,
             letter_set: self.letter_set,
             tag_evidence: Vec::new(),
+            da_bundle: Vec::new(), // ⭐ B6: the producer sets it after sealing the root (`produce.rs`); a rebuilt body carries none
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
             cover_transition: None,
             member_transition: None,
+            solstice_ledgers: Vec::new(),
         }
     }
 }
@@ -603,5 +629,42 @@ mod frozen_wire_shape_tests {
                  emitted — the byte contract is not being enforced"
             );
         }
+    }
+
+    /// S-UNTESTED (lane eco, 2026-12-08): the v27 door's carry into the live block. Every field the live block shares with
+    /// schema 27 arrives unchanged; v27's `settlement` (task #144's zero-row aggregate) is DROPPED, never carried into the
+    /// note-transition slot a peer grants on; what v27 predates reads "none asserted" (ZERO roots, empty carriers).
+    #[test]
+    fn a_v27_block_carries_every_shared_field_into_the_live_block_and_drops_its_settlement() {
+        use crate::hash::Hash32;
+        let v27 = sample();
+        let live = v27.clone().into_live();
+        let h = &live.header;
+        assert_eq!(h.version, v27.header.version, "version");
+        assert_eq!(h.parents, v27.header.parents.iter().copied().map(Hash32).collect::<Vec<_>>(), "parents, in order");
+        assert_eq!((h.timestamp, h.nonce, h.work), (v27.header.timestamp, v27.header.nonce, v27.header.work), "time, nonce, work");
+        assert_eq!(h.pow_bind, Hash32(v27.header.pow_bind), "pow bind");
+        assert_eq!(h.tx_merkle_root, Hash32(v27.header.tx_merkle_root), "tx root");
+        assert_eq!(h.frontier_root, Hash32(v27.header.frontier_root), "frontier root");
+        assert_eq!(h.nullifier_root, Hash32(v27.header.nullifier_root), "nullifier root");
+        assert_eq!(h.chain_acc, v27.header.chain_acc, "chain accumulator");
+        assert_eq!(h.sparse_root, Hash32::ZERO, "v27 predates the sparse root: ZERO is none asserted");
+        assert_eq!(live.tx_ids, v27.tx_ids.iter().copied().map(Hash32).collect::<Vec<_>>(), "tx ids");
+        assert_eq!(live.pow_proof, v27.pow_proof, "pow proof");
+        assert!(v27.settlement.is_some(), "PRECONDITION: the sample carries a v27 settlement");
+        assert!(live.note_transition.is_none(), "⛔ a v27 settlement was carried into the note-transition slot");
+        assert!(live.cover_key.is_none() && live.cover_transition.is_none() && live.member_transition.is_none(), "nothing v27 lacks is invented");
+        let p = &live.nullifier_proof;
+        assert_eq!(p.carrier, v27.nullifier_proof.carrier, "nullifier carrier");
+        assert_eq!(p.post_root, Hash32(v27.nullifier_proof.post_root), "nullifier post root");
+        assert_eq!(p.fold, v27.nullifier_proof.fold, "nullifier fold");
+        assert_eq!(p.padded_tags, v27.nullifier_proof.padded_tags, "padded tags");
+        assert!(p.sparse_post_root == Hash32::ZERO && p.sparse_carrier.is_empty(), "v27 predates the sparse carrier");
+        assert_eq!(
+            (&live.output_notes, &live.oli_tags, &live.account_targets, &live.bond_set, &live.dir_set, &live.letter_set),
+            (&v27.output_notes, &v27.oli_tags, &v27.account_targets, &v27.bond_set, &v27.dir_set, &v27.letter_set),
+            "the body's sets"
+        );
+        assert!(live.credit_set.is_empty() && live.da_bundle.is_empty() && live.held_parts.is_empty(), "no staged credit or DA rides a v27 body");
     }
 }

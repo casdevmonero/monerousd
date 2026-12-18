@@ -568,7 +568,7 @@ fn agg_w1_what_verifying_one_proof_costs_in_rows() {
     // the three carrier gates, as a leaf evaluates them (blinded doors)
     {
         let one = [1u64; 8];
-        let sp = usdm_decider::gate_trace::note_spend_statement(one, one, one, one, one, one, 1, 0).expect("a statement the door admits");
+        let sp = usdm_decider::gate_trace::note_spend_statement(one, one, one, one, one, one, 1, one, 0, 0).expect("a statement the door admits");
         let lays: Vec<(&str, Option<(usdm_decider::gate_trace::GateProgram, GateInputs)>, Vec<Ea4>)> = vec![
             ("note-spend", with_opaque_perms(|| usdm_decider::gate_trace::spend_validity_program(&sp.gate, sp.laid_shape.1, sp.laid_shape.0 + 1)), sp.publics.clone()),
             ("member-leg", with_opaque_perms(|| usdm_decider::gate_trace::member_path_program(mw, mn)), Vec::new()),

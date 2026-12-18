@@ -48,6 +48,9 @@ pub enum PubVal {
 pub struct ChildShape {
     pub nvars: usize,
     pub public: Vec<(Addr, PubVal, u64)>,
+    /// ⭐ SOLSTICE V8-c (a) — the WHIR parameters the child was proven under (its kind's, `tree_ssa::kind_params`; the door's
+    /// `PARAMS` unless [`ChildShape::at`] names others). The circuit lays the child's opening under exactly these.
+    pub params: usdm_decider::committed_air::CarrierParams,
 }
 
 impl ChildShape {
@@ -66,7 +69,14 @@ impl ChildShape {
                 None => (a, PubVal::Const(v), m),
             })
             .collect();
-        Some(ChildShape { nvars: prog.nvars, public })
+        Some(ChildShape { nvars: prog.nvars, public, params: PARAMS })
+    }
+
+    /// The same shape under the parameters its kind names (`tree_ssa::kind_params`).
+    #[must_use]
+    pub fn at(mut self, params: usdm_decider::committed_air::CarrierParams) -> ChildShape {
+        self.params = params;
+        self
     }
 }
 
@@ -77,6 +87,71 @@ pub struct DeferredAt {
     /// `Σ_j α^j · fixed_at_x[j]` (the 2·NSLOT bus columns) and `Σ_j α^j · fixed_at_r[j]` (all NFIXED).
     pub combo_x: Ext,
     pub combo_r: Ext,
+}
+
+/// ⭐ ROOT-1 §16 STEP 1 (docs/ROOT1-ACCUMULATION-SPEC-20261128.md) — A CHILD'S WHOLE WHIR CLAIM, HANDED UP INSTEAD OF VERIFIED IN
+/// CIRCUIT: its commitment's root, its claimed weighted sum (`claimed`, the Horner combination at α of the slot claims at x, the committed
+/// row at r and the out-of-domain answers) and what its weight is a closed form of (`child_init_weight` over `x`, `r`, `ys`, α, `sbits`).
+/// The parent carries every child's claim to one point (step 2, `usdm_decider::claim_batch`'s statement in circuit), checks the combined
+/// codeword at `t` positions (step 3, `usdm_decider::accum_commit::row_consistent`) and the block door decides the one accumulator
+/// (step 4). ⛔ SOUND ONLY WITH STEPS 2-4: a claim handed up with nothing to decide it is an UNVERIFIED opening, so no program passes
+/// `Some` to `emit_child_core` until those steps are built and pinned (every caller passes `None` today); a LEAF's claim is never handed up
+/// (spec §13: a payer's trace stays with its payer).
+#[derive(Clone, Debug)]
+pub struct ChildClaim {
+    pub root: [Addr; RATE],
+    pub claimed: Ext,
+    pub stacked: usize,
+    pub weight: ClaimWeight,
+}
+
+/// What a claim's weight is a closed form of. `Trace`: a child's own WHIR claim on its committed trace (`child_init_weight`). `Eval`: one
+/// coordinate of a CHILD'S ACCUMULATOR, `f*ᵢ(point) = claimed` against `root*ᵢ` — the weight `eq(point, ·)` — so a merge whose children
+/// are merges folds their accumulators into its own (spec §3.3) and a block ends with ONE accumulator for the decider, whatever its
+/// tree's size (NO GROWTH: four claims a merge child, never an opening a merge at the root).
+#[derive(Clone, Debug)]
+pub enum ClaimWeight {
+    Trace { sbits: usize, alpha: Ext, x: Vec<Ext>, r: Vec<Ext>, ys: Vec<Ext> },
+    Eval { point: Vec<Ext> },
+}
+
+/// One leaf opening: `(values, salt, siblings)`.
+pub type LeafOpening = (Vec<Fa4>, Vec<Fa4>, Vec<[Fa4; RATE]>);
+
+/// One consistency position's openings: every child's initial-tree leaf (in the children's order), then the four coordinate trees' leaves
+/// (spec §17: f* is committed as four base coordinate tables, `usdm_decider::accum_commit::commit`).
+#[derive(Clone, Debug, Default)]
+pub struct AccumPosition {
+    pub kids: Vec<LeafOpening>,
+    pub star: [LeafOpening; 4],
+}
+
+/// The merge prover's accumulation opening: the four coordinate roots root*₀..₃ (`usdm_decider::accum_commit::commit`, absorbed in
+/// coordinate order), the grind witness before β₂, and the `t` positions' openings.
+#[derive(Clone, Debug, Default)]
+pub struct AccumOpening {
+    pub root_star: [[Fa4; RATE]; 4],
+    pub grind: Fa4,
+    pub positions: Vec<AccumPosition>,
+}
+
+/// The accumulated claim a merge hands up: the four coordinate roots, the one point ρ, the four coordinate values
+/// `vᵢ = Σ_c coordᵢ(β₂ᶜ)·f_c(ρ)` the decider checks `f*ᵢ(ρ)` against (`usdm_decider::accum_commit::decide`, four standard WHIR openings
+/// at ρ) or the parent folds in ([`accum_claims`]), and their combination `value = Σ β₂ᶜ·f_c(ρ) = Σᵢ eᵢ·vᵢ`.
+#[derive(Clone, Debug)]
+pub struct Accumulator {
+    pub root_star: [[Addr; RATE]; 4],
+    pub rho: Vec<Ext>,
+    pub values: [Ext; 4],
+    pub value: Ext,
+}
+
+/// One coordinate's closing opening: its commitment cap (the native `MerkleCap`, `2^cap_height` digests) and its WHIR opening at ρ
+/// (`usdm_decider::accum_commit::open`).
+#[derive(Clone)]
+pub struct AccumClose {
+    pub cap: Vec<[Fa4; RATE]>,
+    pub open: crate::verify_whir::CarrierWhirProof,
 }
 
 #[derive(Clone, Debug)]
@@ -164,7 +239,7 @@ pub(crate) fn child_init_weight(b: &mut Builder, coords: &[Ext], sbits: usize, a
 pub fn emit_ssa_child(b: &mut Builder, child: &ChildShape, gate: &GateProgram, bytes: Option<&[u8]>, whir: &mut dyn WhirSsa) -> Result<Deferred, String> {
     let pubs: Vec<Addr> = child.public.iter().map(|&(_, v, _)| match v { PubVal::Const(c) => b.konst(c), PubVal::At(a) => a }).collect();
     let bus: Vec<BusTerm> = child.public.iter().map(|&(addr, _, m)| BusTerm::Inline(addr, m)).collect();
-    emit_child_core(b, child.nvars, &pubs, &bus, gate, bytes, whir)
+    emit_child_core(b, child.nvars, &pubs, &bus, gate, bytes, whir, child.params, None)
 }
 
 /// ⭐ A-F114 — one entry of a child's public part LOADED (the universal merge program): its address and multiplicity as
@@ -183,7 +258,7 @@ pub struct LoadedPub {
 pub fn emit_ssa_child_loaded(b: &mut Builder, nvars: usize, public: &[LoadedPub], gate: &GateProgram, bytes: Option<&[u8]>, whir: &mut dyn WhirSsa) -> Result<Deferred, String> {
     let pubs: Vec<Addr> = public.iter().map(|p| p.val).collect();
     let bus: Vec<BusTerm> = public.iter().map(|p| BusTerm::Loaded(p.addr, p.m)).collect();
-    emit_child_core(b, nvars, &pubs, &bus, gate, bytes, whir)
+    emit_child_core(b, nvars, &pubs, &bus, gate, bytes, whir, PARAMS, None)
 }
 
 /// One public entry's bus term: INLINED (address and multiplicity become this program's constants, made at the very point
@@ -196,9 +271,26 @@ enum BusTerm {
 }
 
 /// The child door's body: `pubs` the public values in the child's own order, `bus` each one's term.
-fn emit_child_core(b: &mut Builder, nvars: usize, pubs: &[Addr], bus: &[BusTerm], gate: &GateProgram, bytes: Option<&[u8]>, whir: &mut dyn WhirSsa) -> Result<Deferred, String> {
+#[allow(clippy::too_many_arguments)]
+fn emit_child_core(
+    b: &mut Builder,
+    nvars: usize,
+    pubs: &[Addr],
+    bus: &[BusTerm],
+    gate: &GateProgram,
+    bytes: Option<&[u8]>,
+    whir: &mut dyn WhirSsa,
+    params: usdm_decider::committed_air::CarrierParams,
+    // ⭐ ROOT-1 §16 step 1: `Some` hands the child's WHIR claim up ([`ChildClaim`]) instead of verifying its opening here
+    acc: Option<&mut Vec<ChildClaim>>,
+) -> Result<Deferred, String> {
     let n = nvars;
-    let (stacked, cfg) = door_whir_config((n, NCOMMIT), PARAMS).ok_or("no door admits the child's shape")?;
+    let (stacked, cfg) = door_whir_config((n, NCOMMIT), params).ok_or("no door admits the child's shape")?;
+    // WRAP-GRIND diagnosis (lane speed5-b4, 2026-11-26): a child whose fold grinds pass a Bits row names its shape (public program sizes)
+    let fold_max = usdm_decider::committed_air::max_fold_grind_bits(&cfg);
+    if fold_max > crate::ssa::NLOW {
+        eprintln!("[child] ⛔ a child's fold grind {fold_max} bits passes a Bits row ({}): nvars {n}, stacked {stacked}, start rate {}, starting fold {}", crate::ssa::NLOW, params.start_rate, cfg.starting_folding_pow_bits);
+    }
     let per = usdm_decider::pow_pq_air::P2_CONSTRAINT_DEGREE + 1 + 2;
     let lgk = SLOT_BITS + n;
     let bundle: Option<SsaBundle> = match bytes {
@@ -215,13 +307,20 @@ fn emit_child_core(b: &mut Builder, nvars: usize, pubs: &[Addr], bus: &[BusTerm]
     let mut ch = Chal::new();
     // the statement: every public value, in order
     ch.observe_all(b, pubs);
-    let root_words: [Fa4; RATE] = bundle.as_ref().map_or([Fa4::ZERO; RATE], |bb| {
-        let cap: &[[Fa4; RATE]] = bb.commitment.as_ref();
-        cap[0]
-    });
-    let rv = b.load(&root_words);
-    let root: [Addr; RATE] = rv[..].try_into().map_err(|_| "eight root words")?;
-    ch.observe_all(b, &root);
+    // ⭐ LEAF-CAP: the child's commitment is a cap of 2^c digests (its params' cap height; one at c = 0, today's load), observed and
+    // hashed to its root here — exactly 2^c, never a cap of another height
+    let want = 1usize << params.cap_height;
+    let cap_words: Vec<[Fa4; RATE]> = match bundle.as_ref() {
+        Some(bb) => {
+            let cap: &[[Fa4; RATE]] = bb.commitment.as_ref();
+            if cap.len() != want {
+                return Err(format!("the child's commitment cap of {} digests where its params lay {want}", cap.len()));
+            }
+            cap.to_vec()
+        }
+        None => vec![[Fa4::ZERO; RATE]; want],
+    };
+    let (root, root_caps) = crate::verify_whir_ssa::observe_cap(b, &mut ch, &cap_words);
     let mut oods = Vec::new();
     for i in 0..cfg.commitment_ood_samples {
         let y = ch.sample_ext(b);
@@ -232,6 +331,10 @@ fn emit_child_core(b: &mut Builder, nvars: usize, pubs: &[Addr], bus: &[BusTerm]
     // the bus: GKR
     let rho = ch.sample_ext(b);
     let beta = ch.sample_ext(b);
+    // ⛔ KID-OPS (docs/MODEL-NODE-GAP-DEEP-AUDIT-20261128.md C5, ROOT-1): where one child's in-circuit verify spends its ops — the
+    // prelude (transcript, cap), the bus GKR, the zerocheck, the closing gate check, the WHIR opening — so the accumulation step is
+    // designed against the part that dominates. Printed for a process's first KID_OPS_PRINTS children only (public program sizes).
+    let ops_at_gkr = b.ops.len();
     let g = bundle.as_ref().map(|bb| &bb.gkr);
     let p0 = b.load_ext(g.map_or(z4, |g| g.root[0]));
     let q0 = b.load_ext(g.map_or(z4, |g| g.root[1]));
@@ -342,6 +445,7 @@ fn emit_child_core(b: &mut Builder, nvars: usize, pubs: &[Addr], bus: &[BusTerm]
     b.assert_eq(lp, cp);
     b.assert_eq(lq, cq);
     b.phase = "child: zerocheck".into();
+    let ops_at_zc = b.ops.len();
     // the gate's zerocheck
     let gamma = ch.sample_ext(b);
     let z: Vec<Ext> = (0..n).map(|_| ch.sample_ext(b)).collect();
@@ -360,6 +464,7 @@ fn emit_child_core(b: &mut Builder, nvars: usize, pubs: &[Addr], bus: &[BusTerm]
     }
     let opened: Vec<Ext> = (0..NCOMMIT + NFIXED).map(|c| b.load_ext(bundle.as_ref().map_or(z4, |bb| bb.zc.opened[c]))).collect();
     b.phase = "child: closing gate check".into();
+    let ops_at_gate = b.ops.len();
     let cg = emit_gate(b, gate, &opened, gamma)?;
     let e = eq_ext(b, &z, &r);
     let ec = b.mul(e, cg);
@@ -378,7 +483,25 @@ fn emit_child_core(b: &mut Builder, nvars: usize, pubs: &[Addr], bus: &[BusTerm]
     let ys: Vec<Ext> = oc.iter().map(|p| p.0).collect();
     let mut init = |b: &mut Builder, coords: &[Ext]| -> Ext { child_init_weight(b, coords, sbits, alpha, &xc, &rc, &ys) };
     b.phase = "child: whir".into();
-    whir.emit(b, &mut ch, &cfg, bundle.as_ref().map(|bb| &bb.open), root, claimed, &mut init)?;
+    let ops_at_whir = b.ops.len();
+    match acc {
+        Some(acc) => acc.push(ChildClaim { root, claimed, stacked, weight: ClaimWeight::Trace { sbits, alpha, x: x.clone(), r: r.clone(), ys: ys.clone() } }),
+        None => whir.emit(b, &mut ch, &cfg, bundle.as_ref().map(|bb| &bb.open), root, &root_caps, params.cap_height, claimed, &mut init)?,
+    }
+    {
+        static PRINTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const KID_OPS_PRINTS: usize = 4;
+        if PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < KID_OPS_PRINTS {
+            let end = b.ops.len();
+            eprintln!(
+                "[kid-ops] child nvars {n}: gkr {} ops, zerocheck {} ops, gate check {} ops, whir opening {} ops (from op {ops_at_gkr} to {end})",
+                ops_at_zc - ops_at_gkr,
+                ops_at_gate - ops_at_zc,
+                ops_at_whir - ops_at_gate,
+                end - ops_at_whir
+            );
+        }
+    }
     // the deferred program claim, folded at α (drawn after the child absorbed every one of these values)
     let combo_x = horner(b, &fixed_at_x, alpha);
     let combo_r = horner(b, &opened[NCOMMIT..], alpha);
@@ -610,7 +733,7 @@ mod tests {
         let (vb, _) = parent(None, &[Fa4::ZERO; 8]);
         let (rows, prog) = crate::ssa::lay(&b).expect("lays");
         let (_, vprog) = crate::ssa::lay(&vb).expect("lays");
-        assert_eq!(prog.fixed, vprog.fixed, "⛔ the verifying program depends on the child proof's values");
+        assert_eq!(prog.table, vprog.table, "⛔ the verifying program depends on the child proof's values");
         let alu = b.ops.iter().filter(|o| matches!(o, crate::ssa::Op::Alu(_))).count();
         println!("[agg-m1] a child of T = 2^{} verified in circuit: {} ops ({alu} multiply-adds), {} rows (T = 2^{}), built in {} ms", cprog.nvars, b.ops.len(), prog.rows, prog.nvars, t0.elapsed().as_millis());
         let _ = rows;

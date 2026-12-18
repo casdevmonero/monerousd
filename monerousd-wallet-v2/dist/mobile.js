@@ -42,7 +42,12 @@
       { label: 'Trade SAT', sel: [':scope > .card'], show: () => tap('#buyModeSeg [data-mode="sat"]') },
       { label: 'History', sel: ['#swapHistory'], show: () => {} },
     ],
-    earn: [{ label: 'Stake', sel: [':scope > .card.action-card'] }, { label: 'Overview', sel: ['#potCard', ':scope > .stat-hero', ':scope > .cta-link'] }],
+    // liquidity first (user 2026-12-10: the Earn page is for adding liquidity, not only staking)
+    earn: [
+      { label: 'Liquidity', sel: ['#lpCard'] },
+      { label: 'Stake', sel: ['#stakeHead', ':scope > .stat-hero', '#stakeCard'] },
+      { label: 'More', sel: ['#potCard', ':scope > .cta-link'] },
+    ],
     borrow: [{ label: 'Borrow', sel: [':scope > .card.action-card'] }, { label: 'My loans', sel: ['#borrowPositions'] }],
     governance: [
       { label: 'Validator', sel: [':scope > .stat-hero', '#becomeValidatorCard'] },

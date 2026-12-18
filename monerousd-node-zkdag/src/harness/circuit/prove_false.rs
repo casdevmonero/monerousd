@@ -44,7 +44,7 @@ pub fn hostile_tx(blob: &[u8], nullifiers: Vec<Hash32>, output_notes: Vec<u8>) -
     let id = PqTx::content_id(blob);
     let mut stamp = 0u64;
     loop {
-        let tx = PqTx {
+        let tx = PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             id,
             blob: blob.to_vec(),
@@ -65,6 +65,7 @@ pub fn hostile_tx(blob: &[u8], nullifiers: Vec<Hash32>, output_notes: Vec<u8>) -
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         if tx.stamp_work() >= 1 {
             return tx;

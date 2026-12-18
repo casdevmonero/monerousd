@@ -978,7 +978,7 @@ where
         &self,
         leaf: M,
         cosets: usize,
-        coset_rows: impl FnMut(&M, usize) -> p3_matrix::dense::RowMajorMatrix<P::Value>,
+        coset_rows: impl Fn(&M, usize) -> p3_matrix::dense::RowMajorMatrix<P::Value> + Sync,
     ) -> (Self::Commitment, Self::ProverData<M>) {
         // one matrix: `commit`'s height-compatibility check is vacuous, and `new_streamed` refuses a zero height
         let mut tree = MerkleTree::new_streamed::<P, PW, H, C, _>(&self.hash, &self.compress, leaf, cosets, coset_rows);
@@ -1290,6 +1290,71 @@ mod tests {
             planted.digest_layers.last(),
             "⛔ a coset that disagrees with the matrix produced the classic root — the pin cannot fail"
         );
+    }
+
+    /// ⭐ A-F232 (lane eco, 2026-12-06) — THE STREAMED BATCH IS BOUNDED BY BYTES: (1) the batch rule at the wallet's wrapper
+    /// (four 256 MB cosets on ten threads: one at a time) and at small cosets (every thread); (2) a real build on an
+    /// 8-thread pool computes at most `budget / coset_bytes` cosets at once and lays the classic tree byte for byte;
+    /// (3) the production entry uses the constant. CONTROL (the counter can fail): with no byte bound the same build
+    /// computes more than two cosets at once.
+    /// TWO-PARTY-REVIEWED: one prover's memory schedule; the second side is the classic tree every verifier derives, and the
+    /// pin asserts the bounded build lays it byte for byte (the commitment crosses the boundary unchanged).
+    #[test]
+    fn af232_the_streamed_batch_is_bounded_by_bytes() {
+        extern crate std; // the crate is `no_std`; the pin sleeps a worker to make cosets overlap
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{MerkleTree, STREAMED_COSET_BUDGET_BYTES, streamed_batch};
+        type P = <F as Field>::Packing;
+        // (1) the rule
+        assert_eq!(streamed_batch(10, 1 << 28, STREAMED_COSET_BUDGET_BYTES), 1, "four 256 MB cosets go one at a time");
+        assert_eq!(streamed_batch(10, (1 << 28) + 1, STREAMED_COSET_BUDGET_BYTES), 1, "a coset past the budget goes alone");
+        assert_eq!(streamed_batch(10, 1 << 20, STREAMED_COSET_BUDGET_BYTES), 10, "1 MB cosets keep every thread");
+        assert_eq!(streamed_batch(10, 1 << 26, STREAMED_COSET_BUDGET_BYTES), 4, "64 MB cosets go four at a time");
+        assert_eq!(streamed_batch(0, 1 << 20, STREAMED_COSET_BUDGET_BYTES), 1, "no thread count is one thread");
+        assert_eq!(streamed_batch(8, 0, 1), 8, "an empty coset holds nothing");
+        // (2) a real build, its concurrency counted
+        let mut rng = SmallRng::seed_from_u64(232);
+        let perm = Perm::new_from_rng_128(&mut rng);
+        let hash = MyHash::new(perm.clone());
+        let compress = MyCompress::new(perm);
+        let (rows, width, cosets) = (1usize << 10, 8usize, 16usize);
+        let m = RowMajorMatrix::<F>::rand(&mut rng, rows, width);
+        let coset_bytes = rows / cosets * width * core::mem::size_of::<F>();
+        let classic = MerkleTree::new::<P, P, _, _>(&hash, &compress, vec![m.clone()]);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().expect("a pool of 8");
+        let most_at_once = |budget: usize| -> (usize, Vec<Vec<[F; 8]>>) {
+            let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let tree = pool.install(|| {
+                MerkleTree::new_streamed_within::<P, P, _, _, _>(&hash, &compress, m.clone(), cosets, |leaf, k| {
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    let mut vals = Vec::with_capacity(width * rows / cosets);
+                    for j in 0..rows / cosets {
+                        vals.extend(leaf.row_slice(k + cosets * j).expect("row").iter().copied());
+                    }
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    RowMajorMatrix::new(vals, width)
+                }, budget)
+            });
+            (most.load(Ordering::SeqCst), tree.digest_layers)
+        };
+        let (bounded, layers) = most_at_once(2 * coset_bytes);
+        assert!(bounded <= 2, "⛔ a budget of two cosets computed {bounded} at once");
+        assert_eq!(layers, classic.digest_layers, "the bounded build lays the classic tree");
+        let (free, layers_free) = most_at_once(usize::MAX);
+        assert!(free > 2, "CONTROL: with no byte bound 8 threads computed only {free} cosets at once — the counter cannot fail");
+        assert_eq!(layers_free, classic.digest_layers, "the unbounded build lays the classic tree");
+        // (3) the production entry is the constant's
+        let entry = MerkleTree::new_streamed::<P, P, _, _, _>(&hash, &compress, m.clone(), cosets, |leaf, k| {
+            let mut vals = Vec::with_capacity(width * rows / cosets);
+            for j in 0..rows / cosets {
+                vals.extend(leaf.row_slice(k + cosets * j).expect("row").iter().copied());
+            }
+            RowMajorMatrix::new(vals, width)
+        });
+        assert_eq!(entry.digest_layers, classic.digest_layers, "new_streamed lays the classic tree");
     }
 
     /// ⭐ DB-371 step 6 (lane stable 2026-11-02) — A STREAMED TREE THAT DROPPED ITS LOW LAYERS OPENS BYTE-IDENTICALLY: the same

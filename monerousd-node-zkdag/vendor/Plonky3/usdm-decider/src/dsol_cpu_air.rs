@@ -3142,6 +3142,27 @@ pub fn dsol_table_shapes(height_log2: u8, prog_len: usize) -> (Vec<(usize, usize
     (laid1, laid2)
 }
 
+/// ⭐ DSOL-DOUBLE (lane speed5-tests, 2026-12-11; user that day: "remove ALL remaining real work from the ecosystem test") — the
+/// simulator's double of a DSOL call proof, the shape of DA-DOUBLE and MINT-DOUBLE. Armed only in a `sim-double` test build
+/// ([`crate::sim_double::armed`], always `false` in a node or wallet release). The wallet still RUNS the machine and derives the
+/// statement from that run (code id, entry, argv, storage roots, effects: what the node applies); only the WHIR proof of the trace
+/// is skipped, so the mark carries `blake3` of the statement's bind and [`verify_dsol_call`] accepts it only on an armed thread and
+/// only for exactly that statement, after every non-proof check it runs on a real proof. MEASURED why: the shipped wallet proved
+/// every dApp call for real (~60 s of WHIR in `h6-f13-journey.log`), so `ui-live-dsol-call` paced the chain to wall time.
+/// AI RESISTANT: (b) a test instrument; soundness is never claimed from it. Every real-proof pin and lying-prover test runs unarmed.
+const DSOL_DOUBLE_MARK: &[u8; 8] = b"DSOLDBL1";
+
+fn dsol_double_bytes(stmt: &DsolStatement) -> Vec<u8> {
+    use p3_field::PrimeField32;
+    let mut h = blake3::Hasher::new();
+    for x in stmt.bind() {
+        h.update(&x.as_canonical_u32().to_le_bytes());
+    }
+    let mut out = DSOL_DOUBLE_MARK.to_vec();
+    out.extend_from_slice(h.finalize().as_bytes());
+    out
+}
+
 /// A DSOL call proof as it travels: the carrier bytes, nothing else. H3 (privacy) CLOSED 2026-09-29: the ROM side's
 /// multiplicities — how many times each instruction ran, i.e. which branches were taken and how many loop
 /// iterations — were a public input this struct carried. They are now a `BusMult::Free` column the prover derives and
@@ -3227,6 +3248,9 @@ fn prove_trace(code: &[u8], entrypoint: &str, argv: &[u8], storage_pre: Digest, 
         stmt.height_log2 = h;
     }
     let prog = decode_program(code)?;
+    if crate::sim_double::armed() {
+        return Some((DsolCallProof { bytes: dsol_double_bytes(&stmt) }, stmt));
+    }
     let (shapes1, _) = dsol_table_shapes(stmt.height_log2, prog.len());
     let (cpu_rows, rom_rows) = (1usize << shapes1[0].0, 1usize << shapes1[1].0);
     let cpu = build_cpu_trace(t, code, cpu_rows)?;
@@ -3450,6 +3474,10 @@ pub fn verify_dsol_call(proof: &DsolCallProof, code: &[u8], stmt: &DsolStatement
     // the height class is bounded before it sizes anything: a hostile statement cannot make the verifier allocate
     if stmt.height_log2 < natural_height_log2(1) || stmt.height_log2 > MAX_HEIGHT_LOG2 {
         return false;
+    }
+    if let Some(rest) = proof.bytes.strip_prefix(DSOL_DOUBLE_MARK.as_slice()) {
+        // the simulator's double: only on an armed thread, and only for exactly this statement (fail closed everywhere else)
+        return crate::sim_double::armed() && rest == &dsol_double_bytes(stmt)[DSOL_DOUBLE_MARK.len()..];
     }
     let (shapes1, shapes2) = dsol_table_shapes(stmt.height_log2, prog_len);
     // the verifier's OWN ROM, streamed from the code it hashed: what the committed one must equal, row for row (H5)

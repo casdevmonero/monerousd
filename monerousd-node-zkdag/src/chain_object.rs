@@ -72,6 +72,9 @@
 
 /// Frames every consensus object. Four bytes, so a legacy unframed send blob can never collide with one.
 pub const MAGIC: [u8; 4] = *b"MUSD";
+/// FIN-CERT-CARRIED: the largest lock certificate a block carries — `spend_lock::CERT_LOCKS_MAX` (256) locks of an ML-DSA-65 key and
+/// signature (1,952 + 3,309 B) plus the statement; the fold checks the rest.
+pub const LOCK_CERT_MAX_BYTES: usize = 256 * (1_952 + 3_309 + 64) + 4_096;
 
 /// The classes of object this chain has. A number is never reused: an old blob must never re-read as a new
 /// class after an upgrade.
@@ -253,6 +256,40 @@ pub enum Class {
     DefiSlots = 49,
     /// ⭐ EARN STEP 3 — a window's one protocol-wide income rate over every pair's closed window, `defi_batch::DefiEarnEpochTx`.
     DefiEarnEpoch = 57,
+    /// ⭐ SOLSTICE V2 — ONE SPAN'S PROOF (`usdm_agg::span_fold_ssa::SpanProof`, postcard): the state transition of sixteen
+    /// canonical blocks, verified against the node's own `(C, I, n)` and the blocks' headers (`Node::adopt_span_proof`). It
+    /// moves no value of its own: it carries the fold every node used to run, so a node holding no body follows the chain.
+    SpanProof = 59,
+    /// ⭐ V8 PROVER MARKET PIECE 3 — ONE PAID MERGE'S PROVER PAYOUT (`prover_payout_tx`): one a two-child merge of the block's
+    /// root, in level order, `PROVING_SHARE_ATOMIC` to the prover's own key, its public opening bound by the root's io. Mints
+    /// nothing: the fold pays it from the prover pool or refuses it.
+    ProverPayout = 60,
+    /// ⭐⭐ SOLSTICE U1e-d — ONE SPAN'S MERGED PROOF over every shard (`usdm_agg::span_merge::SpanMergeProof`, postcard): the combined
+    /// span state G and epoch chain E it ends at and the span-merge tree's root, verified against the node's held G and E and the
+    /// span's headers (`span_proof_tx::apply_chain_span_merge`). It moves no value: it carries the k shard folds, proven, so a node
+    /// verifies one proof a span whatever the width.
+    SpanMerge = 61,
+    /// ⭐⭐ SOLSTICE FIN-ROSTER-CARRIED — ONE SEAT'S ROSTER ATTESTATION: its ML-DSA-65 signature over the next finality epoch's
+    /// roster digest (`roster_attest_tx`), riding the bond lane beside the votes. Mints, moves and burns nothing.
+    RosterAttest = 62,
+    /// ⭐⭐ SOLSTICE FIN-CERT-CARRIED — A PAYMENT'S LOCK CERTIFICATE (`spend_lock::LockCertificate`, ≥ 2/3 of its lock committee's
+    /// weight over one spend statement), riding the bond lane so the fold's look-ahead window knows which tags are certified to
+    /// which payment (FIN-FOLD-WINDOW). Mints, moves and burns nothing; verified at the fold against the committee.
+    LockCert = 63,
+    /// ⭐ CERT-SETTLE-HASHSIG RL1 — A SEAT'S LOCK VOTE KEY (`vote_key_tx::VoteKeyDelegation`): the seat's ML-DSA-65 identity key over the
+    /// hash-based vote key it generated from its own secret, riding the bond lane; registered in the validator set at the fold. Mints,
+    /// moves and burns nothing.
+    VoteKey = 64,
+    /// ⭐⭐ A-F227: a custodian's RE-DEAL of an epoch-key seed it already dealt, sent to the custody bonded since
+    /// (`epoch_deal_tx::EpochKeyLedger::redeal_refusal`). It has the same public part, so the key is unchanged, and fresh
+    /// shares to the grown roster, so the rounds dealt a day ahead open without a seat that has since gone dark. It mints,
+    /// moves and burns nothing. Like 63 and 64 it is new in this release, which judges only blocks at or past the handoff height.
+    EpochKeyRedeal = 65,
+    /// ⭐⭐ BRIDGE-COVER COVER-SYSTEM — a custody vault's proof, for the open payout quarter, that its two bridge totals stand under
+    /// its authority (`vault_cover_tx`: the quarter and the vault's ride). No signature and no note: it marks the vault covered
+    /// (`PegLedger::vault_cover`), and a quarter some holding vault left unmarked closes short (`PegLedger::cover_roll`). Like 63–65
+    /// it is new in this release, which judges only blocks at or past the handoff height.
+    VaultCover = 66,
     /// SAFE AT SCALE — a custody vault under half strength hands its ledgers to another vault, `vault_merge_tx`: the
     /// two vaults, the receiving ledgers' pairs after, two sum proofs per ledger kind against the chain's own pairs, and
     /// the signatures of two thirds of EACH vault. No note: nothing is created, the retiring ledgers return to genesis.
@@ -305,6 +342,7 @@ impl Class {
             Class::PoolDeposit => "USDm only: the deposit carrier binds a USDm receipt and change",
             Class::PoolWithdraw => "USDm only: the withdraw carrier binds a USDm note",
             Class::MinerPayout => "USDm only: a public-opening USDm note from the fee pool",
+            Class::ProverPayout => "USDm only: a public-opening USDm note of one proving share from the prover pool",
             Class::SatDelegation => "conserving in SAT: burns exactly what it mints across SAT / delegated / unbonding; its yield note is USDm from the bonders' pool",
             Class::BondYieldClaim => "USDm only: the yield note is a USDm mint carrier paid from the bonders' pool",
             Class::BountyPayout => "USDm only: the bounty note is a USDm mint carrier paid from the surplus buffer",
@@ -323,6 +361,11 @@ impl Class {
             Class::WrappedAssetRegister => "no note",
             Class::VaultMerge => "no note: a commitment transition (one custody vault's ledgers are summed into another's, proven against the chain's own pairs)",
             Class::ReserveCost => "no note: a commitment transition (a vault's reserve falls by a public foreign fee, proven against the chain's own pair; nothing is minted or released)",
+            Class::SpanProof => "no note: a span's proof — the fold every node ran, proven (`Node::adopt_span_proof`); it moves no value",
+            Class::RosterAttest => "no note: a seat's signature over the next finality roster's digest; it moves no value",
+            Class::LockCert => "no note: a payment's lock certificate (its committee's 2/3 over one spend statement); it moves no value",
+            Class::VoteKey => "no note: a seat's lock vote key, delegated by its identity key; it moves no value",
+            Class::SpanMerge => "no note: a span's merged proof over every shard — every shard's fold, proven in one root (`apply_chain_span_merge`); it moves no value",
             Class::ReleaseConfirm => "no note: a payout's release (custody's threshold names the owed burns a foreign transaction paid; the fold takes them out of the owed book)",
             Class::VaultKey => "no note: the custody key record moves (a vault takes the key of its members, or retires one it replaced); no value and no ledger word",
             Class::VaultRebalance => "no note: a commitment transition (part of one custody vault's ledgers is carved into its slot, taken by another vault or taken back, each step proven against the chain's own pairs over the slot's one part commitment)",
@@ -330,6 +373,8 @@ impl Class {
             Class::DeploymentSignal => "no note",
             Class::ReleaseAttestation => "no note",
             Class::EpochKeyDeal => "no note",
+            Class::EpochKeyRedeal => "no note: the same epoch-key seed's shares, dealt again to the custody bonded since; it moves no value",
+            Class::VaultCover => "no note: a vault's proof that its bridge totals stand under its authority this quarter; it moves no value",
             Class::EpochKeyFraud => "no note: it slashes a bond",
             Class::UnitOpen => "USDm only: the debt note is a USDm mint carrier; the unit note's tag is the unit's terms digest, never the SAT tag",
             Class::UnitClose => "no new value: the unit note dies by an asset bond and the debt burns by a USDm bond-validity carrier whose change is USDm",
@@ -340,7 +385,7 @@ impl Class {
             Class::IonSettle => "conserving via the pool's row: the payout notes are exactly `ion_pool_tx::settle` of what the pool's pending orders destroyed, recomputed unit for unit at the fold of the block that carries the settlement, and the layer word refuses a batch paying out more USDm than the pool layer took in; the tags are the pool's token, USDm and the pool's own share tag",
             Class::DirEntry => "USDm only: the entry's price is a USDm BURN by a bond-validity carrier (`dir_burn_opening`, USDM_ASSET_TAG) whose change is USDm; the entry itself carries no note",
             Class::DefiOrder => "REFUSED alone (spec §18.12): an order reaches the chain only as a slot of its batch's DefiSlots",
-            Class::DefiSlots => "conserving via the audited pool: each order slot SPENDS its owner's exact-amount USDm note into the batch (its nullifier `P(nk, cm)`); each claim slot mints ⌊a·d/n⌋ SAT out of the pool's X at its batch's proven tick, or the order's USDm back on a refund; a cover slot spends nothing (a cover-domain nullifier) and mints 0",
+            Class::DefiSlots => "conserving via the audited pool: each order slot SPENDS its owner's note into the batch (its nullifier `P(nk, cm)`), dealing `a` and laying the rest back as CHANGE at the same owner, tag and kind (NW1-SPLIT: the share proof binds `L = a + change`); each claim slot mints ⌊a·d/n⌋ SAT out of the pool's X at its batch's proven tick, or the order's USDm back on a refund; a cover slot spends nothing (a cover-domain nullifier) and mints 0",
             Class::DefiHandover => "no note: the pool's shares move to a new bonded roster, re-dealt over the same pool (its value unchanged)",
             Class::DefiEarnEpoch => "no note: one audited rate raises each pair's public income index; the income it prices is paid only by withdrawal claims from the backing its merges allocate, never more than the window's fees",
             Class::DefiSettle => "no note: claim LEAVES (`claim_leaf(bc, d, n)`) enter the note set; the SAT they entitle is the pool's X at the audited tick",
@@ -412,6 +457,14 @@ impl Class {
             52 => Class::VaultKey,
             54 => Class::VaultRebalance,
             58 => Class::ReleaseConfirm,
+            59 => Class::SpanProof,
+            60 => Class::ProverPayout,
+            61 => Class::SpanMerge,
+            62 => Class::RosterAttest,
+            63 => Class::LockCert,
+            64 => Class::VoteKey,
+            65 => Class::EpochKeyRedeal,
+            66 => Class::VaultCover,
             _ => return None,
         })
     }
@@ -419,6 +472,9 @@ impl Class {
 
 /// Frame a payload as an object of `class`. Every publisher goes through here, so the framing has exactly
 /// one implementation and cannot drift between the side that writes and the side that reads.
+/// ⭐ SOLSTICE V2 — the largest span proof a block may carry: pillar 4's constant proof bound (1.8 MB) and its statement values.
+pub const SPAN_PROOF_MAX_BYTES: usize = 1_800_000 + 4_096;
+
 pub fn frame(class: Class, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(MAGIC.len() + 1 + payload.len());
     out.extend_from_slice(&MAGIC);
@@ -497,7 +553,7 @@ pub fn carried_note_payloads(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
             crate::defi_batch::DefiOrderTx::decode(payload)?;
             Vec::new()
         }
-        // §18.12: a batch's slots carry each claim's minted note, in slot order
+        // §18.12: a batch's slots carry each claim's minted note, in slot order, then (NW1-SPLIT) each order's change note
         Class::DefiSlots => crate::defi_batch::DefiSlotsTx::decode(payload)?.notes(),
         Class::DefiSettle => crate::defi_batch::DefiSettleTx::decode(payload)?.leaves.iter().map(crate::defi_batch::leaf_note_payload).collect(),
         Class::DefiExpire => crate::defi_batch::DefiExpireTx::decode(payload)?.leaves.iter().map(crate::defi_batch::leaf_note_payload).collect(),
@@ -514,6 +570,8 @@ pub fn carried_note_payloads(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
         }
         // §BR-11: the miner-pool payout's note — a receivable USDm note to the producer's own key.
         Class::MinerPayout => vec![crate::miner_payout_tx::MinerPayoutTx::decode(payload)?.note],
+        // ⭐ V8 piece 3: the payout's one USDm note
+        Class::ProverPayout => vec![crate::prover_payout_tx::ProverPayoutTx::decode(payload)?.note],
         // §BR-3 17.6: the claim's one USDm note.
         Class::BondYieldClaim => vec![crate::bond_yield_claim_tx::BondYieldClaimTx::decode(payload)?.note],
         // §BR-10: the bounty's one USDm note.
@@ -582,7 +640,7 @@ pub fn carried_note_payloads(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
             Vec::new()
         }
         // §BR-9a: an epoch-key deal mints nothing; a wrapper claiming a note for one is refused.
-        Class::EpochKeyDeal => {
+        Class::EpochKeyDeal | Class::EpochKeyRedeal => {
             crate::epoch_deal_tx::EpochKeyDealTx::decode(payload)?;
             Vec::new()
         }
@@ -696,6 +754,11 @@ pub fn carried_note_payloads(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
             crate::vault_merge_tx::decode(payload)?;
             Vec::new()
         }
+        // ⭐⭐ BRIDGE-COVER: a VAULT COVER mints nothing (it marks a vault covered); a wrapper claiming a note for one is a forgery.
+        Class::VaultCover => {
+            crate::vault_cover_tx::decode(payload)?;
+            Vec::new()
+        }
         // A RESERVE COST mints nothing: it lowers a vault's reserve. No note, so a wrapper claiming one is a forgery.
         Class::ReserveCost => {
             crate::reserve_cost_tx::decode(payload)?;
@@ -717,6 +780,17 @@ pub fn carried_note_payloads(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
             crate::release_confirm_tx::ReleaseConfirmTx::decode(payload)?;
             Vec::new()
         }
+        // ⭐ SOLSTICE V2: a span's proof carries no note (it states a transition the blocks' own payments made)
+        // (decoded and verified by the fold, `Node::adopt_span_proof`: this module is shared with the ledger crate)
+        Class::SpanProof => Vec::new(),
+        // ⭐ U1e-d: a span's merged proof carries no note either
+        Class::SpanMerge => Vec::new(),
+        // FIN-ROSTER-CARRIED: an attestation carries no note
+        Class::RosterAttest => Vec::new(),
+        // FIN-CERT-CARRIED: a certificate carries no note
+        Class::LockCert => Vec::new(),
+        // RL1: a vote-key delegation carries no note
+        Class::VoteKey => Vec::new(),
         // A wrapped mint DOES justify a note — exactly one, its own — so the wrapper's `output_notes`
         // must be byte-exactly that note and nothing more.
         Class::WrappedMint => {
@@ -823,12 +897,18 @@ pub fn object_owner_clue_records(blob: &[u8]) -> Option<Vec<([u8; 32], Vec<u8>)>
         // §BR-15: the order's change under its owner's clue; the claim's note under its owner's clue (both signed by the
         // object's own proof binding — the burn carrier binds `change_cm`, the mint carrier the note).
         // §18.12: every claim slot's note under its owner's clue (a cover's clue is noise no wallet opens)
+        // ⭐⭐ NW1-SPLIT: then every order slot's change under its clue (bound into the order's proof by `sealed_binding`; a
+        // cover's, and a change of 0's, is noise no wallet opens) — the order of `DefiSlotsTx::notes`
         Class::DefiSlots => {
             let t = crate::defi_batch::DefiSlotsTx::decode(payload)?;
-            let mut out = Vec::with_capacity(t.claims.len());
+            let mut out = Vec::with_capacity(t.claims.len() + t.orders.len());
             for c in t.claims {
                 let cm = <[u8; 32]>::try_from(c.note.get(..32)?).ok()?;
                 out.push((cm, c.owner_clue));
+            }
+            for o in t.orders {
+                let cm = <[u8; 32]>::try_from(o.change_note.get(..32)?).ok()?;
+                out.push((cm, o.change_clue));
             }
             return Some(out);
         }
@@ -844,6 +924,10 @@ pub fn object_owner_clue_records(blob: &[u8]) -> Option<Vec<([u8; 32], Vec<u8>)>
         // §BR-11: the payout note, filed under its clue like the reward beside it.
         Class::MinerPayout => {
             let p = crate::miner_payout_tx::MinerPayoutTx::decode(payload)?;
+            (p.note, p.owner_clue)
+        }
+        Class::ProverPayout => {
+            let p = crate::prover_payout_tx::ProverPayoutTx::decode(payload)?;
             (p.note, p.owner_clue)
         }
         // §BR-3 17.6: the claim's note under its clue (signed into the claim's statement).
@@ -987,7 +1071,9 @@ pub fn note_ref(note: &[u8]) -> Option<Vec<u8>> {
     if note.len() == NOTE_REF_BYTES {
         return Some(note.to_vec());
     }
-    if note.len() != crate::cover::PQ_NOTE_BYTES {
+    // ⭐ SOLSTICE D6′: a 65 B PAIR note (`faucet::PAIR_NOTE_BYTES`, cm ‖ enc ‖ vt) has a reference of the same shape: its slot is
+    // its hash, which the block's pair lane commits (`consensus::credit_set_is_carried_with_its_subjects` reads both lanes)
+    if note.len() != crate::cover::PQ_NOTE_BYTES && note.len() != crate::faucet::PAIR_NOTE_BYTES {
         return None;
     }
     let mut r = Vec::with_capacity(NOTE_REF_BYTES);
@@ -1030,7 +1116,7 @@ pub fn note_ref(note: &[u8]) -> Option<Vec<u8>> {
 pub fn rides_the_bond_lane_alone(blob: &[u8]) -> bool {
     matches!(
         unframe(blob).map(|(c, _)| c),
-        Some(Class::FinalityVote | Class::Equivocation | Class::ReserveTheft | Class::EpochKeyFraud)
+        Some(Class::FinalityVote | Class::RosterAttest | Class::LockCert | Class::VoteKey | Class::Equivocation | Class::ReserveTheft | Class::EpochKeyFraud)
     )
 }
 
@@ -1175,6 +1261,10 @@ pub fn carriage_of(blob: &[u8]) -> Option<Vec<u8>> {
             let p = crate::miner_payout_tx::MinerPayoutTx::decode(payload)?;
             postcard::to_allocvec(&p).ok()?
         }
+        Class::ProverPayout => {
+            let p = crate::prover_payout_tx::ProverPayoutTx::decode(payload)?;
+            postcard::to_allocvec(&p).ok()?
+        }
         // ⛔ SATOSHI — ONLY THE CHANGE NOTE becomes a reference: it rides `output_notes` (`carried_note_payloads`). The LOCKED
         // note rides nowhere else, and the fold applies THIS form (`objects_decide_at_fold` reads `body.credit_set`), so a
         // reference here made every node lock 64 bytes — an unbond would return nothing spendable. MEASURED by reading
@@ -1270,10 +1360,16 @@ pub fn carriage_of(blob: &[u8]) -> Option<Vec<u8>> {
         | Class::DecoyReturn
         | Class::WrappedAssetRegister
         | Class::VaultMerge
+        | Class::VaultCover
         | Class::ReserveCost
         | Class::VaultKey
         | Class::VaultRebalance
         | Class::ReleaseConfirm
+        | Class::SpanProof
+        | Class::SpanMerge
+        | Class::RosterAttest
+        | Class::LockCert
+        | Class::VoteKey
         | Class::Unbond
         | Class::MembershipBond
         | Class::Equivocation
@@ -1286,8 +1382,9 @@ pub fn carriage_of(blob: &[u8]) -> Option<Vec<u8>> {
         // §BR-10: a deployment signal and a release attestation carry no note
         | Class::DeploymentSignal
         | Class::ReleaseAttestation
-        // §BR-9a: an epoch-key deal carries no note
-        | Class::EpochKeyDeal => {
+        // §BR-9a: an epoch-key deal carries no note, nor does its re-deal (A-F227)
+        | Class::EpochKeyDeal
+        | Class::EpochKeyRedeal => {
             carried_note_payloads(blob)?;
             return Some(blob.to_vec());
         }
@@ -1339,8 +1436,10 @@ pub fn carriage_note_refs(blob: &[u8]) -> Option<Vec<([u8; 32], [u8; 32])>> {
 /// ⭐ A-F114 — HOW THE CONSTANT CHAIN JUDGES ONE OF AN OBJECT'S OWN LANE TAGS (from the network upgrade, `params::CANON_LIVE`;
 /// no node holds the spent set, `canon_chain`). Read by the fold's verdict, the pool door and the producer's evidence, the
 /// one table they share.
-/// * `Leg(lc)`: the tag is a NOTE's nullifier and `lc` its member leg's cross-bind (DB-363), the spent-note facts the object
+/// * `Leg(lc, e)`: the tag is a NOTE's nullifier and `lc` its member leg's cross-bind (DB-363), the spent-note facts the object
 ///   carries; it is judged by the spender's absence wrapper (`Node::canon_absence_refusal`), exactly as a send's input is.
+///   ⭐ B4: `e` is the epoch the object's carrier proved the tag for (the object's own `tag_epoch` field, every carrier of
+///   the object verified at it), and the wrapper must state the same one (the epoch join, audit E3).
 /// * `OneTime`: a one-time id whose replay the chain's own state refuses at apply (the audit's per-kind reading,
 ///   docs/SPENT-SET-GROWTH-DEEP-AUDIT-20261122.md), or one derived from this same object's fee leg (so a replay re-spends
 ///   that leg); judged by the window (`CanonRecent::holds`), the record-recent replays.
@@ -1350,7 +1449,7 @@ pub fn carriage_note_refs(blob: &[u8]) -> Option<Vec<([u8; 32], [u8; 32])>> {
 ///   an unread kind is `Unknown`, never `OneTime`. SAFE AT SCALE: a pure function of the object's bytes; nothing held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagRole {
-    Leg(crate::spend_frontier::Digest4),
+    Leg(crate::spend_frontier::Digest4, u64),
     OneTime,
     Unknown,
 }
@@ -1363,48 +1462,48 @@ pub fn object_tag_roles(blob: &[u8]) -> Option<Vec<([u8; 32], TagRole)>> {
     let own = object_own_nullifiers(blob)?;
     let (class, payload) = unframe(blob)?;
     // a leg whose cross-bind is not a canonical digest has no role but Unknown
-    let leg = |nf: [u8; 32], lc: Option<crate::spend_frontier::Digest4>| (nf, lc.map_or(TagRole::Unknown, TagRole::Leg));
-    let fee = |f: &crate::asset_tx::CreationFee| leg(f.nullifier, cm_bytes_to_root(&f.leaf_commit));
+    let leg = |nf: [u8; 32], lc: Option<crate::spend_frontier::Digest4>, e: u64| (nf, lc.map_or(TagRole::Unknown, |lc| TagRole::Leg(lc, e)));
+    let fee = |f: &crate::asset_tx::CreationFee| leg(f.nullifier, cm_bytes_to_root(&f.leaf_commit), f.tag_epoch);
     let mut known: Vec<([u8; 32], TagRole)> = match class {
         Class::OrderFill => {
             let t = crate::order_fill_tx::OrderFillTx::decode(payload)?;
             vec![
-                leg(leaf_to_cm_bytes(t.maker_nullifier), Some(t.maker_leaf_commit)),
-                leg(leaf_to_cm_bytes(t.taker_nullifier), Some(t.taker_leaf_commit)),
+                leg(leaf_to_cm_bytes(t.maker_nullifier), Some(t.maker_leaf_commit), t.tag_epoch),
+                leg(leaf_to_cm_bytes(t.taker_nullifier), Some(t.taker_leaf_commit), t.tag_epoch),
             ]
         }
         Class::PegOut => {
             let h = crate::peg_out_tx::decode(payload)?.0;
-            vec![leg(h.usdm_nullifier, Some(h.leaf_commit))]
+            vec![leg(h.usdm_nullifier, Some(h.leaf_commit), h.tag_epoch)]
         }
         Class::YieldClaim => {
             let h = crate::stake_tx::decode(payload)?.h;
-            vec![leg(h.nullifier, Some(h.leaf_commit))]
+            vec![leg(h.nullifier, Some(h.leaf_commit), h.tag_epoch)]
         }
         Class::PoolDeposit => {
             let h = crate::pool_tx::decode(payload)?.h;
-            vec![leg(h.nullifier, Some(h.leaf_commit))]
+            vec![leg(h.nullifier, Some(h.leaf_commit), h.tag_epoch)]
         }
         Class::PoolWithdraw => {
             let h = crate::pool_tx::decode_withdraw(payload)?.h;
-            vec![leg(h.nullifier, Some(h.leaf_commit))]
+            vec![leg(h.nullifier, Some(h.leaf_commit), h.tag_epoch)]
         }
         Class::SatDelegation => {
             let t = crate::sat_delegation_tx::SatDelegationTx::decode(payload)?;
-            vec![leg(t.nullifier, cm_bytes_to_root(&t.leaf_commit))]
+            vec![leg(t.nullifier, cm_bytes_to_root(&t.leaf_commit), t.tag_epoch)]
         }
         Class::PotFill => {
             let t = crate::pot_fill_tx::PotFillTx::decode(payload)?;
-            vec![leg(t.nullifier, cm_bytes_to_root(&t.leaf_commit))]
+            vec![leg(t.nullifier, cm_bytes_to_root(&t.leaf_commit), t.tag_epoch)]
         }
         Class::UnitClose => {
             let t = crate::unit_close_tx::UnitCloseTx::decode(payload)?;
-            vec![leg(t.unit_nullifier, cm_bytes_to_root(&t.unit_leaf_commit)), leg(t.debt_nullifier, cm_bytes_to_root(&t.debt_leaf_commit))]
+            vec![leg(t.unit_nullifier, cm_bytes_to_root(&t.unit_leaf_commit), t.tag_epoch), leg(t.debt_nullifier, cm_bytes_to_root(&t.debt_leaf_commit), t.tag_epoch)]
         }
         // the device-slot claim tag rides as a send's `tag1` does: the window (the DB-329 decision for `tag1`)
         Class::AssetSpend => {
             let t = crate::asset_tx::AssetSpendTx::decode(payload)?;
-            let mut v = vec![leg(t.nullifier, Some(t.leaf_commit))];
+            let mut v = vec![leg(t.nullifier, Some(t.leaf_commit), t.tag_epoch)];
             v.extend(t.slot_tag.map(|s| (s, TagRole::OneTime)));
             v
         }
@@ -1412,27 +1511,27 @@ pub fn object_tag_roles(blob: &[u8]) -> Option<Vec<([u8; 32], TagRole)>> {
         // locked note (`Node::bond_locked_note`), which the re-bond replaces, and the weight to rise (`rebond_refusal`)
         Class::SatBond => {
             let t = crate::sat_bond_tx::SatBondTx::decode(payload)?;
-            let mut v = vec![leg(t.nullifier, Some(t.leaf_commit))];
+            let mut v = vec![leg(t.nullifier, Some(t.leaf_commit), t.tag_epoch)];
             v.extend(t.rebond.as_ref().map(|r| (r.nullifier_locked, TagRole::OneTime)));
             v
         }
         Class::IonOrder => crate::ion_pool_tx::IonOrderTx::decode(payload)?
             .legs
             .iter()
-            .map(|f| leg(f.nullifier, cm_bytes_to_root(&f.leaf_commit)))
+            .map(|f| leg(f.nullifier, cm_bytes_to_root(&f.leaf_commit), f.tag_epoch))
             .collect(),
         // a call's `Nullifier` effects are as one-time as the call: every call spends its fee note (the `Leg`), so a
         // replayed call re-spends that note and its wrapper refuses it; and the call opens `storage_pre` by path
         Class::DsolCall => {
             let t = crate::dsol_call_tx::DsolCallTx::decode(payload)?;
-            let mut v = vec![leg(t.fee.nullifier, cm_bytes_to_root(&t.fee.leaf_commit))];
+            let mut v = vec![leg(t.fee.nullifier, cm_bytes_to_root(&t.fee.leaf_commit), t.fee.tag_epoch)];
             v.extend(own.iter().filter(|x| **x != t.fee.nullifier).map(|x| (*x, TagRole::OneTime)));
             v
         }
         // §BR-15 a claim spends its settled order's claim leaf (member leg cross-bound by `leaf_commit`)
         Class::DefiClaim => {
             let t = crate::defi_batch::DefiClaimTx::decode(payload)?;
-            vec![leg(leaf_to_cm_bytes(t.nullifier), Some(t.leaf_commit))]
+            vec![leg(leaf_to_cm_bytes(t.nullifier), Some(t.leaf_commit), t.tag_epoch)]
         }
         Class::DirEntry => vec![fee(&crate::dir_entry_tx::DirEntryTx::decode(payload)?.fee)],
         // the deploy's cid is `dsol_cid(fee nullifier)`: a replay re-spends the fee leg
@@ -1452,7 +1551,7 @@ pub fn object_tag_roles(blob: &[u8]) -> Option<Vec<([u8; 32], TagRole)>> {
         }
         Class::DefiOrder => {
             let t = crate::defi_batch::DefiOrderTx::decode(payload)?;
-            vec![leg(leaf_to_cm_bytes(t.nullifier), Some(t.leaf_commit))]
+            vec![leg(leaf_to_cm_bytes(t.nullifier), Some(t.leaf_commit), t.tag_epoch)]
         }
         // ⭐ §18.12 every slot of a DefiSlots part, real or cover, is a NOTE leg by its own (nullifier, leaf_commit): an
         // order's burned note, a claim's settled claim leaf. So under the upgrade every slot carries a wrapper, and a real
@@ -1463,8 +1562,8 @@ pub fn object_tag_roles(blob: &[u8]) -> Option<Vec<([u8; 32], TagRole)>> {
             let t = crate::defi_batch::DefiSlotsTx::decode(payload)?;
             t.orders
                 .iter()
-                .map(|o| leg(leaf_to_cm_bytes(o.nullifier), Some(o.leaf_commit)))
-                .chain(t.claims.iter().map(|c| leg(leaf_to_cm_bytes(c.nullifier), Some(c.leaf_commit))))
+                .map(|o| leg(leaf_to_cm_bytes(o.nullifier), Some(o.leaf_commit), o.tag_epoch))
+                .chain(t.claims.iter().map(|c| leg(leaf_to_cm_bytes(c.nullifier), Some(c.leaf_commit), c.tag_epoch)))
                 .collect()
         }
         // chained to current state, every one of their tags (the audit's six, DecoyBatch's and BountyPayout's counters);
@@ -1489,9 +1588,11 @@ pub fn object_tag_roles(blob: &[u8]) -> Option<Vec<([u8; 32], TagRole)>> {
         | Class::SatSetAside
         | Class::DeploymentSignal
         | Class::EpochKeyDeal
+        | Class::EpochKeyRedeal
         | Class::ReleaseAttestation
         | Class::SatoshiReward
         | Class::MinerPayout
+        | Class::ProverPayout
         | Class::BondYieldClaim
         | Class::BountyPayout
         | Class::PegIn
@@ -1500,7 +1601,20 @@ pub fn object_tag_roles(blob: &[u8]) -> Option<Vec<([u8; 32], TagRole)>> {
         | Class::TheftRepayment
         | Class::ReserveCost
         | Class::DecoyReturn
-        | Class::DecoyBatch => own.iter().map(|x| (*x, TagRole::OneTime)).collect(),
+        | Class::DecoyBatch
+        // ⛔ A-F191 (lane o1, 2026-12-01): an unbond's one-shot right (`unbond_tx::unbond_right_nf`, over the bonding it releases)
+        // is a one-time id CHAINED to state: past the window the release refuses a replay, the bonding being gone (DB-258). The
+        // class was not named here, so under the constant chain its right read `Unknown` and the pool refused EVERY unbond ("a
+        // lane tag of the object has no known role"). MEASURED (Solstice btc-bridge and eth-bridge laps, 7e05aabfb): the A-F81
+        // retirement of each node's replaced identity was refused every 30 s (87 times a node in 43 min), so each node kept two
+        // seats; READ: a person's own unbond of a SAT bond takes the same door (rpc `/unbond` → `publish_unbond`).
+        | Class::Unbond => own.iter().map(|x| (*x, TagRole::OneTime)).collect(),
+        // ⛔ A-F191, the other class `object_own_nullifiers` names and this table did not: an asset mint's issue right
+        // (`asset_tx::issue_right_nf`) retires a NOTE the creation planted (`issue_right_cm`), the same tag for every mint of the
+        // asset, so it is a spend, never a one-time id: judged by the window alone, a second mint past the window would pass
+        // (unbounded issuance of that token). Under the constant chain an asset's supply rides its creation (A-F34,
+        // `AssetCreateTx::own_nullifiers`), so a separate mint stays REFUSED here, named so the table covers every class.
+        Class::AssetMint => own.iter().map(|x| (*x, TagRole::Unknown)).collect(),
         _ => Vec::new(),
     };
     Some(
@@ -1581,14 +1695,17 @@ pub fn object_own_nullifiers(blob: &[u8]) -> Option<Vec<[u8; 32]>> {
         // ⛔⛔⛔ DB-274 P4b B1 — A ONE-TIME ID RETIRES AS A NULLIFIER (`peg::one_time_id_nf`), derived from the SAME key the
         // ledger's replay set keeps. Without it a producer re-carries a public, historical mint and every node that jumped
         // past the 512-id ring mints again; with it the canonical fold refuses the second carrier on every node.
+        // ⭐⭐ MINT-CLAIM (A-F216): every mint also retires its slot tag — `N_d` when it is its installer's device-slot claim,
+        // a random canonical digest otherwise — so the window admits one record carrying a claim of `d`, as for a self-claim
         Class::PegIn => {
             let h = crate::peg_in_tx::decode(payload)?.0;
-            vec![crate::peg::one_time_id_nf(crate::peg::ONE_TIME_DEPOSIT, &h.deposit_id)]
+            vec![crate::peg::one_time_id_nf(crate::peg::ONE_TIME_DEPOSIT, &h.deposit_id), h.slot_tag]
         }
+        // one foreign deposit, once, across every door: its per-asset key and the deposit's own id (`peg::wrapped_mint_one_time_nfs`)
         Class::WrappedMint => {
             let h = crate::wrapped_mint_tx::decode(payload)?.0;
-            let key = crate::peg::wrapped_deposit_key(h.asset_id, &h.deposit_id);
-            vec![crate::peg::one_time_id_nf(crate::peg::ONE_TIME_DEPOSIT, &key)]
+            let [key, base] = crate::peg::wrapped_mint_one_time_nfs(h.asset_id, &h.deposit_id);
+            vec![key, base, h.slot_tag]
         }
         Class::Liquidation => {
             let h = crate::liquidation_tx::decode(payload)?.0;
@@ -1663,6 +1780,7 @@ pub fn object_own_nullifiers(blob: &[u8]) -> Option<Vec<[u8; 32]>> {
             vec![
                 crate::peg::one_time_id_nf(crate::peg::ONE_TIME_DEPOSIT, &h.deposit_id),
                 crate::peg::one_time_id_nf(crate::peg::ONE_TIME_DEPOSIT, &t.base_deposit_id),
+                h.slot_tag, // ⭐ MINT-CLAIM: the wrapped peg-in's slot tag, as a bare peg-in's
             ]
         }
         // §BR-10: one attestation per (builder, release) — the spent set refuses a copy.
@@ -1675,10 +1793,9 @@ pub fn object_own_nullifiers(blob: &[u8]) -> Option<Vec<[u8; 32]>> {
             let t = crate::deployment_signal_tx::DeploymentSignalTx::decode(payload)?;
             vec![crate::deployment_signal_tx::signal_nf(&t.vid, t.bits, t.window)]
         }
-        // §BR-9a: one deal per custodian per epoch — the spent set refuses a second.
-        Class::EpochKeyDeal => {
+        Class::EpochKeyDeal | Class::EpochKeyRedeal => {
             let t = crate::epoch_deal_tx::EpochKeyDealTx::decode(payload)?;
-            vec![crate::epoch_deal_tx::deal_nf(&t.vid, t.epoch)]
+            vec![epoch_deal_tag(class, &t)?]
         }
         // §BR-13: the set-aside's one-time id — the spent set refuses a second.
         Class::SatSetAside => vec![crate::sat_set_aside::set_aside_nf()],
@@ -1693,6 +1810,10 @@ pub fn object_own_nullifiers(blob: &[u8]) -> Option<Vec<[u8; 32]>> {
         Class::MinerPayout => {
             let p = crate::miner_payout_tx::MinerPayoutTx::decode(payload)?;
             vec![crate::miner_payout_tx::payout_nf(&p.note_cm()?)]
+        }
+        Class::ProverPayout => {
+            let p = crate::prover_payout_tx::ProverPayoutTx::decode(payload)?;
+            vec![crate::prover_payout_tx::payout_nf(&p.note_cm()?)]
         }
         // SATOSHI §6: the bonded note's nullifier — the burn must travel, as for every spend.
         // SATOSHI §9: a re-bond retires BOTH inputs (the fresh note and the consumed locked note).
@@ -1789,7 +1910,14 @@ pub fn wrapper_binds_object(tx: &crate::mempool::PqTx) -> bool {
     // e2e's redeem answered BAD_REQUEST. Both burns are DERIVABLE from their object, so they get the
     // strict rule below (the lane must carry the object's own nullifier), like a transfer.
     // DB-274 P4b B1: a peg-in, a wrapped mint and a liquidation retire their one-time id on this lane too.
-    if !matches!(
+    // ⛔⛔ OWN-LANE-ONE-SOURCE (lane o1, 2026-12-01; finding A-F186): AND EVERY CLASS WHOSE OBJECT NAMES ITS OWN NULLIFIERS
+    // ([`object_own_nullifiers`], the one definition the strict rule below and the graft door read) may carry them — the list below was a
+    // second, hand-kept copy of that function, and a class added to the function but not the list was refused at its own publisher's pool
+    // door for ever. MEASURED (Solstice btc-bridge lap, a76ee151d): `Class::ReleaseConfirm` (A-F114's release, one-time id on its lane)
+    // was refused 8,229 times on two nodes ("the carriage is not the object"), so no payout's release ever landed, and the seller's BTC
+    // never left custody. The strict rule after this still demands EXACTLY the object's own nullifiers on the lane.
+    let own_names_nullifiers = object_own_nullifiers(&tx.blob).is_some_and(|own| !own.is_empty());
+    if !own_names_nullifiers && !matches!(
         class,
         Class::OrderFill
             | Class::AssetSpend
@@ -1842,8 +1970,9 @@ pub fn wrapper_binds_object(tx: &crate::mempool::PqTx) -> bool {
             | Class::DeploymentSignal
             // §BR-10: a release attestation retires its one-time id on this lane
             | Class::ReleaseAttestation
-            // §BR-9a: an epoch-key deal retires its one-time id on this lane
+            // §BR-9a: an epoch-key deal retires its one-time id on this lane, and so does its re-deal (A-F227)
             | Class::EpochKeyDeal
+            | Class::EpochKeyRedeal
             // §BR-15: an order burns its note, a claim (or refund) retires its order's claim nullifier — each on this lane
             | Class::DefiOrder
             | Class::DefiClaim
@@ -1867,6 +1996,37 @@ fn payload_of(blob: &[u8]) -> &[u8] {
     match unframe(blob) {
         Some((_, p)) => p,
         None => &[],
+    }
+}
+
+// The initial deal is unique per dealer and epoch. Re-deals additionally
+// bind recipient count. The fold separately enforces roster growth.
+fn epoch_deal_tag(class: Class, t: &crate::epoch_deal_tx::EpochKeyDealTx) -> Option<[u8; 32]> {
+    match class {
+        Class::EpochKeyDeal => Some(crate::epoch_deal_tx::deal_nf(&t.vid, t.epoch)),
+        Class::EpochKeyRedeal => Some(crate::epoch_deal_tx::redeal_nf(&t.vid, t.epoch, t.shares.len())),
+        _ => None,
+    }
+}
+
+/// Derive lane tags only after the normal admission rule accepts this exact
+/// frame. An authenticated deal already contains all fields needed for its
+/// tag. Nothing is retained across frames, nodes, restarts or reorgs.
+pub fn admitted_own_nullifiers(
+    blob: &[u8],
+    order_fill_fee_bps: u64,
+    genesis_mint_allowance: u64,
+    credit_attested: bool,
+) -> Option<Vec<[u8; 32]>> {
+    let mut deal = None;
+    if !admissible_with_deal(blob, order_fill_fee_bps, genesis_mint_allowance, credit_attested, |class, t| {
+        deal = Some(epoch_deal_tag(class, t));
+    }) {
+        return None;
+    }
+    match deal {
+        Some(tag) => Some(vec![tag?]),
+        None => object_own_nullifiers(blob),
     }
 }
 
@@ -1914,6 +2074,16 @@ pub fn admissible(
     order_fill_fee_bps: u64,
     genesis_mint_allowance: u64,
     credit_attested: bool,
+) -> bool {
+    admissible_with_deal(blob, order_fill_fee_bps, genesis_mint_allowance, credit_attested, |_, _| {})
+}
+
+fn admissible_with_deal(
+    blob: &[u8],
+    order_fill_fee_bps: u64,
+    genesis_mint_allowance: u64,
+    credit_attested: bool,
+    on_deal: impl FnOnce(Class, &crate::epoch_deal_tx::EpochKeyDealTx),
 ) -> bool {
     let Some((class, payload)) = unframe(blob) else {
         // No blob-only rule can judge a SEND — see this function's doc. Fail-closed.
@@ -2110,6 +2280,19 @@ pub fn admissible(
         }
         // §BR-11: the payout's shape and its note's recomputed commitment; its amount against the open quarter's rate and
         // the pool is a state question, decided at the fold (`Node::apply_miner_payout_at_fold`).
+        // ⭐ V8 piece 3: the shape and the amount by recomputation; that its opening is one of the carrying block's root's paid
+        // merges is the block door's (`Node::solstice_root_proves`), which a lone object cannot answer
+        Class::ProverPayout => {
+            let Some(p) = crate::prover_payout_tx::ProverPayoutTx::decode(payload) else {
+                eprintln!("[admit] REFUSE ProverPayout: not a payout (shape or width).");
+                return false;
+            };
+            if !p.credit_is_authorised() {
+                eprintln!("[admit] REFUSE ProverPayout: the note does not open to one proving share under its opening.");
+                return false;
+            }
+            true
+        }
         Class::MinerPayout => {
             let Some(p) = crate::miner_payout_tx::MinerPayoutTx::decode(payload) else {
                 eprintln!("[admit] REFUSE MinerPayout: not a payout (shape, width or a zero amount).");
@@ -2134,15 +2317,16 @@ pub fn admissible(
             true
         }
         // §BR-9a: the deal's key and signature need no state; the roster, the dealing epoch and "once" are the fold's.
-        Class::EpochKeyDeal => {
+        Class::EpochKeyDeal | Class::EpochKeyRedeal => {
             let Some(t) = crate::epoch_deal_tx::EpochKeyDealTx::decode(payload) else {
-                eprintln!("[admit] REFUSE EpochKeyDeal: not one canonical deal.");
+                eprintln!("[admit] REFUSE {class:?}: not one canonical deal.");
                 return false;
             };
             if !t.authorised() {
-                eprintln!("[admit] ⛔ REFUSE EpochKeyDeal: the key or its signature does not verify.");
+                eprintln!("[admit] ⛔ REFUSE {class:?}: the key or its signature does not verify.");
                 return false;
             }
+            on_deal(class, &t);
             true
         }
         // §BR-10: the signal's key and signature need no state; the seat and the open window are the fold's.
@@ -2589,6 +2773,9 @@ pub fn admissible(
         // proofs against this node's own pairs are the door's (`PegLedger::check_vault_merge`, at the fold). The bounds
         // (two distinct vaults, eight proof slots inside the decider's bound, 1..=32 signatures) live at the decode.
         Class::VaultMerge => crate::vault_merge_tx::decode(payload).is_some(),
+        // ⭐⭐ BRIDGE-COVER: structural only — the open quarter, the vault's seats and the ride against this node's own pairs at
+        // the authority priced now are the door's (`PegLedger::check_vault_cover`, at the fold). The bounds live at the decode.
+        Class::VaultCover => crate::vault_cover_tx::decode(payload).is_some(),
         // SAFE AT SCALE: structural only — the vault's tally and the proofs against this node's own pair are the door's
         // (`PegLedger::check_reserve_cost`, at the fold). The bounds (a bridge ledger, a fee above zero, a bound proof
         // exactly past the floor) live at the decode.
@@ -2604,6 +2791,18 @@ pub fn admissible(
         // A-F114: structural only, the cost's division of labour (the vault's tally and the owed book are the fold's);
         // refused outright before the network upgrade, so no peer can carry one on today's chain
         Class::ReleaseConfirm => crate::params::canon_live() && crate::release_confirm_tx::ReleaseConfirmTx::decode(payload).is_some(),
+        // ⭐ SOLSTICE V2: structural only (the proof is verified at the fold against the node's own state,
+        // `Node::adopt_span_proof`); bounded by pillar 4's constant proof size
+        Class::SpanProof => crate::params::canon_live() && !payload.is_empty() && payload.len() <= SPAN_PROOF_MAX_BYTES,
+        // ⭐ U1e-d: the same division of labour (verified at the fold against the node's held G and E), the same constant bound
+        Class::SpanMerge => crate::params::canon_live() && !payload.is_empty() && payload.len() <= SPAN_PROOF_MAX_BYTES,
+        // FIN-ROSTER-CARRIED: the exact decode (widths, a nonzero digest); its signature is verified at the fold, as a vote's
+        Class::RosterAttest => crate::roster_attest_tx::decode(payload).is_some(),
+        // RL1: the exact decode (widths, a vote key that decodes); its signature is verified at the fold, as an attestation's
+        Class::VoteKey => crate::vote_key_tx::decode(payload).is_some(),
+        // FIN-CERT-CARRIED: structural here (this module is the ledger crate's); the certificate is verified at the fold against
+        // the payment's lock committee (`Node::apply_lock_cert`), bounded by the spend_lock module's own caps
+        Class::LockCert => !payload.is_empty() && payload.len() <= LOCK_CERT_MAX_BYTES,
         Class::WrappedAssetRegister => {
             // Structural only, the SAME division of labour `Class::Liquidation` uses: this function holds
             // no node state, so it cannot tally bonded weight or know the ratio this node currently
@@ -2643,9 +2842,127 @@ pub fn admissible(
     }
 }
 
+/// ⛔ SIM-MARK-NOT-A-FRAME (lane speed5-tests, 2026-12-11) — THE CLASS: a prover double's bytes are a tx's carrier blob in the
+/// simulator, so a mark that opens with this module's [`MAGIC`] and a class byte is read by [`unframe`] as a framed chain object, and
+/// the payment is refused as one (`Node::usdm_two_output_shape`). MEASURED (ecosystem run of 8a07cbcd1, ui-live-send): the batch
+/// double's `MUSD-SIM-BATCH` read as `MUSD` + 45 = `Class::DefiSettle`; six of six sends were REJECTED MEMBERSHIP_PROOF_MISSING, and
+/// six more doubles (`MUSD-SIM-*`) shared the prefix.
+/// TWO-PARTY-REVIEWED: a source census; the two sides are the prover crates' doubles (the writer, read from their source) and the
+/// node's `unframe` (the reader). The two-party flow it unblocks is `ui-live-send`'s sim proof (two nodes, the shipped wallet).
+#[cfg(test)]
+mod sim_mark_census_tests {
+    use super::*;
+
+    /// The byte-string literal a double builds its bytes from, on one source line: a `const …: &[u8…] = b"…"` / `[u8; N] = *b"…"`, or
+    /// a `b"…".to_vec()`. `None` for every other line (a hasher's domain string is hashed, never a prefix).
+    fn mark_literal(line: &str) -> Option<&str> {
+        let start = line.find("b\"")? + 2;
+        let len = line[start..].find('"')?;
+        let lit = &line[start..start + len];
+        let after = &line[start + len + 1..];
+        let is_const = line.trim_start().starts_with("const ") || line.trim_start().starts_with("pub const ");
+        (is_const && line.contains("[u8") || after.starts_with(".to_vec()")).then_some(lit)
+    }
+
+    /// Every mark a double in the prover crates (usdm-decider, usdm-agg) builds its bytes from is never read by [`unframe`] as a chain
+    /// object, whatever bytes follow it. A census of the source, so a new double is held the day it is written. CALIBRATION: the old
+    /// batch mark IS read as a frame.
+    #[test]
+    fn sim_double_marks_are_never_a_framed_chain_object() {
+        let pad = [0u8; 64];
+        let old: Vec<u8> = [b"MUSD-SIM-BATCH".as_slice(), &pad].concat();
+        assert!(unframe(&old).is_some(), "CALIBRATION: the old batch mark reads as a framed chain object");
+        assert_eq!(mark_literal(r#"const BATCH_MARK_TAG: &[u8] = b"MUSD-SIM-BATCH";"#), Some("MUSD-SIM-BATCH"), "CALIBRATION: a const mark is read");
+        assert_eq!(mark_literal(r#"    let mut out = b"MUSD-SIM-WRAP".to_vec();"#), Some("MUSD-SIM-WRAP"), "CALIBRATION: a built mark is read");
+        let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        while !root.join("vendor/Plonky3").is_dir() {
+            assert!(root.pop(), "the node's vendor/Plonky3 is found above the crate");
+        }
+        let (mut seen, mut bad) = (0usize, Vec::new());
+        for dir in ["vendor/Plonky3/usdm-decider/src", "vendor/Plonky3/usdm-agg/src"] {
+            for e in std::fs::read_dir(root.join(dir)).expect("the prover sources").flatten() {
+                let p = e.path();
+                if p.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                for line in std::fs::read_to_string(&p).unwrap_or_default().lines() {
+                    let Some(m) = mark_literal(line) else { continue };
+                    // a saved file's header on a node's own disk (`tree_ssa::DUMMY_TREES_TAG`, read only by `seed_dummy_trees`), never a
+                    // tx carrier; renaming it would make every node re-prove its dummy trees once (177 s measured, A-F257)
+                    if m == "MUSD-DUMMYTREES1" {
+                        continue;
+                    }
+                    seen += 1;
+                    if unframe(&[m.as_bytes(), &pad].concat()).is_some() {
+                        bad.push(format!("{}: {m:?}", p.display()));
+                    }
+                }
+            }
+        }
+        assert!(seen >= 8, "the census found the doubles' marks ({seen})");
+        assert!(bad.is_empty(), "a double's mark reads as a framed chain object: {bad:?}");
+    }
+}
+
 #[cfg(all(test, feature = "pins-core"))]
 mod tests {
     use super::*;
+
+    /// ⭐⭐ NW1-SPLIT — A RESTORE RE-FINDS AN ORDER'S CHANGE (claims native NW1-SPLIT.survives, its code half): a batch part files
+    /// every note it carries under that note's own clue — each claim's minted note, then each order slot's change — in the order
+    /// `carried_note_payloads` lays them, so a wallet that scans its clues (a restore from the seed alone) meets its change as it
+    /// meets a claim's note. Two orders and two claims of distinct bytes in the decoder's own shape (`DefiSlotsTx::decode`).
+    /// RED PLAN: the orders' loop taken out of `object_owner_clue_records` (the change is carried, filed under no clue): 2 records
+    /// against 4 notes. CALIBRATION: the claims' records are the claims' (note, clue) before and after.
+    #[test]
+    fn nw1_split_every_carried_change_is_filed_under_its_own_clue() {
+        use crate::defi_batch as db;
+        let order = |i: u8| db::DefiOrderTx {
+            pair: 0,
+            amount_commit: [u64::from(i); 8],
+            limit_commit: [1; 8],
+            share_commits: vec![[2; 4]],
+            epoch: 0,
+            epoch_ct: vec![0; crate::epoch_key::CT_BYTES],
+            sealed: vec![vec![0; db::SEALED_BYTES]],
+            share_proof: vec![1],
+            nullifier: [u64::from(i) + 100; 8],
+            leaf_commit: [3; 8],
+            member_carrier: vec![1],
+            member_tuple: vec![1],
+            index: u64::from(i),
+            tag_epoch: 0,
+            change_note: vec![0xA0 + i; crate::cover::PQ_NOTE_BYTES],
+            change_clue: vec![0xB0 + i; crate::peg_in_tx::OWNER_CLUE_MAX],
+        };
+        let claim = |i: u8| db::DefiClaimTx {
+            pair: 0,
+            nullifier: [u64::from(i) + 200; 8],
+            leaf_commit: [4; 8],
+            out_commit: [5; 8],
+            pays_y: false,
+            claim_proof: vec![1],
+            member_carrier: vec![1],
+            member_tuple: vec![1],
+            mint_carrier: vec![1],
+            note: vec![0xC0 + i; crate::cover::PQ_NOTE_BYTES],
+            owner_clue: vec![0xD0 + i; crate::peg_in_tx::OWNER_CLUE_MAX],
+            tag_epoch: 0,
+        };
+        let n = u8::try_from(db::PART_SLOTS).expect("a part's slot count is small");
+        let part = db::DefiSlotsTx { pair: 0, batch: 7, part: 0, orders: (0..n).map(order).collect(), claims: (0..n).map(claim).collect() };
+        let blob = part.wire().expect("the part encodes");
+        assert_eq!(db::DefiSlotsTx::decode(unframe(&blob).expect("framed").1), Some(part.clone()), "PRECONDITION: the decoder's own shape");
+        let cm = |b: &[u8]| <[u8; 32]>::try_from(&b[..32]).expect("a note opens with its commitment");
+        let carried: Vec<[u8; 32]> = carried_note_payloads(&blob).expect("the part's notes read").iter().map(|b| cm(b)).collect();
+        let filed = object_owner_clue_records(&blob).expect("the part's clue records read");
+        let claims_filed: Vec<([u8; 32], Vec<u8>)> = part.claims.iter().map(|c| (cm(&c.note), c.owner_clue.clone())).collect();
+        let changes_filed: Vec<([u8; 32], Vec<u8>)> = part.orders.iter().map(|o| (cm(&o.change_note), o.change_clue.clone())).collect();
+        assert_eq!(carried.len(), 2 * db::PART_SLOTS, "PRECONDITION: a part carries one note a slot (claims, then the orders' change)");
+        assert_eq!(filed.get(..db::PART_SLOTS), Some(&claims_filed[..]), "CALIBRATION: every claim slot's note under its own clue");
+        assert_eq!(filed.get(db::PART_SLOTS..), Some(&changes_filed[..]), "⛔ an order slot's change is not filed under its own clue: a restore never meets it");
+        assert_eq!(filed.iter().map(|r| r.0).collect::<Vec<_>>(), carried, "⛔ the clue records do not file exactly the notes the part carries, in their order");
+    }
 
     #[test]
     fn a_frame_names_exactly_one_class_and_survives_the_round_trip() {
@@ -2711,9 +3028,18 @@ mod tests {
         };
         // The id is RECOMPUTED by every node, so a descriptor is only well-formed once it carries its
         // own derivation — otherwise `decode` refuses and this pin would prove nothing about the door.
+        // FIXTURE-DEFECT (lane o1, 2026-11-30): this derived the id BEFORE the fee leg existed. Since A-F114 went live the id
+        // hashes the creation's fee nullifier (`derived_id`, `canon_live`), so the id it carried was not the id of the
+        // object it sent and `decode` refused it: MEASURED red on main 075a941f and on the upgrade branch at the first
+        // assertion below. The fixture now builds in the order the wallet and `/api/tokens/create` do: the fee note's
+        // nullifier (a function of the note spent, never of the asset), then the id, then the burn opened to that id.
+        a.fee.nullifier = crate::asset_tx::fee_leg_carrier_only_for_test(&a, 9).nullifier;
         a.asset_id = a.derived_id();
         // §BR-14: a creation carries its fee burn (a real carrier; membership is the fold's, not this blob-only door's).
+        let fee_nullifier = a.fee.nullifier;
         a.fee = crate::asset_tx::fee_leg_carrier_only_for_test(&a, 9);
+        assert_eq!(a.fee.nullifier, fee_nullifier, "CALIBRATION: the fee note's nullifier does not depend on the asset id");
+        assert_eq!(a.asset_id, a.derived_id(), "CALIBRATION: the object carries its own derived id");
         let blob = frame(Class::AssetCreate, &a.encode());
 
         // 1. ADMITTED WHERE THE GENESIS GRANTS AN ALLOWANCE (unchanged from the D-34 pin).
@@ -2948,7 +3274,7 @@ mod tests {
             payout_note: vec![9u8; crate::cover::PQ_NOTE_BYTES],
             membership_carrier: Vec::new(),
             membership_tip: Vec::new(),
-            payout_clue: crate::order_book::test_payout_clue(),
+            payout_clue: crate::order_book::test_payout_clue(), tag_epoch: 0,
         };
         let payload = postcard::to_allocvec(&w).expect("an offer encodes");
         assert!(

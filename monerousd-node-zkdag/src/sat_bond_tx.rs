@@ -23,6 +23,35 @@ use crate::hash::Hash32;
 use crate::spend_frontier::Digest4;
 use serde::{Deserialize, Serialize};
 
+/// ⛔⛔ SAT-BOND-CARRIES-CUSTODY (lane o1, 2026-12-01; finding A-F185) — the keys a custody seat signs and is sealed to: its reserve key
+/// shares (`secp33`, `ed32`, the points `bridge::bridge_custody_of_vote_sk` derives) and its ML-KEM-768 encapsulation key. Carried by a
+/// FIRST SAT bond under the bond's own signature and registered as the bond seats, so custody WEIGHT never seats without the keys that
+/// let it attest. MEASURED why: the SAT door asked for no keys, and mint authorization counts every SAT-bonded unit
+/// (`peg::threshold_ok`, two-thirds of `total_bond`), so a keyless seat sat in every mint's and redeem's denominator unable to sign
+/// (Solstice btc-bridge lap, ab512d33: 3,000,000 keyed + 3,000,000 keyless = 50 % attestable, the mint stood at GATHERING); and after
+/// the first deposit no custodian could register keys at all (the free membership seat closes). FORMAT (Solstice).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BondCustody {
+    /// O1-FOOTPRINT-REVIEWED: one compressed point, `membership_bond_tx::CUSTODY_POINT_BYTES`; decode refuses any other width.
+    pub secp33: Vec<u8>,
+    pub ed32: [u8; 32],
+    /// O1-FOOTPRINT-REVIEWED: one ML-KEM-768 key, `membership_bond_tx::CUSTODY_KEM_EK_BYTES`; decode refuses any other width.
+    pub kem_ek: Vec<u8>,
+}
+
+impl BondCustody {
+    /// The ONE check of a header: one compressed point, one ed25519 point and one ML-KEM-768 key, none of them all zero (a zero key is a
+    /// placeholder anyone can write, never keys). `decode` and the signed statement both refuse a header that fails it.
+    #[must_use]
+    pub fn usable(&self) -> bool {
+        self.secp33.len() == crate::membership_bond_tx::CUSTODY_POINT_BYTES
+            && self.kem_ek.len() == crate::membership_bond_tx::CUSTODY_KEM_EK_BYTES
+            && self.secp33.iter().any(|b| *b != 0)
+            && self.ed32 != [0u8; 32]
+            && self.kem_ek.iter().any(|b| *b != 0)
+    }
+}
+
 /// One custody bond in SAT.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SatBondTx {
@@ -60,6 +89,13 @@ pub struct SatBondTx {
     /// its commitment, which the fold matches to `bond_locked[vid]`, and retired by its nullifier in the lane). `weight` is then
     /// the new total and REPLACES the seat's custody weight. `None` ⇒ a first seat, as before.
     pub rebond: Option<RebondLeg>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
+    /// ⛔⛔ SAT-BOND-CARRIES-CUSTODY (A-F185): the seat's custody keys, under the signature ([`sat_bond_statement`]), on EVERY bond (a
+    /// re-bond carries the keys it seats with too), so no custody weight seats without keys that can attest. Not an `Option`: an absent
+    /// header is unrepresentable rather than a binding a verifier could skip.
+    pub custody: BondCustody,
 }
 
 /// ⭐ SATOSHI §9 — the locked input of a re-bond: its nullifier (retired by the spent SET, so the old locked note can never be
@@ -85,14 +121,26 @@ pub fn sat_bond_msg(vid: &[u8; 32], weight: u64, locked_cm: &[u8; 32], nullifier
 
 /// The ONE signed statement of a SAT bond — [`sat_bond_msg`], extended for a re-bond by the locked input it consumes. The bond
 /// object and the wallet both build it here, so the bytes a validator signs and the bytes a node verifies cannot drift.
+/// ⛔ A-F185: a first seat's custody keys are part of what the validator signs, so no relay can swap the keys a seat registers.
 #[must_use]
-pub fn sat_bond_statement(vid: &[u8; 32], weight: u64, locked_cm: &[u8; 32], nullifier: &[u8; 32], rebond: Option<&RebondLeg>) -> Vec<u8> {
+pub fn sat_bond_statement(
+    vid: &[u8; 32],
+    weight: u64,
+    locked_cm: &[u8; 32],
+    nullifier: &[u8; 32],
+    rebond: Option<&RebondLeg>,
+    custody: &BondCustody,
+) -> Vec<u8> {
     let mut m = sat_bond_msg(vid, weight, locked_cm, nullifier);
     if let Some(leg) = rebond {
         m.extend_from_slice(b"|MONEROUSD-SAT-REBOND-v1");
         m.extend_from_slice(&leg.nullifier_locked);
         m.extend_from_slice(&leg.locked_cm);
     }
+    m.extend_from_slice(b"|MONEROUSD-SAT-BOND-CUSTODY-v1");
+    m.extend_from_slice(&custody.secp33);
+    m.extend_from_slice(&custody.ed32);
+    m.extend_from_slice(blake3::hash(&custody.kem_ek).as_bytes());
     m
 }
 fn note_width_ok(n: &[u8]) -> bool {
@@ -115,7 +163,10 @@ impl SatBondTx {
             || t.weight == 0
             || t.validity_carrier.is_empty()
             || t.validity_carrier.len() > cap
-            || t.membership_carrier.is_empty()
+            // BOND-DECODE-CANON (2026-11-29): under the constant chain the note's leg is its absence wrapper (checked by the door,
+            // `canon_leg_holds`) and the wallet sends no member leg; e29894aa let the route take the empty leg and this decode, run by
+            // the route's round trip, still refused it: every Solstice bond answered MALFORMED_SAT_BOND (bridge proof on 92d21c07)
+            || (t.membership_carrier.is_empty() && !crate::params::canon_live())
             || t.membership_carrier.len() > cap
             || t.pubkey.is_empty()
             || t.pubkey.len() > auth
@@ -124,6 +175,8 @@ impl SatBondTx {
             || t.owner_clue.is_empty()
             || t.owner_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX
             || crate::pqauth::pubkey_id(&t.pubkey) != t.vid
+            // A-F185: the header is one point, one ed25519 point and one ML-KEM-768 key, none of them all zero
+            || !t.custody.usable()
         {
             return None;
         }
@@ -157,9 +210,19 @@ impl SatBondTx {
 
     /// The ONE statement the validator signs: [`sat_bond_msg`], extended for a re-bond by the locked input it consumes (so a
     /// first-seat signature never authorises a re-bond and a re-bond's signature names exactly which locked note it replaces).
+    /// ⛔ A-F185: and by the seat's custody keys. Every binding is refused here first when it is a placeholder: an unusable header, a
+    /// zero locked commitment, a zero nullifier — no statement, so no signature can verify.
     #[must_use]
     pub fn statement(&self) -> Option<Vec<u8>> {
-        Some(sat_bond_statement(&self.vid, self.weight, &self.locked_cm_bytes()?, &self.nullifier, self.rebond.as_ref()))
+        if !self.custody.usable() || self.nullifier == [0u8; 32] {
+            return None;
+        }
+        let locked: [u8; 32] = self.notes[0].get(..32)?.try_into().ok()?;
+        if locked == [0u8; 32] {
+            return None;
+        }
+        let m = sat_bond_statement(&self.vid, self.weight, &locked, &self.nullifier, self.rebond.as_ref(), &self.custody);
+        Some(m)
     }
     /// The validator's signature over [`Self::statement`], by the key that is `vid`.
     #[must_use]
@@ -227,6 +290,7 @@ impl SatBondTx {
                 &tag_le,
                 &leg_nf,
                 &leg_cm,
+                &self.tag_epoch.to_le_bytes(), // ⭐ B4: a verdict is keyed by the epoch its carrier states
             ],
         );
         crate::verify_cache::verified(key, || match leg {
@@ -238,6 +302,7 @@ impl SatBondTx {
                 self.leaf_commit,
                 self.weight,
                 tag,
+                self.tag_epoch,
             ),
             Some((nf2, cm2)) => usdm_decider::whir_rec_block::verify_asset_rebond_validity_carrier_bytes(
                 &self.validity_carrier,
@@ -249,6 +314,7 @@ impl SatBondTx {
                 self.leaf_commit,
                 self.weight,
                 tag,
+                self.tag_epoch,
             ),
         })
     }
@@ -273,6 +339,8 @@ pub struct SatSeat {
     /// Output 0, the locked note (returned by `Class::Unbond`, burned by a slash).
     pub locked_note: Vec<u8>,
     pub rebond: bool,
+    /// ⛔ A-F185: the keys this seat registers as it seats (`seat_sat_bond`), the bond's signed header.
+    pub custody: BondCustody,
 }
 
 
@@ -292,6 +360,8 @@ pub fn bond_witness(
     out1_opening: Digest4,
     lc_blind: Digest4,
     asset: [u64; 3],
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> Option<usdm_decider::whir_rec_block::AssetSpendValidityWitness> {
     let change = value_in.checked_sub(weight)?;
     if weight == 0 {
@@ -308,5 +378,6 @@ pub fn bond_witness(
         out1_value: change,
         out1_opening,
         asset,
+        epoch,
     })
 }

@@ -597,27 +597,10 @@ impl PoseidonSpendFrontier {
     /// Equals the depth-32 sparse root over the appended leaves (positions `[count, 2^32)` = empty leaf),
     /// which is exactly what a wallet's `poseidon_frontier_copath` recomputes to. Consensus-uniform.
     pub fn root(&self) -> Digest4 {
-        // empty[l] = hash of an all-empty subtree at level l (empty[0] = the empty leaf).
-        let mut empty = [usdm_decider::poseidon2_compress::zero_digest(); SPEND_TREE_DEPTH + 1];
-        // Derive the height from the ALLOCATION, exactly as `append` does, so a frontier and its own root
-        // always describe the SAME tree. Hard-coding `SPEND_TREE_DEPTH` here while `append` used the
-        // allocation was a second definition of the tree's height — the defect family that produced the
-        // `ordinal x 256` leaf-index failure. At production depth `pending.len() - 1 == SPEND_TREE_DEPTH`,
-        // so this is byte-identical for every real frontier and changes no consensus value.
+        // The allocated depth also covers shallow frontiers. A partial tail
+        // never consumes a completed peak at the requested level.
         let depth = self.pending.len().saturating_sub(1).min(SPEND_TREE_DEPTH);
-        empty[0] = empty_leaf();
-        for l in 1..=depth {
-            empty[l] = poseidon_pair(empty[l - 1], empty[l - 1]);
-        }
-        // fold the completed left siblings over the empty-tail node.
-        let mut node = empty[0];
-        for l in 0..depth {
-            node = match self.pending[l] {
-                Some(left) => poseidon_pair(left, node), // completed left subtree, empty-tail as its right
-                None => poseidon_pair(node, empty[l]), // empty-tail node as left, empty subtree as right
-            };
-        }
-        node
+        self.frontier_partial_span_root(depth)
     }
 
     /// The Poseidon root of a subtree of HEIGHT `level` (a `2^level`-leaf window) over the leaves appended so far,
@@ -626,20 +609,7 @@ impl PoseidonSpendFrontier {
     /// left edge) the leaves of that sibling's window — so a half-filled right sibling folds to the correct
     /// sparse subtree hash over the leaves seen so far. O(level).
     pub fn subtree_root(&self, level: usize) -> Digest4 {
-        // Window EXACTLY full (2^level leaves accumulated ⇒ only bit `level` set): the single completed peak IS
-        // the height-`level` root (also the level==0 single-leaf case, where the leaf lives in `pending[0]`).
-        if let Some(full) = self.pending.get(level).copied().flatten() {
-            return full;
-        }
-        // Otherwise fold the completed sub-peaks `pending[0..level]` over the empty-subtree tail (the memoized empty roots).
-        let mut node = empty_subtree_root(0);
-        for l in 0..level {
-            node = match self.pending.get(l).copied().flatten() {
-                Some(left) => poseidon_pair(left, node),
-                None => poseidon_pair(node, empty_subtree_root(l)),
-            };
-        }
-        node
+        self.peak_at(level).unwrap_or_else(|| self.frontier_partial_span_root(level))
     }
 
     /// PATH A helper — the sparse Poseidon root of the frontier's RIGHTMOST, currently-partial level-`level` window
@@ -670,16 +640,17 @@ impl PoseidonSpendFrontier {
     }
 
     pub fn frontier_partial_span_root(&self, level: usize) -> Digest4 {
-        let mut empty = vec![usdm_decider::poseidon2_compress::zero_digest(); level + 1];
-        empty[0] = empty_leaf();
-        for l in 1..=level {
-            empty[l] = poseidon_pair(empty[l - 1], empty[l - 1]);
-        }
-        let mut node = empty[0];
+        // Only the public, deterministic padding is shared. Every read folds
+        // the current peaks, including after a rewind or restored checkpoint.
+        // Past the memo, extend the same recurrence with constant scratch space.
+        let empty = empty_roots();
+        let mut pad = empty[0];
+        let mut node = pad;
         for l in 0..level {
-            node = match self.pending.get(l).copied().flatten() {
+            pad = empty.get(l).copied().unwrap_or_else(|| poseidon_pair(pad, pad));
+            node = match self.peak_at(l) {
                 Some(left) => poseidon_pair(left, node),
-                None => poseidon_pair(node, empty[l]),
+                None => poseidon_pair(node, pad),
             };
         }
         node
@@ -1146,6 +1117,40 @@ mod tests {
                 assert!(got > u128::from(index), "an ancestor completes after its own leaf (level {l}, index {index})");
             }
         }
+    }
+
+    #[test]
+    fn frontier_reads_match_fresh_padding_at_partial_and_complete_levels() {
+        // Reference the original uncached recurrence separately from both readers.
+        fn direct(f: &PoseidonSpendFrontier, depth: usize) -> Digest4 {
+            let mut pad = empty_leaf();
+            let mut current = pad;
+            for l in 0..depth {
+                current = match f.peak_at(l) {
+                    Some(left) => poseidon_pair(left, current),
+                    None => poseidon_pair(current, pad),
+                };
+                pad = poseidon_pair(pad, pad);
+            }
+            current
+        }
+        let mut f = PoseidonSpendFrontier::new();
+        let original = f.root();
+        for count in 0..=65u8 {
+            if count > 0 {
+                assert!(f.append(cm_bytes_to_leaf(&[count; 32])));
+            }
+            if count <= 9 || matches!(count, 15 | 16 | 17 | 31 | 32 | 33 | 63 | 64 | 65) {
+                let depth = f.peak_slots().saturating_sub(1).min(SPEND_TREE_DEPTH);
+                assert_eq!(f.root(), direct(&f, depth));
+                for level in [0, 1, 2, 3, 4, 5, 6, 7, 32, 63, 64, 65, 67] {
+                    let partial = direct(&f, level);
+                    assert_eq!(f.frontier_partial_span_root(level), partial);
+                    assert_eq!(f.subtree_root(level), f.peak_at(level).unwrap_or(partial));
+                }
+            }
+        }
+        assert_ne!(original, f.root());
     }
 
     /// The memoized empty-subtree roots are the fold itself at every level, past the memo too (a cached consensus value that

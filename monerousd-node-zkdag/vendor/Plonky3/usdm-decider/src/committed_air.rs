@@ -93,7 +93,16 @@ pub const COMMITTED_REGIME: SecurityAssumption = SecurityAssumption::CapacityBou
 /// keeps a hostile shape a refusal instead of an unwind.
 pub const MAX_STATEABLE_NVARS: usize = 32;
 
-pub const COMMITTED_AIR_SEED: u64 = 0x_C011_17ED_A180_u64;
+/// ⭐⭐ PS-1 ONE POSEIDON2 (lane speed5-b4, 2026-11-27; docs/PROOF-STACK-WASTE-DEEP-AUDIT-20261127.md) — the committed family's
+/// permutation IS the chain's production Poseidon2 (`whir_rec_block::REC_DECIDER_SEED`, the seed `poseidon2_compress::compress` is
+/// built from). It was `0xC011_17ED_A180`, a second public instance of the same permutation over the same field. Neither is secret,
+/// and neither added security, but every production hash a program laid cost ~7,800 multiply-adds instead of one row
+/// (`prod_perm_ssa`). MEASURED why: the tie's payout leaves were 488,312 of its 601k ops (2^18 rows, the m23 rig), and the epoch
+/// leaf was capped at 4 epochs by the same cost (`epoch_chain::LEAF_EPOCHS`). What else derives from it: the fixed table's salts
+/// (`+ 7`, public by design). No production seed derives `+ 7` (read). FORMAT (Solstice): every committed and SSA proof's
+/// permutation; the constant chain's row-hashed digests are Solstice's own new state (read: main's node holds none).
+/// AI RESISTANT (a): the same permutation and the same soundness, with domain separation by each hash's inputs.
+pub const COMMITTED_AIR_SEED: u64 = crate::whir_rec_block::REC_DECIDER_SEED;
 
 /// A committed AIR carrier: the trace commitment, the zerocheck, and the PCS opening proof that binds
 /// the zerocheck's opened values to that commitment.
@@ -133,9 +142,14 @@ fn mmcs() -> Mmcs16 {
 /// same per-prove SECRET seed (`whir_rec_block::fresh_prover_seed`), so the rebuilt root is the absorbed one — the
 /// equality of two hiding commitments comes from a shared secret, never from a public constant.
 pub(crate) fn mmcs_with(salt_rng: SmallRng) -> Mmcs16 {
+    mmcs_with_cap(salt_rng, 0)
+}
+
+/// [`mmcs_with`] at a Merkle cap of height `cap` (`CarrierParams::cap_height`).
+pub fn mmcs_with_cap(salt_rng: SmallRng, cap: usize) -> Mmcs16 {
     let mut rng = SmallRng::seed_from_u64(COMMITTED_AIR_SEED);
     let perm = Perm16::new_from_rng_128(&mut rng);
-    Mmcs16::new(SpongeHash::new(perm.clone()), CompressHash::new(perm), 0, salt_rng)
+    Mmcs16::new(SpongeHash::new(perm.clone()), CompressHash::new(perm), cap, salt_rng)
 }
 /// The salt source of the FIXED table's commitment — the ONE public salt source, by design.
 /// DIGITAL-CASH-PRIVACY-REVIEWED: the fixed table is the release's own template columns (`FixedColumns`), public data
@@ -185,6 +199,12 @@ pub struct CarrierParams {
     /// block costs). The shape — folds, rates, queries, bytes — is the same either way; only the difficulty of each
     /// fold's proof of work differs, and `proven_bits` scores every sub-round against the same 100 bits.
     pub fold_grind_per_fold: bool,
+    /// ⭐ SOLSTICE LEAF-CAP (design §9.18d's leaf lever, 2026-11-24) — the Merkle CAP height every commitment of this carrier lays
+    /// (`MerkleTreeHidingMmcs`'s `cap_height`): the commitment is the 2^c digests c levels below the root, and every query's path
+    /// stops at that layer, so a proof carries c fewer siblings a query and 2^c − 1 more digests a tree. 0 (one root, today's form)
+    /// for every carrier but the payer's leaf. The in-circuit verifier hashes the cap to the root once a tree and walks each query
+    /// the full depth (`usdm_agg::verify_whir_ssa`), so soundness is the root's, unchanged. FORMAT (Solstice) for a carrier that sets it.
+    pub cap_height: usize,
 }
 /// The one-word grinder's ceiling `F::bits() − 7` on KoalaBear (certificate §11): one grind at 24 bits measured 1,012 ms
 /// (DB-452). Pinned equal to the field-derived value by `every_production_whir_config_grinds_within_its_ceiling`.
@@ -214,6 +234,7 @@ impl CarrierParams {
         // unchanged. cons: more queries, so a larger carrier (bytes measured at the landing).
         max_fold_grind: 16,
         // the in-circuit WHIR verifier (`whir_program`) checks a carrier's folds at one figure per folding group
+        cap_height: 0,
         fold_grind_per_fold: false,
     };
     /// `start_rate` and `pow_bits` at the legacy threshold — the shape every carrier had before `send_vars` existed.
@@ -226,6 +247,7 @@ impl CarrierParams {
             first_fold: COMMITTED_FOLDING,
             rate_growth: COMMITTED_FOLDING - 1,
             max_fold_grind: FIELD_GRIND_LIMIT,
+            cap_height: 0,
             fold_grind_per_fold: false,
         }
     }
@@ -238,6 +260,15 @@ impl CarrierParams {
         self.first_fold == COMMITTED_FOLDING
     }
 }
+/// Compute the public dimension with the same planner as the prefix witness.
+/// Witness::new_interleaved pads short columns before planning. Only selectors
+/// are needed here, so space depends on column count, never on the number of
+/// rows or chain history. There is no state to restore or invalidate on reorg.
+pub(crate) fn prefix_variables(nvars: usize, width: usize, first_fold: usize) -> usize {
+    let shape = p3_sumcheck::table::TableShape::new(nvars.max(first_fold), width);
+    LayoutVerifier::<Fa4, Ea4>::new(&[shape], PrefixProver::<Fa4, Ea4>::strategy()).num_variables()
+}
+
 /// ⭐ LANE AGG (the tree): what a circuit that verifies a committed-door proof of COMMITTED shape `(nvars, width)` needs of
 /// its PCS — the stacked arity and the WHIR configuration — derived exactly as the doors derive them (`pcs_with` over the
 /// stacked arity `verify_committed_body` / `verify_chained_body` compute). `None` for a shape no door admits.
@@ -247,10 +278,7 @@ pub fn door_whir_config(shape: (usize, usize), params: CarrierParams) -> Option<
     if nvars < COMMITTED_FOLDING || nvars > MAX_STATEABLE_NVARS || width == 0 {
         return None;
     }
-    let stacked = {
-        let t = Table::new((0..width).map(|_| Poly::<Fa4>::new(vec![Fa4::ZERO; 1 << nvars])).collect());
-        PrefixProver::<Fa4, Ea4>::new_witness(vec![t], params.first_fold).num_variables()
-    };
+    let stacked = prefix_variables(nvars, width, params.first_fold);
     // the two-adicity guard `WhirConfig::new` asserts (whir/src/parameters/whir.rs:166, "Increase folding_factor_0"):
     // a shape past it is one no door can configure — refused here, never a panic (MEASURED: (16, 1454) panicked agg_w1)
     if stacked + params.start_rate > <Fa4 as p3_field::TwoAdicField>::TWO_ADICITY + params.first_fold {
@@ -347,7 +375,7 @@ pub(crate) fn pcs_with_salts(stacked_nvars: usize, params: CarrierParams, salt_r
             // before; a carrier that asks for it then grinds each fold at the code that fold acts on. One derivation
             // from `(stacked_nvars, params)`, so the prover and the verifier hold the same list.
             let cfg = if params.fold_grind_per_fold { cfg.with_fold_grinds_at_the_folded_code() } else { cfg };
-            return Pcs::new(cfg, Dft16::default(), mmcs_with(salt_rng));
+            return Pcs::new(cfg, Dft16::default(), mmcs_with_cap(salt_rng, params.cap_height));
         }
         growth -= 1;
     }
@@ -369,7 +397,7 @@ fn pcs_for(stacked_nvars: usize) -> Pcs {
 }
 
 /// A fresh challenger. The permutation is a PUBLIC constant — both sides build the same one.
-fn challenger() -> Chl {
+pub(crate) fn challenger() -> Chl {
     // SPEED G1: the committed carriers grind on the GPU where there is one (`gpu_grind::install`, once per process).
     let _ = crate::gpu_grind::install();
     let mut rng = SmallRng::seed_from_u64(COMMITTED_AIR_SEED);
@@ -490,9 +518,166 @@ where
     // ⛔ FAIL-CLOSED ON ENTROPY. `SysRng` is the OS source and it is FALLIBLE; if it cannot be read,
     // this refuses to prove rather than blinding with something predictable. A carrier that looks
     // blinded but is not would leak exactly as much as an unblinded one, with nobody looking.
+    if crate::sim_double::armed() {
+        // ⭐ AIR-DOUBLE: every row is checked natively against the gate; only then is the statement marked
+        return air_double_prove(AirDoor::Blinded, cols, &make_constraint, public_bind);
+    }
     let mut rng = SmallRng::try_from_rng(&mut rand::rngs::SysRng::default()).ok()?;
     let blinded = blind_cols(cols, &mut rng);
     prove_air_committed_bytes(blinded, move |g: Ea4| Blinded { inner: make_constraint(g) }, public_bind)
+}
+
+/// ⭐ AIR-DOUBLE (lane speed5-tests, 2026-12-11; user that day: "I need to be able to run infinite proofs. Thats what the netsim
+/// is for so we can prove instantly without real chain work") — the simulator's double of the ROW-LOCAL blinded door
+/// ([`prove_air_blinded_bytes`] / [`verify_air_blinded_bytes`]) and of both chained doors ([`prove_air_blinded_chained_bytes`],
+/// [`prove_air_chained_bytes`] and their verifiers: a nullifier band's or a cover's next-row carrier), the shape of MINT-DOUBLE (`whir_rec_block`), SPARTAN-DOUBLE and
+/// WRAP-DOUBLE, at the ONE door every row-local carrier passes (a wallet's note spend, mint, burn, rebond, …), so no carrier needs
+/// its own. Armed only in a `sim-double` test build ([`crate::sim_double::armed`], always `false` in a node or wallet release).
+/// The prover commits the trace as the real prover does (blinded on the blinded doors) and checks the gate as the real prover
+/// scores it at EVERY point of the boolean cube, each with its own point and its cyclic next row ([`air_rows_hold`]: exactly the
+/// zerocheck's claim; a read past the row is a refusal), and marks the statement: the door: the public bind, the laid shape, and the GATE's own
+/// public constants, read as the gate's values on fixed rows ([`air_gate_print`]: a gate built from another out-commitment,
+/// nullifier or epoch evaluates differently there). The verifier, armed, accepts exactly the mark of ITS statement. It PROVES
+/// NOTHING to a verifier: honest meshes only, as every double. Unarmed, a mark is not a carrier and the real verifier refuses it
+/// (fails closed). AI RESISTANT: (b) a test instrument; soundness is never claimed from it. MEASURED why (12-11 quick proofs):
+/// a wallet's send held its RPC 41 s in `wallet_send` under the WHIR commit (`merkle_leaves < accel_leaves`), a real prove of
+/// the spend carrier on the simulator's CPU per payment. Held to the real door by
+/// `air_double_tests::the_air_double_marks_only_a_holding_trace_and_the_door_holds_it_to_its_statement`.
+const AIR_MARK_TAG: &[u8] = b"SIMDBL-AIR"; // never `MUSD…`: a chain object's magic
+
+/// Which door a mark is for: the row-local blinded door, the blinded chained door, the bare chained door. Bound into the mark, so a
+/// mark made at one door never verifies at another.
+#[derive(Clone, Copy)]
+enum AirDoor {
+    Blinded = 0,
+    BlindedChained = 1,
+    Chained = 2,
+}
+
+impl AirDoor {
+    /// The door's committed variable count for a laid shape (blinding doubles the height).
+    fn committed_nvars(self, laid_nvars: usize) -> usize {
+        match self {
+            AirDoor::Blinded | AirDoor::BlindedChained => laid_nvars + 1,
+            AirDoor::Chained => laid_nvars,
+        }
+    }
+}
+
+/// Does `gate` read zero at EVERY point of the boolean cube over `cols` — exactly the claim the real zerocheck proves? Each row is
+/// evaluated at its own point (`x` = its index, high bit first, the crate's convention) with `at` answering the cyclic next row
+/// (`cyclic_shift_sigma` of a boolean point is the next index), so a selector or a transition reads what it reads in the proof.
+/// A read past the row is a refusal.
+pub fn air_rows_hold<C: AirConstraint>(cols: &[Vec<Fa4>], gate: &C) -> bool {
+    let h = cols.first().map_or(0, Vec::len);
+    if h == 0 || !h.is_power_of_two() || cols.iter().any(|c| c.len() != h) {
+        return false;
+    }
+    let nvars = h.trailing_zeros() as usize;
+    let oob = crate::air_zerocheck::OobLatch::new();
+    let mut row: Vec<Ea4> = vec![Ea4::ZERO; cols.len()];
+    for i in 0..h {
+        for (r, c) in row.iter_mut().zip(cols) {
+            *r = Ea4::from(c[i]);
+        }
+        let x: Vec<Ea4> = (0..nvars).map(|k| if (i >> (nvars - 1 - k)) & 1 == 1 { Ea4::ONE } else { Ea4::ZERO }).collect();
+        let next = (i + 1) % h;
+        let at = |c: usize, _p: &[Ea4]| cols.get(c).map_or(Ea4::ZERO, |col| Ea4::from(col[next]));
+        if gate.eval(&Row::new(&row, &oob), &at, &x) != Ea4::ZERO {
+            return false;
+        }
+    }
+    !oob.hit()
+}
+
+/// The γ the double's native check draws: a blake3 of every cell of the committed trace.
+pub(crate) fn air_double_gamma(cols: &[Vec<Fa4>]) -> Ea4 {
+    use p3_field::PrimeField64;
+    let mut hs = blake3::Hasher::new_derive_key("MUSD sim double v1: the gamma an AIR's native row check draws");
+    for c in cols {
+        for x in c {
+            hs.update(&x.as_canonical_u64().to_le_bytes());
+        }
+    }
+    let d = hs.finalize();
+    let word = |i: usize| u64::from_le_bytes(d.as_bytes()[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    Ea4::from(Fa4::from_u64(word(0))) + Ea4::from(Fa4::from_u64(word(1))) * Ea4::from(Fa4::from_u64(word(2)) + Fa4::ONE)
+}
+
+/// The gate's public constants as it evaluates them: `make(γ₀)` on four fixed (blake3-derived) rows of `width`, each with a fixed
+/// next row and a fixed point of `nvars` coordinates, hashed. Both sides compute it from their own `make`: a gate built from another
+/// out-commitment, nullifier or epoch evaluates differently there.
+pub(crate) fn air_gate_print<C: AirConstraint, Mk: Fn(Ea4) -> C>(make: &Mk, nvars: usize, width: usize) -> Option<[u8; 32]> {
+    use p3_field::{BasedVectorSpace, PrimeField64};
+    let mut xof = blake3::Hasher::new_derive_key("MUSD sim double v1: the fixed rows an AIR gate's print reads").finalize_xof();
+    let mut draw = || {
+        let mut b = [0u8; 8];
+        xof.fill(&mut b);
+        Fa4::from_u64(u64::from_le_bytes(b))
+    };
+    let gamma = Ea4::from(draw()) + Ea4::from(draw()) * Ea4::from(draw() + Fa4::ONE);
+    let gate = make(gamma);
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim double v1: an AIR gate's print");
+    for _ in 0..4 {
+        let row: Vec<Ea4> = (0..width).map(|_| Ea4::from(draw())).collect();
+        let next: Vec<Ea4> = (0..width).map(|_| Ea4::from(draw())).collect();
+        let x: Vec<Ea4> = (0..nvars).map(|_| Ea4::from(draw())).collect();
+        let at = |c: usize, _p: &[Ea4]| next.get(c).copied().unwrap_or(Ea4::ZERO);
+        let oob = crate::air_zerocheck::OobLatch::new();
+        let v = gate.eval(&Row::new(&row, &oob), &at, &x);
+        if oob.hit() {
+            return None;
+        }
+        for l in <Ea4 as BasedVectorSpace<Fa4>>::as_basis_coefficients_slice(&v) {
+            h.update(&l.as_canonical_u64().to_le_bytes());
+        }
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+/// The double's mark for `(door, laid shape, gate print, bind)`.
+fn air_double_mark<C: AirConstraint, Mk: Fn(Ea4) -> C>(door: AirDoor, make: &Mk, bind: &[Fa4], laid: (usize, usize)) -> Option<Vec<u8>> {
+    use p3_field::PrimeField64;
+    let print = air_gate_print(make, door.committed_nvars(laid.0), laid.1)?;
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim double v1: the statement of one AIR carrier");
+    h.update(&[door as u8]);
+    h.update(&(laid.0 as u64).to_le_bytes());
+    h.update(&(laid.1 as u64).to_le_bytes());
+    h.update(&print);
+    h.update(&(bind.len() as u64).to_le_bytes());
+    for x in bind {
+        h.update(&x.as_canonical_u64().to_le_bytes());
+    }
+    let mut m = AIR_MARK_TAG.to_vec();
+    m.extend_from_slice(h.finalize().as_bytes());
+    Some(m)
+}
+
+/// The double's prover at `door`: the trace is committed as the real prover commits it (blinded on the blinded doors) and the gate
+/// scored as it scores it (under the blinding selector there); `None` unless that gate reads zero at every point of the cube
+/// ([`air_rows_hold`]). Then the statement is marked.
+fn air_double_prove<C: AirConstraint + Sync, Mk: Fn(Ea4) -> C>(door: AirDoor, cols: Vec<Vec<Fa4>>, make: &Mk, bind: &[Fa4]) -> Option<Vec<u8>> {
+    let h = cols.first().map_or(0, Vec::len);
+    if h == 0 || !h.is_power_of_two() {
+        return None;
+    }
+    let laid = (h.trailing_zeros() as usize, cols.len());
+    let holds = match door {
+        AirDoor::Chained => {
+            let g = air_double_gamma(&cols);
+            air_rows_hold(&cols, &make(g))
+        }
+        AirDoor::Blinded | AirDoor::BlindedChained => {
+            let mut rng = SmallRng::try_from_rng(&mut rand::rngs::SysRng::default()).ok()?;
+            let committed = blind_cols(cols, &mut rng);
+            let g = air_double_gamma(&committed);
+            air_rows_hold(&committed, &Blinded { inner: make(g) })
+        }
+    };
+    if !holds {
+        return None;
+    }
+    air_double_mark(door, make, bind, laid)
 }
 
 /// VERIFY a blinded committed carrier. The wrapper is rebuilt from the same public data the prover
@@ -509,6 +694,10 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(Ea4) -> C,
 {
+    if crate::sim_double::armed() && bytes.starts_with(AIR_MARK_TAG) {
+        // ⭐ AIR-DOUBLE: a mark verifies only for the statement this door computes
+        return air_double_mark(AirDoor::Blinded, &make_constraint, public_bind, laid_shape).is_some_and(|m| m.as_slice() == bytes);
+    }
     let Some(committed_nvars) = laid_shape.0.checked_add(1) else {
         return false;
     };
@@ -613,6 +802,10 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(Ea4) -> C,
 {
+    if crate::sim_double::armed() {
+        // ⭐ AIR-DOUBLE (see [`AIR_MARK_TAG`])
+        return air_double_prove(AirDoor::BlindedChained, cols, &make_constraint, public_bind);
+    }
     let mut rng = SmallRng::try_from_rng(&mut rand::rngs::SysRng::default()).ok()?;
     prove_chained_with(blind_cols(cols, &mut rng), move |g: Ea4| Blinded { inner: make_constraint(g) }, public_bind)
 }
@@ -628,6 +821,10 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(Ea4) -> C,
 {
+    if crate::sim_double::armed() {
+        // ⭐ AIR-DOUBLE (see [`AIR_MARK_TAG`])
+        return air_double_prove(AirDoor::Chained, cols, &make_constraint, public_bind);
+    }
     prove_chained_with(cols, make_constraint, public_bind)
 }
 
@@ -699,6 +896,10 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(Ea4) -> C,
 {
+    if crate::sim_double::armed() && bytes.starts_with(AIR_MARK_TAG) {
+        // ⭐ AIR-DOUBLE: a mark verifies only for the statement this door computes
+        return air_double_mark(AirDoor::BlindedChained, &make_constraint, public_bind, laid_shape).is_some_and(|m| m.as_slice() == bytes);
+    }
     let Some(committed_nvars) = laid_shape.0.checked_add(1) else { return false };
     verify_chained_with(bytes, move |g: Ea4| Blinded { inner: make_constraint(g) }, public_bind, (committed_nvars, laid_shape.1))
 }
@@ -711,6 +912,10 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(Ea4) -> C,
 {
+    if crate::sim_double::armed() && bytes.starts_with(AIR_MARK_TAG) {
+        // ⭐ AIR-DOUBLE: a mark verifies only for the statement this door computes
+        return air_double_mark(AirDoor::Chained, &make_constraint, public_bind, shape).is_some_and(|m| m.as_slice() == bytes);
+    }
     verify_chained_with(bytes, make_constraint, public_bind, shape)
 }
 
@@ -990,10 +1195,7 @@ where
     }
     let params = CarrierParams::LIVE;
     let shapes = vec![p3_sumcheck::table::TableShape::new(nvars, width)];
-    let stacked_nvars = {
-        let t = Table::new((0..width).map(|_| Poly::<Fa4>::new(vec![Fa4::ZERO; 1 << nvars])).collect());
-        PrefixProver::<Fa4, Ea4>::new_witness(vec![t], params.first_fold).num_variables()
-    };
+    let stacked_nvars = prefix_variables(nvars, width, params.first_fold);
     let pcs = pcs_with(stacked_nvars, params);
     let mut chl = challenger();
     for &f in public_bind {
@@ -1761,11 +1963,7 @@ where
         return false;
     }
     let shapes = vec![p3_sumcheck::table::TableShape::new(nvars, width)];
-    let stacked_nvars = {
-        // The stacked arity is a public function of the shape — recomputed, never trusted.
-        let t = Table::new((0..width).map(|_| Poly::<Fa4>::new(vec![Fa4::ZERO; 1 << nvars])).collect());
-        PrefixProver::<Fa4, Ea4>::new_witness(vec![t], params.first_fold).num_variables()
-    };
+    let stacked_nvars = prefix_variables(nvars, width, params.first_fold);
     let pcs = pcs_with(stacked_nvars, params);
 
     let mut chl = challenger();
@@ -2619,6 +2817,54 @@ mod gamma_cancellation {
         // §BD-2/§BD-3 close only when the recursion AIR constrains `claimed_final` against the opened
         // values and anchors the opening chain — see docs/FUNDS-LOSS-KILL-LIST.md §BD-2.
     }
+
+    /// ⛔ DIRECT-LIAR (2026-12-08) — the tamper above leaves `prover_rand` STALE, so it might be refused for a flipped
+    /// byte, not for a lie. A lying prover replays the public transcript over its lied row to recompute `prover_rand`.
+    /// MEASURED (lane eco, 2026-12-08 12:28, the first run of this pin as first written): that replay is REFUSED at the
+    /// masked sumcheck itself — `extract_air_direct_carrier_rows` (the exact verify transcript) returns None on the
+    /// γ-cancelling row, because `verify_hvzk`'s round checks start from the claim `add_claim_at` takes from `opened`,
+    /// so the carried `zk_data` no longer sums to it. A liar who changes `opened` alone has NO fold randomness to
+    /// replay. This pin holds exactly that: the replay is refused, and the lied bytes are refused whatever
+    /// `prover_rand` they carry (the stale one and a fresh draw). OPEN, NOT DECIDED HERE (A-F57-REACH,
+    /// docs/AF57-DIRECT-ENGINE-DEEP-AUDIT-20261208.md): a liar who RE-RUNS the masked sumcheck from the lied claim
+    /// (fresh round polynomials and masks) meets no final check, since `verify_hvzk` drops its residual target.
+    #[test]
+    fn direct_liar_a_gamma_cancelling_row_cannot_replay_its_fold_randomness_and_is_refused() {
+        use crate::whir_rec_block::extract_air_direct_carrier_rows;
+        let pb = [Fa4::from_u64(0xB6), Fa4::from_u64(11)];
+        let h = 1usize << 10;
+        let d_bytes = prove_air_direct_light_decider_selfcontained_bytes(honest(h), make(), &pb)
+            .expect("the honest AIR proves on the direct path");
+        let shape = crate::whir_rec_block::declared_direct_shape_for_tests(&d_bytes);
+        assert!(
+            verify_air_direct_light_decider_selfcontained_bytes(&d_bytes, make(), &pb, shape),
+            "CONTROL: the honest direct carrier must verify"
+        );
+        assert!(
+            extract_air_direct_carrier_rows(&d_bytes, &pb).is_some(),
+            "CONTROL: the honest carrier's public transcript replays (else a None below proves nothing)"
+        );
+        let gamma = gamma_of_direct(&d_bytes, &pb);
+        let mut fb: AirDirectBundle = postcard::from_bytes(&d_bytes).expect("decodes");
+        fb.zc.opened[0] += gamma; // r0 += γ
+        fb.zc.opened[3] -= Ea4::ONE; // r1 −= 1  ⇒  C_γ(opened) unchanged, both gates broken
+        let lied = postcard::to_allocvec(&fb).expect("re-encodes");
+        assert!(
+            extract_air_direct_carrier_rows(&lied, &pb).is_none(),
+            "⛔ DIRECT-LIAR: the masked sumcheck replayed over a lied `opened` — the liar can now draw the verifier's fold \
+             randomness from public data; write that liar's forged bytes into this pin"
+        );
+        assert!(
+            !verify_air_direct_light_decider_selfcontained_bytes(&lied, make(), &pb, shape),
+            "⛔ DIRECT-LIAR: the lied row was ACCEPTED with its stale fold randomness"
+        );
+        fb.prover_rand = fb.prover_rand.iter().map(|x| *x + Ea4::ONE).collect();
+        let moved = postcard::to_allocvec(&fb).expect("re-encodes");
+        assert!(
+            !verify_air_direct_light_decider_selfcontained_bytes(&moved, make(), &pb, shape),
+            "⛔ DIRECT-LIAR: the lied row was ACCEPTED with other fold randomness"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2654,6 +2900,112 @@ mod blinding_gates {
             vec![vec![Fa4::from_u64(v_in); h], vec![Fa4::from_u64(v_out); h], vec![Fa4::from_u64(c2); h]],
             vec![v_in, v_out, c2],
         )
+    }
+
+    /// ⭐ AIR-DOUBLE (lane speed5-tests, 2026-12-11) — THE DOUBLE MARKS ONLY A HOLDING TRACE AND THE DOOR HOLDS IT TO ITS
+    /// STATEMENT. Armed (this thread): an honest trace's mark verifies for exactly its gate, bind and laid shape, and for no other
+    /// gate constant, bind or shape; a trace broken on its first or its last row is refused by the prover; a real carrier still
+    /// verifies armed; unarmed, the real verifier refuses the mark. RED before: `prove_air_blinded_bytes` proved for real armed
+    /// (the mark assertion fails) — the 41 s a wallet send held its RPC in the 12-11 quick proofs.
+    /// TWO-PARTY-REVIEWED: the parties are the double's prover and verifier at this door, and the real door beside them.
+    #[test]
+    #[cfg(feature = "sim-double")]
+    fn the_air_double_marks_only_a_holding_trace_and_the_door_holds_it_to_its_statement() {
+        let pb = [Fa4::from_u64(PUB)];
+        let h = 1usize << 10;
+        let shape = (10usize, 3usize);
+        let (real_cols, _) = constant_trace(h, 1_000_000_007, 999_999_937);
+        let real = prove_air_blinded_bytes(real_cols, make(), &pb).expect("the real carrier proves (unarmed)");
+        crate::sim_double::arm(true);
+        let t = std::time::Instant::now();
+        let (cols, _) = constant_trace(h, 1_000_000_007, 999_999_937);
+        let mark = prove_air_blinded_bytes(cols, make(), &pb).expect("the double marks an honest trace");
+        let ms = t.elapsed().as_millis();
+        assert!(mark.starts_with(AIR_MARK_TAG), "⛔ armed, the door proved for real");
+        assert!(verify_air_blinded_bytes(&mark, make(), &pb, shape), "⛔ the honest mark is refused by its own statement");
+        let other_gate = move |gamma: Ea4| ValueGate { gamma, pub_val: Ea4::from(Fa4::from_u64(PUB + 1)) };
+        assert!(!verify_air_blinded_bytes(&mark, other_gate, &pb, shape), "⛔ the mark verified for another gate constant");
+        assert!(!verify_air_blinded_bytes(&mark, make(), &[Fa4::from_u64(PUB + 1)], shape), "⛔ the mark verified for another bind");
+        assert!(!verify_air_blinded_bytes(&mark, make(), &pb, (11, 3)), "⛔ the mark verified for another laid shape");
+        let mut flipped = mark.clone();
+        *flipped.last_mut().expect("a mark has bytes") ^= 1;
+        assert!(!verify_air_blinded_bytes(&flipped, make(), &pb, shape), "⛔ a flipped mark verified");
+        for row in [0usize, h - 1] {
+            let (mut bad, _) = constant_trace(h, 1_000_000_007, 999_999_937);
+            bad[2][row] += Fa4::ONE;
+            assert!(prove_air_blinded_bytes(bad, make(), &pb).is_none(), "⛔ the double marked a trace broken on row {row}");
+        }
+        assert!(verify_air_blinded_bytes(&real, make(), &pb, shape), "⛔ armed, a real carrier no longer verifies");
+        crate::sim_double::arm(false);
+        assert!(!verify_air_blinded_bytes(&mark, make(), &pb, shape), "⛔ unarmed, the real verifier accepted a mark");
+        eprintln!("[air-double] an honest 1024-row trace marked in {ms} ms; every lie refused");
+    }
+
+    /// A ROW-SHIFTED gate for the chained doors, shaped as the production chained gates are (a transition exempted on the last
+    /// real row by a COLUMN flag, `nf_sparse_air`'s `last_row = s1 · …`): `col2 · (next(col0) − col0 − col1) == 0`, i.e. where
+    /// the step is live, col1 is col0's step to the next row. On the blinded doors the last real row's next is a blinding row,
+    /// so a step live there cannot hold (the double refuses it, as the real prover's zerocheck does).
+    struct StepGate {
+        gamma: Ea4,
+    }
+    impl AirConstraint for StepGate {
+        fn degree(&self, nvars: usize) -> usize {
+            nvars + 2
+        }
+        fn eval(&self, local: &Row<'_>, at: &dyn Fn(usize, &[Ea4]) -> Ea4, x: &[Ea4]) -> Ea4 {
+            let _ = self.gamma;
+            local[2] * (at(0, &crate::air_zerocheck::cyclic_shift_sigma(x)) - local[0] - local[1])
+        }
+        fn shifted_cols(&self) -> Option<Vec<usize>> {
+            Some(vec![0])
+        }
+    }
+    fn step_trace(h: usize) -> Vec<Vec<Fa4>> {
+        let c0: Vec<Fa4> = (0..h).map(|i| Fa4::from_u64((i * i + 7) as u64)).collect();
+        let c1: Vec<Fa4> = (0..h).map(|i| if i + 1 < h { c0[i + 1] - c0[i] } else { Fa4::ZERO }).collect();
+        let live: Vec<Fa4> = (0..h).map(|i| if i + 1 < h { Fa4::ONE } else { Fa4::ZERO }).collect();
+        vec![c0, c1, live]
+    }
+
+    /// ⭐ AIR-DOUBLE AT THE CHAINED DOORS — the native check reads each row's true next row: an honest stepping trace is marked
+    /// at both chained doors and its mark verifies only at the door, shape and bind it was made for; a step broken on a middle row,
+    /// and a step left live on the last real row (whose next is a blinding row on the blinded door), are refused; the real blinded
+    /// chained door proves and verifies the honest trace (CALIBRATION: the gate is honest to the real prover too). RED before: the
+    /// chained doors proved for real armed.
+    /// TWO-PARTY-REVIEWED: the double's prover and verifier at each chained door, beside the real door.
+    #[test]
+    #[cfg(feature = "sim-double")]
+    fn the_air_double_reads_the_next_row_at_the_chained_doors() {
+        let h = 1usize << 6;
+        let pb = [Fa4::from_u64(PUB)];
+        let mk = |gamma: Ea4| StepGate { gamma };
+        let shape = (6usize, 3usize);
+        let real = prove_air_blinded_chained_bytes(step_trace(h), mk, &pb).expect("CALIBRATION: the real blinded chained door proves the honest trace");
+        assert!(verify_air_blinded_chained_bytes(&real, mk, &pb, shape), "CALIBRATION: the real blinded chained door verifies it");
+        crate::sim_double::arm(true);
+        let bare = prove_air_chained_bytes(step_trace(h), mk, &pb).expect("the double marks the honest trace (bare)");
+        let blinded = prove_air_blinded_chained_bytes(step_trace(h), mk, &pb).expect("the double marks the honest trace (blinded)");
+        assert!(bare.starts_with(AIR_MARK_TAG) && blinded.starts_with(AIR_MARK_TAG), "⛔ armed, a chained door proved for real");
+        assert!(verify_air_chained_bytes(&bare, mk, &pb, shape), "⛔ the bare mark is refused by its own statement");
+        assert!(verify_air_blinded_chained_bytes(&blinded, mk, &pb, shape), "⛔ the blinded mark is refused by its own statement");
+        assert!(!verify_air_blinded_chained_bytes(&bare, mk, &pb, shape), "⛔ a bare door's mark verified at the blinded door");
+        assert!(!verify_air_chained_bytes(&bare, mk, &[Fa4::from_u64(PUB + 1)], shape), "⛔ a mark verified for another bind");
+        assert!(!verify_air_chained_bytes(&bare, mk, &pb, (7, 3)), "⛔ a mark verified for another shape");
+        let mut bad = step_trace(h);
+        bad[1][5] += Fa4::ONE; // a live step broken mid-trace
+        assert!(prove_air_chained_bytes(bad.clone(), mk, &pb).is_none(), "⛔ the bare double marked a broken step");
+        assert!(prove_air_blinded_chained_bytes(bad, mk, &pb).is_none(), "⛔ the blinded double marked a broken step");
+        // the last real row's step left live, its value the cyclic wrap: honest to the bare door (its next is row 0), never to the
+        // blinded door (its next is a blinding row) — the double reads the committed next row exactly as the real zerocheck does
+        let mut wrap = step_trace(h);
+        wrap[1][h - 1] = wrap[0][0] - wrap[0][h - 1];
+        wrap[2][h - 1] = Fa4::ONE;
+        assert!(prove_air_chained_bytes(wrap.clone(), mk, &pb).is_some(), "⛔ the bare double refused an honest cyclic wrap");
+        assert!(prove_air_blinded_chained_bytes(wrap, mk, &pb).is_none(), "⛔ the blinded double read row 0 as the last real row's next");
+        assert!(verify_air_blinded_chained_bytes(&real, mk, &pb, shape), "⛔ armed, a real chained carrier no longer verifies");
+        crate::sim_double::arm(false);
+        assert!(!verify_air_chained_bytes(&bare, mk, &pb, shape), "⛔ unarmed, the real chained verifier accepted a mark");
+        assert!(!verify_air_blinded_chained_bytes(&blinded, mk, &pb, shape), "⛔ unarmed, the real blinded chained verifier accepted a mark");
     }
 
     fn secrets_in_the_clear(bytes: &[u8], secrets: &[u64]) -> usize {
@@ -3078,10 +3430,7 @@ where
     }
     // The stacked arity is a public function of the shape — recomputed here the way
     // `verify_air_committed_bytes` recomputes it, never trusted from the wire.
-    let stacked_nvars = {
-        let t = Table::new((0..width).map(|_| Poly::<Fa4>::new(vec![Fa4::ZERO; 1 << nvars])).collect());
-        PrefixProver::<Fa4, Ea4>::new_witness(vec![t], COMMITTED_FOLDING).num_variables()
-    };
+    let stacked_nvars = prefix_variables(nvars, width, COMMITTED_FOLDING);
     let pcs = pcs_for(stacked_nvars);
     for &f in public_bind {
         chl.observe(f);
@@ -3361,15 +3710,33 @@ pub fn committed_schedule_lens(
 /// samples the configuration draws, and how many field elements its commitment absorbs. Both are
 /// functions of the WHIR config and the trace shape, so an outer verifier derives them without the
 /// carrier.
+///
+/// The answer is a pure function of `(nvars, width)`, so it is computed once a shape and kept: the computation lays a zeroed
+/// `width × 2^nvars` table only to read its stacked variable count. MEASURED (netsim `ui-live-names-and-letter`, 90b980879,
+/// 12-09): ~15 % of the simulated nodes' step thread, re-derived on every block-ledger verify. The kept map holds one entry a
+/// shape a node verifies (a handful) and is emptied past 64, so it is a constant.
 #[must_use]
 pub fn committed_schedule_params(nvars: usize, width: usize) -> Option<(usize, usize)> {
+    static KEPT: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize), Option<(usize, usize)>>>> = std::sync::Mutex::new(None);
+    if let Some(hit) = KEPT.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&(nvars, width)).copied())) {
+        return hit;
+    }
+    let out = committed_schedule_params_uncached(nvars, width);
+    if let Ok(mut g) = KEPT.lock() {
+        let m = g.get_or_insert_with(std::collections::HashMap::new);
+        if m.len() >= 64 {
+            m.clear();
+        }
+        m.insert((nvars, width), out);
+    }
+    out
+}
+
+fn committed_schedule_params_uncached(nvars: usize, width: usize) -> Option<(usize, usize)> {
     if nvars < COMMITTED_FOLDING || nvars > MAX_STATEABLE_NVARS || width == 0 {
         return None;
     }
-    let stacked_nvars = {
-        let t = Table::new((0..width).map(|_| Poly::<Fa4>::new(vec![Fa4::ZERO; 1 << nvars])).collect());
-        PrefixProver::<Fa4, Ea4>::new_witness(vec![t], COMMITTED_FOLDING).num_variables()
-    };
+    let stacked_nvars = prefix_variables(nvars, width, COMMITTED_FOLDING);
     let pcs = pcs_for(stacked_nvars);
     // The commitment is a Merkle CAP — `2^cap_height` digests of 8 elements — and OUR mmcs fixes the
     // height (`mmcs()` passes it), so the element count is public. Read it off the object rather than
@@ -3686,7 +4053,7 @@ mod c3a_slotted_carrier_tests {
         let old_m = old_chained_len(&m);
         // 2. the spend-or-decoy carrier (chained door, the tag-set class)
         let bound = crate::poseidon2_compress::lanes_of(&[7u64, 8, 9, 10]);
-        let tags: Vec<_> = (0..8u64).map(|s| crate::nf_sparse_air::cover_tag_native(bound, s)).collect();
+        let tags: Vec<_> = crate::nf_sparse_air::cover_tags_in_bucket(&[], bound, 8); // ⭐ V3 piece 1b: one bucket a list
         let wit = vec![crate::nf_sparse_air::TagWitness::Decoy; 8];
         let s = crate::nf_sparse_air::prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("spend_or_decoy proves");
         assert!(crate::nf_sparse_air::verify_spend_or_decoy_bytes(&s, &tags), "the slotted tag-set carrier verifies");
@@ -3807,7 +4174,7 @@ mod c3_probe {
     fn c4_the_in_circuit_permutation_rate_on_this_machine() {
         let bound = crate::poseidon2_compress::lanes_of(&[7u64, 8, 9, 10]);
         for w in [256usize, 1024, 4096] {
-            let tags: Vec<_> = (0..w as u64).map(|s| crate::nf_sparse_air::cover_tag_native(bound, s)).collect();
+            let tags: Vec<_> = crate::nf_sparse_air::cover_tags_in_bucket(&[], bound, w); // ⭐ V3 piece 1b
             let wit = vec![crate::nf_sparse_air::TagWitness::Decoy; w];
             let t = std::time::Instant::now();
             let p = crate::nf_sparse_air::prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("proves");
@@ -3826,7 +4193,7 @@ mod c3_probe {
         let (m, _) = crate::member_path_gate::null_member_carrier().expect("member carrier");
         split("member_carrier", &m);
         let bound = crate::poseidon2_compress::lanes_of(&[7u64, 8, 9, 10]);
-        let tags: Vec<_> = (0..8u64).map(|s| crate::nf_sparse_air::cover_tag_native(bound, s)).collect();
+        let tags: Vec<_> = crate::nf_sparse_air::cover_tags_in_bucket(&[], bound, 8); // ⭐ V3 piece 1b: one bucket a list
         let wit = vec![crate::nf_sparse_air::TagWitness::Decoy; 8];
         let s = crate::nf_sparse_air::prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("spend_or_decoy");
         split("spend_or_decoy", &s);
@@ -3886,5 +4253,22 @@ mod c4_probe3 {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_params_kept {
+    use super::*;
+
+    /// The kept answer is the derived answer: for every shape (refused ones too) the first call and a repeat both equal a fresh
+    /// derivation, so keeping it changes no verifier's statement.
+    #[test]
+    fn the_kept_schedule_params_equal_a_fresh_derivation_on_first_and_repeated_calls() {
+        for (nvars, width) in [(COMMITTED_FOLDING, 1), (8, 3), (10, 17), (12, 40), (3, 4), (8, 0), (MAX_STATEABLE_NVARS + 1, 2)] {
+            let fresh = committed_schedule_params_uncached(nvars, width);
+            assert_eq!(committed_schedule_params(nvars, width), fresh, "first call at ({nvars}, {width})");
+            assert_eq!(committed_schedule_params(nvars, width), fresh, "kept call at ({nvars}, {width})");
+        }
+        assert!(committed_schedule_params(8, 3).is_some() && committed_schedule_params(3, 4).is_none());
     }
 }

@@ -34,6 +34,90 @@ use crate::pqkem;
 
 /// On-chain PQ note size: note_cm(32) ‖ ML-KEM ct(1088) ‖ enc_amount(32) ‖ view_tag(1).
 pub const PQ_NOTE_BYTES: usize = 1153;
+/// ⭐ SOLSTICE D6′ — pair-note slots a block (the width's note slots: today's `BLOCK_FIXED_NOTE_COUNT`, as `width_of_epoch` widens
+/// it). SIZE (arithmetic): 256 × 97 = 24,832 B a block (2,048 × 97 = 198,656 B at the max width).
+pub const BLOCK_FIXED_PAIR_COUNT: usize = BLOCK_FIXED_NOTE_COUNT;
+
+/// ⭐ D6′ — the pair lane's commitment (`header.pair_notes_root`): one hash over the lane's bytes, as the note carrier's.
+#[must_use]
+pub fn pair_notes_root_of(lane: &[u8]) -> crate::hash::Hash32 {
+    crate::hash::Hash32::hash(lane)
+}
+
+/// ⭐ D6′ step 3 — the pair lane's LOCATOR TAG entries: a real pair note's slot (1 B) and its index key (`oli::K_BYTES`), the
+/// reals' first (slot order), XOF padding to this count. 128 a pair record: a block's located pair notes (a SAT reward, a miner
+/// payout, one prover payout a payment, the payments' pair outputs) stay under it at 32 payments a record.
+pub const PAIR_TAG_ENTRIES: usize = 128;
+/// One tag entry: `slot(1) ‖ k(K_BYTES)`.
+pub const PAIR_TAG_REC: usize = 1 + crate::oli::K_BYTES;
+/// ⭐ D6′ step 3 — THE PAIR LANE'S ONE LAYOUT: `BLOCK_FIXED_PAIR_COUNT` slots of `faucet::PAIR_NOTE_BYTES` (the REAL pair notes
+/// first, then covers — as the contact payload's fixed assembly; a cover is pseudorandom with a canonical-digest front, so no
+/// reader of the slots tells where the reals end) ‖ the real count (u16 LE) ‖ `PAIR_TAG_ENTRIES` tag entries. All of it under
+/// `pair_notes_root`; only the SLOTS are ever served to a wallet (the count and the tags are node-only, as `da_fronts` and
+/// `oli_tags`). SIZE: 24,832 + 2 + 2,176 = 27,010 B a pair record (the count and tags 8 % of it at 256 slots).
+pub const PAIR_LANE_BYTES: usize = BLOCK_FIXED_PAIR_COUNT * crate::faucet::PAIR_NOTE_BYTES + 2 + PAIR_TAG_ENTRIES * PAIR_TAG_REC;
+
+/// The lane's slots (what a wallet is served). Empty for a lane of any other width.
+#[must_use]
+pub fn pair_lane_slots(lane: &[u8]) -> &[u8] {
+    if lane.len() != PAIR_LANE_BYTES {
+        return &[];
+    }
+    &lane[..BLOCK_FIXED_PAIR_COUNT * crate::faucet::PAIR_NOTE_BYTES]
+}
+
+/// The lane's REAL count, `None` for a lane of another width or a count past its slots.
+#[must_use]
+pub fn pair_lane_count(lane: &[u8]) -> Option<usize> {
+    if lane.len() != PAIR_LANE_BYTES {
+        return None;
+    }
+    let at = BLOCK_FIXED_PAIR_COUNT * crate::faucet::PAIR_NOTE_BYTES;
+    let k = u16::from_le_bytes([lane[at], lane[at + 1]]) as usize;
+    (k <= BLOCK_FIXED_PAIR_COUNT).then_some(k)
+}
+
+/// ⭐⭐ SC9-PAIR-LANE-COUNT — EVERY slot of the lane, reals and covers alike: the lane no longer states which are real (its count
+/// field is written as the slot count, `BLOCK_FIXED_PAIR_COUNT`, on every lane). MEASURED why (read 2026-11-25): the count stated
+/// the real pair outputs in clear, and a pad carries none (`pad::pad_tx`), so under the tie the lane's u16 was the block's real
+/// payment mix. A reader tells a real note by the LEDGER (`note_transition::ledger_outs_cover_the_body` skips a front the ledger
+/// does not state: a cover), never by the lane.
+#[must_use]
+pub fn pair_lane_reals(lane: &[u8]) -> Vec<&[u8]> {
+    pair_lane_slots(lane).chunks_exact(crate::faucet::PAIR_NOTE_BYTES).collect()
+}
+
+/// The lane's tag entries that name a REAL slot (slot < count), in entry order; padding entries name a cover slot or none and
+/// are skipped by the filing (as `oli_tags`' padding matches no note).
+#[must_use]
+pub fn pair_lane_tags(lane: &[u8]) -> Vec<(u8, [u8; crate::oli::K_BYTES])> {
+    let Some(k) = pair_lane_count(lane) else { return Vec::new() };
+    let at = BLOCK_FIXED_PAIR_COUNT * crate::faucet::PAIR_NOTE_BYTES + 2;
+    lane[at..]
+        .chunks_exact(PAIR_TAG_REC)
+        .filter(|e| (e[0] as usize) < k)
+        .map(|e| (e[0], e[1..].try_into().expect("K_BYTES")))
+        .collect()
+}
+
+/// ⭐ SOLSTICE SC8-g2 — A WIDE BLOCK'S PAIR LANES: one `PAIR_LANE_BYTES` lane a part, concatenated (one lane for a one-part block,
+/// today's layout byte for byte). `None` for a blob that is not a whole number (≥ 1) of lanes, or a lane whose count is past its
+/// slots.
+#[must_use]
+pub fn pair_lanes(blob: &[u8]) -> Option<Vec<&[u8]>> {
+    if blob.is_empty() || blob.len() % PAIR_LANE_BYTES != 0 {
+        return None;
+    }
+    let lanes: Vec<&[u8]> = blob.chunks_exact(PAIR_LANE_BYTES).collect();
+    lanes.iter().all(|l| pair_lane_count(l).is_some()).then_some(lanes)
+}
+
+/// ⭐ SC8-g2 — every lane's real pair notes, lane by lane (`pair_lane_reals` of each).
+#[must_use]
+pub fn pair_lanes_reals(blob: &[u8]) -> Vec<&[u8]> {
+    pair_lanes(blob).map(|ls| ls.into_iter().flat_map(pair_lane_reals).collect()).unwrap_or_default()
+}
+
 /// The ML-KEM-768 ciphertext region inside a note.
 pub const CT_OFF: usize = 32;
 pub const CT_LEN: usize = 1088;
@@ -70,17 +154,19 @@ fn rand_field(ss: &[u8], tag: &[u8]) -> [u8; 32] {
 /// encrypted-amount + view-tag fields. Cheap (one KEM encapsulation), inert (throwaway key discarded ⇒
 /// unspendable, value 0). Returns `None` only if the KEM primitive fails — never a panic.
 pub fn cover_note() -> Option<[u8; PQ_NOTE_BYTES]> {
-    let (pk, _sk) = pqkem::keypair(); // throwaway recipient — discarded, so nobody can ever spend this note
-    let (ss, ct) = pqkem::encapsulate(&pk)?; // ss = fresh randomness; ct = a REAL 1088-byte ML-KEM ciphertext
+    pqkem::with_throwaway_encapsulation(encode_cover_note)
+}
+
+fn encode_cover_note(ss: &[u8], ct: &[u8]) -> Option<[u8; PQ_NOTE_BYTES]> {
     if ct.len() != CT_LEN {
         return None;
     }
-    let note_cm = rand_field(&ss, b"MUSD-cover-cm");
-    let enc = rand_field(&ss, b"MUSD-cover-enc");
-    let vt = rand_field(&ss, b"MUSD-cover-vt")[0];
+    let note_cm = rand_field(ss, b"MUSD-cover-cm");
+    let enc = rand_field(ss, b"MUSD-cover-enc");
+    let vt = rand_field(ss, b"MUSD-cover-vt")[0];
     let mut out = [0u8; PQ_NOTE_BYTES];
     out[0..CT_OFF].copy_from_slice(&note_cm);
-    out[CT_OFF..CT_OFF + CT_LEN].copy_from_slice(&ct);
+    out[CT_OFF..CT_OFF + CT_LEN].copy_from_slice(ct);
     out[1120..1152].copy_from_slice(&enc);
     out[1152] = vt;
     Some(out)
@@ -165,7 +251,16 @@ pub fn seal_seed_note_front(all_bodies: &mut [u8], key: &CoverKey) {
 /// (§18.1): judged against the WHOLE body, so a body tampered anywhere, or a second seed, moves the front and refuses.
 #[must_use]
 pub fn is_seed_note_in(note: &[u8], all_bodies: &[u8], key: &CoverKey) -> bool {
-    note.len() == PQ_NOTE_BYTES && note[..32] == seed_note_front(all_bodies, key)
+    is_seed_front(note, &seed_note_front(all_bodies, key))
+}
+
+/// ⭐ SEED-FRONT-ONCE (lane speed5-tests, 2026-12-11) — THE seed rule given the block's seed front (`seed_note_front`, derived
+/// once a block): a whole unit whose front is it. [`is_seed_note_in`] is this over a front it derives; a reader judging every
+/// unit of one block derives the front once and asks this (`Node::graft_admitted_notes_given`), never `is_seed_note_in` per unit
+/// (one `header_seed` over every body for every unit, n² hashing a block).
+#[must_use]
+pub fn is_seed_front(note: &[u8], front: &[u8; 32]) -> bool {
+    note.len() == PQ_NOTE_BYTES && note[..32] == *front
 }
 
 /// ⛔ TEST BUILDS ONLY — SEEDED SEED-NOTE ENTROPY FOR A REPLAYABLE SIMULATION (2026-10-27). A fresh seed note draws
@@ -405,25 +500,68 @@ pub fn cover_note_det(secret: &[u8; 32], slot: usize) -> [u8; PQ_NOTE_BYTES] {
     // A single blake3 counter-stream over `secret ‖ slot` fills every field. No stored randomness — the note is
     // a function of the block SECRET + slot, so the holder reproduces record==serve, but an observer lacking the
     // secret cannot recompute it (unlike the old public (height, slot) constant).
-    let mut seed = Vec::with_capacity(25 + 32 + 8);
-    seed.extend_from_slice(b"MUSD-cover-note-secret-v2");
-    seed.extend_from_slice(secret);
-    seed.extend_from_slice(&(slot as u64).to_le_bytes());
     let mut out = [0u8; PQ_NOTE_BYTES];
-    let mut ctr: u64 = 0;
-    let mut off = 0;
-    while off < PQ_NOTE_BYTES {
-        let mut buf = Vec::with_capacity(seed.len() + 8);
-        buf.extend_from_slice(&seed);
-        buf.extend_from_slice(&ctr.to_le_bytes());
-        let block = Hash32::hash(&buf);
-        let b = block.as_bytes();
-        let take = core::cmp::min(32, PQ_NOTE_BYTES - off);
-        out[off..off + take].copy_from_slice(&b[..take]);
-        off += take;
-        ctr = ctr.wrapping_add(1);
-    }
+    fill_note_chunks(secret, slot, 0, &mut out);
     out
+}
+
+// Same counter stream for the standalone note and the fixed payload.
+// The first 32 bytes of an assembled cover slot are the ledger cell.
+// Start at counter one there, so no digest is written and overwritten.
+fn fill_note_chunks(secret: &[u8; 32], slot: usize, first: u64, dest: &mut [u8]) {
+    const DOMAIN: &[u8; 25] = b"MUSD-cover-note-secret-v2";
+    let mut buf = [0u8; 25 + 32 + 8 + 8];
+    buf[..25].copy_from_slice(DOMAIN);
+    buf[25..57].copy_from_slice(secret);
+    buf[57..65].copy_from_slice(&(slot as u64).to_le_bytes());
+    for (i, chunk) in dest.chunks_mut(32).enumerate() {
+        buf[65..].copy_from_slice(&(first + i as u64).to_le_bytes());
+        #[cfg(test)]
+        NOTE_CHUNKS.with(|n| n.set(n.get() + 1));
+        let block = Hash32::hash(&buf);
+        chunk.copy_from_slice(&block.as_bytes()[..chunk.len()]);
+    }
+}
+
+#[cfg(test)]
+std::thread_local!(static NOTE_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[test]
+fn cover_body_skips_only_the_overwritten_counter_and_keeps_the_original_bytes() {
+    let key = [23; 32];
+    let secret = record_cover_secret(47, &key);
+    let legacy = |i: usize| {
+        let mut bytes = Vec::new();
+        for ctr in 0..PQ_NOTE_BYTES.div_ceil(32) {
+            let mut buf = b"MUSD-cover-note-secret-v2".to_vec();
+            buf.extend(secret);
+            buf.extend((i as u64).to_le_bytes());
+            buf.extend((ctr as u64).to_le_bytes());
+            bytes.extend(Hash32::hash(&buf).0);
+        }
+        bytes.truncate(PQ_NOTE_BYTES);
+        bytes
+    };
+    let mut costs = vec![];
+    for real in [0, 1, BLOCK_FIXED_NOTE_COUNT - 1, BLOCK_FIXED_NOTE_COUNT, BLOCK_FIXED_NOTE_COUNT + 1] {
+        let notes = vec![11; PQ_NOTE_BYTES * real];
+        let mut want = notes.clone();
+        let seed = header_seed(&notes, &key);
+        for i in real..BLOCK_FIXED_NOTE_COUNT {
+            let old = legacy(i);
+            assert_eq!(&cover_note_det(&secret, i)[..], old);
+            let cell = usdm_decider::slot_ledger::cover_note_native(seed, (i - real + 1) as u64);
+            want.extend(crate::spend_frontier::leaf_to_cm_bytes(cell));
+            want.extend_from_slice(&old[32..]);
+        }
+        NOTE_CHUNKS.with(|n| n.set(0));
+        let got = assemble_fixed_note_payload_computed(&notes, 47, &key);
+        let calls = NOTE_CHUNKS.with(|n| n.get());
+        assert!(got == want, "payload differed with {real} real slots");
+        costs.push((calls, BLOCK_FIXED_NOTE_COUNT.saturating_sub(real) * (PQ_NOTE_BYTES.div_ceil(32) - 1)));
+    }
+    eprintln!("observed and required cover counters {costs:?}");
+    assert!(costs.iter().all(|(calls, expected)| calls == expected));
 }
 
 /// FIXED per-block NULLIFIER shape (digital-cash volume privacy): every block records EXACTLY this many nullifiers
@@ -436,6 +574,51 @@ pub fn cover_note_det(secret: &[u8; 32], slot: usize) -> [u8; PQ_NOTE_BYTES] {
 /// ⭐ 8 SINCE 2026-11-04 (was 32), so a block holds 32 spends instead of 8, and the tag proof in a send fell from 3.6 s to 0.4 s. A send is single-input already: a
 /// many-note payment goes as a sequence, and each spend has 2 real tags, so the rest were only decoys. 8 is the smallest width the blinded proof admits (`COMMITTED_FOLDING`).
 pub const TX_FIXED_NULLIFIER_COUNT: usize = 8;
+
+/// ⭐⭐ PRIV-1 (docs/PRIVACY-EVERY-LAYER-SPEC-20261126.md, DECIDED 1 and 5) — the tags a send carries UNDER THE CONSTANT CHAIN
+/// (`canon_chain::canon_live`): exactly its spend tag τ and its claim tag, the spend proof's two publics (`spend_tuple_of` reads
+/// rows 0 and 1), with no decoy rows and no spend-or-decoy carrier. READ why the decoys went: consensus admits one input a spend
+/// (`Node::send_verdict`, the multi-input refusal), so rows 2..7 hid an input count that is 1 by rule, and the 64,359 B cover
+/// carrier proved them. A FIXED shape hides the same (BORROWED: Zcash Orchard's fixed actions). FORMAT (Solstice).
+/// ⛔ PARITY, ASSERTED: equal to the aggregator's `tree_ssa::CANON_PAYMENT_TAGS` and its `pad_tie::PAD_TAGS` (`pad.rs`, the node
+/// crate's const asserts; this file is also the ledger crate's, which links no aggregator).
+pub const CANON_TX_TAGS: usize = 2;
+
+/// ⭐⭐ PRIV-1 — the lane cells ONE spend slot owns in a block's tag lane: 256 tags a part over its 32 slots. A slot's cost in the
+/// template's tag budget whatever its send's tag width (`Mempool::select_for_template_reserving`), so a part never holds more
+/// than its 32 payments; the ledger's cover rows fill what a 2-tag spend leaves (`plan_ledger_rows_with_tails`, no tail rows).
+pub const SLOT_LANE_CELLS: usize = BLOCK_FIXED_NULLIFIER_COUNT / BLOCK_FIXED_SPEND_TX_COUNT;
+
+/// ⭐⭐ PRIV-1 — THE ONE WIDTH RULE every door, template and ledger reads: [`CANON_TX_TAGS`] under the constant chain,
+/// [`TX_FIXED_NULLIFIER_COUNT`] in the member form before it. Keyed to the switch, never a second constant.
+#[must_use]
+pub fn tx_tag_width() -> usize {
+    if crate::params::canon_live() {
+        CANON_TX_TAGS
+    } else {
+        TX_FIXED_NULLIFIER_COUNT
+    }
+}
+
+/// ⭐⭐ LANE-WIDTH-OF-KIND (A-F153, 2026-11-29) — THE TAG LANE A TRANSACTION OF ITS KIND LAYS, the one rule the admission gate reads
+/// (`Node::nullifier_witnesses_gate`): a PAYMENT's lane is the switch's width ([`tx_tag_width`]: its two real tags under the constant
+/// chain, the member form's eight before it); a FRAMED OBJECT's lane (a SAT bond, a seat request, a mint, a DeFi batch — anything
+/// `chain_object::unframe` reads) is [`TX_FIXED_NULLIFIER_COUNT`] whatever the switch, the lane every object padder lays
+/// (`pad_tx_nullifiers_to_fixed`: its own tags, then covers) and the object door judges (`canon_object_absent`: each leg by its
+/// wrapper, every other cell by the window). An object's lane is one slot's cells (`SLOT_LANE_CELLS`), so the template's budget and
+/// the ledger's cover rows are as before. PRIVACY: a framed object is already told from a payment by its frame, so its width tells a
+/// node nothing new; a payment's width stays the switch's. MEASURED why (bridge proof on b41f7064, 2026-11-29): under the constant
+/// chain the gate compared every object's 8-cell lane with the payment width 2 and refused each rig node's own seat request (10 and
+/// 19 times) and would have refused the custody bond next; `tx_tag_width` was written as "the one width rule every door reads" while
+/// every object padder laid eight. cons: none — one function, read where the kind is judged.
+#[must_use]
+pub fn lane_width_of(blob: &[u8]) -> usize {
+    if crate::chain_object::unframe(blob).is_some() {
+        TX_FIXED_NULLIFIER_COUNT
+    } else {
+        tx_tag_width()
+    }
+}
 
 pub const BLOCK_FIXED_NULLIFIER_COUNT: usize = BLOCK_FIXED_NOTE_COUNT;
 
@@ -618,14 +801,11 @@ pub fn nullifier_wire_strip(padded: &[[u8; 32]], secret: &[u8; 32]) -> Vec<[u8; 
 
 /// Assemble a block's SERVED-NOTE payload at the FIXED 256 shape — the O(1), holder-regenerable twin of
 /// [`assemble_fixed_note_payload`], now PRIVATE BY CONSTRUCTION. Real notes are placed first; the per-block
-/// SECRET ([`block_cover_secret`], which folds the block's confidential reals + `seq`) seeds both the value-0
-/// cover fill ([`cover_note_det`]) and the permutation ([`permute_units_det`]) that mixes every real note to a
-/// pseudo-random leaf. Every byte is a deterministic function of `(real_notes, seq)`, so this is BOTH the
+/// secret from [`record_cover_secret`] seeds the cover bodies. The ledger
+/// supplies the cover fronts. The inputs `(real_notes, seq, key)` determine both the
 /// record-time frontier-leaf source AND the serve-time materializer (record == serve, leaf-for-leaf) and the
-/// node stores ONLY `real_notes` per seq (cover is regenerated ⇒ O(1), no per-block growth). But because the
-/// seed is the SECRET — not the public `(height, slot)` — a public-RPC observer, who has the 256 leaf
-/// commitments yet lacks the confidential reals, CANNOT recompute the cover subset and therefore cannot count
-/// or locate the real notes. Real notes are never dropped (≥256 real ⇒ all kept, no cover, no permute).
+/// fill can be regenerated from those inputs. At or above the fixed count
+/// every complete real note is retained in order.
 pub fn assemble_fixed_note_payload(real_notes: &[u8], seq: u64, key: &CoverKey) -> Vec<u8> {
     #[cfg(test)]
     {
@@ -645,15 +825,19 @@ pub fn assemble_fixed_note_payload(real_notes: &[u8], seq: u64, key: &CoverKey) 
 /// simulated node, three in one process. It is a pure function of `(real_notes, seq)`, so an exact cache (the key is the
 /// whole input) changes no byte — only how often the fill runs.
 /// WHERE: `cfg(test)` only. A node binary regenerates as before (nothing about the cover is stored: R1c).
-/// cons: ≤ 2 × [`payload_memo::CAP`] payloads (~19 MB) in a test process; none in a node.
+/// cons: ≤ 2 × [`payload_memo::CAP`] payloads (~76 MB) in a test process; none in a node.
 #[cfg(test)]
 pub mod payload_memo {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    /// Payloads per generation (295 KB each); two generations are kept.
-    pub const CAP: usize = 32;
+    /// Payloads per generation (295 KB each); two generations are kept. COIN-SWAPS-PROOF-SPEED (lane speed5-tests, 2026-12-10):
+    /// 32 → 128 (≤ 76 MB in a test process). MEASURED why: on `ui-live-coin-swaps` 368c2a0c6 the backfill's record reads
+    /// (`apply_backfilled_notes` → `da_record_notes`) spent their time in fills (`MissCost::measure`: 37, 40, 18, 21 and 24 of
+    /// the node threads' samples), across a run whose ~170 healed records outnumber the 64 the memo held. A hit is still charged
+    /// the measured fill (`charge_hit`), so simulated time is unchanged; only the wall falls.
+    pub const CAP: usize = 128;
     type Key = (Vec<u8>, u64, super::CoverKey);
 
     #[derive(Default)]
@@ -697,24 +881,14 @@ pub mod payload_memo {
 
 /// The fill itself — see [`assemble_fixed_note_payload_det`].
 pub fn assemble_fixed_note_payload_computed(real_notes: &[u8], seq: u64, key: &CoverKey) -> Vec<u8> {
-    let mut units: Vec<[u8; PQ_NOTE_BYTES]> = Vec::with_capacity(BLOCK_FIXED_NOTE_COUNT);
-    let mut off = 0;
-    while off + PQ_NOTE_BYTES <= real_notes.len() {
-        let mut u = [0u8; PQ_NOTE_BYTES];
-        u.copy_from_slice(&real_notes[off..off + PQ_NOTE_BYTES]);
-        units.push(u);
-        off += PQ_NOTE_BYTES;
-    }
+    let k = real_notes.len() / PQ_NOTE_BYTES;
+    let used = k * PQ_NOTE_BYTES;
     // Never drop a real note: if already at/over the fixed count, keep them all in order (no cover, no permute).
-    if units.len() >= BLOCK_FIXED_NOTE_COUNT {
-        let mut out = Vec::with_capacity(units.len() * PQ_NOTE_BYTES);
-        for u in &units {
-            out.extend_from_slice(u);
-        }
-        return out;
+    if k >= BLOCK_FIXED_NOTE_COUNT {
+        return real_notes[..used].to_vec();
     }
-    // Derive the per-block cover secret from the confidential reals + seq (a public-RPC observer cannot recompute
-    // it), then fill + permute under it — cover is unpredictable to anyone who cannot already identify the reals.
+    let mut out = vec![0u8; BLOCK_FIXED_NOTE_COUNT * PQ_NOTE_BYTES];
+    out[..used].copy_from_slice(&real_notes[..used]);
     let secret = record_cover_secret(seq, key);
     // ⭐⭐⭐ COVER FILL — REINSTATED 2026-08-16 (user: "the 256 cover is no longer retired and is reinstated
     // as a privacy necessity"). The 2026-08-10 retirement that stood here is HISTORY.
@@ -754,19 +928,66 @@ pub fn assemble_fixed_note_payload_computed(real_notes: &[u8], seq: u64, key: &C
     // its encoding alone (R5). The body stays the blake3 stream over `secret`.
     // cons: ≤ 255 native Poseidon pairs per assembled record, f(256) — never f(history); nothing stored.
     let seed = header_seed(real_notes, key);
-    let k = units.len();
-    while units.len() < BLOCK_FIXED_NOTE_COUNT {
-        let i = units.len();
-        let mut u = cover_note_det(&secret, i);
-        let cell = usdm_decider::slot_ledger::cover_note_native(seed, (i - k + 1) as u64);
-        u[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cell));
-        units.push(u);
-    }
-    let mut out = Vec::with_capacity(units.len() * PQ_NOTE_BYTES);
-    for u in &units {
-        out.extend_from_slice(u);
+    for (offset, u) in out[used..].chunks_exact_mut(PQ_NOTE_BYTES).enumerate() {
+        fill_fixed_slot(u, seed, &secret, k + offset, k);
     }
     out
+}
+
+// The record and a slot-addressed reply must generate identical bytes.
+// No slot table or filled payload survives a request, a restart or a reorg.
+fn fill_fixed_slot(
+    u: &mut [u8],
+    seed: crate::spend_frontier::Digest4,
+    secret: &[u8; 32],
+    slot: usize,
+    real_count: usize,
+) {
+    let ordinal = slot.saturating_sub(real_count) + 1;
+    let cell = usdm_decider::slot_ledger::cover_note_native(seed, ordinal as u64);
+    u[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cell));
+    fill_note_chunks(secret, slot, 1, &mut u[32..]);
+}
+
+/// The same position in the fixed payload as a whole-record fetch. The reply
+/// always materializes one cover for an in-range slot, including a real one.
+/// The caller still resolves the entire record and all registration side effects.
+pub fn fixed_note_at(real_notes: &[u8], seq: u64, key: &CoverKey, slot: u64) -> Option<Vec<u8>> {
+    let slot = usize::try_from(slot).ok()?;
+    let k = real_notes.len() / PQ_NOTE_BYTES;
+    if slot >= k.max(BLOCK_FIXED_NOTE_COUNT) {
+        return None;
+    }
+    let mut out = vec![0u8; PQ_NOTE_BYTES];
+    let seed = header_seed(real_notes, key);
+    fill_fixed_slot(&mut out, seed, &record_cover_secret(seq, key), slot, k);
+    if let Some(real) = real_notes.chunks_exact(PQ_NOTE_BYTES).nth(slot) {
+        out.copy_from_slice(real);
+    }
+    Some(out)
+}
+
+#[test]
+fn each_batch_slot_equals_the_same_slot_of_the_whole_payload() {
+    let key = [23; 32];
+    for k in [0, 1, 5, BLOCK_FIXED_NOTE_COUNT - 1, BLOCK_FIXED_NOTE_COUNT, BLOCK_FIXED_NOTE_COUNT + 1] {
+        let mut units: Vec<u8> = (0..k * PQ_NOTE_BYTES).map(|i| i.wrapping_mul(17) as u8).collect();
+        for partial in [false, true] {
+            if partial {
+                units.extend_from_slice(&[9; 13]);
+            }
+            let full = assemble_fixed_note_payload_computed(&units, 41, &key);
+            for (slot, want) in full.chunks_exact(PQ_NOTE_BYTES).enumerate() {
+                NOTE_CHUNKS.with(|n| n.set(0));
+                let got = fixed_note_at(&units, 41, &key, slot as u64);
+                assert_eq!(got.as_deref(), Some(want));
+                assert_eq!(NOTE_CHUNKS.with(|n| n.get()), (PQ_NOTE_BYTES - 32).div_ceil(32));
+            }
+            let end = (full.len() / PQ_NOTE_BYTES) as u64;
+            assert_eq!(fixed_note_at(&units, 41, &key, end), None);
+            assert_eq!(fixed_note_at(&units, 41, &key, u64::MAX), None);
+        }
+    }
 }
 
 /// The EXACT INVERSE of [`assemble_fixed_note_payload_det`]: recover a record's REAL notes from the served
@@ -785,25 +1006,17 @@ pub fn assemble_fixed_note_payload_computed(real_notes: &[u8], seq: u64, key: &C
 /// those bytes as the record's reals — so one record meant two different things on two nodes. See the call
 /// site in `Node::record_note_payload_inner` for the whole chain.
 ///
-/// HOW IT IS EXACT, not a guess. Reals are a PREFIX (there is no permute — see this module's header), and
-/// unit `i >= k` is `cover_note_det(block_cover_secret(reals, seq), i)`. So the real count `k` is the first
-/// slot whose unit equals the fill unit derived from the prefix before it. `block_cover_secret` hashes
-/// `domain ‖ seq ‖ reals`, with the reals LAST, so one streaming pass tests every candidate: clone the state
-/// to finalise `secret_k`, then absorb unit `k` to advance.
+/// Reals form a prefix. Find the first matching cover body using the record key and address.
+/// Return the prefix only when it reproduces every byte of the served shape. An inconsistent
+/// fill or 256 real notes leave the original input for the caller to judge.
 ///
-/// FAIL-CLOSED. A candidate is accepted ONLY if the prefix RE-ASSEMBLES to these exact bytes, so a payload
-/// this function does not fully account for — an altered or forged shape, or 256 genuinely real notes —
-/// returns `None` and is left untouched for the caller's own root check to judge. It can never silently
-/// discard a real note.
+/// This inverts padding only. The seed deliberately zeroes the 32-byte fronts of the real
+/// notes. Their commitments are authenticated by the caller's chain root check, including
+/// the header-root comparison in Node::accept_fetched_record_judged.
 ///
-/// ⭐ COST ARITHMETIC — f(FIXED CONSTANT 256), NEVER f(history). The loop bound is `BLOCK_FIXED_NOTE_COUNT`,
-/// a protocol constant; nothing here reads a second record, walks the DAG, or touches height, note count or
-/// age. Per invocation, worst case:
-///   * one streaming blake3 pass over 256 x 1,153 B = 295,168 B, plus <=256 hasher clone+finalise (32 B each);
-///   * <=256 `cover_note_det` probes + <=256 more in the one re-assembly = 512 x 37 blake3 compressions
-///     over ~65 B = ~19k tiny hashes ~= 0.6 MB hashed.
-///   * TOTAL ~0.9 MB of blake3 per record ~= <=2 ms on an M-class core, and ONLY for a payload arriving at
-///     exactly 295,168 B — the produce path (1-2 notes) returns on the length check with zero work.
+/// Work stays bounded by one record at any height. The scan makes up to 256 standalone
+/// probes of 37 counters each and at most one reassembly of up to 256 bodies at 36 counters
+/// each. Other lengths return immediately.
 /// cons: none, and it DELETES an axis. A node that stored the served shape held 295,168 B/record against the
 /// producer's 1,153 B — 256x. At the 500 ms clock (172,800 records/day) that is 51.0 GB/day = 18.6 TB/year of
 /// RAM + snapshot on any node that backfills, versus 199 MB/day for the reals. This trades <=2 ms of bounded
@@ -832,10 +1045,16 @@ pub fn strip_fixed_note_payload(payload: &[u8], seq: u64, key: &CoverKey) -> Opt
 /// byte-indistinguishable from a real tx — the header commits only the id list, and every id is the content
 /// hash of an opaque body.
 pub fn cover_tx(need_stamp_bits: u32) -> Option<PqTx> {
-    let blob = cover_note()?.to_vec();
+    stamp_cover(cover_note()?, need_stamp_bits)
+}
+
+// Both real and simulated empty slots pay for their actual bytes under the
+// caller's network. There is no separate simulated ID, weight or stamp rule.
+fn stamp_cover(note: [u8; PQ_NOTE_BYTES], need_stamp_bits: u32) -> Option<PqTx> {
+    let blob = note.to_vec();
     let id = PqTx::content_id(&blob);
     let weight = blob.len() as u32;
-    let mut tx = PqTx {
+    let mut tx = PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         note_clues: Vec::new(),
         account_targets: Vec::new(),
@@ -856,20 +1075,15 @@ pub fn cover_tx(need_stamp_bits: u32) -> Option<PqTx> {
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     // Grind the #72 client-PoW anti-spam stamp so this cover tx clears the SAME mempool admission check as a
     // real tx — the old tree's dummies pass all standard verification, and so does this cover. The grind is
     // cheap at the base floor; the ceiling below is a hard upper bound the low floor never approaches.
     const GRIND_CEILING: u64 = 268_435_456; // 2^28 safety ceiling for the stamp search
-    let mut nonce: u64 = 0;
-    while nonce < GRIND_CEILING {
-        tx.pow_stamp = nonce;
-        if tx.stamp_work() >= need_stamp_bits {
-            return Some(tx);
-        }
-        nonce += 1;
-    }
-    None
+    let mut work = tx.stamp_search();
+    tx.pow_stamp = (0..GRIND_CEILING).find(|&nonce| work(nonce) >= need_stamp_bits)?;
+    Some(tx)
 }
 
 /// Pad a real-tx selection out to the fixed shape: append fresh cover txs until the total reaches
@@ -942,7 +1156,7 @@ pub fn pad_to_fixed_shape(real_count: usize, need_stamp_bits: u32) -> Vec<PqTx> 
     // simulator's fast journey, scratchpad/night/link21-sample.txt): the 255 covers were ~11 % of every node's step CPU
     // (`stamp_work` 1,033 samples, `cover_note` 484). The result is the sequential loop's: `need` covers in slot order,
     // cut at the first KEM failure (no-halts — cover is best-effort, never required).
-    // cons: up to three short-lived threads per template; no state, no growth.
+    // At most four helpers on a daemon or three in the simulated lane below.
     let lanes = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(1, 4);
     let per = need.div_ceil(lanes).max(1);
     #[cfg(test)]
@@ -950,26 +1164,75 @@ pub fn pad_to_fixed_shape(real_count: usize, need_stamp_bits: u32) -> Vec<PqTx> 
     // a REPLAYABLE simulated node's lanes draw slot k's KEM randomness from its own seeded stream (`None` on a daemon:
     // the OS RNG, unchanged). MEASURED (replay-r2.log): these lanes drew from the OS, so one seed's first block differed.
     let entropy = crate::budget_clock::fork_entropy();
-    let minted: Vec<Option<PqTx>> = std::thread::scope(|s| {
+    // NetSim's honest prover mode alone models the discarded recipients of
+    // empty TX slots. It draws a new stream per template, using the replay
+    // stream when supplied. Each slot is a distinct full-size cover. No key
+    // survives the call, even on a restart or reorg. Payment encryption,
+    // note records, cover_note() itself and all admission checks stay real.
+    #[cfg(test)]
+    let simulated = if need != 0 && crate::budget_clock::capture_worker_inherit() == Some(true) {
+        let mut seed = [0u8; 32];
+        if !crate::budget_clock::sim_entropy_fill(&mut seed) {
+            seed = pqkem::with_throwaway_encapsulation(|ss, _| {
+                blake3::derive_key("MUSD/netsim/empty-transaction-slots/v1", ss)
+            });
+        }
+        Some(seed)
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if let Some(seed) = simulated {
+        // Stamp costs vary by slot. Claim four at a time on the caller
+        // and its existing helpers. Each lane writes only its own indices.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<_> = (0..need).map(|_| std::sync::OnceLock::new()).collect();
+        let fill = || loop {
+            let first = next.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+            if first >= need {
+                break;
+            }
+            for k in first..(first + 4).min(need) {
+                let _ = slots[k].set(stamp_cover(cover_note_det(&seed, k), need_stamp_bits));
+            }
+        };
+        std::thread::scope(|s| {
+            let helpers: Vec<_> = (1..need.div_ceil(per))
+                .map(|_| s.spawn(|| {
+                    crate::params::adopt_thread_network_for_test(net);
+                    fill();
+                }))
+                .collect();
+            fill();
+            for lane in helpers {
+                crate::fixed::join_or_else(lane, "cover lane", || ());
+            }
+        });
+        return slots.into_iter().map_while(|c| c.into_inner().flatten()).collect();
+    }
+    let mint = |k: usize| {
+        if let Some(e) = entropy {
+            crate::budget_clock::seed_entropy_this_thread(Some(e.child(k as u64)));
+        }
+        cover_tx(need_stamp_bits)
+    };
+    let minted = std::thread::scope(|s| {
         let running: Vec<_> = (0..need)
             .step_by(per)
             .map(|from| {
                 s.spawn(move || {
                     #[cfg(test)]
                     crate::params::adopt_thread_network_for_test(net);
-                    (from..(from + per).min(need))
-                        .map(|k| {
-                            if let Some(e) = entropy {
-                                crate::budget_clock::seed_entropy_this_thread(Some(e.child(k as u64)));
-                            }
-                            cover_tx(need_stamp_bits)
-                        })
-                        .collect::<Vec<_>>()
+                    (from..(from + per).min(need)).map(mint).collect::<Vec<_>>()
                 })
             })
             .collect();
-        // a lane that panicked contributes one missing slot, where `map_while` below cuts the covers (best-effort)
-        running.into_iter().flat_map(|l| crate::fixed::join_or_else(l, "cover lane", || vec![None])).collect()
+        let mut batch = Vec::with_capacity(need);
+        // Join every lane in slot order, even after a missing slot.
+        for lane in running {
+            batch.extend(crate::fixed::join_or_else(lane, "cover lane", || vec![None]));
+        }
+        batch
     });
     minted.into_iter().map_while(|c| c).collect()
 }
@@ -1043,6 +1306,64 @@ mod nullifier_wire_fill_privacy_tests {
 #[cfg(test)]
 mod idle_block_cover_hole {
     use super::*;
+
+    #[test]
+    fn fresh_cover_has_the_original_note_encoding_and_rejects_wrong_ciphertext_lengths() {
+        let (pk, sk) = pqkem::keypair();
+        let (ss, ct) = pqkem::encapsulate(&pk).expect("a generated key is admissible");
+        let note = encode_cover_note(&ss, &ct).expect("a real encapsulation fits");
+        assert_eq!(pqkem::decapsulate(&note[CT_OFF..CT_OFF + CT_LEN], &sk), Some(ss.clone()));
+        assert_eq!(note[..CT_OFF], rand_field(&ss, b"MUSD-cover-cm"));
+        assert_eq!(note[1120..1152], rand_field(&ss, b"MUSD-cover-enc"));
+        assert_eq!(note[1152], rand_field(&ss, b"MUSD-cover-vt")[0]);
+        assert!(encode_cover_note(&ss, &ct[1..]).is_none());
+        assert!(encode_cover_note(&ss, &[0; CT_LEN+1]).is_none());
+        assert_ne!(cover_note(), cover_note());
+    }
+
+    #[test]
+    fn tree_stamp_search_uses_one_binding_and_keeps_the_first_nonce_through_the_last() {
+        use crate::mempool::{leading_zero_bits, STAMP_PREPARATIONS};
+        let tx = cover_tx(0).expect("cover");
+        let network = crate::params::process_network_id();
+        let reference = |n: u64| {
+            let bytes = [tx.id.as_bytes().as_slice(), &n.to_le_bytes(), network.as_bytes()].concat();
+            leading_zero_bits(blake3::hash(&bytes).as_bytes())
+        };
+        for (start, bits) in [(1 << 14, 8), (u64::MAX - 7, 5), (u64::MAX, 0), (u64::MAX, 257)] {
+            let expected = (start..=u64::MAX).find(|&n| reference(n) >= bits);
+            STAMP_PREPARATIONS.with(|n| n.set(0));
+            assert_eq!(tx.first_stamp_from(start, bits), expected);
+            assert_eq!(STAMP_PREPARATIONS.with(|n| n.get()), 1);
+        }
+    }
+
+    #[test]
+    fn cover_stamps_prepare_once_and_keep_the_first_admissible_nonce() {
+        use crate::mempool::{leading_zero_bits, STAMP_PREPARATIONS};
+        crate::params::set_thread_network_for_test(b"cover-nonce-regression");
+        let network = crate::params::process_network_id();
+        let mut ids = std::collections::HashSet::new();
+        let mut setups = 0;
+        for bits in [0, 3, 4, 5, 6, 7, 8, 9] {
+            STAMP_PREPARATIONS.with(|n| n.set(0));
+            let tx = cover_tx(bits).expect("a freshly encapsulated cover");
+            setups += STAMP_PREPARATIONS.with(|n| n.get());
+            assert!(ids.insert(tx.id));
+            assert_eq!(tx.blob.len(), PQ_NOTE_BYTES);
+            assert_eq!(PqTx::content_id(&tx.blob), tx.id);
+            assert!(tx.output_notes.is_empty() && tx.nullifiers.is_empty());
+            let reference = |nonce: u64| {
+                let bytes = [tx.id.as_bytes().as_slice(), &nonce.to_le_bytes(), network.as_bytes()].concat();
+                leading_zero_bits(blake3::hash(&bytes).as_bytes())
+            };
+            assert_eq!(tx.stamp_work(), reference(tx.pow_stamp));
+            assert!(tx.stamp_work() >= bits);
+            assert!((0..tx.pow_stamp).all(|n| reference(n) < bits));
+        }
+        crate::params::adopt_thread_network_for_test(None);
+        assert_eq!(setups, ids.len(), "one network and content binding per search");
+    }
 
     /// The primitive the idle-block fix rests on: a producer's seed note must be UNPREDICTABLE.
     ///
@@ -1189,21 +1510,28 @@ mod served_shape_canonicalisation_tests {
         }
     }
 
-    /// ADVERSARIAL — AN ALTERED REAL UNIT MUST BE REFUSED. Changing a real note changes the per-record
-    /// secret, so the padding no longer matches it; accepting a prefix here would store notes the chain
-    /// never committed.
+    /// Check the two bindings independently. The peer's admission and storage assertions
+    /// are in node::pins::a_provisional_copy_of_the_right_bytes_is_bound_when_the_door_proves_it_and_a_forgery_is_not.
     #[test]
     fn a_single_altered_real_byte_is_refused() {
         let real = reals(0xC3, 5);
         let served = assemble_fixed_note_payload(&real, 9001, &TEST_COVER_KEY);
+        let root = crate::block::da_notes_root_of(&real);
+        let strip = |bytes: &[u8]| strip_fixed_note_payload(bytes, 9001, &TEST_COVER_KEY);
+        let honest = strip(&served).expect("the original padding matches");
+        assert!(honest == real);
+        assert_eq!(crate::block::da_notes_root_of(&honest), root);
         for slot in [0usize, 1, 4] {
-            let mut bad = served.clone();
-            bad[slot * PQ_NOTE_BYTES + 17] ^= 0x80;
-            assert_eq!(
-                strip_fixed_note_payload(&bad, 9001, &TEST_COVER_KEY),
-                None,
-                "an altered real note at slot {slot} must be REFUSED"
-            );
+            let mut front = served.clone();
+            front[slot * PQ_NOTE_BYTES + 17] ^= 0x80;
+            let changed = strip(&front).expect("header_seed excludes the front");
+            assert!(changed == front[..real.len()]);
+            assert_ne!(crate::block::da_notes_root_of(&changed), root, "altered commitment at slot {slot}");
+            for offset in [32, PQ_NOTE_BYTES - 1] {
+                let mut body = served.clone();
+                body[slot * PQ_NOTE_BYTES + offset] ^= 0x80;
+                assert!(strip(&body).is_none(), "altered real body at slot {slot}, offset {offset}");
+            }
         }
     }
 

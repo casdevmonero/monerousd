@@ -1975,6 +1975,247 @@ fn light_table_shape_admissible(
     width.checked_mul(1usize << nvars)
 }
 
+/// ⭐ BATCH-DOUBLE (lane speed5-tests, 2026-12-11; user that day: "Have you removed all of the real work that slows the netsim?")
+/// — the simulator's double of the bus-aware light-decider batch ([`prove_air_batch_light_decider_bytes_with_bus`] /
+/// [`verify_air_batch_light_decider_bytes_with_bus`]), the shape of AIR-DOUBLE (`committed_air`), at the ONE core the block
+/// ledger (`light_batch_merge::prove_joined`, every block a producer makes), the whole-chain decider and the compact band
+/// carrier all reach. Armed only in a `sim-double` test build ([`crate::sim_double::armed`], always `false` in a node or wallet
+/// release). The prover refuses every shape the real commit refuses, then checks NATIVELY everything the real proof claims:
+/// each constraint table's gate at every row with its cyclic next row ([`crate::committed_air::air_rows_hold`], the
+/// zerocheck's claim), each bus laid and padded as the real prover lays it and BALANCED (`Σ mult/(α−keyfold) = 0` at a
+/// blake3-drawn α, β), every cross tie and every column tie cell for cell (a bind endpoint reads the public bind). Only then is
+/// the statement marked: its shapes in the clear (readers parse them), then a digest of the transcript the caller seeded, the
+/// shapes, the public bind, the ties and each table's gate print. The verifier, armed, accepts exactly the mark of ITS
+/// statement; unarmed, a mark is refused (fails closed). It PROVES NOTHING to a verifier: honest meshes only, as every double.
+/// AI RESISTANT: (b) a test instrument; soundness is never claimed from it. NOT the real wire length: a real ledger proof is
+/// ~1.5 MB of a block, the mark is bytes, so the simulator's relay time for it reads short (named; the DA double's length table
+/// is the shape that closes it). MEASURED why: the source says a real producer spends ~95 % of its block on this prove, and
+/// the real-work tripwire found no double on it (`light_batch_merge::prove_joined` → here). Held to the real door by
+/// `batch_double_meets_every_batch_bus_contract_armed`, which runs the four real-door tests on an armed thread.
+/// ⛔ NEVER THE CHAIN-OBJECT MAGIC (lane speed5-tests, 2026-12-11): a mark that begins `MUSD` is read by the node's
+/// `chain_object::unframe` as a framed object (`MUSD` + a class byte), and `-` is byte 45, `Class::DefiSettle`. MEASURED (ecosystem
+/// run of 8a07cbcd1, ui-live-send): every simulated payment's carrier began `MUSD-SIM-BATCH`, the node read it as a framed DeFi
+/// settlement, `Node::usdm_two_output_shape` refused it, and all six sends were REJECTED MEMBERSHIP_PROOF_MISSING. Every double's mark
+/// is held to this by `sim_double_marks_are_never_a_framed_chain_object`.
+const BATCH_MARK_TAG: &[u8] = b"SIMDBL-BATCH";
+
+/// A bus table as the real prover lays it: padded to `2^max(⌈log2 raw⌉, folding)` rows (index `2_000_003 + row`, zero values,
+/// zero multiplicity), then `[idx | val* | mult | h limbs]` with `h = mult/(α − keyfold)`. `None` where the real prover refuses
+/// (`α` on a key). The sum of `h` over the rows is what the real verifier requires to be zero.
+fn batch_double_bus(bus: &(Vec<Fa4>, Vec<Vec<Fa4>>, Vec<Fa4>), folding: usize, alpha: Ea4, beta: Fa4) -> Option<(Vec<Vec<Fa4>>, Ea4)> {
+    let (mut idx, mut vals, mut mult) = bus.clone();
+    let nv = (idx.len().max(1).next_power_of_two().trailing_zeros() as usize).max(folding);
+    let padded = 1usize << nv;
+    if vals.iter().any(|v| v.len() != idx.len()) || mult.len() != idx.len() {
+        return None;
+    }
+    while idx.len() < padded {
+        idx.push(Fa4::from_u64(2_000_003 + idx.len() as u64));
+        for v in vals.iter_mut() {
+            v.push(Fa4::ZERO);
+        }
+        mult.push(Fa4::ZERO);
+    }
+    let mut h_limbs: Vec<Vec<Fa4>> = vec![vec![Fa4::ZERO; padded]; EXT_D];
+    let mut sum = Ea4::ZERO;
+    for r in 0..padded {
+        let mut key = Ea4::from(idx[r]);
+        let mut bpow = Ea4::from(beta);
+        for v in &vals {
+            key += bpow * Ea4::from(v[r]);
+            bpow *= Ea4::from(beta);
+        }
+        let d = alpha - key;
+        if d == Ea4::ZERO {
+            return None;
+        }
+        let hv = Ea4::from(mult[r]) * d.inverse();
+        sum += hv;
+        for (k, l) in <Ea4 as BasedVectorSpace<Fa4>>::as_basis_coefficients_slice(&hv).iter().enumerate() {
+            h_limbs[k][r] = *l;
+        }
+    }
+    let mut cols = Vec::with_capacity(2 + vals.len() + EXT_D);
+    cols.push(idx);
+    cols.extend(vals);
+    cols.push(mult);
+    cols.extend(h_limbs);
+    Some((cols, sum))
+}
+
+/// Check both endpoints in place. A missing table, column or cell fails even
+/// when both endpoints are missing. Public bind indices have no row.
+fn batch_double_tie(
+    all: &[Vec<Vec<Fa4>>], bind: &[Fa4],
+    (ta, ca, ra): (usize, &[usize], usize), (tb, cb, rb): (usize, &[usize], usize),
+) -> Option<()> {
+    if ca.len() != cb.len() {
+        return None;
+    }
+    let endpoint = |t: usize| if t == PUBLIC_BIND_TABLE { Some(None) } else { all.get(t).map(Some) };
+    let (a, b) = (endpoint(ta)?, endpoint(tb)?);
+    let read = |table: Option<&Vec<Vec<Fa4>>>, c: usize, r: usize| match table {
+        Some(cols) => cols.get(c)?.get(r).copied(),
+        None => bind.get(c).copied(),
+    };
+    for (&i, &j) in ca.iter().zip(cb) {
+        if read(a, i, ra)? != read(b, j, rb)? {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// The double's statement digest: the transcript the caller seeded (one draw from a CLONE of it, so the caller's challenger
+/// is untouched), every shape, the public bind, every tie, and each constraint table's gate print.
+fn batch_double_mark<C, Mk>(
+    make: &Mk,
+    ch: &Chl,
+    shapes_c: &[(usize, usize)],
+    shapes_b: &[(usize, usize)],
+    bind: &[Fa4],
+    cross: &[CrossTieSpec],
+    column: &[ColumnTieSpec],
+) -> Option<Vec<u8>>
+where
+    C: AirConstraint,
+    Mk: Fn(usize, Ea4) -> C,
+{
+    use p3_field::PrimeField64;
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim double v1: the statement of one light-decider batch");
+    let mut word = |x: u64| {
+        h.update(&x.to_le_bytes());
+    };
+    let draw: Ea4 = ch.clone().sample_algebra_element();
+    for l in <Ea4 as BasedVectorSpace<Fa4>>::as_basis_coefficients_slice(&draw) {
+        word(l.as_canonical_u64());
+    }
+    for s in [shapes_c, shapes_b] {
+        word(s.len() as u64);
+        for &(nv, w) in s {
+            word(nv as u64);
+            word(w as u64);
+        }
+    }
+    word(bind.len() as u64);
+    for x in bind {
+        word(x.as_canonical_u64());
+    }
+    word(cross.len() as u64);
+    for ((t1, c1, r1), (t2, c2, r2)) in cross {
+        for (t, c, r) in [(t1, c1, r1), (t2, c2, r2)] {
+            word(*t as u64);
+            word(*r as u64);
+            word(c.len() as u64);
+            c.iter().for_each(|x| word(*x as u64));
+        }
+    }
+    word(column.len() as u64);
+    for ((t1, c1, b1, r1), (t2, c2, b2, r2)) in column {
+        for (t, c, b, r) in [(t1, c1, b1, r1), (t2, c2, b2, r2)] {
+            word(*t as u64);
+            word(*b as u64);
+            word(*r as u64);
+            word(c.len() as u64);
+            c.iter().for_each(|x| word(*x as u64));
+        }
+    }
+    let mut prints = Vec::with_capacity(shapes_c.len());
+    for (i, &(nv, w)) in shapes_c.iter().enumerate() {
+        prints.push(crate::committed_air::air_gate_print(&|g: Ea4| make(i, g), nv, w)?);
+    }
+    for p in &prints {
+        h.update(p);
+    }
+    let mut m = BATCH_MARK_TAG.to_vec();
+    m.extend(postcard::to_allocvec(&(shapes_c.to_vec(), shapes_b.to_vec())).ok()?);
+    m.extend_from_slice(h.finalize().as_bytes());
+    Some(m)
+}
+
+/// The double's prover (see [`BATCH_MARK_TAG`]): `None` wherever the real commit refuses a shape or the native check finds a
+/// row, a bus or a tie the real verifier would refuse; otherwise the statement's mark.
+#[allow(clippy::too_many_arguments)]
+fn batch_double_prove<C, Mk>(
+    tables: Vec<Vec<Vec<Fa4>>>,
+    make: &Mk,
+    buses: &[(Vec<Fa4>, Vec<Vec<Fa4>>, Vec<Fa4>)],
+    cross: &[CrossTieSpec],
+    column: &[ColumnTieSpec],
+    folding: usize,
+    pch: &Chl,
+    bind: &[Fa4],
+) -> Option<Vec<u8>>
+where
+    C: AirConstraint + Sync,
+    Mk: Fn(usize, Ea4) -> C,
+{
+    use p3_field::PrimeField64;
+    if tables.is_empty() {
+        return None;
+    }
+    let mut shapes_c = Vec::with_capacity(tables.len());
+    let mut cells: usize = 0;
+    for cols in &tables {
+        let h = cols.first().map_or(0, Vec::len);
+        if cols.is_empty() || h == 0 || !h.is_power_of_two() || cols.iter().any(|c| c.len() != h) {
+            return None;
+        }
+        let nv = h.trailing_zeros() as usize;
+        if nv > crate::committed_air::MAX_STATEABLE_NVARS {
+            return None;
+        }
+        cells = cells.checked_add(h.checked_mul(cols.len())?)?;
+        shapes_c.push((nv, cols.len()));
+    }
+    if !crate::light_commit::light_arity_admissible(cells.next_power_of_two().trailing_zeros() as usize) {
+        return None;
+    }
+    for (i, cols) in tables.iter().enumerate() {
+        if !crate::committed_air::air_rows_hold(cols, &make(i, crate::committed_air::air_double_gamma(cols))) {
+            return None;
+        }
+    }
+    // α, β for the native balance: blake3 of every bus cell (the real ones are transcript draws after commitment 1)
+    let mut hs = blake3::Hasher::new_derive_key("MUSD sim double v1: the alpha and beta a batch's native bus balance draws");
+    for (idx, vals, mult) in buses {
+        for c in std::iter::once(idx).chain(vals.iter()).chain(std::iter::once(mult)) {
+            hs.update(&(c.len() as u64).to_le_bytes());
+            c.iter().for_each(|x| {
+                hs.update(&x.as_canonical_u64().to_le_bytes());
+            });
+        }
+    }
+    let d = hs.finalize();
+    let limb = |i: usize| Fa4::from_u64(u64::from_le_bytes(d.as_bytes()[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])));
+    let alpha = <Ea4 as BasedVectorSpace<Fa4>>::from_basis_coefficients_slice(&[limb(0), limb(1), limb(2), limb(3)])?;
+    let mut all = tables;
+    let mut shapes_b = Vec::with_capacity(buses.len());
+    for (b, bus) in buses.iter().enumerate() {
+        let beta = limb(b % 4) + Fa4::ONE;
+        let (cols, sum) = batch_double_bus(bus, folding, alpha, beta)?;
+        if sum != Ea4::ZERO {
+            return None;
+        }
+        shapes_b.push((cols[0].len().trailing_zeros() as usize, cols.len()));
+        all.push(cols);
+    }
+    for ((t1, c1, r1), (t2, c2, r2)) in cross {
+        batch_double_tie(&all, bind, (*t1, c1, *r1), (*t2, c2, *r2))?;
+    }
+    let shapes_all: Vec<(usize, usize)> = shapes_c.iter().chain(&shapes_b).copied().collect();
+    for (e1, e2) in column {
+        let hi = column_tie_high(&shapes_all, e1, e2)?;
+        if e1.3 >= (1usize << e1.2) || e2.3 >= (1usize << e2.2) {
+            return None;
+        }
+        for i in 0..(1usize << hi) {
+            batch_double_tie(&all, bind, (e1.0, &e1.1, (i << e1.2) | e1.3), (e2.0, &e2.1, (i << e2.2) | e2.3))?;
+        }
+    }
+    batch_double_mark(make, pch, &shapes_c, &shapes_b, bind, cross, column)
+}
+
 /// PROVE a BATCH of row-local AIRs PLUS their SOURCE-TIED LogUp buses on the light decider, every sent value a claim on
 /// a WHIR commitment (DB-452). FIRST commits the `n = tables.len()` constraint tables (round 1), draws α + β, builds and
 /// commits one `[idx | val* | mult | h]` table per `tied_buses` entry (round 2) and proves each bus's
@@ -1997,6 +2238,10 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(usize, Ea4) -> C,
 {
+    if crate::sim_double::armed() {
+        // ⭐ BATCH-DOUBLE (see [`BATCH_MARK_TAG`])
+        return batch_double_prove(tables, &make_constraint, &tied_buses, &cross_ties, &column_ties, folding, pch, public_bind);
+    }
     let n = tables.len();
     if n == 0 {
         return None;
@@ -2269,6 +2514,12 @@ where
     C: AirConstraint + Sync,
     Mk: Fn(usize, Ea4) -> C,
 {
+    if bytes.starts_with(BATCH_MARK_TAG) {
+        // ⭐ BATCH-DOUBLE: armed, a mark verifies only for the statement this verifier derives; unarmed it is no proof
+        return crate::sim_double::armed()
+            && batch_double_mark(&make_constraint, vch, expected_constraint, expected_bus, public_bind, &cross_ties, &column_ties)
+                .is_some_and(|m| m.as_slice() == bytes);
+    }
     let bundle: AirBatchBusBundle = match postcard::from_bytes(bytes) {
         Ok(b) => b,
         Err(_) => return false,
@@ -2859,6 +3110,10 @@ pub(crate) fn direct_sent_evaluations_for_tests(bytes: &[u8]) -> Vec<Ea4> {
 #[cfg(test)]
 #[must_use]
 pub(crate) fn declared_bus_shapes_for_tests(bytes: &[u8]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    if let Some(rest) = bytes.strip_prefix(BATCH_MARK_TAG) {
+        // a BATCH-DOUBLE mark carries its shapes in the clear before its digest
+        return postcard::take_from_bytes::<(Vec<(usize, usize)>, Vec<(usize, usize)>)>(rest).map(|(s, _)| s).unwrap_or_default();
+    }
     match postcard::from_bytes::<AirBatchBusBundle>(bytes) {
         Ok(b) if b.n_constraint <= b.shapes.len() => {
             (b.shapes[..b.n_constraint].to_vec(), b.shapes[b.n_constraint..].to_vec())
@@ -5565,7 +5820,7 @@ mod range_binding_acceptance {
         let f = |d: Digest| -> DigestF { core::array::from_fn(|i| Fa4::from_u64(d[i])) };
         let (out_cms, nf, commit) = ([f(cms_u[0]), f(cms_u[1])], f(nf_u), f(lc_u));
         let tag1 = to_f(&spend_tag1(w));
-        let pb = validity_public_bind_with_commit(&out_cms, &nf, &commit, &to_f(&crate::whir_rec_block::test_clue_digest(0)), &tag1);
+        let pb = validity_public_bind_with_commit(&out_cms, &nf, &commit, &to_f(&crate::whir_rec_block::test_clue_digest(0)), &tag1, &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)));
         let to_ea = |d: DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
         let (o0, o1, nf_ea, lc_ea, tag1_ea) = (to_ea(out_cms[0]), to_ea(out_cms[1]), to_ea(nf), to_ea(commit), to_ea(tag1));
         let make = move |g: Ea4| SpendValidityGate {
@@ -5574,8 +5829,10 @@ mod range_binding_acceptance {
             out0_cm: o0,
             out1_cm: o1,
             nullifier: nf_ea,
+            epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
             bond_amount: None,
             fee_amount: Some(fee_limbs(w.fee)), // §BR-14
+            payment: None,
             tag1: Some(tag1_ea),
             vault: Some(clock_const(0)),
         };
@@ -5623,7 +5880,7 @@ mod range_binding_acceptance {
         let f = |d: Digest| -> DigestF { core::array::from_fn(|i| Fa4::from_u64(d[i])) };
         let (out_cms, nf, commit) = ([f(cms_u[0]), f(cms_u[1])], f(nf_u), f(lc_u));
         let tag1 = to_f(&spend_tag1(&w));
-        let pb = validity_public_bind_with_commit(&out_cms, &nf, &commit, &to_f(&crate::whir_rec_block::test_clue_digest(0)), &tag1);
+        let pb = validity_public_bind_with_commit(&out_cms, &nf, &commit, &to_f(&crate::whir_rec_block::test_clue_digest(0)), &tag1, &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)));
         let o0: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| out_cms[0][i].into());
         let o1: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| out_cms[1][i].into());
         let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| nf[i].into());
@@ -5635,8 +5892,10 @@ mod range_binding_acceptance {
             out0_cm: o0,
             out1_cm: o1,
             nullifier: nf_ea,
+            epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
             bond_amount: None,
             fee_amount: Some(fee_limbs(w.fee)), // §BR-14
+            payment: None,
             tag1: Some(tag1_ea),
             vault: Some(clock_const(0)),
         };
@@ -5767,7 +6026,7 @@ mod range_binding_acceptance {
         let (carrier, cms, nf, lc) =
             prove_spend_validity_carrier_with_commit_bytes(&w, crate::whir_rec_block::test_clue_digest(0)).expect("an honest spend proves");
         let f = |d: Digest| -> DigestF { core::array::from_fn(|i| Fa4::from_u64(d[i])) };
-        let pb = validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(crate::whir_rec_block::test_clue_digest(0)), &f(spend_tag1(&w)));
+        let pb = validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(crate::whir_rec_block::test_clue_digest(0)), &f(spend_tag1(&w)), &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)));
         // ⭐ ITEM 1 LANDED, so `carrier` is now a COMMITTED bundle. The direct figure below is measured
         // on a carrier proved the OLD way, side by side, so the ratio stays honest rather than becoming
         // a comparison against a path production no longer ships.
@@ -5889,21 +6148,21 @@ mod range_binding_acceptance {
         let leaf = spend_input_leaf(&w).expect("the input leaf");
         assert_eq!(lc, poseidon_pair(poseidon_pair(leaf, nf), blind), "lc = P(P(leaf, nf), lc_blind)");
         let tag1 = spend_tag1(&w);
-        assert!(verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, clue, tag1, 100), "CONTROL: the honest spend verifies");
+        assert!(verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, clue, tag1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "CONTROL: the honest spend verifies");
         // REFUSALS — a commitment over ANOTHER note's leaf, same nullifier and blinding
         let other_leaf = asset_note_cm(5u64, USDM_ASSET_TAG, lanes(&[1, 2, 3, 4]));
         let lie = poseidon_pair(poseidon_pair(other_leaf, nf), blind);
         assert_ne!(lie, lc, "CALIBRATION: the two notes commit differently");
         assert!(
-            !verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lie, clue, tag1, 100),
+            !verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lie, clue, tag1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "⛔ a commitment over ANOTHER leaf verified against this carrier — the cross-bind no longer anchors the spend"
         );
         // the right leaf under ANOTHER blinding (a membership carrier built under a different r): one tx, one lc
         let other_r = poseidon_pair(poseidon_pair(leaf, nf), lanes(&[9, 9, 9, 9]));
-        assert!(!verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, other_r, clue, tag1, 100), "⛔ two blindings in one tx verified");
+        assert!(!verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, other_r, clue, tag1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ two blindings in one tx verified");
         // the OLD public-preimage commitment is not this carrier's
         assert!(
-            !verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, poseidon_pair(leaf, nf), clue, tag1, 100),
+            !verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, poseidon_pair(leaf, nf), clue, tag1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "⛔ the unblinded P(leaf, nf) verified — DB-363's hole would be open"
         );
         eprintln!("[gate-d] constant row {} columns, carrier {} B, prove {ms} ms", spend_validity_row_width(), c.len());
@@ -5933,12 +6192,12 @@ mod range_binding_acceptance {
         let (carrier, cms, nf, lc) =
             prove_spend_validity_carrier_with_commit_bytes(&w, crate::whir_rec_block::test_clue_digest(0)).expect("an honest spend proves");
         assert!(
-            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, crate::whir_rec_block::test_clue_digest(0), spend_tag1(&w), 100),
+            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, crate::whir_rec_block::test_clue_digest(0), spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "CONTROL: the production carrier must verify before anything is asked of it"
         );
         // The prover hands back `Digest` ([u64; 4]); the transcript binds `DigestF`. Lift, don't guess.
         let f = |d: Digest| -> DigestF { core::array::from_fn(|i| Fa4::from_u64(d[i])) };
-        let pb = validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(crate::whir_rec_block::test_clue_digest(0)), &f(spend_tag1(&w)));
+        let pb = validity_public_bind_with_commit(&[f(cms[0]), f(cms[1])], &f(nf), &f(lc), &f(crate::whir_rec_block::test_clue_digest(0)), &f(spend_tag1(&w)), &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0)));
         // ⭐ ITEM 1 MOVED THE PRODUCTION CARRIER to the blinded committed path, so its transcript is
         // replayed by `committed_air::transcript_of_committed_carrier`. That the replay SUCCEEDS is the
         // thing a bound aggregate needs: γ and z derived the way the verifier derives them.
@@ -6061,7 +6320,7 @@ mod range_binding_acceptance {
         // The HONEST spend of the `v` note: its nullifier and leaf_commit are what the note-membership
         // carrier over the accumulator binds — the only cross-bind the node will ever accept for this note.
         let (c, cms, nf, lc) = prove_spend_validity_carrier_with_commit_bytes(&witness(v), crate::whir_rec_block::test_clue_digest(0)).expect("honest spend proves");
-        assert!(verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, crate::whir_rec_block::test_clue_digest(0), spend_tag1(&witness(v)), 100), "⛔ THE CONTROL FAILED");
+        assert!(verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, crate::whir_rec_block::test_clue_digest(0), spend_tag1(&witness(v)), 100, crate::whir_rec_block::fee_commitment(100, &witness(v).lc_blind), 0), "⛔ THE CONTROL FAILED");
         // THE ATTACK: the same note, same key, same copath, claimed at `v + p`.
         assert_ne!(v, v + p, "⛔ THE VIOLATING STATE WAS NEVER BUILT");
         let Some((c2, cms2, nf2, lc2)) = prove_spend_validity_carrier_with_commit_bytes(&witness(v + p), crate::whir_rec_block::test_clue_digest(0)) else {
@@ -6072,7 +6331,7 @@ mod range_binding_acceptance {
         assert_ne!(lc2, lc, "⛔⛔ the inflated claim derived the SAME leaf_commit — the honest membership carrier would cross-bind it");
         // And the door: the inflated carrier presented under the HONEST note's cross-bind must be refused.
         assert!(
-            !verify_spend_validity_carrier_bytes(&c2, cms2[0], cms2[1], nf2, lc, crate::whir_rec_block::test_clue_digest(0), spend_tag1(&witness(v + p)), 100),
+            !verify_spend_validity_carrier_bytes(&c2, cms2[0], cms2[1], nf2, lc, crate::whir_rec_block::test_clue_digest(0), spend_tag1(&witness(v + p)), 100, crate::whir_rec_block::fee_commitment(100, &witness(v + p).lc_blind), 0),
             "⛔⛔ INFLATION SEAM OPEN: a spend claiming {} verified under the leaf_commit the membership carrier \
              bound for the note committed at {v}",
             v + p
@@ -6600,7 +6859,7 @@ mod vault_gate;
 pub use vault_gate::{
     chain_hours, clock_const, clock_lanes, clock_of_lanes, delivered_secret, delivery_claim_hash, delivery_claim_inputs, delivery_claim_tag, delivery_locks, note_spend_input_leaf, vault_lock, ListingSalt,
     vault_lock_claim, NoteSpendExtras, VaultBranch, VaultLock,
-    VaultNote, VaultOpen, VaultSecret, CHAIN_HOUR_MS, HOUR_BITS, LOCK_LANES, NOTE_KIND_LANE, NO_LOCK, VAULT_BLK_WIDTH,
+    VaultNote, VaultOpen, VaultSecret, CHAIN_HOUR_MS, HOUR_BITS, LOCK_LANES, NOTE_KIND_LANE, NO_LOCK, ORDER_KIND, VAULT_BLK_WIDTH,
 };
 pub(crate) use vault_gate::{fill_clock_le, push_clock_le, CLOCK_LE_WIDTH};
 
@@ -6682,10 +6941,15 @@ pub struct SpendValidityGate<Ea4 = crate::hiding_decider::Ea4> {
     /// to `value_out` (no inflation).
     pub out0_cm: [Ea4; DIGEST_LANES],
     pub out1_cm: [Ea4; DIGEST_LANES],
-    /// The PUBLIC nullifier the gate welds the in-circuit `nf = Poseidon(sk, leaf)` to. The node records
-    /// EXACTLY this nullifier for the tx, so a second spend of the same note reveals the SAME nullifier and is
-    /// rejected (double-spend). A carrier cannot supply a nullifier other than its spent note's true one.
+    /// ⭐ PERFECT-CHAIN B4 — the spend's PUBLIC TAG `τ_e = P(P(nf, H(e)), L(e))` ([`epoch_tag`]), welded to the in-circuit
+    /// `nf = Poseidon(nk, leaf)` through the two tag blocks: the node records EXACTLY this tag, so a second spend of the note in
+    /// the same epoch reveals the SAME tag (refused by the window), and one in a later epoch must prove this one absent from
+    /// the epoch that carries it (refused by its carrier). `nf` itself is a private seed, never published. (The field keeps
+    /// its name: every reader takes it as the spend's one published tag.)
     pub nullifier: [Ea4; DIGEST_LANES],
+    /// ⭐ B4 — the PUBLIC words of the epoch the spend states ([`epoch_words`]): the tag blocks read them, and the node checks
+    /// them against the epoch its carrier's end opens.
+    pub epoch: [Ea4; DIGEST_LANES],
     /// VALIDATOR-BOND weld (None for a plain spend → gate set byte-identical to before). When `Some(b)`, gate G
     /// constrains `out0_value == b` — so the PUBLIC bond weight the node admits equals the value output0 (the
     /// bonded note, to the validator's OWN address) actually locks, while `out0_sk` stays PRIVATE (the bonded
@@ -6702,6 +6966,16 @@ pub struct SpendValidityGate<Ea4 = crate::hiding_decider::Ea4> {
     /// every row. `None` only for a carrier class that pays no USDm fee (none on the spend row today; the shape probes
     /// count it with `Some`).
     pub fee_amount: Option<[Ea4; SC_LIMBS]>,
+    /// ⭐⭐ SOLSTICE SC9-FEE-COMMIT + ⭐⭐ SAT-PRIV — THE PAYMENT CLASS (gate J, the note class): `Some(pc)` makes the row a two-leg
+    /// payment. Leg A is the asset leg (its tag private, `SV_PTAG`); leg B is a USDm fee stamp of exactly F or a dummy of 0
+    /// (`SV_B_*`). The row's fee block (`SV_FEEC_BLK`) is welded to `pc.fee_cm = P([fee_a + value_b, 0…], fee_blind)`, and the gate
+    /// proves, EXACTLY over u64 limbs (A-F197): leg A's fee is `is_dummy·F` limb for limb and leg B's value `(1 − is_dummy)·F`, so
+    /// exactly one leg pays and the committed fee is F on EVERY payment (A-F200: no zero spend, which would fill a real slot of the
+    /// tie unpaid); a non-USDm leg A pays nothing (`not_usdm·is_dummy = 0`, its fee is its stamp). F is the VERIFIER's (the node
+    /// passes [`PROTOCOL_FEE_ATOMIC`]). Replaces the public weld (`fee_amount: None` with it), so no statement states a slot's
+    /// fee or asset. AI RESISTANT (a): a lying prover's fee off F (in any residue class mod p), a free send, a token leg
+    /// paying a USDm fee, a dummy carrying value or a stamp of another amount leaves a residual nonzero on every row.
+    pub payment: Option<PaymentClass<Ea4>>,
     /// DB-329 §7e (2026-09-30): the spend's PUBLIC device-slot claim tag, `P([SLOT_CLAIM_DOMAIN, d, 0…], key)` under the
     /// spender's own witness (`SV_CLAIM_*`). `Some` for the note-class spend (ordinary spends claim `(lc_blind, 0)`),
     /// `None` for the bond/burn class, which publishes its nullifier through its own object and carries no claim.
@@ -6763,6 +7037,12 @@ impl crate::air_zerocheck::AirConstraint for SpendValidityGate {
     /// does not (the bond/burn class), the whole claim region is unused by this class and named free.
     fn free_columns(&self) -> Option<Vec<usize>> {
         let mut free: Vec<usize> = (SV_BLIND..SV_BLIND + DIGEST_LANES).collect();
+        // ⭐⭐ SC9-FEE-COMMIT: the fee blind is a hiding witness of the same kind, bound only through the public commitment
+        if self.payment.is_some() {
+            free.extend(SV_FEEC_BLIND..SV_FEEC_BLIND + DIGEST_LANES);
+            // ⭐⭐ SAT-PRIV: leg B's cross-bind blind (lanes 1..8 of its outer block's right input) is the same kind of hiding witness
+            free.extend(SV_B_CB2 + DIGEST_LANES + 1..SV_B_CB2 + 2 * DIGEST_LANES);
+        }
         if self.tag1.is_some() {
             free.extend(SV_CLAIM_D..SV_CLAIM_BLK);
         } else {
@@ -6826,7 +7106,11 @@ impl<Ea4: crate::gate_trace::GateAlg> SpendValidityGate<Ea4> {
         // on an ordinary note and a vault's own on a vault note: each is welded to `v · itself`, so the plain branch
         // (`v = 0`) cannot open a note that carries any of them, and a vault branch leaves them to the note.
         let hi = |blk: usize, c: usize| vw.as_ref().map_or(zero, |w| w.v * local[blk + c]);
-        let in_tag = |c: usize| Some(if c < vault_gate::NOTE_KIND_LANE { zero } else { hi(in_inner, c) });
+        // ⭐⭐ SAT-PRIV: in the payment class (the hidden-fee class) the tag lanes are the row's shared PRIVATE asset columns; every
+        // other class keeps the USDm constant
+        let private_asset = self.payment.is_some();
+        let ptag = |c: usize| if private_asset { local[SV_PTAG + c] } else { zero };
+        let in_tag = |c: usize| Some(if c < vault_gate::NOTE_KIND_LANE { ptag(c) } else { hi(in_inner, c) });
         let in_hi = |c: usize| Some(hi(SV_NOH_BLK, c));
         let sk_col = |c: usize| local[SV_SK + c];
         push_note_open_ext(
@@ -6908,7 +7192,8 @@ impl<Ea4: crate::gate_trace::GateAlg> SpendValidityGate<Ea4> {
             // written with any of them non-zero is no ordinary note: only a vault branch opens it. Every other class
             // welds them to zero.
             let free = vw.is_some();
-            let out_tag = |c: usize| if free && c >= vault_gate::NOTE_KIND_LANE { None } else { Some(zero) };
+            // ⭐⭐ SAT-PRIV: both outputs open under the SAME private asset columns as the input — one asset a leg, by construction
+            let out_tag = |c: usize| if c < vault_gate::NOTE_KIND_LANE { Some(ptag(c)) } else if free { None } else { Some(zero) };
             let out_hi = |_c: usize| if free { None } else { Some(zero) };
             push_note_open_ext(
                 &mut rs, local, limbs, &out_tag, &out_hi, &osk, tail + iblk, tail + iout,
@@ -6916,9 +7201,9 @@ impl<Ea4: crate::gate_trace::GateAlg> SpendValidityGate<Ea4> {
             );
             for c in 0..DIGEST_LANES { rs.push(out_cm(j, c) - pub_cm[c]); }
         }
-        // F. NULLIFIER BINDING: weld the in-circuit nf (= Poseidon(sk, leaf), gate C) to the PUBLIC nullifier
-        // the node records — so a carrier proves EXACTLY its spent note's nullifier (double-spend protection).
-        for c in 0..DIGEST_LANES { rs.push(nf(c) - self.nullifier[c]); }
+        // F. (B4) THE PUBLIC TAG: `τ_e = P(P(nf, H), L)` over the PRIVATE `nf` (gate C's output cells) and the PUBLIC epoch
+        // words, welded to the tag the node records — so a carrier proves EXACTLY its spent note's tag for its epoch.
+        push_epoch_tag(&mut rs, local, &nf, SV_TG_H, SV_TG_L, &self.epoch, &self.nullifier, (SV_OWNER + OWN_SEED, SV_BUCKET));
         // F. MEMBERSHIP CROSS-BIND — `Poseidon(leaf, nullifier) == leaf_commit`, the same compression as the
         // note-opening and nullifier welds above, over columns at `cb`.
         {
@@ -6933,12 +7218,16 @@ impl<Ea4: crate::gate_trace::GateAlg> SpendValidityGate<Ea4> {
             // input lanes at SV_CB2 (the `out` of `push_pose_round` IS those lanes, so no block's output is
             // decorative); the outer block's right lanes are the blinding and its output is the public commitment.
             let lc = self.leaf_commit;
-            let nfp = |c: usize| self.nullifier[c];
-            push_pose_round(&mut rs, local, &leaf, &nfp, SV_CB, SV_CB2);
+            // ⭐ B4: over the PRIVATE `nf` (the public slot holds the tag now)
+            push_pose_round(&mut rs, local, &leaf, &nf, SV_CB, SV_CB2);
             crate::pow_pq_air::push_perm_residuals(local, SV_CB2, &mut rs);
             for c in 0..DIGEST_LANES {
                 rs.push(local[SV_CB2 + DIGEST_LANES + c] - local[SV_BLIND + c]);
-                rs.push(local[SV_CB2 + crate::pow_pq_air::PERM_OUT + c] - lc[c]);
+                // ⭐⭐ SAT-PRIV: in the payment class the published commitment is `LC = P(lc_a, lc_b')` (gate J), whose left input is
+                // this block's output
+                if self.payment.is_none() {
+                    rs.push(local[SV_CB2 + crate::pow_pq_air::PERM_OUT + c] - lc[c]);
+                }
             }
         }
         // G. BOND WELD (validator bond only): when a public bond_amount is bound, output0 (the bonded note, to the
@@ -6956,6 +7245,133 @@ impl<Ea4: crate::gate_trace::GateAlg> SpendValidityGate<Ea4> {
         if let Some(limbs) = self.fee_amount {
             for i in 0..SC_LIMBS {
                 rs.push(local[ta.fee + i] - limbs[i]);
+            }
+        }
+        // J. THE PAYMENT CLASS (⭐⭐ SC9-FEE-COMMIT + ⭐⭐ SAT-PRIV): the committed fee, leg A's asset law, leg B (the USDm fee stamp or
+        // its dummy) and the published leaf commitment that folds both legs.
+        if let Some(pc) = &self.payment {
+            let one = Ea4::ONE;
+            let po = crate::pow_pq_air::PERM_OUT;
+            let (dm, ord) = (local[SV_B_DUMMY], local[SV_ORD]);
+            for b in [dm, ord] {
+                rs.push(b * (b - one));
+            }
+            // leg B's value is `stamp·F`: a stamp holds exactly F, a dummy 0
+            let stamp = one - dm;
+            // the fee block `P([fee_a + value_b, 0…], fee_blind)`: left lane 0 the committed fee, the other left lanes zero, the right
+            // lanes the blind, the output the public commitment FOLDED to FEE_CM_LANES lanes ([`fee_commitment`]: lane 0 is output
+            // lanes 0 + 7). ⛔ SOUND-SPENDGATE-FREE-PERM: every output lane is read by this weld.
+            crate::pow_pq_air::push_perm_residuals(local, SV_FEEC_BLK, &mut rs);
+            rs.push(local[SV_FEEC_BLK] - (fee + stamp * pc.flat));
+            for c in 1..DIGEST_LANES {
+                rs.push(local[SV_FEEC_BLK + c]);
+            }
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_FEEC_BLK + DIGEST_LANES + c] - local[SV_FEEC_BLIND + c]);
+            }
+            let out = SV_FEEC_BLK + po;
+            rs.push(local[out] + local[out + FEE_CM_LANES] - pc.fee_cm[0]);
+            for c in 1..FEE_CM_LANES {
+                rs.push(local[out + c] - pc.fee_cm[c]);
+            }
+            // ⛔⛔ A-F197 — EVERY FEE LAW IS EXACT OVER u64 LIMBS. The rule this replaces, `fee·(fee − F) = 0` and `value_in·(F − fee) = 0`,
+            // read the RECOMBINED cells, which are u64 values mod p: a note of exactly p atomic (≈ 21.3 USDm) recombines to 0, so it
+            // proved as a "zero spend" paying no fee while moving p. ⛔⛔ A-F200 — AND NO PAYMENT PAYS NOTHING: a zero spend (value 0, fee
+            // 0) still filled a REAL slot of the part's tie, which pays its producer F for every real slot it marks, so a producer's own
+            // zero spends minted F each (pads, not zero spends, fill vacant slots since SC9-PADS). Now exactly ONE leg pays F, always:
+            // leg A's fee limbs ARE `is_dummy·F`'s (range-bound 16-bit limbs, so exactly 0 or F as a u64) and leg B holds `(1 −
+            // is_dummy)·F`, so the committed fee `fee_a + value_b` is F on every payment.
+            for i in 0..SC_LIMBS {
+                rs.push(local[ta.fee + i] - dm * pc.flat_limbs[i]);
+            }
+            // ⭐⭐ SAT-PRIV — `not_usdm` is 0 exactly when leg A's private asset is USDm: `(1 − n)·T_k = 0` forces n = 1 under any
+            // nonzero lane, and `n = Σ T_k·inv_k` forces n = 0 under T = 0 (a USDm note cannot claim to be another asset). Then
+            // `n·is_dummy = 0`: a non-USDm leg pays NO USDm fee — a fee in a token's units would mint USDm in the producer's fee note
+            // (`usdm_agg::pad_tie::producer_fee_value`, F·w over real slots) — so its leg B is a STAMP of F: no payment moves a token
+            // without its USDm fee.
+            let not_usdm = local[SV_NOT_USDM];
+            let mut inv_sum = zero;
+            for c in 0..3 {
+                rs.push((one - not_usdm) * local[SV_PTAG + c]);
+                inv_sum = inv_sum + local[SV_PTAG + c] * local[SV_PTAG_INV + c];
+            }
+            rs.push(not_usdm - inv_sum);
+            // a non-USDm leg A pays no USDm fee (it pays from its stamp: leg B is no dummy)
+            rs.push(not_usdm * dm);
+            // ── LEG B: the payer's own plain USDm note, one block a step, each input welded to the step before ──
+            // `o_b = P(spk_A, seed_b)`: the left lanes are leg A's spend key; the right input cells ARE B's seed (read by the
+            // permutation, and lane 0 by the bucket law below)
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_O_BLK, &mut rs);
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_B_O_BLK + c] - local[SV_OWNER + OWN_SPK_BLK + po + c]);
+            }
+            // the inner round `P([0…], o_b)`: USDm's tag, no kind, no lock
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_INNER_BLK, &mut rs);
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_B_INNER_BLK + c]);
+                rs.push(local[SV_B_INNER_BLK + DIGEST_LANES + c] - local[SV_B_O_BLK + po + c]);
+            }
+            // the outer round `leaf_b = P([stamp·F limbs, 0…], inner)`: the value limbs are F's or zero, so B holds exactly F or 0
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_NOH_BLK, &mut rs);
+            for c in 0..DIGEST_LANES {
+                let v = if c < SC_LIMBS { stamp * pc.flat_limbs[c] } else { zero };
+                rs.push(local[SV_B_NOH_BLK + c] - v);
+                rs.push(local[SV_B_NOH_BLK + DIGEST_LANES + c] - local[SV_B_INNER_BLK + po + c]);
+            }
+            // ⭐⭐ step 3 — a DUMMY's leaf is the constant `K` ([`dummy_leaf`]), keyed by its own seed; a stamp's is its opening, keyed by
+            // leg A's `nk`. So the absence wrapper exempts membership for the leaf K alone, which no gate's opening reaches.
+            let kl = dummy_leaf_f();
+            let leaf_b = |c: usize| dm * Ea4::from(kl[c]) + stamp * local[SV_B_NOH_BLK + po + c];
+            let key_b = |c: usize| dm * local[SV_B_O_BLK + DIGEST_LANES + c] + stamp * local[owner_nk_col(SV_OWNER) + c];
+            // the nullifier `nf_b = P(key_b, leaf_b)` (private)
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_NFH_BLK, &mut rs);
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_B_NFH_BLK + c] - key_b(c));
+                rs.push(local[SV_B_NFH_BLK + DIGEST_LANES + c] - leaf_b(c));
+            }
+            // B4's tag `τ_B = P(P(nf_b, H(e)), L(e))` for the row's own epoch; its folded lanes are read by gate H's t1 weld
+            let hr = |c: usize| match c {
+                0 => Ea4::from(Fa4::from_u64(TAG_HI_DOMAIN)),
+                1..=3 => self.epoch[c - 1],
+                _ => zero,
+            };
+            push_pose_round(&mut rs, local, &|c| local[SV_B_NFH_BLK + po + c], &hr, SV_B_TG_H, SV_B_TG_L);
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_TG_L, &mut rs);
+            for c in 0..DIGEST_LANES {
+                let lr = match c {
+                    0 => Ea4::from(Fa4::from_u64(TAG_LO_DOMAIN)),
+                    1 => self.epoch[3],
+                    _ => zero,
+                };
+                rs.push(local[SV_B_TG_L + DIGEST_LANES + c] - lr);
+            }
+            // ONE KEY WORD A PAYMENT: B's seed lane 0, split canonically, has leg A's key word — so `τ_B` sits in A's bucket (one shard
+            // judges the payment) and an ordinary payment's t1 lane 0 is the same word a claim's is (no form is told apart by it)
+            push_bucket(&mut rs, local, local[SV_B_O_BLK + DIGEST_LANES], SV_B_BUCKET, key_word_at(local, SV_BUCKET));
+            // the cross-bind `lc_b' = P(P(leaf_b, nf_b), [is_dummy, blind_b…])`
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_CB, &mut rs);
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_B_CB + c] - leaf_b(c));
+                rs.push(local[SV_B_CB + DIGEST_LANES + c] - local[SV_B_NFH_BLK + po + c]);
+            }
+            crate::pow_pq_air::push_perm_residuals(local, SV_B_CB2, &mut rs);
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_B_CB2 + c] - local[SV_B_CB + po + c]);
+            }
+            rs.push(local[SV_B_CB2 + DIGEST_LANES] - dm);
+            // the PUBLISHED leaf commitment `LC = P(lc_a, lc_b')`: the payer's leaf opens it to verify both legs' wrappers
+            crate::pow_pq_air::push_perm_residuals(local, SV_LC_BLK, &mut rs);
+            for c in 0..DIGEST_LANES {
+                rs.push(local[SV_LC_BLK + c] - local[SV_CB2 + po + c]);
+                rs.push(local[SV_LC_BLK + DIGEST_LANES + c] - local[SV_B_CB2 + po + c]);
+                rs.push(local[SV_LC_BLK + po + c] - self.leaf_commit[c]);
+            }
+            // a claim or a vault spend publishes its claim tag, so its leg B is a dummy; an ordinary payment is no vault spend (so its
+            // claim lane is the claim block's own output, and gate H's t1 weld reads `τ_B` in its place); the class publishes a t1
+            rs.push((one - ord) * stamp);
+            rs.push(vw.as_ref().map_or(one, |w| ord * w.v));
+            if self.tag1.is_none() {
+                rs.push(one);
             }
         }
         // H. THE DEVICE-SLOT CLAIM (DB-329 §7e): `tag1 == P([SLOT_CLAIM_DOMAIN, d, 0…], key)` — a whole permutation,
@@ -6976,8 +7392,43 @@ impl<Ea4: crate::gate_trace::GateAlg> SpendValidityGate<Ea4> {
                 rs.push(local[SV_CLAIM_BLK + DIGEST_LANES + c] - local[SV_CLAIM_KEY + c]);
                 // the PUBLIC claim tag: the claim's output, or on a delivery lock's claim the key plus the vault's
                 // opening in the first lanes and the vault note's inner hash in the rest
-                // (`vault_gate::claim_tag_lane`), so the spend that pays a seller hands the buyer the key
-                rs.push(vault_gate::claim_tag_lane(vw.as_ref(), local, in_inner, c) - tag1[c]);
+                // (`vault_gate::claim_tag_lane`), so the spend that pays a seller hands the buyer the key.
+                // ⭐ V3 piece 1b: lane 0 is the spent note's BUCKET (the nullifier tag's own bits at `SV_BUCKET`) on every
+                // branch but DELIVERY, so all of a payment's tags sit in one shard.
+                if c > 0 {
+                    let claim = vault_gate::claim_tag_lane(vw.as_ref(), local, in_inner, c);
+                    // ⭐⭐ SAT-PRIV: an ORDINARY payment's t1 is leg B's tag `τ_B` (gate J: `ord` is never a vault spend, so `claim` is the
+                    // claim block's own output there and this weld reads `τ_B` in its place). Degree 3.
+                    let lane = if self.payment.is_some() {
+                        claim + local[SV_ORD] * (tau_b_lane(local, c) - local[SV_CLAIM_BLK + crate::pow_pq_air::PERM_OUT + c])
+                    } else {
+                        claim
+                    };
+                    rs.push(lane - tag1[c]);
+                }
+            }
+            // ⭐⭐ V3 piece 1b — THE CLAIM'S BUCKET LAW (§9.9 "the claim's bucket rule"). EVERY claim publishes the spent note's
+            // bucket in lane 0 — a delivery too (its key rides lanes 1..=4, `vault_gate::delivery_lane`), so no claim form is
+            // told apart from another by its lane 0 and all of a payment's tags share one shard. A DEVICE-SLOT claim (d ≠ 0, off delivery) must also spend a note whose bucket
+            // IS the claim hash's own low bits (`low13(h0)`, canonically split at `SV_CLAIM_BUCKET`), so its published tag
+            // is a function of (slot key, d) ALONE: two claims of one slot from notes in any two buckets lay ONE tag and the
+            // set refuses the second. Degree 3. ⛔ The note class always lays the vault region (and these columns after
+            // it); a claim without it is refused outright, never read past its row.
+            match &vw {
+                Some(w) => {
+                    let one = Ea4::ONE;
+                    let d = local[SV_CLAIM_D];
+                    let _ = push_lane_split(&mut rs, local, local[SV_CLAIM_BLK + crate::pow_pq_air::PERM_OUT], SV_CLAIM_BUCKET);
+                    // ⭐⭐ U1g' — THE CLAIM TAG'S KEY WORD: every claim publishes the spent note's key word (its SEED's, split at
+                    // `SV_BUCKET`), so all of a payment's tags share one shard at every width; and a DEVICE claim (d ≠ 0 off a lock)
+                    // must spend a note whose whole key word IS the claim hash's (`key_word_of(h0)`, split at `SV_CLAIM_BUCKET`), so
+                    // its tag is a function of (slot key, d) alone and two claims of one slot lay ONE tag in ONE shard tree. The
+                    // wallet lays that word in the claim note's seed directly (constant time, no stepping, at any width). Degree 3.
+                    let (kw_o, kw_h) = (key_word_at(local, SV_BUCKET), key_word_at(local, SV_CLAIM_BUCKET));
+                    rs.push(kw_o - tag1[0]);
+                    rs.push(d * (one - w.lk1) * (kw_h - kw_o));
+                }
+                None => rs.push(Ea4::ONE),
             }
             if let Some(w) = &vw {
                 // an ordinary lock claim's key holds the lock's secret, then the VAULT's opening lanes: one secret
@@ -7117,6 +7568,22 @@ pub fn note_inner_key(tag: [u64; 3], sk: Digest) -> Digest {
 #[must_use]
 pub fn asset_note_cm(amount: u64, tag: [u64; 3], sk: Digest) -> Digest {
     poseidon_pair(crate::poseidon2_compress::lanes_of(&note_value_lanes(amount)), note_inner_key(tag, sk))
+}
+
+/// ⭐⭐ NW1-KIND — a note's commitment under an asset tag AND a kind lane (`vault_gate::NOTE_KIND_LANE`), no locks:
+/// `P(limbs(a), P([t0, t1, t2, kind, 0, 0, 0, 0], o))`. With `kind = 0` it IS [`asset_note_cm`]; with
+/// [`vault_gate::ORDER_KIND`] it is a bridge coin's ORDER LEAF, which only the order circuit and the coin burn open. ONE spelling
+/// for the mint gate's trace, the order circuit's witness and the wallet that finds its leaf.
+#[must_use]
+pub fn asset_note_cm_kind(amount: u64, tag: [u64; 3], kind: u64, sk: Digest) -> Digest {
+    let inner = poseidon_pair(crate::poseidon2_compress::lanes_of(&[tag[0], tag[1], tag[2], kind]), sk);
+    poseidon_pair(crate::poseidon2_compress::lanes_of(&note_value_lanes(amount)), inner)
+}
+
+/// ⭐⭐ NW1-KIND — a bridge coin's order leaf: [`asset_note_cm_kind`] at [`vault_gate::ORDER_KIND`].
+#[must_use]
+pub fn order_leaf_cm(amount: u64, tag: [u64; 3], sk: Digest) -> Digest {
+    asset_note_cm_kind(amount, tag, ORDER_KIND, sk)
 }
 
 /// One Poseidon round IN-CIRCUIT: `pre = left + 7·right`, the x^7 S-box, the MDS mix. Pushes the 20
@@ -7579,7 +8046,316 @@ fn fill_multi_sum_chain(row: &mut [Fa4], t: MultiTail, ins: &[u64], value_out: u
 /// keeps a depth read off a block from sizing an allocation.
 #[must_use]
 pub const fn spend_validity_row_width() -> usize {
-    SV_OWNER + OWNER_BLK_WIDTH
+    SV_BUCKET + BUCKET_COLS
+}
+
+/// ⭐ PERFECT-CHAIN B4 (design 1′) — THE EPOCH TAG's two blocks, after the owner block: `k = P(nf, H)` at `SV_TG_H` (its
+/// output IS `SV_TG_L`'s left lanes) and `τ = P(k, L)` at `SV_TG_L` (its output IS the public tag). See [`epoch_tag`].
+pub const SV_TG_H: usize = SV_OWNER + OWNER_BLK_WIDTH;
+pub const SV_TG_L: usize = SV_TG_H + crate::pow_pq_air::P2_COLS;
+/// ⭐ B4 layer 7 — the bucket's columns ([`push_bucket`]), after the tag's blocks.
+pub const SV_BUCKET: usize = SV_TG_L + crate::pow_pq_air::P2_COLS;
+
+/// The high half's domain word ("TGHI").
+pub const TAG_HI_DOMAIN: u64 = 0x5447_4849;
+/// The low half's domain word ("TGLO").
+pub const TAG_LO_DOMAIN: u64 = 0x5447_4C4F;
+/// Spans one epoch holds (the canonical chain's epoch: `usdm_agg::span_chain::EPOCH_FIXED_SPANS`).
+pub const TAG_EPOCH_SPANS: u64 = 32;
+
+/// ⭐ PERFECT-CHAIN B4 (design 1′, docs/PERFECT-CHAIN-B4-EVOLVING-TAGS-DEEP-AUDIT-20261122.md) — epoch `e`'s WORDS, the
+/// digest a spend states in its bind: the first span index `32e` as the span aux's three 31-bit words `(w0, w1, w2)`, split
+/// `[w0 − lo, w1, w2, lo, 0…]` with `lo = w0 mod 2^15` (so `w0 − lo` names `e >> 10` and `lo` names `e & 1023`). A carrier's
+/// leaf reads the same words from the chain-bound aux of an epoch's first span (`usdm_agg::epoch_tag`). No ceiling on `e`.
+#[must_use]
+pub fn epoch_words(e: u64) -> Digest {
+    let span = e * TAG_EPOCH_SPANS;
+    let w = |x: u64| x & 0x7FFF_FFFF;
+    let (w0, w1, w2) = (w(span), w(span >> 31), w(span >> 62));
+    let lo = w0 & 0x7FFF;
+    [w0 - lo, w1, w2, lo, 0, 0, 0, 0]
+}
+
+/// `(H, L)` of an epoch from its words.
+#[must_use]
+pub fn epoch_halves(w: &Digest) -> (Digest, Digest) {
+    ([TAG_HI_DOMAIN, w[0], w[1], w[2], 0, 0, 0, 0], [TAG_LO_DOMAIN, w[3], 0, 0, 0, 0, 0, 0])
+}
+
+/// ⭐ B4 — `τ_e = P(P(nf, H(e)), L(e))`, the tag a spend of the note with nullifier `nf` publishes in epoch `e` (the slot the
+/// nullifier held). SOUND: a spend lands in its stated epoch (the node's rule), so a later spend at `x > e` must prove `τ_e`
+/// absent from epoch `e`, which carries it, and one at `x = e` meets it in the window; `nf` itself is never published.
+#[must_use]
+pub fn epoch_tag(nf: &Digest, e: u64) -> Digest {
+    let (a, b) = epoch_tag_last_pair(nf, e);
+    fold_tag_lanes(poseidon_pair(a, b))
+}
+
+/// ⛔⭐ SOUND-SPENDGATE-FREE-PERM (lane speed5-b4, 2026-11-26) — A TAG IS ITS COMPRESSION FOLDED, NEVER TRUNCATED. A published tag's
+/// lane 0 carries a key word or a bucket (U1, B4 layer 7), so the compression's own lane 0 used to be computed and read by no law.
+/// The decorative-block census refused it (`Blinded<SpendValidityGate>`, base `SV_TG_L`, lane 0 unread). The fold adds output lane
+/// 0 into lane 1, so every output lane is read; lanes 2..7 are unchanged. The tag's identity is still 7 lanes (≈ 217 bits): the
+/// fold is a bijection of lanes 0 and 1 onto one lane. The ONE spelling every tag maker uses: [`epoch_tag`], the spend gates'
+/// welds (`push_epoch_tag`, `fill_epoch_tag`), the cover decoys (`nf_sparse_air::cover_tag_native` and the cover row's weld) and
+/// the aggregator's circuit (`usdm_agg::epoch_tag::emit_tag`). FORMAT (Solstice).
+#[must_use]
+pub fn fold_tag_lanes(mut t: Digest) -> Digest {
+    use p3_field::{PrimeCharacteristicRing, PrimeField32};
+    t[1] = u64::from((Fa4::from_u64(t[1]) + Fa4::from_u64(t[0])).as_canonical_u32());
+    t
+}
+
+/// The pair `(P(nf, H(e)), L(e))` whose ONE compression is `τ_e` — the witness a cover carrier's real row 0 states for a
+/// spend's epoch tag (`nf_sparse_air::cover_or_spend_rows`: row 0's lanes 1.. are this pair's compression; lane 0 is the
+/// bucket the spend gate binds). Knowing it needs `nf`, which only the note's owner holds.
+#[must_use]
+pub fn epoch_tag_last_pair(nf: &Digest, e: u64) -> (Digest, Digest) {
+    let (h, l) = epoch_halves(&epoch_words(e));
+    (poseidon_pair(*nf, h), l)
+}
+
+/// ⭐⭐ PERFECT-CHAIN B4 layer 7 (docs/PERFECT-CHAIN-B4-DELEGATION-DEEP-AUDIT-20261123.md) — THE BUCKET of a note: the low
+/// [`BUCKET_BITS`] bits of its opening's lane 0 (`o = P(spk, seed)`, which the payer and the recipient both hold and no observer
+/// does). The published tag carries it in the sort key's most significant bits (`sorted_span::key`: the low 24 bits of lanes
+/// 0..3, lane 0 first), so one note's tags sit in one contiguous range of every epoch's sorted tree, beside ≈ 16 other tags
+/// (2^17 tags an epoch, constant by the cover); a keeper the payer enrols proves that range complete and the returning recipient
+/// proves its tag outside it, so a note received while its wallet is away is covered from birth without anyone but its owner
+/// computing its tag.
+pub const BUCKET_BITS: u32 = 13;
+/// The key bits of lane 0 below the bucket (the sort key reads 24 bits a lane).
+pub const BUCKET_SHIFT: u32 = 24 - BUCKET_BITS;
+/// The bits a canonical split of one KoalaBear lane has.
+pub const LANE_BITS: usize = 31;
+/// Columns the gate spends on the bucket: the opening lane's 31 bits and the 6 products of its top 7 bits.
+pub const BUCKET_COLS: usize = LANE_BITS + 6;
+
+/// ⭐⭐ U1g' — a note's 13-bit BUCKET from its SEED (lane 0's low bits): the top of its key word ([`seed_key_word`]). What a keeper
+/// is handed. (Was `note_bucket(opening)`: renamed so every caller that still names an opening fails to compile and is re-read.)
+#[must_use]
+pub fn seed_bucket(seed: &Digest) -> u64 {
+    seed[0] & ((1 << BUCKET_BITS) - 1)
+}
+
+/// ⭐⭐ SOLSTICE U1 (docs/SOLSTICE-AGGREGATE-DEEP-AUDIT-20261124.md "U1") — the key bits of a published tag's lane 0: the sort key's
+/// whole lane-0 word (`sorted_span::key` reads 24 bits a lane).
+pub const KEY_WORD_BITS: u32 = 24;
+/// The opening bits a key word carries BELOW its bucket (`KEY_WORD_BITS − BUCKET_BITS` = 11 = [`BUCKET_SHIFT`]).
+pub const KEY_REFINE_BITS: u32 = KEY_WORD_BITS - BUCKET_BITS;
+
+/// ⭐⭐ U1 — THE KEY WORD of an opening lane `o0`: the bucket (its low [`BUCKET_BITS`] bits) on top, then the next
+/// [`KEY_REFINE_BITS`] bits of `o0` below it — `w = (o0 mod 2^13)·2^11 + ((o0 >> 13) mod 2^11)`. Its top 13 bits are today's
+/// `β · 2^BUCKET_SHIFT` exactly, so the sort order, the shard rule at every width ≤ 2^13, a keeper's range and gate H's 13-bit
+/// claim match are unchanged; the 11 bits below let the shard rule (the top log k bits of `w`) refine a bucket into 2^11 shards
+/// past 2^13 parts while every tag of one note keeps ONE shard (the note's own opening, o4). The opening is per note (`seed` from
+/// the note's encapsulation), so the extra bits link nothing. SCALE: a constant per tag; no width enters any gate.
+#[must_use]
+pub const fn key_word_of(o0: u64) -> u64 {
+    ((o0 & ((1 << BUCKET_BITS) - 1)) << KEY_REFINE_BITS) | ((o0 >> BUCKET_BITS) & ((1 << KEY_REFINE_BITS) - 1))
+}
+
+/// ⭐⭐ U1g' (docs/SOLSTICE-AGGREGATE-DEEP-AUDIT-20261124.md "U1g'") — A NOTE'S KEY WORD COMES FROM ITS SEED: [`key_word_of`] of the
+/// seed's lane 0 (the owner block's `OWN_SEED` columns in every gate that publishes the note's tags). An ordinary note's seed is
+/// `KDF(ss)`, so its word is as random as the opening's was; the wallet sealing the note a DEVICE CLAIM spends carries a chosen seed
+/// in the KEM message (`encaps_from_seed`, the scanner's message-seed branch) whose word IS the claim's ([`seed_lane_with_key_word`]):
+/// gate H's match is then all 24 bits for free — no stepping, at every width. The seed is known to payer and payee exactly as the
+/// opening was and is never published. (Renamed from `note_key_word(opening)` so no caller passes an opening unread.)
+#[must_use]
+pub fn seed_key_word(seed: &Digest) -> u64 {
+    key_word_of(seed[0])
+}
+
+/// ⭐ U1g' — a seed lane 0 whose key word is `w`, its bits 24..29 from `random` (kept below 2^30, so canonical): bucket `w >> 11` in
+/// bits 0..12 and the refining word `w mod 2^11` in bits 13..23 ([`key_word_of`]'s inverse). What a wallet lays in the seed of the
+/// note a device claim spends (the claim's word, [`device_claim_key_word`]). Constant time.
+#[must_use]
+pub const fn seed_lane_with_key_word(random: u64, w: u64) -> u64 {
+    (random & ((1 << 30) - (1 << 24))) | ((w & ((1 << KEY_REFINE_BITS) - 1)) << BUCKET_BITS) | ((w >> KEY_REFINE_BITS) & ((1 << BUCKET_BITS) - 1))
+}
+
+/// ⭐ B4 layer 7 — THE TAG A SPEND PUBLISHES: `τ_e`'s lanes 1..7 under lane 0 = the note's KEY WORD (⭐ U1g': of its seed,
+/// [`seed_key_word`]). Still unique per `(nf, e)` (lanes 1..3 give the sort key 72 PRF bits); the key word names the note's range,
+/// never the note.
+#[must_use]
+pub fn keyed_tag(tag: &Digest, seed: &Digest) -> Digest {
+    let mut t = *tag;
+    t[0] = seed_key_word(seed);
+    t
+}
+
+/// ⭐ B4 layer 7 — is `tag` the published tag of nullifier `nf` in epoch `e` under SOME bucket: lanes 1..7 are `τ_e`'s and lane 0
+/// is a bucket's form (`β · 2^BUCKET_SHIFT`, `β < 2^BUCKET_BITS`). The check a holder of `nf` but not the opening makes of a tag
+/// a gate published; the bucket itself is the gate's (bound to the note's opening in circuit).
+#[must_use]
+pub fn tag_is_of(tag: &Digest, nf: &Digest, e: u64) -> bool {
+    let t = epoch_tag(nf, e);
+    // ⭐ U1: lane 0 is a key word (any 24-bit value; its bucket is the gate's, bound to the note's opening in circuit)
+    tag[1..] == t[1..] && tag[0] < 1 << KEY_WORD_BITS
+}
+
+/// ⭐ B4 layer 7 — a DeFi entry's published tag: bucket 0 (lane 0 zero). Its nullifier is its own domain's, never `P(nk, cm)`.
+#[must_use]
+pub fn epoch_tag_b0(nf: &Digest, e: u64) -> Digest {
+    let mut t = epoch_tag(nf, e);
+    t[0] = 0;
+    t
+}
+
+/// [`epoch_tag`] as published: the note's epoch tag under its seed's key word (⭐ U1g').
+#[must_use]
+pub fn epoch_tag_keyed(nf: &Digest, e: u64, seed: &Digest) -> Digest {
+    keyed_tag(&epoch_tag(nf, e), seed)
+}
+
+/// The gate side of the bucket: the 31 boolean columns at `bits` recombine to the opening lane `o0`, CANONICALLY (when the top
+/// 7 bits are all one the low 24 are zero: KoalaBear's `p = 2^31 − 2^24 + 1`, so the only other split of `o0` is `o0 + p`, which
+/// this refuses — otherwise one note could publish two tags), and the public tag's lane 0 is the low `BUCKET_BITS` bits times
+/// `2^BUCKET_SHIFT`. Degree 2. The 6 product columns at `bits + 31` are bound by their own residuals.
+fn push_bucket<Ea4: crate::gate_trace::GateAlg>(rs: &mut Vec<Ea4>, local: &crate::air_zerocheck::Row<'_, Ea4>, o0: Ea4, bits: usize, tag0: Ea4) {
+    let _ = push_lane_split(rs, local, o0, bits);
+    // ⭐ U1: the public lane 0 is the opening lane's KEY WORD ([`key_word_of`]), linear in the canonical split just bound
+    rs.push(tag0 - key_word_at(local, bits));
+}
+
+/// The low [`BUCKET_BITS`] bits of the lane whose split [`push_bucket`] / [`push_lane_split`] laid at `bits`, as one linear
+/// expression (the bits are already bound there; this reads them, it binds nothing).
+fn bucket_at<Ea4: crate::gate_trace::GateAlg>(local: &crate::air_zerocheck::Row<'_, Ea4>, bits: usize) -> Ea4 {
+    let mut bucket = Ea4::from(Fa4::ZERO);
+    for i in 0..BUCKET_BITS as usize {
+        bucket += local[bits + i] * Ea4::from(Fa4::from_u64(1u64 << i));
+    }
+    bucket
+}
+
+/// ⭐ U1 — the bits `BUCKET_BITS .. KEY_WORD_BITS` of the lane split at `bits` (the [`KEY_REFINE_BITS`] below a key word's
+/// bucket), as one linear expression. Reads, binds nothing.
+fn refine_at<Ea4: crate::gate_trace::GateAlg>(local: &crate::air_zerocheck::Row<'_, Ea4>, bits: usize) -> Ea4 {
+    let mut r = Ea4::from(Fa4::ZERO);
+    for i in 0..KEY_REFINE_BITS as usize {
+        r += local[bits + BUCKET_BITS as usize + i] * Ea4::from(Fa4::from_u64(1u64 << i));
+    }
+    r
+}
+
+/// ⭐ U1 — the KEY WORD ([`key_word_of`]) of the lane split at `bits`: `bucket · 2^11 + refine`, one linear expression.
+fn key_word_at<Ea4: crate::gate_trace::GateAlg>(local: &crate::air_zerocheck::Row<'_, Ea4>, bits: usize) -> Ea4 {
+    bucket_at(local, bits) * Ea4::from(Fa4::from_u64(1u64 << KEY_REFINE_BITS)) + refine_at(local, bits)
+}
+
+/// The CANONICAL 31-bit split of the lane `x` at `bits` (the bits, the 6 products, the canonical law), returning the low
+/// [`BUCKET_BITS`] bits as one linear expression. [`push_bucket`]'s body; the claim tag's bucket law (gate H) splits the claim
+/// hash's lane 0 with it too. Degree 2.
+fn push_lane_split<Ea4: crate::gate_trace::GateAlg>(rs: &mut Vec<Ea4>, local: &crate::air_zerocheck::Row<'_, Ea4>, o0: Ea4, bits: usize) -> Ea4 {
+    let one = Ea4::from(Fa4::ONE);
+    let mut acc = Ea4::from(Fa4::ZERO);
+    let mut low24 = Ea4::from(Fa4::ZERO);
+    let mut bucket = Ea4::from(Fa4::ZERO);
+    for i in 0..LANE_BITS {
+        let b = local[bits + i];
+        rs.push(b * (b - one)); // boolean
+        let w = Ea4::from(Fa4::from_u64(1u64 << i));
+        acc += b * w;
+        if i < 24 {
+            low24 += b * w;
+        }
+        if i < BUCKET_BITS as usize {
+            bucket += b * w;
+        }
+    }
+    rs.push(acc - o0);
+    // products t1 = b24·b25, t_k = t_{k−1}·b_{25+k}: t6 = Π b24..b30
+    let p = bits + LANE_BITS;
+    rs.push(local[p] - local[bits + 24] * local[bits + 25]);
+    for k in 1..6 {
+        rs.push(local[p + k] - local[p + k - 1] * local[bits + 25 + k]);
+    }
+    rs.push(local[p + 5] * low24); // canonical
+    bucket
+}
+
+/// The trace side of [`push_bucket`]: lay the opening lane's bits and products at `bits`.
+fn fill_bucket(row: &mut [Fa4], o0: u64, bits: usize) {
+    for i in 0..LANE_BITS {
+        row[bits + i] = Fa4::from_u64((o0 >> i) & 1);
+    }
+    let b = |i: usize| (o0 >> i) & 1;
+    let mut t = b(24) * b(25);
+    row[bits + LANE_BITS] = Fa4::from_u64(t);
+    for k in 1..6 {
+        t *= b(25 + k);
+        row[bits + LANE_BITS + k] = Fa4::from_u64(t);
+    }
+}
+
+/// The gate side of [`epoch_tag`]: the two blocks at `(hblk, lblk)` over the PRIVATE `nf` and the PUBLIC `words`, the output
+/// welded to the public `tag`.
+fn push_epoch_tag<Ea4: crate::gate_trace::GateAlg>(
+    rs: &mut Vec<Ea4>,
+    local: &crate::air_zerocheck::Row<'_, Ea4>,
+    nf: &dyn Fn(usize) -> Ea4,
+    hblk: usize,
+    lblk: usize,
+    words: &[Ea4; DIGEST_LANES],
+    tag: &[Ea4; DIGEST_LANES],
+    bucket: (usize, usize),
+) {
+    let zero = Ea4::from(Fa4::ZERO);
+    let hr = |c: usize| match c {
+        0 => Ea4::from(Fa4::from_u64(TAG_HI_DOMAIN)),
+        1..=3 => words[c - 1],
+        _ => zero,
+    };
+    push_pose_round(rs, local, nf, &hr, hblk, lblk);
+    crate::pow_pq_air::push_perm_residuals(local, lblk, rs);
+    for c in 0..DIGEST_LANES {
+        let lr = match c {
+            0 => Ea4::from(Fa4::from_u64(TAG_LO_DOMAIN)),
+            1 => words[3],
+            _ => zero,
+        };
+        rs.push(local[lblk + DIGEST_LANES + c] - lr);
+        // ⛔ SOUND-SPENDGATE-FREE-PERM: the published lanes are the compression FOLDED ([`fold_tag_lanes`]): lane 1 reads output
+        // lanes 1 and 0, so every output lane is read by a law
+        if c == 1 {
+            rs.push(local[lblk + crate::pow_pq_air::PERM_OUT + 1] + local[lblk + crate::pow_pq_air::PERM_OUT] - tag[1]);
+        } else if c > 1 {
+            rs.push(local[lblk + crate::pow_pq_air::PERM_OUT + c] - tag[c]);
+        }
+    }
+    // ⭐ B4 layer 7: lane 0 of the published tag is the spent note's bucket (`bucketed_tag`), from its opening lane at
+    // `bucket.0`, split canonically at `bucket.1`; τ's own lane 0 stays bound by the permutation and is not published.
+    push_bucket(rs, local, local[bucket.0], bucket.1, tag[0]);
+}
+
+/// ⭐⭐ SAT-PRIV — lane `c ≥ 1` of leg B's tag `τ_B` as the payment publishes it: the tag block's output FOLDED as [`fold_tag_lanes`]
+/// folds a tag (lane 1 reads output lanes 1 and 0), so every output lane is read. Lane 0 is the payment's key word (gate H's law).
+fn tau_b_lane<T: Copy + core::ops::Add<Output = T>>(local: &(impl core::ops::Index<usize, Output = T> + ?Sized), c: usize) -> T {
+    let o = SV_B_TG_L + crate::pow_pq_air::PERM_OUT;
+    if c == 1 { local[o + 1] + local[o] } else { local[o + c] }
+}
+
+/// ⭐⭐ SAT-PRIV — THE t1 A NOTE-CLASS ROW PUBLISHES, read from the row (one spelling for the prover and its pins): leg B's tag `τ_B`
+/// on an ordinary payment (`SV_ORD` = 1), the claim tag otherwise ([`vault_gate::published_claim_tag`]). Lane 0 is the payment's
+/// key word either way (gate J holds B's to A's).
+pub(crate) fn published_t1(row: &[Fa4]) -> DigestF {
+    let claim = vault_gate::published_claim_tag(row, spend_validity_row_width(), SV_TAIL + SV_TAIL_IN_BLK);
+    if row.len() < note_spend_row_width() || row[SV_ORD] != Fa4::ONE {
+        return claim;
+    }
+    core::array::from_fn(|c| if c == 0 { claim[0] } else { tau_b_lane(row, c) })
+}
+
+/// The trace side of [`push_epoch_tag`]: lay the two blocks, return the tag.
+fn fill_epoch_tag(row: &mut [Fa4], nf: &DigestF, hblk: usize, lblk: usize, words: &Digest, bucket: (usize, usize)) -> DigestF {
+    let (h, l) = epoch_halves(words);
+    let k = fill_pose_round(row, nf, &to_f(&h), hblk, lblk);
+    crate::pow_pq_air::lay_perm_row_flat(row, lblk, pose_state(&k, &to_f(&l)));
+    let mut tag: DigestF = core::array::from_fn(|c| row[lblk + crate::pow_pq_air::PERM_OUT + c]);
+    tag[1] += tag[0]; // ⛔ SOUND-SPENDGATE-FREE-PERM: folded, the spelling of [`fold_tag_lanes`]
+    // ⭐ B4 layer 7: the published tag carries the spent note's bucket in lane 0 (the opening was laid at `bucket.0` first)
+    let o0 = u64::from(p3_field::PrimeField32::as_canonical_u32(&row[bucket.0]));
+    fill_bucket(row, o0, bucket.1);
+    tag[0] = Fa4::from_u64(key_word_of(o0)); // ⭐ U1: the note's key word
+    tag
 }
 
 /// The membership carrier's row width at `depth` — one definition for its builder and its verifier (DB-213b).
@@ -7598,8 +8374,13 @@ pub const ASV_OWNER: usize = SV_ASSET_TAIL + SV_TAIL_WIDTH;
 /// The asset spend-validity row's width at `depth` — the asset twin of [`spend_validity_row_width`].
 #[must_use]
 pub const fn asset_spend_row_width() -> usize {
-    ASV_OWNER + OWNER_BLK_WIDTH
+    ASV_BUCKET + BUCKET_COLS
 }
+
+/// ⭐ PERFECT-CHAIN B4 — the asset row's epoch-tag blocks ([`push_epoch_tag`]), after its owner block.
+pub const ASV_TG_H: usize = ASV_OWNER + OWNER_BLK_WIDTH;
+pub const ASV_TG_L: usize = ASV_TG_H + crate::pow_pq_air::P2_COLS;
+pub const ASV_BUCKET: usize = ASV_TG_L + crate::pow_pq_air::P2_COLS;
 
 /// ⭐ SATOSHI §9 — THE RE-BOND'S SECOND INPUT, appended AFTER the single-input asset row so nothing before it moves
 /// (docs/SATOSHI-NATIVE-TOKEN.md §9.1). Input 2 is the validator's CURRENTLY LOCKED note (its existence is the fold's set read,
@@ -7647,17 +8428,133 @@ fn spend_validity_row(w: &SpendValidityWitness) -> Option<(Vec<Fa4>, [DigestF; 2
     spend_validity_row_claiming(w, w.lc_blind, 0)
 }
 
-/// The ordinary spend's claim tag: the claim of `(lc_blind, 0)` — a key nobody else holds (DB-329 §7e). The ONE native
-/// spelling a wallet and a door use for the `tag1` an ordinary send publishes.
+/// ⭐⭐ SAT-PRIV — THE t1 AN ORDINARY PAYMENT PUBLISHES at epoch 0 with a DUMMY leg B (a USDm payment): [`payment_t1`]`(w, None, 0)`.
+/// (Before SAT-PRIV this was the claim of `(lc_blind, 0)`, a random tag with no other job; leg B's tag now fills that slot.)
 #[must_use]
 pub fn spend_tag1(w: &SpendValidityWitness) -> Digest {
-    ordinary_claim_tag(w.lc_blind)
+    payment_t1(w, None, 0)
 }
 
-/// [`spend_tag1`] from the blinding alone — what a wallet's send assembly holds before it builds the witness.
+/// ⭐⭐ SAT-PRIV — leg B's seed, cross-bind blind (lanes 1..8) and value: a stamp's own, or the DUMMY's from the send's fresh
+/// `lc_blind` (seed lane 0 leg A's, so one key word a payment). The ONE spelling the row ([`note_spend_row_as_said`]) and the native
+/// tag ([`payment_t1`]) read.
 #[must_use]
-pub fn ordinary_claim_tag(lc_blind: Digest) -> Digest {
-    crate::slot_ledger::slot_claim_native(lc_blind, 0)
+pub fn leg_b(w: &SpendValidityWitness, stamp: Option<&FeeStamp>) -> (Digest, [u64; DIGEST_LANES - 1], u64) {
+    match stamp {
+        Some(s) => (s.seed, s.blind, flat_fee_of(w.fee)),
+        None => {
+            let (seed, blind) = dummy_seed_blind(&w.lc_blind, seed_key_word(&w.owner.seed));
+            (seed, blind, 0)
+        }
+    }
+}
+
+/// ⭐⭐ SAT-PRIV — a DUMMY leg B's seed and blind (lanes 1..8) from the send's fresh `lc_blind` and the payment's KEY WORD `kw` (leg A's
+/// seed's, [`seed_key_word`]): seed lane 0 is the canonical lane of that word ([`seed_lane_with_key_word`]), so the gate's bucket law
+/// holds, and a wallet that holds a note's key word (its carrier entry's β) but not its seed prepares the dummy ahead. The one spelling
+/// [`leg_b`], the wallet's dummy wrapper and the row read.
+#[must_use]
+pub fn dummy_seed_blind(lc_blind: &Digest, kw: u64) -> (Digest, [u64; DIGEST_LANES - 1]) {
+    let mut seed = crate::poseidon2_compress::compress(lc_blind, &crate::poseidon2_compress::lanes_of(&[DUMMY_SEED_DOMAIN]));
+    seed[0] = seed_lane_with_key_word(seed[0], kw);
+    let bl = crate::poseidon2_compress::compress(lc_blind, &crate::poseidon2_compress::lanes_of(&[DUMMY_BLIND_DOMAIN]));
+    (seed, core::array::from_fn(|i| bl[i + 1]))
+}
+
+/// ⭐⭐ SAT-PRIV — a DUMMY leg B's public parts for its wrapper: `(nf_b = P(seed_b, K), its cross-bind blind [1, blind…], lc_b' =
+/// P(P(K, nf_b), [1, blind…]))` — what the wallet proves the dummy's wrapper over and states beside leg A's (exactly
+/// [`leg_b_nullifier`] and [`leg_b_commit`] of a dummy leg). `kw` is the payment's key word.
+#[must_use]
+pub fn dummy_leg_parts(lc_blind: &Digest, kw: u64) -> (Digest, Digest, Digest) {
+    let (seed, blind) = dummy_seed_blind(lc_blind, kw);
+    let nf_b = note_nullifier(&seed, &dummy_leaf());
+    let mut b = [0u64; DIGEST_LANES];
+    b[0] = 1;
+    b[1..].copy_from_slice(&blind);
+    (nf_b, b, poseidon_pair(poseidon_pair(dummy_leaf(), nf_b), b))
+}
+
+/// ⭐⭐ SAT-PRIV — leg B's leaf natively: a stamp's note commitment (a plain USDm note of F under the payer's own key, `o_b = P(spk_A,
+/// seed_b)`, as the wallet received it), or a dummy's constant [`dummy_leaf`] — exactly what the row's leg-B leaf is.
+#[must_use]
+pub fn leg_b_note(w: &SpendValidityWitness, stamp: Option<&FeeStamp>) -> Digest {
+    let (seed, _blind, value) = leg_b(w, stamp);
+    if stamp.is_none() {
+        return dummy_leaf();
+    }
+    asset_note_cm(value, USDM_ASSET_TAG, owner_opening(&w.owner.spk(), &seed))
+}
+
+/// ⭐⭐ SAT-PRIV — leg B's PRIVATE nullifier: a stamp's `P(nk_A, leaf)` (the payer's own note, spent once like any), a dummy's
+/// `P(seed_b, K)` (unique by its random seed, independent of leg A, so a dummy's wrapper is proven ahead).
+#[must_use]
+pub fn leg_b_nullifier(w: &SpendValidityWitness, stamp: Option<&FeeStamp>) -> Digest {
+    match stamp {
+        Some(_) => note_nullifier(&w.owner.nk, &leg_b_note(w, stamp)),
+        None => note_nullifier(&leg_b(w, None).0, &dummy_leaf()),
+    }
+}
+
+/// ⭐⭐ SAT-PRIV — leg B's cross-bind `lc_b' = P(P(leaf_b, nf_b), [is_dummy, blind_b…])` natively, exactly what the row's leg-B outer
+/// block outputs; the published leaf commitment is `P(lc_a, lc_b')` ([`payment_leaf_commit`]). B's absence wrapper states it.
+#[must_use]
+pub fn leg_b_commit(w: &SpendValidityWitness, stamp: Option<&FeeStamp>) -> Digest {
+    let (_seed, blind, _value) = leg_b(w, stamp);
+    let inner = poseidon_pair(leg_b_note(w, stamp), leg_b_nullifier(w, stamp));
+    let mut b = [0u64; DIGEST_LANES];
+    b[0] = u64::from(stamp.is_none());
+    b[1..].copy_from_slice(&blind);
+    poseidon_pair(inner, b)
+}
+
+/// ⭐⭐ SAT-PRIV — the PUBLISHED leaf commitment of a payment, `LC = P(lc_a, lc_b')`: what the gate welds its `leaf_commit` public to
+/// and what every holder of the payment's statement recomputes from its two wrappers' statements.
+#[must_use]
+pub fn payment_leaf_commit(lc_a: &Digest, lc_b: &Digest) -> Digest {
+    poseidon_pair(*lc_a, *lc_b)
+}
+
+/// ⭐⭐ SAT-PRIV — the t1 a NOTE-CLASS ORDINARY payment publishes in epoch `e`: leg B's epoch tag `τ_B = epoch_tag(nf_b, e)` under the
+/// payment's key word (leg A's seed's; B's seed shares its lane 0). The ONE native spelling a wallet assembling a send and a door use;
+/// pinned against the row's own reading ([`published_t1`]).
+#[must_use]
+pub fn payment_t1(w: &SpendValidityWitness, stamp: Option<&FeeStamp>, e: u64) -> Digest {
+    epoch_tag_keyed(&leg_b_nullifier(w, stamp), e, &w.owner.seed)
+}
+
+/// [`spend_tag1`] from the blinding and the SPENT note's seed — what a wallet's send assembly holds before it builds the witness.
+/// ⭐ U1g': lane 0 is the spent note's key word (gate H's law), so the claim sits in the nullifier tag's shard; lanes 1..7 are the
+/// claim hash's (a PRF of the fresh blind, so it links nothing).
+#[must_use]
+pub fn ordinary_claim_tag_of_seed(lc_blind: Digest, spent_seed: &Digest) -> Digest {
+    keyed_tag(&crate::slot_ledger::slot_claim_native(lc_blind, 0), spent_seed)
+}
+
+/// ⭐⭐ U1g' — THE KEY WORD a device-slot claim of slot `d ≥ 1` under `slot_key` must spend from: the claim hash's own key word
+/// (`key_word_of` of its lane 0). Gate H refuses a device claim whose spent note has any other key word (all 24 bits), so the
+/// published tag ([`device_claim_tag`]) is a function of `(slot_key, d)` alone, lies in its note's shard at every width, and two
+/// claims of one slot always collide. The wallet lays this word in the claim note's seed directly ([`seed_lane_with_key_word`]).
+#[must_use]
+pub fn device_claim_key_word(slot_key: Digest, d: u64) -> u64 {
+    key_word_of(crate::slot_ledger::slot_claim_native(slot_key, d)[0])
+}
+
+/// TEST SUPPORT — `owner` with its seed's lane 0 laid to key word `w` ([`seed_lane_with_key_word`], the rest of the seed kept):
+/// what a wallet does in constant time when it seals the note a device claim will spend.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn owner_with_key_word(mut owner: NoteOwner, w: u64) -> NoteOwner {
+    owner.seed[0] = seed_lane_with_key_word(owner.seed[0], w);
+    owner
+}
+
+/// ⭐ V3 piece 1b / U1g' — the PUBLISHED tag of a device-slot claim of slot `d ≥ 1`: the claim hash with lane 0 its own key word
+/// ([`device_claim_key_word`]). The one spelling a wallet and a door compare a claim against.
+#[must_use]
+pub fn device_claim_tag(slot_key: Digest, d: u64) -> Digest {
+    let mut t = crate::slot_ledger::slot_claim_native(slot_key, d);
+    t[0] = key_word_of(t[0]);
+    t
 }
 
 /// [`spend_validity_row`] with an explicit device-slot claim `(key, d)` laid in the `SV_CLAIM_*` columns.
@@ -7666,15 +8563,166 @@ fn spend_validity_row_claiming(
     key: Digest,
     d: u64,
 ) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF)> {
-    spend_validity_row_ext(w, key, d, &vault_gate::NoteExt::PLAIN, &[vault_gate::NoteExt::PLAIN; 2], None, false)
+    spend_validity_row_ext(w, key, d, &vault_gate::NoteExt::PLAIN, &[vault_gate::NoteExt::PLAIN; 2], None, false, USDM_ASSET_TAG)
 }
 
 /// The NOTE-CLASS spend row's width: the plain spend row, then the vault region (`vault_gate`, spec §9.1). Every
 /// note-class spend lays it, vault or not, so the two are one shape.
 #[must_use]
 pub const fn note_spend_row_width() -> usize {
-    spend_validity_row_width() + VAULT_BLK_WIDTH
+    SV_LC_BLK + POSE_BLK
 }
+
+// ⭐⭐ SAT-PRIV STEP 2 — LEG B, THE USDm FEE STAMP (docs/SAT-PRIV-ONE-PAYMENT-SHAPE-DEEP-AUDIT-20261202.md "THE TWO-LEG PAYMENT", "STEP 2
+// DECIDED"). Every payment spends a second note, always USDm, of exactly F (a FEE STAMP: no change output) or 0 (an Orchard-style
+// DUMMY, when leg A pays F itself). B is the payer's own note (`o_b = P(spk_A, seed_b)`, nullifier `nf_b = P(nk_A, leaf_b)`, private),
+// in leg A's key word (one bucket a payment, so one shard judges it), and it adds NO PUBLIC: on an ordinary payment its epoch tag
+// `τ_B` is the published `t1` (the device-slot claim's slot, which an ordinary payment filled with a random tag), and its blinded
+// cross-bind `lc_b' = P(P(leaf_b, nf_b), [is_dummy, blind_b…])` is folded with leg A's into the published leaf commitment
+// `LC = P(lc_a, lc_b')`, which the payer's leaf opens to verify B's wrapper (or the fixed dummy one). The ledger tuple, the tags a
+// payment and the slot ledger are therefore unchanged. Laid after leg A's asset columns; the note class only.
+/// `is_dummy`: 1 when leg B is a zero-value dummy (and leg A pays F), 0 when it is a stamp of exactly F (and leg A pays nothing).
+/// Its value is `(1 − is_dummy)·F`; leg A's fee is `is_dummy·F` (A-F200: exactly one leg pays, every payment pays F).
+pub const SV_B_DUMMY: usize = SV_PTAG_INV + 3;
+/// `ord`: 1 on an ordinary payment, whose `t1` is leg B's tag `τ_B`; 0 on a claim or a vault spend, whose `t1` is its claim tag
+/// (and whose leg B is then a dummy).
+pub const SV_ORD: usize = SV_B_DUMMY + 1;
+/// `o_b = P(spk_A, seed_b)`: the block's RIGHT input cells are leg B's seed (a witness read by the permutation and, lane 0, by the
+/// bucket law), its output the opening's key lanes.
+pub const SV_B_O_BLK: usize = SV_ORD + 1;
+/// The opening's inner round `P([0…], o_b)` (USDm, no kind, no lock).
+pub const SV_B_INNER_BLK: usize = SV_B_O_BLK + POSE_BLK;
+/// The opening's outer round `leaf_b = P([(1 − is_dummy)·F limbs, 0…], inner)`.
+pub const SV_B_NOH_BLK: usize = SV_B_INNER_BLK + POSE_BLK;
+/// The nullifier `nf_b = P(nk_A, leaf_b)` — private.
+pub const SV_B_NFH_BLK: usize = SV_B_NOH_BLK + POSE_BLK;
+/// B4's epoch tag over `nf_b` (two blocks) and the bucket split of B's seed lane 0, as leg A's (`SV_TG_H`, `SV_TG_L`, `SV_BUCKET`).
+pub const SV_B_TG_H: usize = SV_B_NFH_BLK + POSE_BLK;
+pub const SV_B_TG_L: usize = SV_B_TG_H + POSE_BLK;
+pub const SV_B_BUCKET: usize = SV_B_TG_L + POSE_BLK;
+/// The cross-bind `lc_b' = P(P(leaf_b, nf_b), [is_dummy, blind_b…])`: two chained blocks; the outer one's right input lanes 1..8 are
+/// the blind (a hiding witness), lane 0 the dummy bit.
+pub const SV_B_CB: usize = SV_B_BUCKET + BUCKET_COLS;
+pub const SV_B_CB2: usize = SV_B_CB + POSE_BLK;
+/// The published leaf commitment `LC = P(lc_a, lc_b')`.
+pub const SV_LC_BLK: usize = SV_B_CB2 + POSE_BLK;
+
+/// Domain of a dummy leg B's seed ("DSB1") and blind ("DBL1"), each `P(lc_blind, [domain, 0…])`: functions of the send's FRESH
+/// per-send randomness, so a dummy needs no witness of its own and two payments' dummies share nothing.
+pub const DUMMY_SEED_DOMAIN: u64 = 0x4453_4231;
+pub const DUMMY_BLIND_DOMAIN: u64 = 0x4442_4C31;
+
+/// ⭐⭐ SAT-PRIV step 3 — THE DUMMY LEAF `K`: the leaf every DUMMY leg B commits in place of a note (its nullifier is `P(seed_b, K)`,
+/// unique by its random seed). `K = P(L, R)` with `L` lanes ≥ 2^16 (no value block's range-bound limbs) and `R` a domain constant
+/// that is no Poseidon output anyone knows the preimage of — so no gate's opening path (`leaf = P(value block, P(tag…, o))`) reaches
+/// K without a preimage of R. The absence wrapper exempts membership exactly for a leaf equal to K (`usdm_agg::absence_u`), so the
+/// exemption is a property of the leaf alone, never of a gate remembering to pin a lane. One spelling: this function.
+#[must_use]
+pub fn dummy_leaf() -> Digest {
+    static K: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        let l = crate::poseidon2_compress::lanes_of(&[0x4B4C_5631, 0x0153_4154, 0x0150_5249, 0x0144_554D, 0x014D_5931, 0x0110_0001, 0x0120_0003, 0x0140_0007]);
+        let r = crate::poseidon2_compress::lanes_of(&[0x4B52_4431, 0x5341_542D, 0x5052_4956, 0x2D44_554D, 0x4D59_2D4C, 0x4541_462D, 0x4B2D_5631, 0x3230_3231]);
+        crate::poseidon2_compress::compress(&l, &r)
+    })
+}
+
+/// [`dummy_leaf`] in field form, for the gate's welds.
+fn dummy_leaf_f() -> DigestF {
+    to_f(&dummy_leaf())
+}
+
+/// ⭐⭐ SAT-PRIV — a FEE STAMP: the payer's own USDm note of exactly the flat fee F, spent as leg B of a payment whose leg A pays no
+/// fee (a payment in SAT, a token or an NFT). `seed` is the stamp's note seed (its opening is `P(spk, seed)` under the payer's own
+/// key); lane 0 must be leg A's seed lane 0 (one key word a payment: the wallet mints a stamp into the bucket of the note it will
+/// pay with). `blind` is lanes 1..8 of its cross-bind's blind (lane 0 is the dummy bit, 0): the value its epoch wrapper was proven for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeStamp {
+    pub seed: Digest,
+    pub blind: [u64; DIGEST_LANES - 1],
+}
+
+/// ⭐⭐ SAT-PRIV — THE PAYMENT CLASS's verifier-supplied values (gate J): the public fee commitment, and the flat fee `F` both as one
+/// cell and as its four 16-bit limbs (every fee law is EXACT over u64 limbs — A-F197: a law over the recombined cell aliases at p).
+#[derive(Clone, Copy, Debug)]
+pub struct PaymentClass<Ea4 = crate::hiding_decider::Ea4> {
+    pub fee_cm: [Ea4; DIGEST_LANES],
+    pub flat: Ea4,
+    pub flat_limbs: [Ea4; SC_LIMBS],
+}
+
+impl PaymentClass {
+    /// The class for the fee commitment `fee_cm` under the flat fee `flat` (the node passes [`PROTOCOL_FEE_ATOMIC`]).
+    #[must_use]
+    pub fn new(fee_cm: [Ea4; DIGEST_LANES], flat: u64) -> Self {
+        PaymentClass { fee_cm, flat: Ea4::from(Fa4::from_u64(flat)), flat_limbs: fee_limbs(flat) }
+    }
+}
+
+/// ⭐⭐ SAT-PRIV (lane o1, 2026-12-02; docs/SAT-PRIV-ONE-PAYMENT-SHAPE-DEEP-AUDIT-20261202.md; user that day: "Our bond coin and ever asset
+/// on our chain should be private … this is still a privacy protocol") — leg A's ASSET, PRIVATE, in the payment class (the class that
+/// hides its fee, [`SpendValidityGate::payment`]): three shared tag columns every opening of the row reads (the input's and both
+/// outputs' inner round, `P([T, kind…], sk)`), in place of the USDm constant. The row then says nothing of its asset: the public
+/// statement is unchanged (the commitments already hide `T`). Laid after the fee block so no earlier offset moves.
+pub const SV_PTAG: usize = SV_FEEC_BLIND + DIGEST_LANES;
+/// `not_usdm`: 0 exactly when `T` is USDm (all zero), 1 otherwise — `(1 − not_usdm)·T_k = 0` and `not_usdm = Σ T_k·inv_k`. Stored
+/// inverted so a row laid with every new column ZERO is a valid USDm row (every builder before SAT-PRIV stays correct), and a USDm
+/// note can never claim `not_usdm = 1` (with `T = 0` the sum is 0).
+pub const SV_NOT_USDM: usize = SV_PTAG + 3;
+/// The three inverse witnesses of the `not_usdm` law (one nonzero: the inverse of the first nonzero tag lane).
+pub const SV_PTAG_INV: usize = SV_NOT_USDM + 1;
+
+/// ⭐⭐ SOLSTICE SC9-FEE-COMMIT (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "SC9 CLASS REFINED") — THE FEE COMMITMENT's block,
+/// after the claim's bucket (the note class only): `fee_cm = P([fee, 0…], fee_blind)` at `SV_FEEC_BLK`, its right lanes the
+/// hiding blind at `SV_FEEC_BLIND`, its output the PUBLIC `fee_cm` the statement carries in place of a clear fee. Gate J
+/// ([`SpendValidityGate::payment`]) binds its left lane 0 to the committed fee (leg A's plus leg B's) and proves it exactly F over
+/// u64 limbs: every payment pays F, from exactly one leg (A-F200: no zero spend; a part's vacant slots are pads, `usdm_agg::pad_tie`).
+pub const SV_FEEC_BLK: usize = SV_CLAIM_BUCKET + BUCKET_COLS;
+/// The fee commitment's blind lanes (a hiding witness, [`fee_blind_of`]).
+pub const SV_FEEC_BLIND: usize = SV_FEEC_BLK + crate::pow_pq_air::P2_COLS;
+
+/// Domain of the fee blind's derivation ("FEEB").
+pub const FEE_BLIND_DOMAIN: u64 = 0x4645_4542;
+
+/// The fee commitment's blind for a send: `P(lc_blind, [FEEB, 0…])` — a function of the send's FRESH per-send randomness
+/// (`SpendValidityWitness::lc_blind`, never persisted, never on the wire), so it needs no witness of its own and links nothing:
+/// a viewer holding `fee_cm` and every candidate fee learns nothing without `lc_blind`. The circuit leaves it free (a hiding
+/// witness bound only through the commitment).
+#[must_use]
+pub fn fee_blind_of(lc_blind: &Digest) -> Digest {
+    crate::poseidon2_compress::compress(lc_blind, &crate::poseidon2_compress::lanes_of(&[FEE_BLIND_DOMAIN]))
+}
+
+/// ⭐⭐ SC9-FEE-COMMIT — the lanes of the fee commitment: the permutation's first 7 output lanes (≈ 217 bits; collision
+/// resistance ≈ 2^108, the chain's proven level), lane 7 of the digest zero by definition. Seven, so it rides lanes 1..8 of the
+/// bind's clock digest ([`note_spend_public_bind`]).
+pub const FEE_CM_LANES: usize = DIGEST_LANES - 1;
+
+/// ⭐⭐ SC9-FEE-COMMIT — the PUBLIC fee commitment of a spend paying `fee` under the send's `lc_blind`: `P([fee, 0…], fee_blind)`'s
+/// first [`FEE_CM_LANES`] lanes, lane 7 zero — exactly what the note-class row's fee block outputs, read by
+/// [`row_fee_commitment`] (pinned: `sc9_the_fee_is_hidden_and_a_zero_spend_mints_nothing`).
+#[must_use]
+pub fn fee_commitment(fee: u64, lc_blind: &Digest) -> Digest {
+    let mut c = crate::poseidon2_compress::compress(&crate::poseidon2_compress::lanes_of(&[fee]), &fee_blind_of(lc_blind));
+    // ⛔ SOUND-SPENDGATE-FREE-PERM (lane speed5-b4, 2026-11-26): FOLDED, never truncated. Output lane 7 is added into lane 0,
+    // so gate J's weld reads every output lane of the fee block. The decorative-block census refused the truncated form at
+    // base 2959 (lane 7 unread), the class that let a chain prove any transition. The fold is a bijection of lanes 0 and 7
+    // onto one lane, so the 7 published lanes keep the truncation's binding (≈ 217 bits, collisions ≈ 2^108).
+    {
+        use p3_field::{PrimeCharacteristicRing, PrimeField32};
+        let f = |x: u64| crate::hiding_decider::Fa4::from_u64(x);
+        c[0] = u64::from((f(c[0]) + f(c[FEE_CM_LANES])).as_canonical_u32());
+    }
+    c[FEE_CM_LANES..].iter_mut().for_each(|x| *x = 0);
+    c
+}
+
+/// ⭐ SOLSTICE V3 piece 1b (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.9, "the claim's bucket rule") — the canonical
+/// split of the CLAIM HASH's lane 0 ([`push_lane_split`]), after the vault region (the note class only: the bond and burn
+/// rows, which publish no claim, are untouched). Gate H binds `d·(1 − lk1)·(low13(h0) − bucket(o)) = 0`, so a device-slot
+/// claim (d ≠ 0) publishes `[low13(h0)·2^S, h1..h7]` — a function of (slot key, d) alone, whatever note it spends — while
+/// every claim's published lane 0 is the spent note's bucket (one shard a payment).
+pub const SV_CLAIM_BUCKET: usize = spend_validity_row_width() + VAULT_BLK_WIDTH;
 
 /// The note-class spend row: [`spend_validity_row_ext`] with the extra lanes `x` names, then the vault region.
 /// `None` when the witness does not conserve, or `x` names a vault branch its spender cannot take (not that vault's
@@ -7686,11 +8734,26 @@ fn note_spend_row(
     key: Digest,
     d: u64,
 ) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF)> {
-    // the honest-prover bound (the gate is the dishonest-prover one)
-    if !x.fits(w) {
+    // the honest-prover bound (the gate is the dishonest-prover one); ⭐⭐ SAT-PRIV: a claim publishes its claim tag, so it pays
+    // from leg A and its leg B is the dummy
+    if !x.fits(w) || (x.stamp.is_some() && d != 0) {
         return None;
     }
-    note_spend_row_as_said(w, x, key, d)
+    let laid = note_spend_row_as_said(w, x, key, d)?;
+    // ⭐ V3 piece 1b — the claim's bucket law, honest side: a device-slot claim (d ≠ 0, not a delivery) spends a note in
+    // the claim hash's own bucket or lays nothing (gate H refuses it; the wallet seals the spent note there first).
+    let delivery = x.lock_lay().is_some_and(|l| l.deliver.is_some());
+    if d != 0 && !delivery {
+        // ⛔ A-F198 (lane o1, 2026-12-02): gate H's device law since U1g' compares KEY WORDS — the claim hash's and the spent note's
+        // SEED's (`d·(1 − lk1)·(kw_h − kw_o) = 0`, `kw_o` split from the seed at SV_BUCKET). This bound still compared the claim hash's
+        // low bucket bits with the OPENING's lane 0, so the honest prover refused every honest device claim (MEASURED before SAT-PRIV
+        // step 2: vault_tests u1_… and v3_… red at "the honest (device) claim proves"). One spelling now: the gate's.
+        let h0 = u64::from(p3_field::PrimeField32::as_canonical_u32(&laid.0[SV_CLAIM_BLK + crate::pow_pq_air::PERM_OUT]));
+        if key_word_of(h0) != seed_key_word(&w.owner.seed) {
+            return None;
+        }
+    }
+    Some(laid)
 }
 
 /// [`note_spend_row`] laid exactly as `x` says, true or not: what a lying prover lays (the vault pins prove these rows
@@ -7704,10 +8767,111 @@ fn note_spend_row_as_said(
 ) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF)> {
     let lock = x.lock_lay();
     let (mut row, out_cms, nf, leaf_commit) =
-        spend_validity_row_ext(w, key, d, &x.in_ext(), &x.out_ext(), lock.as_ref(), x.vault.is_some())?;
+        spend_validity_row_ext(w, key, d, &x.in_ext(), &x.out_ext(), lock.as_ref(), x.vault.is_some(), x.asset)?;
     row.resize(note_spend_row_width(), Fa4::ZERO);
+    // ⭐⭐ SAT-PRIV: leg A's private asset columns — the tag lanes, `not_usdm`, and the inverse of the first nonzero lane (all zero
+    // for USDm, which is how every row laid before these columns already reads)
+    if x.asset != USDM_ASSET_TAG {
+        for (c, &t) in x.asset.iter().enumerate() {
+            row[SV_PTAG + c] = Fa4::from_u64(t);
+        }
+        row[SV_NOT_USDM] = Fa4::ONE;
+        let c = x.asset.iter().position(|&t| Fa4::from_u64(t) != Fa4::ZERO)?;
+        row[SV_PTAG_INV + c] = p3_field::Field::inverse(&Fa4::from_u64(x.asset[c]));
+    }
     vault_gate::fill_vault(&mut row, spend_validity_row_width(), x)?;
-    Some((row, out_cms, nf, leaf_commit))
+    // ⭐ V3 piece 1b: the claim hash's lane 0, split canonically (gate H's bucket law reads its low bits)
+    let h0 = u64::from(p3_field::PrimeField32::as_canonical_u32(&row[SV_CLAIM_BLK + crate::pow_pq_air::PERM_OUT]));
+    fill_bucket(&mut row, h0, SV_CLAIM_BUCKET);
+    // ⭐⭐ SAT-PRIV step 2 — leg B: a stamp of exactly F (`x.stamp`), or the dummy of 0 whose seed and blind come from the send's
+    // fresh `lc_blind` (seed lane 0 is leg A's: one key word a payment)
+    let (seed_b, blind_b, value_b) = leg_b(w, x.stamp.as_ref());
+    let bit = |b: bool| if b { Fa4::ONE } else { Fa4::ZERO };
+    // an ordinary payment publishes `τ_B` as its t1; a claim (d ≠ 0) and a vault spend publish their claim tag
+    row[SV_ORD] = bit(x.vault.is_none() && d == 0);
+    let lc = lay_leg_b(&mut row, w, &seed_b, &blind_b, value_b, x.stamp.is_none(), &leaf_commit);
+    // ⭐⭐ SC9-FEE-COMMIT: the fee block, `P([fee_a + value_b, 0…], fee_blind_of(lc_blind))` — its output is the public fee commitment
+    let fb: DigestF = to_f(&fee_blind_of(&w.lc_blind));
+    row[SV_FEEC_BLIND..SV_FEEC_BLIND + DIGEST_LANES].copy_from_slice(&fb);
+    let mut fl: DigestF = [Fa4::ZERO; DIGEST_LANES];
+    fl[0] = Fa4::from_u64(w.fee + value_b);
+    crate::pow_pq_air::lay_perm_row_flat(&mut row, SV_FEEC_BLK, pose_state(&fl, &fb));
+    Some((row, out_cms, nf, lc))
+}
+
+/// ⭐⭐ SAT-PRIV — LAY LEG B in a note-class row, as the caller says (the honest row passes [`leg_b`]'s values; a lying-prover pin
+/// passes its lie): the dummy bit, `o_b = P(spk_A, seed_b)` (leg A's spend key, read from the row's owner block), the opening, the
+/// nullifier under leg A's `nk`, the bucket split of the seed's lane 0, the cross-bind with `[dummy, blind…]` and the published
+/// `LC = P(lc_a, lc_b')`, returned. The tag blocks need the stated epoch and are laid by [`note_spend_carrier_of_row`].
+pub(crate) fn lay_leg_b(
+    row: &mut [Fa4],
+    w: &SpendValidityWitness,
+    seed_b: &Digest,
+    blind_b: &[u64; DIGEST_LANES - 1],
+    value_b: u64,
+    dummy: bool,
+    lc_a: &DigestF,
+) -> DigestF {
+    row[SV_B_DUMMY] = if dummy { Fa4::ONE } else { Fa4::ZERO };
+    let po = crate::pow_pq_air::PERM_OUT;
+    let out_of = |row: &[Fa4], blk: usize| -> DigestF { core::array::from_fn(|c| row[blk + po + c]) };
+    let spk_a: DigestF = out_of(row, SV_OWNER + OWN_SPK_BLK);
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_B_O_BLK, pose_state(&spk_a, &to_f(seed_b)));
+    let o_b = out_of(row, SV_B_O_BLK);
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_B_INNER_BLK, pose_state(&[Fa4::ZERO; DIGEST_LANES], &o_b));
+    let inner_b = out_of(row, SV_B_INNER_BLK);
+    let limbs_b = to_f(&crate::poseidon2_compress::lanes_of(&note_value_lanes(value_b)));
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_B_NOH_BLK, pose_state(&limbs_b, &inner_b));
+    // ⭐⭐ step 3: a dummy's leaf is K, keyed by its seed; a stamp's is its opening, keyed by leg A's nk ([`leg_b_nullifier`])
+    let (leaf_b, key_b): (DigestF, DigestF) = if dummy { (dummy_leaf_f(), to_f(seed_b)) } else { (out_of(row, SV_B_NOH_BLK), to_f(&w.owner.nk)) };
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_B_NFH_BLK, pose_state(&key_b, &leaf_b));
+    let nf_b = out_of(row, SV_B_NFH_BLK);
+    // (the tag blocks need the stated epoch: [`note_spend_carrier_of_row`] lays them beside leg A's)
+    fill_bucket(row, u64::from(p3_field::PrimeField32::as_canonical_u32(&Fa4::from_u64(seed_b[0]))), SV_B_BUCKET);
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_B_CB, pose_state(&leaf_b, &nf_b));
+    let cb_b = out_of(row, SV_B_CB);
+    let mut br: DigestF = [Fa4::ZERO; DIGEST_LANES];
+    br[0] = row[SV_B_DUMMY];
+    for i in 0..DIGEST_LANES - 1 {
+        br[i + 1] = Fa4::from_u64(blind_b[i]);
+    }
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_B_CB2, pose_state(&cb_b, &br));
+    let lc_b = out_of(row, SV_B_CB2);
+    // the PUBLISHED leaf commitment folds both legs: `LC = P(lc_a, lc_b')`
+    crate::pow_pq_air::lay_perm_row_flat(row, SV_LC_BLK, pose_state(lc_a, &lc_b));
+    out_of(row, SV_LC_BLK)
+}
+
+/// The flat fee a carrier is proven and verified under: a paying spend's own fee, a spend paying nothing from leg A (a stamp's
+/// payment) the protocol's. One spelling for the row and the carrier.
+#[must_use]
+pub fn flat_fee_of(fee_a: u64) -> u64 {
+    if fee_a == 0 { PROTOCOL_FEE_ATOMIC } else { fee_a }
+}
+
+/// ⭐⭐ SAT-PRIV — the PUBLIC fee commitment of a payment, both legs: leg A's fee plus leg B's value (a stamp's F, a dummy's 0), under
+/// the send's `lc_blind` — what the row's fee block outputs ([`row_fee_commitment`]). A USDm payment's is [`fee_commitment`]`(F)` and
+/// a stamp's payment's the same (A-F200: every payment commits F), each under its own blind: no viewer tells them apart.
+#[must_use]
+pub fn payment_fee_commitment(fee_a: u64, stamped: bool, lc_blind: &Digest) -> Digest {
+    fee_commitment(fee_a + if stamped { flat_fee_of(fee_a) } else { 0 }, lc_blind)
+}
+
+/// The public fee commitment a laid note-class row states (its fee block's output) — read from the row, the one spelling.
+#[must_use]
+pub fn row_fee_commitment(row: &[Fa4]) -> Option<DigestF> {
+    let o = SV_FEEC_BLK + crate::pow_pq_air::PERM_OUT;
+    // ⛔ SOUND-SPENDGATE-FREE-PERM: FOLDED like [`fee_commitment`] (lane 0 = output lanes 0 + 7), the form gate J welds. MEASURED why:
+    // read truncated here, every note-class carrier was proven against a commitment its own gate J refuses (the release prover does
+    // not check its trace), and the canon leaf's in-circuit zerocheck refused the spend carrier ("[door Committed: zerocheck] a checked
+    // lane is …", the dummy's leaf)
+    (row.len() >= note_spend_row_width()).then(|| {
+        core::array::from_fn(|c| match c {
+            0 => row[o] + row[o + FEE_CM_LANES],
+            c if c < FEE_CM_LANES => row[o + c],
+            _ => Fa4::ZERO,
+        })
+    })
 }
 
 /// [`spend_validity_row_claiming`] with the spent note's and the two outputs' extra lanes laid in their openings (all
@@ -7715,6 +8879,7 @@ fn note_spend_row_as_said(
 /// nullifier by the note's opening; on a LOCK branch (`lock`) `w.owner`'s `(ask, nk)` are the SPENDER's, the opening
 /// is the vault owner's `P(owner spk, seed)`, and the claim block lays the lock's preimage in place of `(key, d)`.
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn spend_validity_row_ext(
     w: &SpendValidityWitness,
     key: Digest,
@@ -7723,6 +8888,8 @@ fn spend_validity_row_ext(
     out_ext: &[vault_gate::NoteExt; 2],
     lock: Option<&vault_gate::LockLay>,
     vault: bool,
+    // ⭐⭐ SAT-PRIV: the asset every opening of this row is under (USDm for every class but a payment in another asset)
+    asset: [u64; 3],
 ) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF)> {
     if w.value_out.checked_add(w.fee)? != w.value_in {
         return None; // A. conservation (also enforced in-circuit)
@@ -7753,7 +8920,7 @@ fn spend_validity_row_ext(
     fill_u64_conservation_row(&mut row, w.value_out, w.out0_value, w.out1_value, U64ConsBases::at(tail + SV_TAIL_E))?;
     // B. note-opening, two rounds: leaf = P(limbs(value_in), P([USDm tag, 0], sk))
     let leaf = fill_note_open_ext(
-        &mut row, w.value_in, USDM_ASSET_TAG, in_ext, &sk,
+        &mut row, w.value_in, asset, in_ext, &sk,
         tail + SV_TAIL_IN_BLK, tail + SV_TAIL_IN_OUT, SV_NOH_BLK, SV_LEAF,
     );
     // C. nullifier: nf = compress(nk, leaf) (DB-395)
@@ -7772,7 +8939,7 @@ fn spend_validity_row_ext(
         row[base + 1..base + 1 + DIGEST_LANES].copy_from_slice(&sk_j);
         let (iblk, iout) = if j == 0 { (SV_TAIL_O0_BLK, SV_TAIL_O0_OUT) } else { (SV_TAIL_O1_BLK, SV_TAIL_O1_OUT) };
         let cm = fill_note_open_ext(
-            &mut row, *ov, USDM_ASSET_TAG, &out_ext[j], &sk_j, tail + iblk, tail + iout,
+            &mut row, *ov, asset, &out_ext[j], &sk_j, tail + iblk, tail + iout,
             base + 1 + DIGEST_LANES, base + 1 + DIGEST_LANES + crate::pow_pq_air::P2_COLS,
         );
         out_cms[j] = cm;
@@ -7817,10 +8984,12 @@ pub fn validity_public_bind_with_commit(
     leaf_commit: &DigestF,
     clue_digest: &DigestF,
     tag1: &DigestF,
+    epoch: &DigestF,
 ) -> Vec<Fa4> {
     // A carrier proven against clock 0 binds exactly the bytes this function always bound: the clock digest of 0 is
     // the zero digest that stood in the seventh slot as padding.
-    note_spend_public_bind(out_cms, nullifier, leaf_commit, clue_digest, tag1, 0)
+    // ⭐⭐ SC9-FEE-COMMIT: a class with a public fee states no fee commitment (the zero digest in its slot)
+    note_spend_public_bind(out_cms, nullifier, leaf_commit, clue_digest, tag1, 0, epoch, &[Fa4::ZERO; DIGEST_LANES])
 }
 
 /// [`validity_public_bind_with_commit`] with the VERIFIER'S CLOCK in the bind's seventh digest (spec §9.1): the
@@ -7841,6 +9010,15 @@ pub fn note_spend_public_bind(
     // Spec §9.1: the chain clock, in chain hours, the spend is proven against — the seventh digest, in the slot the
     // second padding digest held. 0 for a carrier with no vault region.
     clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: the words of the epoch the spend states (`epoch_words`), in the eighth digest (the padding
+    // digest's slot): the tag blocks read them, so a carrier proven for one epoch verifies under no other.
+    epoch: &DigestF,
+    // ⭐⭐ SOLSTICE SC9-FEE-COMMIT: the spend's public FEE COMMITMENT (gate J) — a statement value, so the transcript absorbs it
+    // (a value the residuals weld but the transcript omits could be chosen after the challenges: a claimed commitment of F
+    // over a row that paid 0). It rides lanes 1..8 of the clock digest, which states one lane and is never published, so the
+    // bind keeps its 8-digest stride and the ledger its 8-digest tuple (no work added a row); the zero digest for a class
+    // with a public fee (the bond/burn rows), whose bind is then byte-identical to before.
+    fee_cm: &DigestF,
 ) -> Vec<Fa4> {
     // ⭐⭐⭐ WITH THE CROSS-BIND, THE ROOT LEAVES THE TRANSCRIPT TOO — NOT JUST THE CONSTRAINT.
     //
@@ -7876,10 +9054,13 @@ pub fn note_spend_public_bind(
     // before; 5 digests = 40 words is refused at layout time, 8 = 64 words is 8 duplexings). Two zero digests
     // therefore close the bind (§7e took the first of the three) — absorbed by prover and verifier alike
     // (transcript, not proof bytes), never published (a peer pads its tuple list the same way).
-    b.extend_from_slice(&to_f(&clock_lanes(clock_h))); // spec §9.1: the seventh slot, the clock's hour count
-    for _ in 0..VALIDITY_BIND_PAD_DIGESTS {
-        b.extend_from_slice(&[Fa4::ZERO; DIGEST_LANES]);
-    }
+    // spec §9.1: the seventh slot, the clock's hour count in lane 0; ⭐⭐ SC9-FEE-COMMIT: its lanes 1..8 the fee commitment's
+    // FEE_CM_LANES lanes (zero for a public-fee class, so its bind is byte-identical to before)
+    let mut clock = to_f(&clock_lanes(clock_h));
+    clock[1..=FEE_CM_LANES].copy_from_slice(&fee_cm[..FEE_CM_LANES]);
+    b.extend_from_slice(&clock);
+    const _: () = assert!(VALIDITY_BIND_PAD_DIGESTS == 1, "the epoch digest takes the one padding slot");
+    b.extend_from_slice(epoch);
     b
 }
 
@@ -7944,22 +9125,44 @@ mod db351_clue_bind_pins {
         let w = mk(f);
         let (c, cms, nf, lc) = prove_spend_validity_carrier_with_commit_bytes(&w, d).expect("the honest fee-paying spend proves");
         let t1 = spend_tag1(&w);
-        let v = |fee: u64| verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, t1, fee);
+        let v = |fee: u64| verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, t1, fee, crate::whir_rec_block::fee_commitment(fee, &w.lc_blind), 0);
         assert!(v(f), "the spend paying the protocol fee verifies under it");
         let p = 0x7f00_0001u64; // KoalaBear: a single-cell weld would read F + p as F
         for other in [f - 1, f + 1, 0, f + p] {
             assert!(!v(other), "⛔ the verifier accepted a carrier under a fee it does not pay ({other})");
         }
-        let w0 = mk(0);
-        let (c0, cms0, nf0, lc0) = prove_spend_validity_carrier_with_commit_bytes(&w0, d).expect("a zero-fee spend still proves");
-        let t0 = spend_tag1(&w0);
+        // ⭐⭐ SC9-FEE-COMMIT: a FREE SEND (value moved at fee 0, the pre-§BR-14 shape) no longer proves at all — gate J's honest
+        // bound refuses it (its lying form is refused by the gate, `sc9_the_fee_is_hidden_and_a_zero_spend_mints_nothing`)
+        assert!(prove_spend_validity_carrier_with_commit_bytes(&mk(0), d).is_none(), "⛔ a free send that moves value proved");
+        // ⛔⛔ A-F200: NOR DOES A ZERO SPEND. Nothing in, nothing out, fee 0 filled a REAL slot of the part's tie, which pays its producer
+        // F for every real slot, unpaid (pads fill vacant slots since SC9-PADS). Before the fix this very calibration asserted that a zero
+        // spend verified under the flat fee; the gate's refusal of a liar's zero-spend row is `sat_priv_two_leg_…` (l12).
+        let w0 = SpendValidityWitness { value_in: 0, value_out: 0, fee: 0, out0_value: 0, out1_value: 0, ..mk(0) };
+        assert!(prove_spend_validity_carrier_with_commit_bytes(&w0, d).is_none(), "⛔ A-F200: a zero spend (it pays nothing) proved");
+    }
+
+    /// ⛔⛔ A-F197 (lane o1, 2026-12-02) — A NOTE OF EXACTLY p ATOMIC NEVER MOVES FREE. Gate J's zero-spend law read the RECOMBINED
+    /// input cell, a u64 value mod p (KoalaBear p = 0x7f00_0001 ≈ 21.3 USDm), so a note of p atomic read as 0 and proved as a "zero
+    /// spend" paying no fee while moving p; and the honest prover's own bound read the same cell, so the WALLET would have built it.
+    /// RED on 2d4d893a0 (step 1); green only when the law reads the u64 limbs. The gate's half (a liar's row, refused by the gate
+    /// alone) is `sat_priv_two_leg_payment_pays_f_from_one_leg_and_refuses_every_lie` (l1).
+    /// TWO-PARTY-REVIEWED: the carrier's own two parties — the prover a wallet calls and the verifier a node door calls — on the
+    /// carrier bytes alone; the door-level replay (a real node refusing the payment) is the node lane's rig check, owed.
+    #[test]
+    fn a_f197_a_note_of_exactly_p_atomic_never_moves_free() {
+        let p = 0x7f00_0001u64;
+        let w = SpendValidityWitness { value_in: p, value_out: p, fee: 0, out0_value: p, out1_value: 0, ..spend_witness(9) };
+        let d = test_clue_digest(9);
+        let moved = prove_spend_validity_carrier_with_commit_bytes(&w, d).is_some_and(|(c, cms, nf, lc)| {
+            verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, spend_tag1(&w), PROTOCOL_FEE_ATOMIC, crate::whir_rec_block::fee_commitment(0, &w.lc_blind), 0)
+        });
+        assert!(!moved, "⛔ A-F197: a note of exactly p atomic moved with no fee");
+        // CALIBRATION: the same note paying the fee moves (the refusal is the fee's, not the amount's)
+        let paid = SpendValidityWitness { value_in: p, value_out: p - PROTOCOL_FEE_ATOMIC, fee: PROTOCOL_FEE_ATOMIC, out0_value: p - PROTOCOL_FEE_ATOMIC, out1_value: 0, ..spend_witness(9) };
+        let (c, cms, nf, lc) = prove_spend_validity_carrier_with_commit_bytes(&paid, d).expect("the paying spend of p atomic proves");
         assert!(
-            verify_spend_validity_carrier_bytes(&c0, cms0[0], cms0[1], nf0, lc0, d, t0, 0),
-            "CALIBRATION: the zero-fee carrier is honest under its own fee — only the weld refuses it"
-        );
-        assert!(
-            !verify_spend_validity_carrier_bytes(&c0, cms0[0], cms0[1], nf0, lc0, d, t0, f),
-            "⛔ a spend that paid no fee verified under the protocol fee"
+            verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, spend_tag1(&paid), PROTOCOL_FEE_ATOMIC, crate::whir_rec_block::fee_commitment(PROTOCOL_FEE_ATOMIC, &paid.lc_blind), 0),
+            "CALIBRATION: a note of p atomic paying F verifies"
         );
     }
 
@@ -7974,17 +9177,17 @@ mod db351_clue_bind_pins {
         let d = test_clue_digest(3);
         let (carrier, cms, nf, lc) = prove_spend_validity_carrier_with_commit_bytes(&w, d).expect("the honest spend proves under its clues");
         let t1 = spend_tag1(&w);
-        assert!(verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, d, t1, 100), "CALIBRATION: the honest clues verify");
+        assert!(verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, d, t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "CALIBRATION: the honest clues verify");
         let mut moved = d;
         moved[0] ^= 1;
-        assert!(!verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, moved, t1, 100), "⛔ a spend whose clues MOVED in flight verified");
+        assert!(!verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, moved, t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ a spend whose clues MOVED in flight verified");
         let mut moved_last = d;
         moved_last[DIGEST_LANES - 1] = moved_last[DIGEST_LANES - 1].wrapping_add(1);
-        assert!(!verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, moved_last, t1, 100), "⛔ a spend whose LAST clue lane moved verified");
-        assert!(!verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), t1, 100), "⛔ a spend stripped of its clues (the all-zero digest) verified");
+        assert!(!verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, moved_last, t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ a spend whose LAST clue lane moved verified");
+        assert!(!verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ a spend stripped of its clues (the all-zero digest) verified");
         let (other, cms2, nf2, lc2) = prove_spend_validity_carrier_with_commit_bytes(&w, test_clue_digest(4)).expect("proves under other clues");
         assert_eq!((cms2, nf2, lc2), (cms, nf, lc), "the statement is the same spend");
-        assert!(!verify_spend_validity_carrier_bytes(&other, cms[0], cms[1], nf, lc, d, t1, 100), "⛔ a carrier proven under other clues verified under these");
+        assert!(!verify_spend_validity_carrier_bytes(&other, cms[0], cms[1], nf, lc, d, t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ a carrier proven under other clues verified under these");
         eprintln!("[db351] single-input carrier {} B: honest clues verify; a moved lane, a moved last lane, stripped clues and an other-clues proof are all refused", carrier.len());
     }
 
@@ -8000,42 +9203,47 @@ mod db351_clue_bind_pins {
     /// proven with a claim does not verify as an ordinary spend and vice versa.
     #[test]
     fn db329_a_published_tag1_other_than_the_proven_claim_verifies_under_no_door() {
-        let w = spend_witness(5);
+        // ⭐ V3 piece 1b: a device claim spends a note sealed in the claim's own bucket, so the fixture's note is sealed there
+        let key = lanes_of(&[0x5107, 0xde71, 3, 4]);
+        let in_claim_bucket = |w: SpendValidityWitness| SpendValidityWitness { owner: owner_with_key_word(w.owner, device_claim_key_word(key, 7)), ..w };
+        let w = in_claim_bucket(spend_witness(5));
         let d = test_clue_digest(5);
         // (a) ordinary
         let (c, cms, nf, lc) = prove_spend_validity_carrier_with_commit_bytes(&w, d).expect("the ordinary spend proves");
         let t1 = spend_tag1(&w);
-        assert_eq!(t1, crate::slot_ledger::slot_claim_native(w.lc_blind, 0), "the ordinary tag is claim(lc_blind, 0)");
-        assert!(verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, t1, 100), "CALIBRATION: the ordinary spend verifies");
+        // ⭐⭐ SAT-PRIV: an ordinary payment's t1 is its leg B's tag (the dummy's, here), under the spent note's seed key word
+        assert_eq!(t1, payment_t1(&w, None, 0), "the ordinary tag is leg B's τ_B under the spent note's seed key word");
+        assert_ne!(t1, keyed_tag(&crate::slot_ledger::slot_claim_native(w.lc_blind, 0), &w.owner.seed), "the pre-SAT-PRIV ordinary claim tag is retired");
+        assert!(verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "CALIBRATION: the ordinary spend verifies");
         // (a) claiming
-        let key = lanes_of(&[0x5107, 0xde71, 3, 4]);
         let (cc, ccms, cnf, clc, ct1) = prove_spend_validity_carrier_claiming_bytes(&w, d, key, 7).expect("the claiming spend proves");
-        assert_eq!(ct1, crate::slot_ledger::slot_claim_native(key, 7), "the claiming tag is claim(key, d) — the row and the native spelling agree");
+        assert_eq!(ct1, device_claim_tag(key, 7), "the claiming tag is claim(key, d) in its own bucket — the row and the native spelling agree");
         assert_eq!((ccms, cnf, clc), (cms, nf, lc), "the claim moves no other statement");
-        assert!(verify_spend_validity_carrier_bytes(&cc, cms[0], cms[1], nf, lc, d, ct1, 100), "CALIBRATION: the claiming spend verifies");
+        assert!(verify_spend_validity_carrier_bytes(&cc, cms[0], cms[1], nf, lc, d, ct1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "CALIBRATION: the claiming spend verifies");
         // (b) every other tag1 is refused
         let mut moved = ct1;
         moved[1] ^= 1;
-        let refusals: [(&str, crate::poseidon2_compress::Digest); 5] = [
+        let refusals: [(&str, crate::poseidon2_compress::Digest); 6] = [
             ("a moved lane", moved),
-            ("another slot of the same key", crate::slot_ledger::slot_claim_native(key, 8)),
-            ("another key's claim", crate::slot_ledger::slot_claim_native(lanes_of(&[9, 9, 9, 9]), 7)),
+            ("another slot of the same key", device_claim_tag(key, 8)),
+            ("another key's claim", device_claim_tag(lanes_of(&[9, 9, 9, 9]), 7)),
+            ("the claim hash unbucketed", crate::slot_ledger::slot_claim_native(key, 7)),
             ("a cover tag", crate::slot_ledger::cover_tag_native(key, 7)),
             ("the all-zero digest", crate::poseidon2_compress::ZERO_DIGEST),
         ];
         for (what, lie) in refusals {
-            assert!(!verify_spend_validity_carrier_bytes(&cc, cms[0], cms[1], nf, lc, d, lie, 100), "⛔ a claiming carrier verified under {what}");
-            assert!(!verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, lie, 100), "⛔ an ordinary carrier verified under {what}");
+            assert!(!verify_spend_validity_carrier_bytes(&cc, cms[0], cms[1], nf, lc, d, lie, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ a claiming carrier verified under {what}");
+            assert!(!verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, lie, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ an ordinary carrier verified under {what}");
         }
         // (c) two blindings, two tags — nothing links two sends
         let w2 = SpendValidityWitness { lc_blind: lanes_of(&[0x363, 99, 98, 97]), ..spend_witness(5) };
         assert_ne!(spend_tag1(&w2), t1, "⛔ two sends of one note published ONE ordinary tag — the tag would link them");
         // (d) one (key, d), one tag — whatever the note
-        let (_c3, _cms3, _nf3, _lc3, ct3) = prove_spend_validity_carrier_claiming_bytes(&spend_witness(6), d, key, 7).expect("proves");
+        let (_c3, _cms3, _nf3, _lc3, ct3) = prove_spend_validity_carrier_claiming_bytes(&in_claim_bucket(spend_witness(6)), d, key, 7).expect("proves");
         assert_eq!(ct3, ct1, "two claims of one (key, d) publish ONE tag — the spent set refuses the second");
         // (e) the claim is a statement: a claiming carrier is not an ordinary one, nor the reverse
-        assert!(!verify_spend_validity_carrier_bytes(&cc, cms[0], cms[1], nf, lc, d, t1, 100), "⛔ a claiming carrier verified as ordinary");
-        assert!(!verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, ct1, 100), "⛔ an ordinary carrier verified as claiming");
+        assert!(!verify_spend_validity_carrier_bytes(&cc, cms[0], cms[1], nf, lc, d, t1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ a claiming carrier verified as ordinary");
+        assert!(!verify_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, d, ct1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0), "⛔ an ordinary carrier verified as claiming");
         eprintln!("[db329] ordinary + claiming carriers verify; 5 lies × 2 carriers and 2 cross-class presentations refused");
     }
 
@@ -8045,12 +9253,15 @@ mod db351_clue_bind_pins {
     #[test]
     fn db329_a_forged_claim_in_a_self_consistent_transcript_is_refused_by_the_weld() {
         use p3_field::PrimeField64;
-        let w = spend_witness(7);
+        // ⭐ V3 piece 1b: the claim spends a note sealed in its own bucket (the honest row lays nothing otherwise)
+        let w = SpendValidityWitness { owner: owner_with_key_word(spend_witness(7).owner, device_claim_key_word(lanes_of(&[1, 2, 3, 4]), 2)), ..spend_witness(7) };
         let d = test_clue_digest(7);
         // the PRODUCTION row (the note class lays the vault region, spec §9.1): the forged carrier has the shape the
         // production verifier takes, so its refusal below is the claim weld's and not a width mismatch
         let (row, out_cms, nf, lc) = note_spend_row(&w, &NoteSpendExtras::plain(0), lanes_of(&[1, 2, 3, 4]), 2).expect("lays");
-        let lie: Digest = crate::slot_ledger::slot_claim_native(lanes_of(&[5, 6, 7, 8]), 2);
+        // the lie keeps the honest lane 0 (the spent note's bucket), so what refuses it is the weld of lanes 1..7
+        let mut lie: Digest = crate::slot_ledger::slot_claim_native(lanes_of(&[5, 6, 7, 8]), 2);
+        lie[0] = device_claim_tag(lanes_of(&[1, 2, 3, 4]), 2)[0]; // ⭐ U1: the honest device claim's key word
         let lie_f = to_f(&lie);
         let ea = |v: DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| v[i].into()) };
         let (o0, o1, nfe, lce, liee) = (ea(out_cms[0]), ea(out_cms[1]), ea(nf), ea(lc), ea(lie_f));
@@ -8063,15 +9274,17 @@ mod db351_clue_bind_pins {
                 out0_cm: o0,
                 out1_cm: o1,
                 nullifier: nfe,
+                epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
                 bond_amount: None,
                 fee_amount: Some(fee_limbs(w.fee)), // §BR-14
+                payment: None,
                 tag1: Some(liee),
                 vault: Some(clock_const(0)),
             },
-            &validity_public_bind_with_commit(&out_cms, &nf, &lc, &to_f(&d), &lie_f),
+            &validity_public_bind_with_commit(&out_cms, &nf, &lc, &to_f(&d), &lie_f, &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0))),
         );
         let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
-        let passes = forged.is_some_and(|b| verify_spend_validity_carrier_bytes(&b, u(out_cms[0]), u(out_cms[1]), u(nf), u(lc), d, lie, 100));
+        let passes = forged.is_some_and(|b| verify_spend_validity_carrier_bytes(&b, u(out_cms[0]), u(out_cms[1]), u(nf), u(lc), d, lie, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0));
         assert!(!passes, "⛔⛔ a spend published a claim its witness never proved — the claim law is not welded");
     }
 
@@ -8178,12 +9391,71 @@ pub fn prove_note_spend_bytes(
     claim_key: Digest,
     claim_d: u64,
 ) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
-    use p3_field::PrimeField64;
     // The commitment is READ FROM THE ROW's outer cross-bind block — one spelling of `P(P(leaf, nf), lc_blind)`
     // (a second, native spelling here is how the 2026-09 `row[5 + c]` lane bug happened). The claim tag likewise.
     let (row, out_cms, nf, commit) = note_spend_row(w, x, claim_key, claim_d)?;
-    let clock_h = x.clock_h;
-    let tag1_f: DigestF = vault_gate::published_claim_tag(&row, spend_validity_row_width(), SV_TAIL + SV_TAIL_IN_BLK);
+    note_spend_carrier_of_row(row, out_cms, nf, commit, w.fee, x.epoch, x.clock_h, clue_digest, None)
+}
+
+/// ⭐⭐ DUMMY-NATIVE (lane o1, 2026-12-02) — a note spend's PUBLIC outputs with NO PROOF: `(out0, out1)`, the epoch tag over its
+/// nullifier, its leaf commitment and its `tag1`, exactly as [`prove_note_spend_bytes`] returns them, read from the SAME row by the
+/// SAME steps in the same order (`note_spend_row`, then `lay_note_tags`, then `published_t1`): one spelling, the prover's, never a
+/// second native one (the 2026-09 `row[5 + c]` lane bug). MEASURED why: the SAT-PRIV dummy's statement and fold tags were reachable
+/// only through its proofs, so the first door that READ them (a node's first own-block graft, under its runtime lock) proved the
+/// dummy's spend and leaf there: run 38's rigs held the lock 160-656 s and every RPC on the node (the faucet included) timed out.
+/// Pinned against the proven tuple (`usdm_agg::tree_ssa` dummy pins). Work: one witness row, no proof.
+pub fn note_spend_publics(
+    w: &SpendValidityWitness,
+    x: &NoteSpendExtras,
+    claim_key: Digest,
+    claim_d: u64,
+) -> Option<([Digest; 2], Digest, Digest, Digest)> {
+    use p3_field::PrimeField64;
+    let (mut row, out_cms, nf, commit) = note_spend_row(w, x, claim_key, claim_d)?;
+    let tag = lay_note_tags(&mut row, &nf, x.epoch);
+    let tag1_f: DigestF = published_t1(&row);
+    let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
+    Some(([u(out_cms[0]), u(out_cms[1])], u(tag), u(commit), u(tag1_f)))
+}
+
+/// ⭐ B4 + ⭐⭐ SAT-PRIV — LAY A ROW'S EPOCH TAGS for epoch `e`, the one spelling the prover's tail and every pin use: leg A's published
+/// tag over its private `nf` (returned) and, on a note-class row, leg B's `τ_B` over its own nullifier (its bucket split was laid with
+/// leg B). A row whose tags are not laid has no valid tag blocks: the gate refuses it.
+pub(crate) fn lay_note_tags(row: &mut [Fa4], nf: &DigestF, e: u64) -> DigestF {
+    let words = epoch_words(e);
+    let tag = fill_epoch_tag(row, nf, SV_TG_H, SV_TG_L, &words, (SV_OWNER + OWN_SEED, SV_BUCKET));
+    if row.len() >= note_spend_row_width() {
+        let nf_b: DigestF = core::array::from_fn(|c| row[SV_B_NFH_BLK + crate::pow_pq_air::PERM_OUT + c]);
+        let (h, l) = epoch_halves(&words);
+        let k = fill_pose_round(row, &nf_b, &to_f(&h), SV_B_TG_H, SV_B_TG_L);
+        crate::pow_pq_air::lay_perm_row_flat(row, SV_B_TG_L, pose_state(&k, &to_f(&l)));
+    }
+    tag
+}
+
+/// The note-class prover's TAIL over a laid row: the epoch tag, the published claim tag (both read from the row), the
+/// production gate, the bind and the blinded proof. [`prove_note_spend_bytes`] calls it on the honest row; a lying-prover pin
+/// calls it on a row laid as a liar says ([`note_spend_row_as_said`]), so the forged carrier takes exactly the production
+/// path and its refusal is the gate's. Returns `(carrier, out_cms, epoch tag, leaf_commit, tag1)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn note_spend_carrier_of_row(
+    mut row: Vec<Fa4>,
+    out_cms: [DigestF; 2],
+    nf: DigestF,
+    commit: DigestF,
+    fee: u64,
+    epoch: u64,
+    clock_h: u64,
+    clue_digest: Digest,
+    publish_tag1: Option<Digest>,
+) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
+    use p3_field::PrimeField64;
+    // ⭐ B4: the public tag over the private nf and the stated epoch's words
+    let words = epoch_words(epoch);
+    let tag = lay_note_tags(&mut row, &nf, epoch);
+    // the row's own reading (τ_B on an ordinary payment, the claim tag otherwise), or (a lying-prover pin only) the tag the liar
+    // chooses to publish
+    let tag1_f: DigestF = publish_tag1.map_or_else(|| published_t1(&row), |t| to_f(&t));
     let tag1_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| tag1_f[i].into());
     let clue_f: DigestF = to_f(&clue_digest);
     // Full width INCLUDING the 12-column commitment block, replicated exactly as the plain prover does.
@@ -8195,16 +9467,31 @@ pub fn prove_note_spend_bytes(
         core::array::from_fn(|i| out_cms[0][i].into());
     let o1_ea: [Ea4; DIGEST_LANES] =
         core::array::from_fn(|i| out_cms[1][i].into());
-    let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| nf[i].into());
+    let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| tag[i].into());
+    let words_f = to_f(&words);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| words_f[i].into());
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| commit[i].into());
+    // ⭐⭐ SC9-FEE-COMMIT: the public fee commitment read from the row's own fee block (one spelling), and the flat fee the
+    // verifier welds it against: a paying spend's own fee, otherwise the protocol's ([`flat_fee_of`]). The honest-prover bound
+    // (gate J is the dishonest one): a leg A paying nothing pays from a STAMP — there is no zero spend (A-F200), whatever its value
+    // (a note of p atomic read as 0 was the same hole: A-F197)
+    let flat = flat_fee_of(fee);
+    let stamped = row.len() >= note_spend_row_width() && row[SV_B_DUMMY] == Fa4::ZERO;
+    if fee == 0 && !stamped {
+        return None;
+    }
+    let fee_cm = row_fee_commitment(&row)?;
+    let fc_ea = PaymentClass::new(core::array::from_fn(|i| fee_cm[i].into()), flat);
     let make = move |g: Ea4| SpendValidityGate {
         leaf_commit: lc_ea,
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
         nullifier: nf_ea,
+        epoch: ep_ea,
         bond_amount: None,
-        fee_amount: Some(fee_limbs(w.fee)), // §BR-14
+        fee_amount: None, // ⭐⭐ SC9-FEE-COMMIT: the fee is the hidden commitment's (gate J), never a public weld
+        payment: Some(fc_ea),
         tag1: Some(tag1_ea),
         vault: Some(clock_const(clock_h)), // spec §9.1: the note class lays the vault region, vault or not
     };
@@ -8234,10 +9521,10 @@ pub fn prove_note_spend_bytes(
     let carrier = crate::committed_air::prove_air_blinded_bytes(
         cols,
         make,
-        &note_spend_public_bind(&out_cms, &nf, &commit, &clue_f, &tag1_f, clock_h),
+        &note_spend_public_bind(&out_cms, &tag, &commit, &clue_f, &tag1_f, clock_h, &words_f, &fee_cm),
     )?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
-    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit), u(tag1_f)))
+    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(tag), u(commit), u(tag1_f)))
 }
 
 /// Verify a full spend-validity carrier binds to the PUBLIC frontier `root` AND to the two output
@@ -8257,10 +9544,15 @@ pub fn verify_spend_validity_carrier_bytes(
     // DB-329 §7e: the claim tag the tx publishes (`PqTx.nullifiers[1]`); the carrier proves it is the claim of a key
     // under the spender's witness, and the spent SET refuses it twice.
     tag1: Digest,
-    // §BR-14: the fee this spend must pay — the node passes [`PROTOCOL_FEE_ATOMIC`]; any other fee fails the weld.
+    // §BR-14: the flat fee this spend must pay — the node passes [`PROTOCOL_FEE_ATOMIC`]; gate J refuses any other (A-F200: a
+    // zero spend's 0 too)
     fee: u64,
+    // ⭐⭐ SC9-FEE-COMMIT: the spend's public fee commitment (gate J proves it commits `fee`)
+    fee_cm: Digest,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
-    verify_note_spend_bytes(bytes, out0_cm, out1_cm, nullifier, leaf_commit, clue_digest, tag1, fee, 0)
+    verify_note_spend_bytes(bytes, out0_cm, out1_cm, nullifier, leaf_commit, clue_digest, tag1, fee, fee_cm, 0, epoch)
 }
 
 /// ⭐ THE NOTE-CLASS SPEND'S ONE VERIFIER (spec §9.1): [`verify_spend_validity_carrier_bytes`] under the chain clock
@@ -8277,12 +9569,23 @@ pub fn verify_note_spend_bytes(
     leaf_commit: Digest,
     clue_digest: Digest,
     tag1: Digest,
+    // §BR-14: the flat fee (the node passes [`PROTOCOL_FEE_ATOMIC`])
     fee: u64,
+    // ⭐⭐ SC9-FEE-COMMIT: the spend's public FEE COMMITMENT (the tree form carries it; a holder of the opening checks it opens
+    // to F, `fee_commitment`): gate J proves it commits `fee` (every payment pays F: A-F200), and the transcript binds it
+    fee_cm: Digest,
     clock_h: u64,
+    // ⭐ B4: the epoch the spend states (its words ride the bind; the tag blocks read them)
+    epoch: u64,
 ) -> bool {
     // ⛔ No `root`, no `depth` (2026-09-30): the carrier has ONE constant shape; the Merkle path it used to carry
     // constrained nothing (§BY) and is deleted at source.
     if bytes.is_empty() {
+        return false;
+    }
+    // an absent wire field decodes as zero, and zero is no commitment the fee block outputs (a Poseidon output); and the
+    // commitment's last lane is zero by definition (`FEE_CM_LANES`), so a second spelling with it set is refused
+    if fee_cm == crate::poseidon2_compress::ZERO_DIGEST || fee_cm[FEE_CM_LANES..].iter().any(|x| *x != 0) {
         return false;
     }
     // ⛔⛔⛔ AN ALL-ZERO CROSS-BIND IS REFUSED. Dropping the `Option` makes "no binding" unrepresentable in
@@ -8306,18 +9609,28 @@ pub fn verify_note_spend_bytes(
     let o0_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| o0[i].into());
     let o1_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| o1[i].into());
     let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| nfv[i].into());
+    let words_f = to_f(&epoch_words(epoch));
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| words_f[i].into());
     let lc_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(leaf_commit[c]));
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| lc_f[i].into());
     let tag1_f: DigestF = to_f(&tag1);
     let tag1_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| tag1_f[i].into());
+    // ⭐⭐ SAT-PRIV: no flat fee of 0 is a verifier's (every spend that moves value pays F; a zero flat would make every spend free)
+    if fee == 0 {
+        return false;
+    }
+    let fc_f: DigestF = to_f(&fee_cm);
+    let fc_ea = PaymentClass::new(core::array::from_fn(|i| fc_f[i].into()), fee);
     let make = move |g: Ea4| SpendValidityGate {
         leaf_commit: lc_ea,
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
         nullifier: nf_ea,
+        epoch: ep_ea,
         bond_amount: None,
-        fee_amount: Some(fee_limbs(fee)), // §BR-14
+        fee_amount: None, // ⭐⭐ SC9-FEE-COMMIT: gate J's hidden fee, never a public weld
+        payment: Some(fc_ea),
         tag1: Some(tag1_ea),
         vault: Some(clock_const(clock_h)), // spec §9.1
     };
@@ -8325,7 +9638,7 @@ pub fn verify_note_spend_bytes(
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &note_spend_public_bind(&[o0, o1], &nfv, &lc_f, &to_f(&clue_digest), &tag1_f, clock_h),
+        &note_spend_public_bind(&[o0, o1], &nfv, &lc_f, &to_f(&clue_digest), &tag1_f, clock_h, &words_f, &fc_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, note_spend_row_width()),
     )
 }
@@ -8765,6 +10078,8 @@ pub fn bond_validity_public_bind_with_commit(
     nullifier: &DigestF,
     bond_amount: u64,
     leaf_commit: &DigestF,
+    // ⭐ B4: the stated epoch's words (inside the bind's padded stride)
+    epoch: &DigestF,
 ) -> Vec<Fa4> {
     // Cross-bind ALWAYS present, so the `None` arm (which bound the fixed-capacity ROOT) is gone with it.
     // The root does not enter the bind because it constrains nothing: a bond's membership is proven by the
@@ -8780,6 +10095,7 @@ pub fn bond_validity_public_bind_with_commit(
     // the settlement aggregate's `chain_stride_is_exact` admits only tuple widths in 8·2^k — so the tuple is padded
     // to 64 values with zeros that BOTH sides absorb (the carrier's transcript here, the peer's `rows_digest` there):
     // bound cells, not free ones. Cons: +28 absorbed elements per welded carrier (four duplexings), zero proof bytes.
+    b.extend_from_slice(epoch);
     b.resize(1 + BOND_BIND_TUPLE_VALS, Fa4::ZERO);
     b
 }
@@ -8797,6 +10113,8 @@ pub const BOND_BIND_TUPLE_VALS: usize = 64;
 pub fn prove_bond_validity_carrier_with_commit_bytes(
     w: &SpendValidityWitness,
     bond_amount: u64,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest)> {
     use p3_field::PrimeField64;
     if w.out0_value != bond_amount {
@@ -8804,13 +10122,17 @@ pub fn prove_bond_validity_carrier_with_commit_bytes(
     }
     // The commitment is read from the row's outer cross-bind block (DB-363: `P(P(leaf, nf), lc_blind)`) — one
     // spelling, shared with the plain spend prover.
-    let (row, out_cms, nf, commit) = spend_validity_row(w)?;
+    let (mut row, out_cms, nf, commit) = spend_validity_row(w)?;
+    let words = epoch_words(epoch);
+    let words_f = to_f(&words);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| words_f[i].into());
+    let tag = fill_epoch_tag(&mut row, &nf, SV_TG_H, SV_TG_L, &words, (SV_OWNER + OWN_SEED, SV_BUCKET));
     let cols: Vec<Vec<Fa4>> = (0..row.len()).map(|col| vec![row[col]; LIGHT_CARRIER_ROWS]).collect();
     let o0_ea: [Ea4; DIGEST_LANES] =
         core::array::from_fn(|i| out_cms[0][i].into());
     let o1_ea: [Ea4; DIGEST_LANES] =
         core::array::from_fn(|i| out_cms[1][i].into());
-    let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| nf[i].into());
+    let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| tag[i].into());
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| commit[i].into());
     let bond_ea = bond_limbs(bond_amount);
     let make = move |g: Ea4| SpendValidityGate {
@@ -8819,18 +10141,20 @@ pub fn prove_bond_validity_carrier_with_commit_bytes(
         out0_cm: o0_ea,
         out1_cm: o1_ea,
         nullifier: nf_ea,
+        epoch: ep_ea,
         bond_amount: Some(bond_ea),
         fee_amount: Some(fee_limbs(w.fee)), // §BR-14
+        payment: None,
         tag1: None, // the bond class publishes no claim (DB-329 §7e)
         vault: None, // and lays no vault region (spec §9.1)
     };
     let carrier = crate::committed_air::prove_air_blinded_bytes(
         cols,
         make,
-        &bond_validity_public_bind_with_commit(&out_cms, &nf, bond_amount, &commit),
+        &bond_validity_public_bind_with_commit(&out_cms, &tag, bond_amount, &commit, &words_f),
     )?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
-    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit)))
+    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(tag), u(commit)))
 }
 
 /// Verify a bond carrier whose membership comes from the accumulator. `leaf_commit: Some(c)` requires the
@@ -8847,6 +10171,8 @@ pub fn verify_bond_validity_carrier_with_commit_bytes(
     leaf_commit: Digest,
     // §BR-14: the fee the bond/stake/burn spend must pay (the node passes [`PROTOCOL_FEE_ATOMIC`]).
     fee: u64,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
     // ⛔ No `root`, no `depth` (2026-09-30): the bond carrier is the spend row with the weld — ONE constant shape.
     // (DB-75 had already measured the depth-0 shape honest; the path and its parameters are now deleted at source.)
@@ -8869,6 +10195,9 @@ pub fn verify_bond_validity_carrier_with_commit_bytes(
     let o0_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| o0[i].into());
     let o1_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| o1[i].into());
     let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| nfv[i].into());
+    let words = epoch_words(epoch);
+    let words_f = to_f(&words);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| words_f[i].into());
     let lc_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(leaf_commit[c]));
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| lc_f[i].into());
     let bond_ea = bond_limbs(bond_amount);
@@ -8878,15 +10207,17 @@ pub fn verify_bond_validity_carrier_with_commit_bytes(
         out0_cm: o0_ea,
         out1_cm: o1_ea,
         nullifier: nf_ea,
+        epoch: ep_ea,
         bond_amount: Some(bond_ea),
         fee_amount: Some(fee_limbs(fee)), // §BR-14
+        payment: None,
         tag1: None, // the bond class publishes no claim (DB-329 §7e)
         vault: None, // and lays no vault region (spec §9.1)
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &bond_validity_public_bind_with_commit(&[o0, o1], &nfv, bond_amount, &lc_f),
+        &bond_validity_public_bind_with_commit(&[o0, o1], &nfv, bond_amount, &lc_f, &words_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, spend_validity_row_width()),
     )
 }
@@ -8972,13 +10303,14 @@ impl crate::air_zerocheck::AirConstraint for BurnValidityCommittedGate {
 }
 
 /// Transcript bind: domain ‖ out0 ‖ out1 ‖ nullifier ‖ leaf commitment ‖ burn commitment. No amount anywhere.
-fn burn_validity_committed_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, burn_commit: &DigestF) -> Vec<Fa4> {
+fn burn_validity_committed_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, burn_commit: &DigestF, epoch: &DigestF) -> Vec<Fa4> {
     let mut b = vec![Fa4::from_u64(BURN_VALIDITY_COMMITTED_DOMAIN)];
     b.extend_from_slice(&out_cms[0]);
     b.extend_from_slice(&out_cms[1]);
     b.extend_from_slice(nullifier);
     b.extend_from_slice(leaf_commit);
     b.extend_from_slice(burn_commit);
+    b.extend_from_slice(epoch); // ⭐ B4: the stated epoch's words
     b
 }
 
@@ -8987,9 +10319,13 @@ fn burn_validity_committed_public_bind(out_cms: &[DigestF; 2], nullifier: &Diges
 /// Returns `(carrier, [out0_cm, out1_cm], nullifier, leaf_commit, burn_commit)`.
 #[must_use]
 #[allow(clippy::type_complexity)]
-pub fn prove_burn_validity_committed_bytes(w: &SpendValidityWitness, b_blind: &Digest) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
+pub fn prove_burn_validity_committed_bytes(w: &SpendValidityWitness, b_blind: &Digest, epoch: u64) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
     use p3_field::PrimeField64;
-    let (row, out_cms, nf, commit) = spend_validity_row(w)?;
+    let (mut row, out_cms, nf, commit) = spend_validity_row(w)?;
+    let words = epoch_words(epoch);
+    let words_f = to_f(&words);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| words_f[i].into());
+    let tag = fill_epoch_tag(&mut row, &nf, SV_TG_H, SV_TG_L, &words, (SV_OWNER + OWN_SEED, SV_BUCKET));
     let mut cols: Vec<Vec<Fa4>> = (0..row.len()).map(|col| vec![row[col]; LIGHT_CARRIER_ROWS]).collect();
     while cols.len() < BVC_WIDTH {
         cols.push(vec![Fa4::ZERO; LIGHT_CARRIER_ROWS]);
@@ -9010,15 +10346,15 @@ pub fn prove_burn_validity_committed_bytes(w: &SpendValidityWitness, b_blind: &D
     }
     let bc_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(bc[c]));
     let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
-    let (o0, o1, nfe, lce, bce) = (ea(&out_cms[0]), ea(&out_cms[1]), ea(&nf), ea(&commit), ea(&bc_f));
+    let (o0, o1, nfe, lce, bce) = (ea(&out_cms[0]), ea(&out_cms[1]), ea(&tag), ea(&commit), ea(&bc_f));
     let fee = fee_limbs(w.fee);
     let make = move |g: Ea4| BurnValidityCommittedGate {
-        inner: SpendValidityGate { leaf_commit: lce, gamma: g, out0_cm: o0, out1_cm: o1, nullifier: nfe, bond_amount: None, fee_amount: Some(fee), tag1: None, vault: None },
+        inner: SpendValidityGate { leaf_commit: lce, gamma: g, out0_cm: o0, out1_cm: o1, nullifier: nfe, epoch: ep_ea, bond_amount: None, fee_amount: Some(fee), payment: None, tag1: None, vault: None },
         burn_commit: bce,
     };
-    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &burn_validity_committed_public_bind(&out_cms, &nf, &commit, &bc_f))?;
+    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &burn_validity_committed_public_bind(&out_cms, &tag, &commit, &bc_f, &words_f))?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
-    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit), bc))
+    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(tag), u(commit), bc))
 }
 
 /// ⭐ B15 — VERIFY a committed burn against the public `(out0, out1, nullifier, leaf_commit, burn_commit)` and the protocol's
@@ -9032,6 +10368,8 @@ pub fn verify_burn_validity_committed_bytes(
     leaf_commit: Digest,
     burn_commit: Digest,
     fee: u64,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
     if bytes.is_empty() || leaf_commit == crate::poseidon2_compress::ZERO_DIGEST {
         return false;
@@ -9041,14 +10379,17 @@ pub fn verify_burn_validity_committed_bytes(
     let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
     let (o0e, o1e, nfe, lce, bce) = (ea(&o0), ea(&o1), ea(&nfv), ea(&lcf), ea(&bcf));
     let fl = fee_limbs(fee);
+    let words = epoch_words(epoch);
+    let words_f = to_f(&words);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| words_f[i].into());
     let make = move |g: Ea4| BurnValidityCommittedGate {
-        inner: SpendValidityGate { leaf_commit: lce, gamma: g, out0_cm: o0e, out1_cm: o1e, nullifier: nfe, bond_amount: None, fee_amount: Some(fl), tag1: None, vault: None },
+        inner: SpendValidityGate { leaf_commit: lce, gamma: g, out0_cm: o0e, out1_cm: o1e, nullifier: nfe, epoch: ep_ea, bond_amount: None, fee_amount: Some(fl), payment: None, tag1: None, vault: None },
         burn_commit: bce,
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &burn_validity_committed_public_bind(&[o0, o1], &nfv, &lcf, &bcf),
+        &burn_validity_committed_public_bind(&[o0, o1], &nfv, &lcf, &bcf, &words_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, BVC_WIDTH),
     )
 }
@@ -9080,9 +10421,9 @@ mod burn_validity_committed_tests {
         let burn = 4_000_000_000u64;
         let blind = crate::poseidon2_compress::lanes_of(&[0xB15, 9, 9, 9]);
         let w = witness(burn);
-        let (bytes, cms, nf, lc, bc) = prove_burn_validity_committed_bytes(&w, &blind).expect("the honest burn proves");
+        let (bytes, cms, nf, lc, bc) = prove_burn_validity_committed_bytes(&w, &blind, 0).expect("the honest burn proves");
         assert_eq!(bc, crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(burn), blind), "the burn commits the solvency carrier's shape");
-        let v = |bytes: &[u8], o0: Digest, bc: Digest| verify_burn_validity_committed_bytes(bytes, o0, cms[1], nf, lc, bc, PROTOCOL_FEE_ATOMIC);
+        let v = |bytes: &[u8], o0: Digest, bc: Digest| verify_burn_validity_committed_bytes(bytes, o0, cms[1], nf, lc, bc, PROTOCOL_FEE_ATOMIC, 0);
         assert!(v(&bytes, cms[0], bc), "the honest committed burn verifies");
         let other_amount = crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(burn + 1), blind);
         assert!(!v(&bytes, cms[0], other_amount), "⛔ B15: the burn verified against a commitment to another amount");
@@ -9093,7 +10434,7 @@ mod burn_validity_committed_tests {
         let mid = flipped.len() / 2;
         flipped[mid] ^= 1;
         assert!(!v(&flipped, cms[0], bc), "⛔ B15: a flipped carrier byte verified");
-        assert!(!verify_burn_validity_committed_bytes(&bytes, cms[0], cms[1], nf, lc, bc, PROTOCOL_FEE_ATOMIC + 1), "⛔ B15: the burn verified at another fee");
+        assert!(!verify_burn_validity_committed_bytes(&bytes, cms[0], cms[1], nf, lc, bc, PROTOCOL_FEE_ATOMIC + 1, 0), "⛔ B15: the burn verified at another fee");
     }
 
     /// B15 — the gate passes the three censuses (degree, free witness, decorative block) over its honest trace.
@@ -9123,7 +10464,7 @@ mod burn_validity_committed_tests {
         let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
         let bc_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(bc[c]));
         let g = BurnValidityCommittedGate {
-            inner: SpendValidityGate { leaf_commit: ea(&commit), gamma: Ea4::from(Fa4::from_u64(0xB15)), out0_cm: ea(&out_cms[0]), out1_cm: ea(&out_cms[1]), nullifier: ea(&nf), bond_amount: None, fee_amount: Some(fee_limbs(w.fee)), tag1: None, vault: None },
+            inner: SpendValidityGate { leaf_commit: ea(&commit), gamma: Ea4::from(Fa4::from_u64(0xB15)), out0_cm: ea(&out_cms[0]), out1_cm: ea(&out_cms[1]), nullifier: ea(&nf), epoch: [Ea4::ZERO; 8], bond_amount: None, fee_amount: Some(fee_limbs(w.fee)), payment: None, tag1: None, vault: None },
             burn_commit: ea(&bc_f),
         };
         let nvars = cols[0].len().trailing_zeros() as usize;
@@ -9217,15 +10558,20 @@ pub struct StakeWitness {
     pub out0_staked: bool,
     pub out1_opening: Digest,
     pub reward_blind: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (its carrier's end opens it).
+    pub tag_epoch: u64,
 }
 
 /// What a stake carrier states, and the two private values its builder needs (the reward and the second output).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StakeOutputs {
     pub out_cms: [Digest; 2],
+    /// ⭐ B4: the spend's epoch tag (the slot the nullifier held)
     pub nullifier: Digest,
     pub leaf_commit: Digest,
     pub reward_commit: Digest,
+    /// ⭐ B4: the epoch the spend states (named apart from the stake's own epochs `e0` / `e_now`)
+    pub tag_epoch: u64,
     pub reward: u64,
     pub out1_value: u64,
 }
@@ -9263,7 +10609,11 @@ const ST_SLACKBITS: usize = ST_REMBITS + STAKE_REM_BITS;
 /// ⛔ DB-395 — the input note's OWNER block, at the row's end.
 const ST_OWNER: usize = ST_SLACKBITS + STAKE_REM_BITS;
 /// The stake row's width.
-pub const STAKE_ROW_WIDTH: usize = ST_OWNER + OWNER_BLK_WIDTH;
+pub const STAKE_ROW_WIDTH: usize = ST_BUCKET + BUCKET_COLS;
+/// ⭐ PERFECT-CHAIN B4 — the stake row's epoch-tag blocks ([`push_epoch_tag`]), after its owner block.
+const ST_TG_H: usize = ST_OWNER + OWNER_BLK_WIDTH;
+const ST_TG_L: usize = ST_TG_H + crate::pow_pq_air::P2_COLS;
+const ST_BUCKET: usize = ST_TG_L + crate::pow_pq_air::P2_COLS;
 
 /// `D`'s three 8-bit limbs.
 const STAKE_D8: [u64; 3] = [STAKE_REWARD_DEN & 0xff, (STAKE_REWARD_DEN >> 8) & 0xff, (STAKE_REWARD_DEN >> 16) & 0xff];
@@ -9275,7 +10625,10 @@ pub struct StakeGate {
     pub gamma: Ea4,
     pub out0_cm: [Ea4; DIGEST_LANES],
     pub out1_cm: [Ea4; DIGEST_LANES],
+    /// ⭐ B4: the spend's PUBLIC epoch tag (`nf` is private)
     pub nullifier: [Ea4; DIGEST_LANES],
+    /// ⭐ B4: the PUBLIC words of the epoch the spend states ([`epoch_words`])
+    pub epoch: [Ea4; DIGEST_LANES],
     pub leaf_commit: [Ea4; DIGEST_LANES],
     pub reward_commit: [Ea4; DIGEST_LANES],
     pub e_now: u64,
@@ -9349,11 +10702,10 @@ impl StakeGate {
         push_note_open(&mut rs, local, ta.out, &tag_in, &sk, ST_IN_IBLK, ST_IN_IOUT, ST_IN_OBLK, ST_LEAF);
         let leaf = |c: usize| local[ST_LEAF + c];
         push_pose_round(&mut rs, local, &nk, &leaf, ST_NF_BLK, ST_NF);
-        for c in 0..DIGEST_LANES {
-            rs.push(local[ST_NF + c] - self.nullifier[c]);
-        }
-        let nfp = |c: usize| self.nullifier[c];
-        push_pose_round(&mut rs, local, &leaf, &nfp, ST_CB, ST_CB2);
+        // ⭐ B4: the public tag `P(P(nf, H), L)` over the PRIVATE nf and the public epoch words; the cross-bind reads nf
+        let nf = |c: usize| local[ST_NF + c];
+        push_epoch_tag(&mut rs, local, &nf, ST_TG_H, ST_TG_L, &self.epoch, &self.nullifier, (ST_OWNER + OWN_SEED, ST_BUCKET));
+        push_pose_round(&mut rs, local, &leaf, &nf, ST_CB, ST_CB2);
         crate::pow_pq_air::push_perm_residuals(local, ST_CB2, &mut rs);
         for c in 0..DIGEST_LANES {
             rs.push(local[ST_CB2 + DIGEST_LANES + c] - local[ST_BLIND + c]);
@@ -9493,8 +10845,10 @@ fn stake_row(w: &StakeWitness, e_now: u64, rate_bps: u64, hostile_e0: Option<u64
     fill_u64_conservation_row(&mut row, total, w.out0_value, out1_value, te)?;
     let tag_in = if w.in_staked { stake_tag(e0) } else { USDM_ASSET_TAG };
     let leaf = fill_note_open(&mut row, w.value_in, tag_in, &sk, ST_IN_IBLK, ST_IN_IOUT, ST_IN_OBLK, ST_LEAF);
-    let nf = fill_pose_round(&mut row, &nk, &leaf, ST_NF_BLK, ST_NF);
-    let inner = fill_pose_round(&mut row, &leaf, &nf, ST_CB, ST_CB2);
+    let nf_private = fill_pose_round(&mut row, &nk, &leaf, ST_NF_BLK, ST_NF);
+    // ⭐ B4: what the statement publishes is the epoch tag; the private nf feeds the cross-bind below
+    let nf = fill_epoch_tag(&mut row, &nf_private, ST_TG_H, ST_TG_L, &epoch_words(w.tag_epoch), (ST_OWNER + OWN_SEED, ST_BUCKET));
+    let inner = fill_pose_round(&mut row, &leaf, &nf_private, ST_CB, ST_CB2); // ⭐ B4: the cross-bind reads the private nf
     let blind: DigestF = to_f(&w.lc_blind);
     row[ST_BLIND..ST_BLIND + DIGEST_LANES].copy_from_slice(&blind);
     crate::pow_pq_air::lay_perm_row_flat(&mut row, ST_CB2, pose_state(&inner, &blind));
@@ -9563,6 +10917,7 @@ fn stake_row(w: &StakeWitness, e_now: u64, rate_bps: u64, hostile_e0: Option<u64
             nullifier: u(&nf),
             leaf_commit: u(&leaf_commit),
             reward_commit: u(&dr),
+            tag_epoch: w.tag_epoch,
             reward,
             out1_value,
         },
@@ -9577,17 +10932,20 @@ fn stake_public_bind(o: &StakeOutputs, e_now: u64, rate_bps: u64) -> Vec<Fa4> {
     }
     b.push(Fa4::from_u64(e_now));
     b.push(Fa4::from_u64(rate_bps));
+    b.extend(epoch_words(o.tag_epoch).iter().map(|&x| Fa4::from_u64(x))); // ⭐ B4: the stated epoch's words
     b
 }
 
 fn stake_gate(o: &StakeOutputs, e_now: u64, rate_bps: u64) -> impl Fn(Ea4) -> StakeGate {
     let ea = |d: &Digest| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|c| Ea4::from(Fa4::from_u64(d[c]))) };
     let (o0, o1, nf, lc, dr) = (ea(&o.out_cms[0]), ea(&o.out_cms[1]), ea(&o.nullifier), ea(&o.leaf_commit), ea(&o.reward_commit));
+    let ep = ea(&epoch_words(o.tag_epoch));
     move |g: Ea4| StakeGate {
         gamma: g,
         out0_cm: o0,
         out1_cm: o1,
         nullifier: nf,
+        epoch: ep,
         leaf_commit: lc,
         reward_commit: dr,
         e_now,
@@ -9642,7 +11000,7 @@ mod stake_gate_tests {
             out0_opening: lanes_of(&[0x5747, 5, 5, 5]),
             out0_staked,
             out1_opening: lanes_of(&[0x5747, 6, 6, 6]),
-            reward_blind: lanes_of(&[0x5747, 7, 7, 7]),
+            reward_blind: lanes_of(&[0x5747, 7, 7, 7]), tag_epoch: 0
         }
     }
 
@@ -9836,7 +11194,11 @@ const PDP_DV: usize = PDP_CONS + U64_CONS_WIDTH;
 /// the receipt is sealed by no one else — so its key needs no owner block.)
 const PDP_IN_OWNER: usize = PDP_DV + CM_SLOT;
 /// The deposit row's width.
-pub const POOL_DEPOSIT_ROW_WIDTH: usize = PDP_IN_OWNER + OWNER_BLK_WIDTH;
+pub const POOL_DEPOSIT_ROW_WIDTH: usize = PDP_BUCKET + BUCKET_COLS;
+/// ⭐ PERFECT-CHAIN B4 — the deposit row's epoch-tag blocks ([`push_epoch_tag`]), after the input's owner block.
+const PDP_TG_H: usize = PDP_IN_OWNER + OWNER_BLK_WIDTH;
+const PDP_TG_L: usize = PDP_TG_H + crate::pow_pq_air::P2_COLS;
+const PDP_BUCKET: usize = PDP_TG_L + crate::pow_pq_air::P2_COLS;
 
 /// A pool deposit witness.
 #[derive(Clone, Debug)]
@@ -9851,11 +11213,14 @@ pub struct PoolDepositWitness {
     /// DB-395: the change note's opening `P(spk, seed)`.
     pub change_opening: Digest,
     pub dv_blind: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (named apart from the pool's own `epoch`).
+    pub tag_epoch: u64,
 }
 
 /// What a pool deposit carrier states.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolDepositStatement {
+    /// ⭐ B4: the spent note's epoch tag (its nullifier is private)
     pub nullifier: Digest,
     pub leaf_commit: Digest,
     pub receipt_cm: Digest,
@@ -9865,6 +11230,8 @@ pub struct PoolDepositStatement {
     pub sd: Digest,
     pub asset_id: u32,
     pub epoch: u64,
+    /// ⭐ B4: the epoch the spend states
+    pub tag_epoch: u64,
 }
 
 /// The pool deposit gate (see the section note).
@@ -9923,10 +11290,9 @@ impl PoolDepositGate {
         push_note_open(&mut rs, local, ta.r#in, &usdm, &sk, PDP_IN_IBLK, PDP_IN_IOUT, PDP_IN_OBLK, PDP_LEAF);
         let leaf = |c: usize| local[PDP_LEAF + c];
         push_pose_round(&mut rs, local, &nk, &leaf, PDP_NF_BLK, PDP_NF);
-        for c in 0..DIGEST_LANES {
-            rs.push(local[PDP_NF + c] - nf[c]);
-        }
-        let nfp = |c: usize| nf[c];
+        // ⭐ B4: the statement's tag is `P(P(nf, H), L)` over the PRIVATE nf; the cross-bind reads nf
+        let nfp = |c: usize| local[PDP_NF + c];
+        push_epoch_tag(&mut rs, local, &nfp, PDP_TG_H, PDP_TG_L, &ea_digest(&epoch_words(s.tag_epoch)), &nf, (PDP_IN_OWNER + OWN_SEED, PDP_BUCKET));
         push_pose_round(&mut rs, local, &leaf, &nfp, PDP_CB, PDP_CB2);
         crate::pow_pq_air::push_perm_residuals(local, PDP_CB2, &mut rs);
         for c in 0..DIGEST_LANES {
@@ -9979,6 +11345,7 @@ fn pool_deposit_bind(s: &PoolDepositStatement) -> Vec<Fa4> {
     }
     b.push(Fa4::from_u64(u64::from(s.asset_id)));
     b.push(Fa4::from_u64(s.epoch));
+    b.extend(epoch_words(s.tag_epoch).iter().map(|&x| Fa4::from_u64(x))); // ⭐ B4: the stated epoch's words
     b
 }
 
@@ -9994,8 +11361,9 @@ fn pool_deposit_row(w: &PoolDepositWitness, pd: &Digest, sd: &Digest, asset_id: 
     let ta = U64ConsBases::at(PDP_CONS);
     fill_u64_conservation_row(&mut row, w.value_in, w.deposit, change, ta)?;
     let leaf = fill_note_open(&mut row, w.value_in, USDM_ASSET_TAG, &sk, PDP_IN_IBLK, PDP_IN_IOUT, PDP_IN_OBLK, PDP_LEAF);
-    let nf = fill_pose_round(&mut row, &nk, &leaf, PDP_NF_BLK, PDP_NF);
-    let inner = fill_pose_round(&mut row, &leaf, &nf, PDP_CB, PDP_CB2);
+    let nf_private = fill_pose_round(&mut row, &nk, &leaf, PDP_NF_BLK, PDP_NF);
+    let nf = fill_epoch_tag(&mut row, &nf_private, PDP_TG_H, PDP_TG_L, &epoch_words(w.tag_epoch), (PDP_IN_OWNER + OWN_SEED, PDP_BUCKET)); // ⭐ B4: the published tag
+    let inner = fill_pose_round(&mut row, &leaf, &nf_private, PDP_CB, PDP_CB2);
     let blind = to_f(&w.lc_blind);
     row[PDP_BLIND..PDP_BLIND + DIGEST_LANES].copy_from_slice(&blind);
     crate::pow_pq_air::lay_perm_row_flat(&mut row, PDP_CB2, pose_state(&inner, &blind));
@@ -10014,7 +11382,7 @@ fn pool_deposit_row(w: &PoolDepositWitness, pd: &Digest, sd: &Digest, asset_id: 
     let u = |v: &DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((
         row,
-        PoolDepositStatement { nullifier: u(&nf), leaf_commit: u(&lc), receipt_cm: u(&rcm), change_cm: u(&ccm), dv: u(&dv), pd: *pd, sd: *sd, asset_id, epoch },
+        PoolDepositStatement { nullifier: u(&nf), leaf_commit: u(&lc), receipt_cm: u(&rcm), change_cm: u(&ccm), dv: u(&dv), pd: *pd, sd: *sd, asset_id, epoch, tag_epoch: w.tag_epoch },
     ))
 }
 
@@ -10068,7 +11436,11 @@ const PRC_U: usize = PRC_DD + CM_SLOT; // range block for u
 const PRC_OUT: usize = PRC_U + U64_CONS_WIDTH;
 const PRC_DU: usize = PRC_OUT + NOTE_SLOT;
 /// The receipt row's width.
-pub const POOL_RECEIPT_ROW_WIDTH: usize = PRC_DU + CM_SLOT;
+pub const POOL_RECEIPT_ROW_WIDTH: usize = PRC_BUCKET + BUCKET_COLS;
+/// ⭐ PERFECT-CHAIN B4 — the receipt row's epoch-tag blocks ([`push_epoch_tag`]), at its end.
+const PRC_TG_H: usize = PRC_DU + CM_SLOT;
+const PRC_TG_L: usize = PRC_TG_H + crate::pow_pq_air::P2_COLS;
+const PRC_BUCKET: usize = PRC_TG_L + crate::pow_pq_air::P2_COLS;
 
 /// A pool withdrawal witness: the receipt's opening, its snapshot openings (as minted), fresh blinds for the
 /// re-randomized commitments, and the compounded USDm note `u` the withdrawer receives.
@@ -10088,11 +11460,14 @@ pub struct PoolReceiptWitness {
     /// DB-395: the withdrawn note's opening `P(spk, seed)` — no spend authority.
     pub out_opening: Digest,
     pub u_blind: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (named apart from the pool's own `epoch`).
+    pub tag_epoch: u64,
 }
 
 /// What a pool receipt carrier states — no value, no snapshot, nothing the deposit published.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolReceiptStatement {
+    /// ⭐ B4: the receipt's epoch tag (its nullifier is private)
     pub nullifier: Digest,
     pub leaf_commit: Digest,
     pub out_cm: Digest,
@@ -10102,6 +11477,8 @@ pub struct PoolReceiptStatement {
     pub sd: Digest,
     pub asset_id: u32,
     pub epoch: u64,
+    /// ⭐ B4: the epoch the spend states
+    pub tag_epoch: u64,
 }
 
 /// The pool receipt gate (see the section note).
@@ -10203,10 +11580,9 @@ impl PoolReceiptGate {
         push_note_open(&mut rs, local, td.r#in, &rtag, &skr, PRC_IN_IBLK, PRC_IN_IOUT, PRC_IN_OBLK, PRC_LEAF);
         let leaf = |c: usize| local[PRC_LEAF + c];
         push_pose_round(&mut rs, local, &skr, &leaf, PRC_NF_BLK, PRC_NF);
-        for c in 0..DIGEST_LANES {
-            rs.push(local[PRC_NF + c] - nf[c]);
-        }
-        let nfp = |c: usize| nf[c];
+        // ⭐ B4: the statement's tag is `P(P(nf, H), L)` over the PRIVATE nf; the cross-bind reads nf
+        let nfp = |c: usize| local[PRC_NF + c];
+        push_epoch_tag(&mut rs, local, &nfp, PRC_TG_H, PRC_TG_L, &ea_digest(&epoch_words(s.tag_epoch)), &nf, (PRC_SKR, PRC_BUCKET));
         push_pose_round(&mut rs, local, &leaf, &nfp, PRC_CB, PRC_CB2);
         crate::pow_pq_air::push_perm_residuals(local, PRC_CB2, &mut rs);
         for c in 0..DIGEST_LANES {
@@ -10245,6 +11621,7 @@ fn pool_receipt_bind(s: &PoolReceiptStatement) -> Vec<Fa4> {
     }
     b.push(Fa4::from_u64(u64::from(s.asset_id)));
     b.push(Fa4::from_u64(s.epoch));
+    b.extend(epoch_words(s.tag_epoch).iter().map(|&x| Fa4::from_u64(x))); // ⭐ B4: the stated epoch's words
     b
 }
 
@@ -10279,8 +11656,9 @@ fn pool_receipt_row(w: &PoolReceiptWitness, asset_id: u32, epoch: u64) -> Option
     let td = U64ConsBases::at(PRC_D);
     fill_u64_conservation_row(&mut row, w.deposit, w.deposit, 0, td)?;
     let leaf = fill_note_open(&mut row, w.deposit, rtag, &skr, PRC_IN_IBLK, PRC_IN_IOUT, PRC_IN_OBLK, PRC_LEAF);
-    let nf = fill_pose_round(&mut row, &skr, &leaf, PRC_NF_BLK, PRC_NF);
-    let inner = fill_pose_round(&mut row, &leaf, &nf, PRC_CB, PRC_CB2);
+    let nf_private = fill_pose_round(&mut row, &skr, &leaf, PRC_NF_BLK, PRC_NF);
+    let nf = fill_epoch_tag(&mut row, &nf_private, PRC_TG_H, PRC_TG_L, &epoch_words(w.tag_epoch), (PRC_SKR, PRC_BUCKET)); // ⭐ B4: the published tag
+    let inner = fill_pose_round(&mut row, &leaf, &nf_private, PRC_CB, PRC_CB2);
     let blind = to_f(&w.lc_blind);
     row[PRC_BLIND..PRC_BLIND + DIGEST_LANES].copy_from_slice(&blind);
     crate::pow_pq_air::lay_perm_row_flat(&mut row, PRC_CB2, pose_state(&inner, &blind));
@@ -10298,7 +11676,7 @@ fn pool_receipt_row(w: &PoolReceiptWitness, asset_id: u32, epoch: u64) -> Option
     let u = |v: &DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((
         row,
-        PoolReceiptStatement { nullifier: u(&nf), leaf_commit: u(&lc), out_cm: u(&ocm), dd: u(&dd), du: u(&du), pd: u(&pd2), sd: u(&sd2), asset_id, epoch },
+        PoolReceiptStatement { nullifier: u(&nf), leaf_commit: u(&lc), out_cm: u(&ocm), dd: u(&dd), du: u(&du), pd: u(&pd2), sd: u(&sd2), asset_id, epoch, tag_epoch: w.tag_epoch },
     ))
 }
 
@@ -10461,7 +11839,7 @@ mod pool_deposit_tests {
             deposit: 600_000_000,
             owner_sk: lanes_of(&[0x9001, 5, 5, 5]),
             change_opening: lanes_of(&[0x9001, 6, 6, 6]),
-            dv_blind: lanes_of(&[0x9001, 7, 7, 7]),
+            dv_blind: lanes_of(&[0x9001, 7, 7, 7]), tag_epoch: 0
         }
     }
 
@@ -10530,7 +11908,7 @@ mod pool_deposit_tests {
             d_blind2: lanes_of(&[0xB6, 6, 6, 6]),
             compounded: 599_999_999,
             out_opening: lanes_of(&[0xB7, 7, 7, 7]),
-            u_blind: lanes_of(&[0xB8, 8, 8, 8]),
+            u_blind: lanes_of(&[0xB8, 8, 8, 8]), tag_epoch: 0
         };
         let (row, s0) = pool_receipt_row(&w, 1, 0).expect("the honest row lays");
         let cols: Vec<Vec<Fa4>> = row.iter().map(|&v| vec![v; LIGHT_CARRIER_ROWS]).collect();
@@ -10682,7 +12060,7 @@ mod spend_carrier_tests {
         // CONTROL: the honest carrier verifies UNDER its true commitment. Without this the negatives are
         // meaningless — a subject that could not have succeeded anyway proves nothing.
         assert!(
-            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "the honest spend MUST verify under the commitment to the note it actually spends"
         );
 
@@ -10719,15 +12097,17 @@ mod spend_carrier_tests {
                 out0_cm: o0e,
                 out1_cm: o1e,
                 nullifier: nfe,
+                epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
                 bond_amount: None,
                 fee_amount: Some(super::fee_limbs(w.fee)), // §BR-14
+                payment: None,
                 tag1: Some(tag1_e),
                 vault: Some(super::clock_const(0)),
             },
-            &super::validity_public_bind_with_commit(&cms_f2, &nf_f2, &lie_f, &super::to_f(&crate::whir_rec_block::test_clue_digest(0)), &tag1_f),
+            &super::validity_public_bind_with_commit(&cms_f2, &nf_f2, &lie_f, &super::to_f(&crate::whir_rec_block::test_clue_digest(0)), &tag1_f, &crate::whir_rec_block::to_f(&crate::whir_rec_block::epoch_words(0))),
         );
         let forged_ok = forged.map_or(false, |bytes| {
-            verify_spend_validity_carrier_bytes(&bytes, cms[0], cms[1], nf, other_commit, crate::whir_rec_block::test_clue_digest(0), tag1, 100)
+            verify_spend_validity_carrier_bytes(&bytes, cms[0], cms[1], nf, other_commit, crate::whir_rec_block::test_clue_digest(0), tag1, 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0)
         });
         assert!(
             !forged_ok,
@@ -10738,7 +12118,7 @@ mod spend_carrier_tests {
         // A carrier proved WITH a commitment must NOT verify as though it had none — otherwise the weld
         // could be skipped by simply dropping the field on the wire.
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "ZEROING the commitment must not let a cross-bound carrier through unbound — with the `Option` \
              gone, a defaulted binding is the only remaining way to claim 'no membership', and it is refused"
         );
@@ -10749,7 +12129,7 @@ mod spend_carrier_tests {
         // as ZERO. Zero is not "no binding"; it would be one every forger can produce, arriving exactly when
         // the Merkle weld has been dropped in its favour.
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "an all-zero cross-bind MUST be refused — membership may never rest on a defaultable binding"
         );
     }
@@ -10796,7 +12176,7 @@ mod spend_carrier_tests {
         // CONTROL — the honest carrier verifies under its true commitment. Without this the negative below
         // proves nothing.
         assert!(
-            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "the honest cross-bound spend must verify"
         );
 
@@ -10811,7 +12191,7 @@ mod spend_carrier_tests {
         //    `Option`, so "membership by a fixed-capacity root" is unrepresentable rather than discouraged.
         //    What remains reachable is a DEFAULTED binding, and it is refused.
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "a zero cross-bind is refused — there is no capped path left to fall onto"
         );
     }
@@ -10853,12 +12233,12 @@ mod spend_carrier_tests {
             out1_opening: crate::poseidon2_compress::lanes_of(&[5, 6, 7, 8]),
         };
 
-        let (carrier, cms, nf, commit) = prove_bond_validity_carrier_with_commit_bytes(&w, BOND)
+        let (carrier, cms, nf, commit) = prove_bond_validity_carrier_with_commit_bytes(&w, BOND, 0)
             .expect("honest cross-bound bond proves");
 
         // CONTROL — the honest carrier verifies under its true commitment.
         assert!(
-            verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, BOND, commit, 100),
+            verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, BOND, commit, 100, 0),
             "the honest cross-bound bond must verify"
         );
 
@@ -10871,18 +12251,18 @@ mod spend_carrier_tests {
         //    `Option`. The only reachable way left to claim "no membership" is a DEFAULTED binding, and it is
         //    refused — so a bond can never rest on an anchor that expires.
         assert!(
-            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, BOND, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), 100),
+            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, BOND, crate::poseidon2_compress::lanes_of(&crate::poseidon2_compress::ZERO_DIGEST), 100, 0),
             "a zero cross-bind is refused for bonds too — no capped path remains to fall onto"
         );
 
         // 3. THE PUBLIC WELD SURVIVES THE CROSS-BIND. Dropping the root must not drop `out0 == bond_amount`,
         //    or a validator could claim weight it never locked.
         assert!(
-            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, BOND + 1, commit, 100),
+            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, BOND + 1, commit, 100, 0),
             "an overclaimed bond_amount must still be refused under the cross-bind"
         );
         assert!(
-            prove_bond_validity_carrier_with_commit_bytes(&w, BOND + 1).is_none(),
+            prove_bond_validity_carrier_with_commit_bytes(&w, BOND + 1, 0).is_none(),
             "the cross-bound prover must stay fail-closed when out0_value != bond_amount"
         );
     }
@@ -10905,7 +12285,7 @@ mod spend_carrier_tests {
         let (carrier, cms, nf, commit) =
             prove_spend_validity_carrier_with_commit_bytes(&w, crate::whir_rec_block::test_clue_digest(0)).expect("honest full spend must prove");
         assert!(
-            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "honest full PqSpendAir spend MUST verify vs its output commitments + nullifier + cross-bind"
         );
         // Inflation (input): value_in 1000 ≠ value_out 950 + fee 100 → never proves.
@@ -10930,14 +12310,14 @@ mod spend_carrier_tests {
         let mut wrong_commit = commit;
         wrong_commit[2] ^= 1;
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, wrong_commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, wrong_commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "a spend claiming a DIFFERENT note's membership commitment MUST be rejected"
         );
         // SUBSTITUTED output commitment → rejected (the node cannot record a DIFFERENT output note than proven).
         let mut wrong_cm = cms[0];
         wrong_cm[1] ^= 1;
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, wrong_cm, cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, wrong_cm, cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "verifying against a DIFFERENT output commitment MUST be rejected (output binding)"
         );
         // SUBSTITUTED nullifier → rejected: the node records EXACTLY the proven nullifier, so a spend cannot
@@ -10945,7 +12325,7 @@ mod spend_carrier_tests {
         let mut wrong_nf = nf;
         wrong_nf[0] ^= 1;
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], wrong_nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], wrong_nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "verifying against a DIFFERENT nullifier MUST be rejected (double-spend binding)"
         );
         // Tamper → rejected.
@@ -10953,7 +12333,7 @@ mod spend_carrier_tests {
         let mid = bad.len() / 2;
         bad[mid] ^= 0x01;
         assert!(
-            !verify_spend_validity_carrier_bytes(&bad, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&bad, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "a tampered carrier MUST NOT verify"
         );
     }
@@ -11050,20 +12430,20 @@ mod spend_carrier_tests {
         let bond = 600u64;
         use super::{prove_bond_validity_carrier_with_commit_bytes, verify_bond_validity_carrier_with_commit_bytes};
         let (carrier, cms, nf, commit) =
-            prove_bond_validity_carrier_with_commit_bytes(&w, bond).expect("honest bond must prove");
+            prove_bond_validity_carrier_with_commit_bytes(&w, bond, 0).expect("honest bond must prove");
         assert!(
-            verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, bond, commit, 100),
+            verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, bond, commit, 100, 0),
             "an honest bond MUST verify vs its output cms + nullifier + cross-bind + the PUBLIC bond_amount"
         );
         // Claiming a bond weight that does NOT equal the locked output0 value MUST NOT even prove (fail-closed).
         assert!(
-            prove_bond_validity_carrier_with_commit_bytes(&w, 1000).is_none(),
+            prove_bond_validity_carrier_with_commit_bytes(&w, 1000, 0).is_none(),
             "a bond claiming MORE weight than output0 locks MUST NOT produce a carrier"
         );
         // Verifying the honest 600-bond carrier against an OVER-CLAIMED 1000 weight MUST reject — the weld binds
         // public weight to the locked value, so a validator cannot inflate its finality/governance weight.
         assert!(
-            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, 1000, commit, 100),
+            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, 1000, commit, 100, 0),
             "an over-claimed bond weight MUST be rejected (public weight welded to locked value)"
         );
         // DB-340 (2026-09-28): the MOD-p ALIAS. `bond + p` has the SAME field residue as `bond`, so a weld over the
@@ -11076,14 +12456,14 @@ mod spend_carrier_tests {
             let alias = bond + Fa4::ORDER_U64;
             assert_eq!(Fa4::from_u64(alias), Fa4::from_u64(bond), "the alias has the same field residue — that is the hole");
             assert!(
-                !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, alias, commit, 100),
+                !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, alias, commit, 100, 0),
                 "DB-340: a bond amount that aliases the locked value modulo p MUST be rejected"
             );
             assert_ne!(super::bond_limbs(alias), super::bond_limbs(bond), "the limbs tell the two amounts apart");
         }
         // A bond carrier is domain-separated from a plain spend (BONDVAL vs SPNDVAL + the extra public weld).
         assert!(
-            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            !verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "a bond carrier MUST NOT verify as a plain spend (domain-separated public bind)"
         );
         // WRONG NOTE + tamper reject. The old "different tree" check flipped a bit in `root`; that is
@@ -11093,14 +12473,14 @@ mod spend_carrier_tests {
         let mut wrong_commit = commit;
         wrong_commit[2] ^= 1;
         assert!(
-            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, bond, wrong_commit, 100),
+            !verify_bond_validity_carrier_with_commit_bytes(&carrier, cms[0], cms[1], nf, bond, wrong_commit, 100, 0),
             "a bond claiming a DIFFERENT note's membership commitment MUST be rejected"
         );
         let mut bad = carrier.clone();
         let mid = bad.len() / 2;
         bad[mid] ^= 0x01;
         assert!(
-            !verify_bond_validity_carrier_with_commit_bytes(&bad, cms[0], cms[1], nf, bond, commit, 100),
+            !verify_bond_validity_carrier_with_commit_bytes(&bad, cms[0], cms[1], nf, bond, commit, 100, 0),
             "a tampered bond carrier MUST NOT verify"
         );
     }
@@ -11668,6 +13048,62 @@ mod tests {
     /// bus value → the cross-tie equality REJECTS. Honest (bus value == the tied row's real cell) MUST verify.
     #[test]
     fn batch_bus_cross_tie_multirow_selects_correct_source_row() {
+        batch_bus_cross_tie_multirow_body();
+    }
+
+    #[test]
+    fn batch_double_ties_check_each_cell_and_refuse_two_missing_endpoints() {
+        use super::{batch_double_tie, Fa4, PUBLIC_BIND_TABLE};
+        use p3_field::PrimeCharacteristicRing;
+        let tables = vec![vec![vec![Fa4::ONE, Fa4::ZERO], vec![Fa4::ZERO, Fa4::ONE]]];
+        let bind = [Fa4::ZERO, Fa4::ONE];
+        let left = (0, &[0, 1][..], 1);
+        assert!(batch_double_tie(&tables, &bind, left, (PUBLIC_BIND_TABLE, &[0, 1], 0)).is_some());
+        assert!(batch_double_tie(&tables, &bind, left, (0, &[1, 0], 0)).is_some());
+        assert!(batch_double_tie(&tables, &bind, left, (0, &[0, 1], 0)).is_none());
+        assert!(batch_double_tie(&tables, &bind, left, (0, &[0], 1)).is_none());
+        for bad in [(1, &[][..], 0), (0, &[2], 0), (0, &[0], 2), (PUBLIC_BIND_TABLE, &[2], 0)] {
+            assert!(batch_double_tie(&tables, &bind, bad, bad).is_none());
+        }
+    }
+
+    /// ⭐ BATCH-DOUBLE contract (lane speed5-tests, 2026-12-11): the four real-door tests of the bus-aware batch, run on an ARMED
+    /// thread, hold with the double: an honest batch verifies; an unbalanced bus, a broken row, a wrong bind, a substituted RECV
+    /// and a forged public cell are refused; a multi-row tie selects its row. The honest carrier IS a mark (no real prove ran:
+    /// the arm forbids one, `p3_whir::real_work`), and unarmed the real verifier refuses that mark. RED without the double: armed,
+    /// the real prover stops at the real-work tripwire on the first call.
+    #[cfg(feature = "sim-double")]
+    #[test]
+    fn batch_double_meets_every_batch_bus_contract_armed() {
+        struct Disarm;
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                crate::sim_double::arm(false);
+            }
+        }
+        crate::sim_double::arm(true);
+        let _disarm = Disarm;
+        batch_bus_light_decider_accepts_honest_rejects_unbalanced_bus_and_violated();
+        batch_bus_cross_tie_binds_recv_to_source_rejects_substitution();
+        batch_bus_public_io_cross_tie_binds_recv_to_public_bind_rejects_forgery();
+        batch_bus_cross_tie_multirow_body();
+        let c9: Vec<Fa4> = vec![Fa4::from_u64(9); 32];
+        let make = |_i: usize, _g: Ea4| ColEqConstraint;
+        let bus = (vec![Fa4::from_u64(5), Fa4::from_u64(5)], vec![vec![Fa4::from_u64(9), Fa4::from_u64(9)]], vec![Fa4::ONE, Fa4::ZERO - Fa4::ONE]);
+        let pubs = [Fa4::from_u64(3)];
+        let bytes = super::prove_air_batch_light_decider_selfcontained_bytes_with_bus(vec![vec![c9.clone(), c9]], make, vec![bus], vec![], vec![], &pubs)
+            .expect("armed, an honest batch marks");
+        assert!(bytes.starts_with(super::BATCH_MARK_TAG), "⛔ armed, the batch proved for real");
+        let (sc, sb) = crate::whir_rec_block::declared_bus_shapes_for_tests(&bytes);
+        assert!(super::verify_air_batch_light_decider_selfcontained_bytes_with_bus(&bytes, make, vec![], vec![], &pubs, &sc, &sb), "⛔ armed, the mark is refused");
+        crate::sim_double::arm(false);
+        assert!(
+            !super::verify_air_batch_light_decider_selfcontained_bytes_with_bus(&bytes, make, vec![], vec![], &pubs, &sc, &sb),
+            "⛔ unarmed, the real verifier accepted a double's mark"
+        );
+    }
+
+    fn batch_bus_cross_tie_multirow_body() {
         let nvars = 5usize;
         let h = 1usize << nvars;
         // t0: col0[r] = r+100 distinct per row; col1 == col0 so the ColEq gate holds on every row.
@@ -13860,6 +15296,20 @@ mod mint_validity_committed_gate_tests {
             &sbytes, crate::confidential_solvency::Backing::at_unit_price(15_000), b.reserve_commit, b.minted_commit, b.new_reserve_commit, b.new_minted_commit, other
         ), "the solvency carrier refuses a delta commitment it did not open");
     }
+
+    /// ⭐ A-F244: a Monero deposit's RECLAIM is a zero mint — its carrier proves for value 0 under the deposit's blind, binds the
+    /// zero commitment, and refuses the commitment of any value above it (a reclaim can never be read as a mint).
+    #[test]
+    fn af244_a_zero_mint_carrier_proves_and_refuses_any_value_above_it() {
+        let sk: Digest = [2, 7, 1, 8, 2, 8, 1, 8];
+        let blind: Digest = [9, 9, 9, 9, 5, 6, 7, 8];
+        let (bytes, cm, dc) = prove_mint_validity_committed_bytes(0, &sk, &blind).expect("⛔ A-F244: the zero mint's carrier did not prove");
+        let zero = crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(0), blind);
+        assert_eq!(dc, zero, "the zero mint's commitment is the solvency commit of (0, blind)");
+        assert!(verify_mint_validity_committed_bytes(&bytes, cm, dc), "the honest zero mint verifies");
+        let one = crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(1), blind);
+        assert!(!verify_mint_validity_committed_bytes(&bytes, cm, one), "⛔ a zero mint's carrier was read as minting 1");
+    }
 }
 
 
@@ -14237,6 +15687,8 @@ pub struct AssetSpendValidityWitness {
     pub out1_opening: Digest,
     /// The asset every leg of this spend is denominated in. [`USDM_ASSET_TAG`] for native USDm.
     pub asset: [u64; 3],
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (its carrier's end opens it): the published tag is the note's for it.
+    pub epoch: u64,
 }
 
 /// The asset-tagged spend gate. Column map is [`SpendValidityGate`]'s, with the shared 3-column tag
@@ -14248,8 +15700,11 @@ pub struct AssetSpendValidityGate {
     pub gamma: Ea4,
     pub out0_cm: [Ea4; DIGEST_LANES],
     pub out1_cm: [Ea4; DIGEST_LANES],
+    /// ⭐ PERFECT-CHAIN B4 — the spend's PUBLIC epoch tag (the untagged gate's field documents it); `nf` is private.
     pub nullifier: [Ea4; DIGEST_LANES],
-    /// The note-membership cross-bind, `Poseidon(leaf, nullifier)`. Not optional, for the reason
+    /// ⭐ B4 — the PUBLIC words of the epoch the spend states ([`epoch_words`]).
+    pub epoch: [Ea4; DIGEST_LANES],
+    /// The note-membership cross-bind, `Poseidon(leaf, nf)`. Not optional, for the reason
     /// [`SpendValidityGate`]'s own field documents: a carrier without it would rest on a
     /// fixed-capacity Merkle root, and that shape is unrepresentable here too.
     pub leaf_commit: [Ea4; DIGEST_LANES],
@@ -14265,6 +15720,13 @@ pub struct AssetSpendValidityGate {
     /// bond_locked[vid]`; a carrier that published only `nf2` would let a phantom note of ANY value inflate custody weight
     /// (found refuting §9.1 against the node door, 2026-10-05).
     pub second: Option<([Ea4; DIGEST_LANES], [Ea4; DIGEST_LANES])>,
+    /// ⭐⭐ NW1-KIND-d (lane eco, 2026-12-06; docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md "NW1 REFUTED AND REDECIDED") —
+    /// THE INPUT MAY BE A COIN'S ORDER LEAF: `Some(col)` names a column holding a hidden BIT k (`k·(k − 1) = 0`), and input 1 and
+    /// output 1 (the change) open at kind `k·ORDER_KIND` while output 0 opens plain. Only the coin's committed burn sets it
+    /// ([`AssetBurnCommittedGate`]: the withdrawal that takes the coin home), so an order leaf leaves the chain only to its own
+    /// chain, and its change stays an order leaf (never a plain coin note a payment could move). `None` everywhere else: every
+    /// other asset row opens kind 0 exactly as before.
+    pub in_kind: Option<usize>,
 }
 
 // ⛔ `asset_mds_row` DELETED 2026-09-12: it was the retired 1-round fold's MDS row (kill list §AG).
@@ -14319,6 +15781,17 @@ impl crate::air_zerocheck::AirConstraint for AssetSpendValidityGate {
             }
         }
         let tag_lane = |c: usize| if c < 3 { tag(c) } else { zero };
+        // ⭐⭐ NW1-KIND-d: the order-leaf bit (a column only the coin burn lays), welded to a bit; input 1 and the change open at
+        // its kind, output 0 at the plain kind
+        let k_leaf = self.in_kind.map(|col| local[col]);
+        if let Some(k) = k_leaf {
+            rs.push(k * (k - one));
+        }
+        let order_kind = Ea4::from(Fa4::from_u64(ORDER_KIND));
+        let kind_lane = |c: usize| match k_leaf {
+            Some(k) if c == NOTE_KIND_LANE => k * order_kind,
+            _ => tag_lane(c),
+        };
         let sk_col = |c: usize| local[SV_SK + c];
         // ⛔ DB-395 — input 1's OWNER: its opening lanes are welded to `o = P(P(ask, nk), seed)`, and its nullifier is keyed
         // by `nk`, so neither the spend nor the nullifier is within reach of the note's sender.
@@ -14329,7 +15802,7 @@ impl crate::air_zerocheck::AirConstraint for AssetSpendValidityGate {
         let tc = U64ConsBases::at(SV_IN2_CONS);
         let in1_limbs = if self.second.is_some() { tc.out } else { ta.r#in };
         push_note_open(
-            &mut rs, local, in1_limbs, &tag_lane, &sk_col,
+            &mut rs, local, in1_limbs, &kind_lane, &sk_col,
             tail + SV_TAIL_IN_BLK, tail + SV_TAIL_IN_OUT, SV_NOH_BLK, SV_LEAF,
         );
         // C. NULLIFIER — nf == compress(nk, leaf), one whole permutation (DB-395).
@@ -14368,20 +15841,22 @@ impl crate::air_zerocheck::AirConstraint for AssetSpendValidityGate {
             let limbs = if j == 0 { te.out } else { te.fee };
             let (iblk, iout) = if j == 0 { (SV_TAIL_O0_BLK, SV_TAIL_O0_OUT) } else { (SV_TAIL_O1_BLK, SV_TAIL_O1_OUT) };
             let osk = |c: usize| out_sk(j, c);
+            // ⭐⭐ NW1-KIND-d: the change (output 1) keeps the input's kind; output 0 (a burn's released leg) is plain
+            let out_lane = |c: usize| if j == 1 { kind_lane(c) } else { tag_lane(c) };
             push_note_open(
-                &mut rs, local, limbs, &tag_lane, &osk, tail + iblk, tail + iout,
+                &mut rs, local, limbs, &out_lane, &osk, tail + iblk, tail + iout,
                 slot(j) + 1 + DIGEST_LANES, slot(j) + 1 + DIGEST_LANES + crate::pow_pq_air::P2_COLS,
             );
             rs.extend((0..DIGEST_LANES).map(|c| out_cm(j, c) - pub_cm[c]));
         }
         // F. NULLIFIER + MEMBERSHIP CROSS-BIND, identical to the untagged gate.
-        rs.extend((0..DIGEST_LANES).map(|c| nf(c) - self.nullifier[c]));
+        // ⭐ B4: the public tag `P(P(nf, H), L)` over the PRIVATE nf and the public epoch words
+        push_epoch_tag(&mut rs, local, &nf, ASV_TG_H, ASV_TG_L, &self.epoch, &self.nullifier, (ASV_OWNER + OWN_SEED, ASV_BUCKET));
         {
             // DB-363 (2026-09-30): `leaf_commit == P(P(leaf, nullifier), lc_blind)`, two chained blocks — see the
             // untagged gate's block F for why (the single compression had two PUBLIC inputs and linked spend to receive).
             let lc = self.leaf_commit;
-            let nfp = |c: usize| self.nullifier[c];
-            push_pose_round(&mut rs, local, &leaf, &nfp, SV_CB, SV_CB2);
+            push_pose_round(&mut rs, local, &leaf, &nf, SV_CB, SV_CB2); // ⭐ B4: over the private nf
             crate::pow_pq_air::push_perm_residuals(local, SV_CB2, &mut rs);
             for c in 0..DIGEST_LANES {
                 rs.push(local[SV_CB2 + DIGEST_LANES + c] - local[SV_BLIND + c]);
@@ -14409,7 +15884,17 @@ impl crate::air_zerocheck::AirConstraint for AssetSpendValidityGate {
 fn asset_spend_validity_row(
     w: &AssetSpendValidityWitness,
 ) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF, DigestF)> {
-    let (row, cms, nf, lc, leaf, _nf2) = asset_spend_validity_row_inner(w, None)?;
+    asset_spend_validity_row_kind(w, 0)
+}
+
+/// ⭐⭐ NW1-KIND-d — [`asset_spend_validity_row`] with input 1 and the change at `in_kind` (0, or `ORDER_KIND`: the coin burn of
+/// an order leaf). Returns `None` for any other kind.
+#[allow(clippy::type_complexity)]
+fn asset_spend_validity_row_kind(
+    w: &AssetSpendValidityWitness,
+    in_kind: u64,
+) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF, DigestF)> {
+    let (row, cms, nf, lc, leaf, _nf2) = asset_spend_validity_row_inner(w, None, in_kind)?;
     Some((row, cms, nf, lc, leaf))
 }
 
@@ -14421,8 +15906,11 @@ const ABC_BBLIND: usize = ABC_V16 + 16;
 const ABC_BCOMMIT: usize = ABC_BBLIND + DIGEST_LANES;
 const ABC_BINTER: usize = ABC_BCOMMIT + DIGEST_LANES;
 const ABC_BVBITS: usize = ABC_BINTER + 2 * crate::confidential_solvency::CO_BLOCK;
+/// ⭐⭐ NW1-KIND-d — the burn's hidden ORDER-LEAF bit (`AssetSpendValidityGate::in_kind`): 1 when the burned note is a coin's
+/// order leaf, 0 for a plain coin note (one minted before NW1-KIND). One column; nothing public says which.
+const ABC_KLEAF: usize = ABC_BVBITS + crate::confidential_solvency::RANGE16_COLS;
 /// The committed coin burn's row width.
-pub const ABC_WIDTH: usize = ABC_BVBITS + crate::confidential_solvency::RANGE16_COLS;
+pub const ABC_WIDTH: usize = ABC_KLEAF + 1;
 /// The transcript domain of a committed coin burn ("BURNACB1").
 pub const ASSET_BURN_COMMITTED_DOMAIN: u64 = 0x4255_524e_4143_4231;
 
@@ -14483,7 +15971,7 @@ impl crate::air_zerocheck::AirConstraint for AssetBurnCommittedGate {
 }
 
 /// Transcript bind: domain ‖ out0 ‖ out1 ‖ nullifier ‖ leaf commitment ‖ burn commitment ‖ the coin's tag. No amount anywhere.
-fn asset_burn_committed_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, burn_commit: &DigestF, tag: &[Fa4; 3]) -> Vec<Fa4> {
+fn asset_burn_committed_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, burn_commit: &DigestF, tag: &[Fa4; 3], epoch: &DigestF) -> Vec<Fa4> {
     let mut b = vec![Fa4::from_u64(ASSET_BURN_COMMITTED_DOMAIN)];
     b.extend_from_slice(&out_cms[0]);
     b.extend_from_slice(&out_cms[1]);
@@ -14491,19 +15979,39 @@ fn asset_burn_committed_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF,
     b.extend_from_slice(leaf_commit);
     b.extend_from_slice(burn_commit);
     b.extend_from_slice(tag);
+    b.extend_from_slice(epoch); // ⭐ B4: the stated epoch's words
     b
 }
 
 /// ⭐ §18.14 — PROVE a coin note's committed burn. Returns `(carrier, [out0_cm, out1_cm], nullifier, leaf_commit, burn_commit)`.
+/// ⭐⭐ NW1-KIND-d: `order_leaf` — the burned note is the coin's ORDER LEAF (kind `ORDER_KIND`, what the coin's deposit and a coin
+/// claim lay); its change is an order leaf too. False burns a plain coin note (one minted before NW1-KIND), as before.
 #[must_use]
 #[allow(clippy::type_complexity)]
-pub fn prove_asset_burn_committed_bytes(w: &AssetSpendValidityWitness, b_blind: &Digest) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
+pub fn prove_asset_burn_committed_bytes(w: &AssetSpendValidityWitness, b_blind: &Digest, order_leaf: bool) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
+    let (row, out_cms, nf, commit, _leaf) = asset_spend_validity_row_kind(w, if order_leaf { ORDER_KIND } else { 0 })?;
+    prove_asset_burn_row(&row, out_cms, nf, commit, w, b_blind, u64::from(order_leaf))
+}
+
+/// The committed burn's carrier over an already-laid asset row (`row`, its output commitments, nullifier tag and cross-bind) with
+/// the order-leaf bit `k_bit` in [`ABC_KLEAF`]. Split out so a pin can hand it a LYING row (an order leaf whose change opens plain)
+/// and see the verifier refuse what the honest builder never lays.
+#[allow(clippy::type_complexity)]
+fn prove_asset_burn_row(
+    row: &[Fa4],
+    out_cms: [DigestF; 2],
+    nf: DigestF,
+    commit: DigestF,
+    w: &AssetSpendValidityWitness,
+    b_blind: &Digest,
+    k_bit: u64,
+) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
     use p3_field::PrimeField64;
-    let (row, out_cms, nf, commit, _leaf) = asset_spend_validity_row(w)?;
     let mut cols: Vec<Vec<Fa4>> = (0..row.len()).map(|col| vec![row[col]; LIGHT_CARRIER_ROWS]).collect();
     while cols.len() < ABC_WIDTH {
         cols.push(vec![Fa4::ZERO; LIGHT_CARRIER_ROWS]);
     }
+    cols[ABC_KLEAF].fill(Fa4::from_u64(k_bit));
     let mut limbs = [0u64; 16];
     for (i, limb) in limbs.iter_mut().enumerate().take(SC_LIMBS) {
         *limb = (w.out0_value >> (SC_LIMB_BITS * i)) & 0xFFFF;
@@ -14523,19 +16031,22 @@ pub fn prove_asset_burn_committed_bytes(w: &AssetSpendValidityWitness, b_blind: 
     let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
     let (o0, o1, nfe, lce, bce) = (ea(&out_cms[0]), ea(&out_cms[1]), ea(&nf), ea(&commit), ea(&bc_f));
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
+    let ep_w = epoch_words(w.epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetBurnCommittedGate {
-        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0, out1_cm: o1, nullifier: nfe, leaf_commit: lce, bond: None, second: None },
+        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0, out1_cm: o1, nullifier: nfe, epoch: ep_ea, leaf_commit: lce, bond: None, second: None, in_kind: Some(ABC_KLEAF) },
         burn_commit: bce,
         asset: tag_ea,
     };
-    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_burn_committed_public_bind(&out_cms, &nf, &commit, &bc_f, &tag_f))?;
+    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_burn_committed_public_bind(&out_cms, &nf, &commit, &bc_f, &tag_f, &ep_f))?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit), bc))
 }
 
 /// ⭐ §18.14 — VERIFY a coin note's committed burn against the public `(out0, out1, nullifier, leaf_commit, burn_commit, coin)`.
 #[must_use]
-pub fn verify_asset_burn_committed_bytes(bytes: &[u8], out0_cm: Digest, out1_cm: Digest, nullifier: Digest, leaf_commit: Digest, burn_commit: Digest, asset: [u64; 3]) -> bool {
+pub fn verify_asset_burn_committed_bytes(bytes: &[u8], out0_cm: Digest, out1_cm: Digest, nullifier: Digest, leaf_commit: Digest, burn_commit: Digest, asset: [u64; 3], epoch: u64) -> bool {
     if bytes.is_empty() || leaf_commit == crate::poseidon2_compress::ZERO_DIGEST {
         return false;
     }
@@ -14545,15 +16056,18 @@ pub fn verify_asset_burn_committed_bytes(bytes: &[u8], out0_cm: Digest, out1_cm:
     let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
     let (o0e, o1e, nfe, lce, bce) = (ea(&o0), ea(&o1), ea(&nfv), ea(&lcf), ea(&bcf));
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
+    let ep_w = epoch_words(epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetBurnCommittedGate {
-        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0e, out1_cm: o1e, nullifier: nfe, leaf_commit: lce, bond: None, second: None },
+        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0e, out1_cm: o1e, nullifier: nfe, epoch: ep_ea, leaf_commit: lce, bond: None, second: None, in_kind: Some(ABC_KLEAF) },
         burn_commit: bce,
         asset: tag_ea,
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &asset_burn_committed_public_bind(&[o0, o1], &nfv, &lcf, &bcf, &tag_f),
+        &asset_burn_committed_public_bind(&[o0, o1], &nfv, &lcf, &bcf, &tag_f, &ep_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, ABC_WIDTH),
     )
 }
@@ -14563,8 +16077,10 @@ pub fn verify_asset_burn_committed_bytes(bytes: &[u8], out0_cm: Digest, out1_cm:
 const ASC_D: usize = asset_spend_row_width();
 const ASC_KEY: usize = ASC_D + 1;
 const ASC_BLK: usize = ASC_KEY + DIGEST_LANES;
+/// ⭐ V3 piece 1b — the claim hash's lane 0, split canonically ([`push_lane_split`]): the claim's bucket law (§9.9).
+const ASC_HBITS: usize = ASC_BLK + crate::pow_pq_air::P2_COLS;
 /// The asset slot claim's row width.
-pub const ASC_WIDTH: usize = ASC_BLK + crate::pow_pq_air::P2_COLS;
+pub const ASC_WIDTH: usize = ASC_HBITS + BUCKET_COLS;
 /// The transcript domain of an asset slot claim ("SLOTACL1").
 pub const ASSET_SLOT_CLAIM_DOMAIN: u64 = 0x534c_4f54_4143_4c31;
 
@@ -14588,8 +16104,22 @@ impl AssetSlotClaimGate {
             };
             rs.push(local[ASC_BLK + c] - left);
             rs.push(local[ASC_BLK + DIGEST_LANES + c] - local[ASC_KEY + c]);
-            rs.push(local[ASC_BLK + crate::pow_pq_air::PERM_OUT + c] - self.tag1[c]);
+            if c > 0 {
+                rs.push(local[ASC_BLK + crate::pow_pq_air::PERM_OUT + c] - self.tag1[c]);
+            }
         }
+        // ⭐⭐ V3 piece 1b — THE CLAIM'S BUCKET LAW (the note-class gate's H, §9.9): the published lane 0 is the spent note's
+        // bucket (the nullifier tag's bits at `ASV_BUCKET`), and for a DEVICE claim (d ≠ 0) the spent note's bucket IS the
+        // claim hash's own low bits, so its tag is `[low13(h0)·2^S, h1..h7]` — a function of (slot key, d) alone — in the
+        // spend's one shard. ⛔ An ordinary COIN TRANSFER proves through this gate too, claiming `(lc_blind, 0)`
+        // (`wallet_send_asset_atomic_blocking`), so the match is d-gated exactly as gate H's — an unconditional match (this
+        // commit's first draft, caught reading the transfer path) would have refused every coin transfer.
+        let _ = push_lane_split(&mut rs, local, local[ASC_BLK + crate::pow_pq_air::PERM_OUT], ASC_HBITS);
+        // ⭐⭐ U1g' — the claim tag's KEY WORD, as gate H's: lane 0 is the spent note's seed key word on every claim, and a device
+        // claim (d ≠ 0) must spend a note whose whole key word is the claim hash's. Degree 2.
+        let (kw_o, kw_h) = (key_word_at(local, ASV_BUCKET), key_word_at(local, ASC_HBITS));
+        rs.push(kw_o - self.tag1[0]);
+        rs.push(local[ASC_D] * (kw_h - kw_o));
         rs
     }
 }
@@ -14616,19 +16146,19 @@ impl crate::air_zerocheck::AirConstraint for AssetSlotClaimGate {
     /// The asset row's hiding witnesses, plus the claim's `d` and key: hiding, bound only through the public tag.
     fn free_columns(&self) -> Option<Vec<usize>> {
         let mut free = crate::air_zerocheck::AirConstraint::free_columns(&self.inner).unwrap_or_default();
-        free.extend(ASC_D..ASC_BLK);
-        Some(free)
+        free.extend(ASC_D..ASC_BLK);        Some(free)
     }
 }
 
 /// Transcript bind: domain ‖ out0 ‖ out1 ‖ nullifier ‖ leaf commitment ‖ the claim tag.
-fn asset_slot_claim_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, tag1: &DigestF) -> Vec<Fa4> {
+fn asset_slot_claim_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, tag1: &DigestF, epoch: &DigestF) -> Vec<Fa4> {
     let mut b = vec![Fa4::from_u64(ASSET_SLOT_CLAIM_DOMAIN)];
     b.extend_from_slice(&out_cms[0]);
     b.extend_from_slice(&out_cms[1]);
     b.extend_from_slice(nullifier);
     b.extend_from_slice(leaf_commit);
     b.extend_from_slice(tag1);
+    b.extend_from_slice(epoch); // ⭐ B4: the stated epoch's words
     b
 }
 
@@ -14637,6 +16167,28 @@ fn asset_slot_claim_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, lea
 #[allow(clippy::type_complexity)]
 pub fn prove_asset_slot_claim_bytes(w: &AssetSpendValidityWitness, key: &Digest, d: u64) -> Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)> {
     use p3_field::PrimeField64;
+    let (row, out_cms, nf, commit, tag1_f) = asset_slot_claim_row(w, key, d)?;
+    let cols: Vec<Vec<Fa4>> = (0..row.len()).map(|col| vec![row[col]; LIGHT_CARRIER_ROWS]).collect();
+    let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
+    let (o0, o1, nfe, lce, te) = (ea(&out_cms[0]), ea(&out_cms[1]), ea(&nf), ea(&commit), ea(&tag1_f));
+    let ep_w = epoch_words(w.epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
+    let make = move |g: Ea4| AssetSlotClaimGate {
+        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0, out1_cm: o1, nullifier: nfe, epoch: ep_ea, leaf_commit: lce, bond: None, second: None, in_kind: None },
+        tag1: te,
+    };
+    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_slot_claim_public_bind(&out_cms, &nf, &commit, &tag1_f, &ep_f))?;
+    let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
+    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit), u(tag1_f)))
+}
+
+/// ⭐ §18.14 — the slot claim's ROW, laid as [`prove_asset_slot_claim_bytes`] proves it (one spelling for the prover and its
+/// pins): the asset spend's row, the claim's `d` and key, the claim permutation, the claim hash's lane-0 split. Returns `(row,
+/// [out0_cm, out1_cm], nullifier, leaf_commit, tag1)` in field lanes; `None` where the prover lays nothing (a device claim from
+/// a note whose key word is not the claim's, which the gate refuses).
+#[allow(clippy::type_complexity)]
+fn asset_slot_claim_row(w: &AssetSpendValidityWitness, key: &Digest, d: u64) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF, DigestF)> {
     let (mut row, out_cms, nf, commit, _leaf) = asset_spend_validity_row(w)?;
     row.resize(ASC_WIDTH, Fa4::ZERO);
     row[ASC_D] = Fa4::from_u64(d);
@@ -14644,22 +16196,23 @@ pub fn prove_asset_slot_claim_bytes(w: &AssetSpendValidityWitness, key: &Digest,
     row[ASC_KEY..ASC_KEY + DIGEST_LANES].copy_from_slice(&key_f);
     let claim_left: DigestF = to_f(&crate::poseidon2_compress::lanes_of(&[crate::slot_ledger::SLOT_CLAIM_DOMAIN, d]));
     crate::pow_pq_air::lay_perm_row_flat(&mut row, ASC_BLK, pose_state(&claim_left, &key_f));
-    let tag1_f: DigestF = core::array::from_fn(|c| row[ASC_BLK + crate::pow_pq_air::PERM_OUT + c]);
-    let cols: Vec<Vec<Fa4>> = (0..row.len()).map(|col| vec![row[col]; LIGHT_CARRIER_ROWS]).collect();
-    let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
-    let (o0, o1, nfe, lce, te) = (ea(&out_cms[0]), ea(&out_cms[1]), ea(&nf), ea(&commit), ea(&tag1_f));
-    let make = move |g: Ea4| AssetSlotClaimGate {
-        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0, out1_cm: o1, nullifier: nfe, leaf_commit: lce, bond: None, second: None },
-        tag1: te,
-    };
-    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_slot_claim_public_bind(&out_cms, &nf, &commit, &tag1_f))?;
-    let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
-    Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit), u(tag1_f)))
+    // ⭐ V3 piece 1b: the claim hash's lane 0 split; the published lane 0 is the spent note's bucket (the gate refuses a
+    // spent note outside the claim's own bucket — the honest prover lays nothing then)
+    let h0 = u64::from(p3_field::PrimeField32::as_canonical_u32(&row[ASC_BLK + crate::pow_pq_air::PERM_OUT]));
+    fill_bucket(&mut row, h0, ASC_HBITS);
+    // ⭐ U1g': the note's key word is its SEED's (the owner block's seed lane 0)
+    let s0 = u64::from(p3_field::PrimeField32::as_canonical_u32(&row[ASV_OWNER + OWN_SEED]));
+    if d != 0 && key_word_of(s0) != key_word_of(h0) {
+        return None; // a device claim from a note whose key word is not the claim's: the gate refuses it, the honest prover lays nothing
+    }
+    let mut tag1_f: DigestF = core::array::from_fn(|c| row[ASC_BLK + crate::pow_pq_air::PERM_OUT + c]);
+    tag1_f[0] = Fa4::from_u64(key_word_of(s0));
+    Some((row, out_cms, nf, commit, tag1_f))
 }
 
 /// VERIFY an asset spend that claims a device slot under the public `tag1`. A plain transfer's carrier never passes here, nor this one there: their transcripts differ.
 #[must_use]
-pub fn verify_asset_slot_claim_bytes(bytes: &[u8], out0_cm: Digest, out1_cm: Digest, nullifier: Digest, leaf_commit: Digest, tag1: Digest) -> bool {
+pub fn verify_asset_slot_claim_bytes(bytes: &[u8], out0_cm: Digest, out1_cm: Digest, nullifier: Digest, leaf_commit: Digest, tag1: Digest, epoch: u64) -> bool {
     if bytes.is_empty() || leaf_commit == crate::poseidon2_compress::ZERO_DIGEST {
         return false;
     }
@@ -14667,14 +16220,17 @@ pub fn verify_asset_slot_claim_bytes(bytes: &[u8], out0_cm: Digest, out1_cm: Dig
     let (o0, o1, nfv, lcf, tf) = (f(&out0_cm), f(&out1_cm), f(&nullifier), f(&leaf_commit), f(&tag1));
     let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
     let (o0e, o1e, nfe, lce, te) = (ea(&o0), ea(&o1), ea(&nfv), ea(&lcf), ea(&tf));
+    let ep_w = epoch_words(epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSlotClaimGate {
-        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0e, out1_cm: o1e, nullifier: nfe, leaf_commit: lce, bond: None, second: None },
+        inner: AssetSpendValidityGate { gamma: g, out0_cm: o0e, out1_cm: o1e, nullifier: nfe, epoch: ep_ea, leaf_commit: lce, bond: None, second: None, in_kind: None },
         tag1: te,
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &asset_slot_claim_public_bind(&[o0, o1], &nfv, &lcf, &tf),
+        &asset_slot_claim_public_bind(&[o0, o1], &nfv, &lcf, &tf, &ep_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, ASC_WIDTH),
     )
 }
@@ -14699,15 +16255,88 @@ mod asset_burn_committed_tests {
             out0_opening: lanes(&[0xABC, 3]),
             out1_value: 80_000,
             out1_opening: lanes(&[0xABC, 4]),
-            asset: btc,
+            asset: btc, epoch: 0
         };
         let blind = lanes(&[0xABC, 5]);
-        let (carrier, cms, nf, lc, bc) = prove_asset_burn_committed_bytes(&w, &blind).expect("the burn proves");
-        assert!(verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, bc, btc), "⛔ the honest coin burn does not verify");
+        let (carrier, cms, nf, lc, bc) = prove_asset_burn_committed_bytes(&w, &blind, false).expect("the burn proves");
+        assert!(verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, bc, btc, 0), "⛔ the honest coin burn does not verify");
         let other = crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(10_001), blind);
-        assert!(!verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, other, btc), "⛔ a burn verified for another amount");
-        assert!(!verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, bc, xmr), "⛔ a Bitcoin coin's burn verified as Monero's");
-        assert!(!verify_asset_burn_committed_bytes(&carrier, cms[1], cms[0], nf, lc, bc, btc), "⛔ a burn verified with its outputs swapped");
+        assert!(!verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, other, btc, 0), "⛔ a burn verified for another amount");
+        assert!(!verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, bc, xmr, 0), "⛔ a Bitcoin coin's burn verified as Monero's");
+        assert!(!verify_asset_burn_committed_bytes(&carrier, cms[1], cms[0], nf, lc, bc, btc, 0), "⛔ a burn verified with its outputs swapped");
+    }
+
+    /// ⭐⭐ NW1-KIND-d (lane eco, 2026-12-06) — A COIN'S ORDER LEAF LEAVES BY ITS BURN, AND ITS CHANGE STAYS AN ORDER LEAF.
+    /// CHAIN-OBJECT: the coin withdrawal's burn carrier rides the withdrawal object the block carries (`/peg_out_request` with
+    /// `coin = 1`); this pin decides only that carrier's proof law, on bytes, and moves no state.
+    /// The burn's input is exactly the leaf the coin's mint laid (`order_leaf_cm`), the released leg is plain (what the node
+    /// recomputes, `cashout_ticket::burn_out_cm_of`) and the change is an order leaf again. Refused, each by a LYING PROVER's own
+    /// row (never a flipped byte): an order leaf whose change opens PLAIN (a wrapped coin note a payment could then move), and a
+    /// "bit" of 2 (kind 2^24, a note nothing lays — the bit constraint is what keeps the burn from opening any other kind, a
+    /// vault's included). RED PLAN: open output 1 at `tag_lane` in `AssetSpendValidityGate::eval` (the first lie verifies), or
+    /// drop `k·(k − 1)` (the second does).
+    #[test]
+    fn nw1_kind_d_an_order_leaf_leaves_by_its_burn_and_its_change_stays_an_order_leaf() {
+        use p3_field::PrimeField64;
+        let lanes = crate::poseidon2_compress::lanes_of;
+        let btc = wrapped_asset_tag_u32(2);
+        let owner = NoteOwner::from_test_key(lanes(&[0xD1, 1]));
+        let w = AssetSpendValidityWitness {
+            value_in: 90_000,
+            owner,
+            value_out: 90_000,
+            fee: 0,
+            lc_blind: lanes(&[0xD1, 2]),
+            out0_value: 10_000,
+            out0_opening: lanes(&[0xD1, 3]),
+            out1_value: 80_000,
+            out1_opening: lanes(&[0xD1, 4]),
+            asset: btc, epoch: 0
+        };
+        let blind = lanes(&[0xD1, 5]);
+        let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
+        let refused = |r: Option<(Vec<u8>, [Digest; 2], Digest, Digest, Digest)>| {
+            r.is_none_or(|(c, cms, nf, lc, bc)| !verify_asset_burn_committed_bytes(&c, cms[0], cms[1], nf, lc, bc, btc, 0))
+        };
+        // ⛔ LIE 1: the bit set, the change laid PLAIN by hand
+        let (mut row, mut out_cms, nfl, lcl, _) = asset_spend_validity_row_kind(&w, ORDER_KIND).expect("lays");
+        let base = SV_OB + SV_OUT_SLOT;
+        let sk1: DigestF = core::array::from_fn(|c| Fa4::from_u64(w.out1_opening[c]));
+        out_cms[1] = fill_note_open(
+            &mut row, 80_000, btc, &sk1, SV_ASSET_TAIL + SV_TAIL_O1_BLK, SV_ASSET_TAIL + SV_TAIL_O1_OUT,
+            base + 1 + DIGEST_LANES, base + 1 + DIGEST_LANES + crate::pow_pq_air::P2_COLS,
+        );
+        assert_eq!(u(out_cms[1]), asset_note_cm(80_000, btc, w.out1_opening), "PRECONDITION: the lie's change is the plain coin note");
+        assert!(refused(prove_asset_burn_row(&row, out_cms, nfl, lcl, &w, &blind, 1)), "⛔ NW1-KIND-d: an order leaf's burn paid its change out as a PLAIN coin note");
+        // ⛔ LIE 2: a "bit" of 2 over a note of kind 2·ORDER_KIND (input and change), the rest of the row laid honestly over it
+        let two = vault_gate::NoteExt { kind: 2 * ORDER_KIND, ..vault_gate::NoteExt::PLAIN };
+        let (mut row2, mut out2, _, _, _) = asset_spend_validity_row_kind(&w, ORDER_KIND).expect("lays");
+        let sk_in: DigestF = core::array::from_fn(|c| row2[SV_SK + c]);
+        let leaf2 = fill_note_open_ext(&mut row2, 90_000, btc, &two, &sk_in, SV_ASSET_TAIL + SV_TAIL_IN_BLK, SV_ASSET_TAIL + SV_TAIL_IN_OUT, SV_NOH_BLK, SV_LEAF);
+        out2[1] = fill_note_open_ext(
+            &mut row2, 80_000, btc, &two, &sk1, SV_ASSET_TAIL + SV_TAIL_O1_BLK, SV_ASSET_TAIL + SV_TAIL_O1_OUT,
+            base + 1 + DIGEST_LANES, base + 1 + DIGEST_LANES + crate::pow_pq_air::P2_COLS,
+        );
+        let nk: DigestF = core::array::from_fn(|c| Fa4::from_u64(owner.nk[c]));
+        let nf2 = fill_pose_round(&mut row2, &nk, &leaf2, SV_NFH_BLK, SV_NF);
+        let inner2 = fill_pose_round(&mut row2, &leaf2, &nf2, SV_CB, SV_CB2);
+        let blind2: DigestF = core::array::from_fn(|c| Fa4::from_u64(w.lc_blind[c]));
+        crate::pow_pq_air::lay_perm_row_flat(&mut row2, SV_CB2, pose_state(&inner2, &blind2));
+        let lc2: DigestF = core::array::from_fn(|c| row2[SV_CB2 + crate::pow_pq_air::PERM_OUT + c]);
+        let tag2 = fill_epoch_tag(&mut row2, &nf2, ASV_TG_H, ASV_TG_L, &epoch_words(0), (ASV_OWNER + OWN_SEED, ASV_BUCKET));
+        assert!(refused(prove_asset_burn_row(&row2, out2, tag2, lc2, &w, &blind, 2)), "⛔ NW1-KIND-d: a burn opened a note of kind 2·ORDER_KIND under a 'bit' of 2");
+        // the honest burn of the order leaf the mint laid
+        let (_, _, _, _, leaf) = asset_spend_validity_row_kind(&w, ORDER_KIND).expect("lays");
+        assert_eq!(u(leaf), order_leaf_cm(90_000, btc, owner.opening()), "⛔ the burn's input is not the order leaf the coin's mint lays");
+        let (carrier, cms, nf, lc, bc) = prove_asset_burn_committed_bytes(&w, &blind, true).expect("an order leaf's burn proves");
+        assert!(verify_asset_burn_committed_bytes(&carrier, cms[0], cms[1], nf, lc, bc, btc, 0), "⛔ the honest order-leaf burn does not verify");
+        assert_eq!(cms[0], asset_note_cm(10_000, btc, w.out0_opening), "⛔ the released leg is not the plain note the node recomputes");
+        assert_eq!(cms[1], order_leaf_cm(80_000, btc, w.out1_opening), "⛔ the change left the order-leaf kind");
+        // a plain coin note (minted before NW1-KIND) still burns, and the two kinds never share a nullifier
+        let (pc, pcms, pnf, plc, pbc) = prove_asset_burn_committed_bytes(&w, &blind, false).expect("a plain coin note's burn proves");
+        assert!(verify_asset_burn_committed_bytes(&pc, pcms[0], pcms[1], pnf, plc, pbc, btc, 0), "⛔ a plain coin note no longer burns (pillar 5)");
+        assert_eq!(pcms[1], asset_note_cm(80_000, btc, w.out1_opening), "⛔ a plain note's change changed kind");
+        assert_ne!(pnf, nf, "⛔ an order leaf and a plain coin note of one opening share a nullifier");
     }
 
     /// ⭐ §18.14 — A SLOT CLAIM BY AN ASSET NOTE PROVES ITS TAG, AND ONLY ITS TAG: the honest claim verifies under exactly `claim(key, d)`, the USDm claim's one spelling; another slot, another seed's key or another nullifier is refused;
@@ -14718,7 +16347,8 @@ mod asset_burn_committed_tests {
         let sat = wrapped_asset_tag_u32(2);
         let spend = |k: u64| AssetSpendValidityWitness {
             value_in: 90_000,
-            owner: NoteOwner::from_test_key(lanes(&[0xACC, k])),
+            // ⭐ V3 piece 1b: a device claim spends a note sealed in the claim's own bucket
+            owner: owner_with_key_word(NoteOwner::from_test_key(lanes(&[0xACC, k])), device_claim_key_word(lanes(&[0x51, 0x07]), 2)),
             value_out: 90_000,
             fee: 0,
             lc_blind: lanes(&[0xACC, 100 + k]),
@@ -14726,21 +16356,95 @@ mod asset_burn_committed_tests {
             out0_opening: lanes(&[0xACC, 200 + k]),
             out1_value: 0,
             out1_opening: lanes(&[0xACC, 300 + k]),
-            asset: sat,
+            asset: sat, epoch: 0
         };
         let key = lanes(&[0x51, 0x07]);
         let (c, cms, nf, lc, t1) = prove_asset_slot_claim_bytes(&spend(1), &key, 2).expect("the claim proves");
-        assert_eq!(t1, crate::slot_ledger::slot_claim_native(key, 2), "the tag is not the USDm claim's spelling");
-        assert!(verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, t1), "⛔ the honest claim does not verify");
-        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, crate::slot_ledger::slot_claim_native(key, 3)), "⛔ a claim verified for another slot");
-        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, crate::slot_ledger::slot_claim_native(lanes(&[0x51, 0x08]), 2)), "⛔ a claim verified under another seed's key");
-        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], lanes(&[9, 9]), lc, t1), "⛔ a claim verified for another nullifier");
-        assert!(!verify_asset_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc), "⛔ a claim's carrier verified as a plain transfer");
+        assert_eq!(t1, device_claim_tag(key, 2), "the tag is not the USDm claim's spelling");
+        assert!(verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, t1, 0), "⛔ the honest claim does not verify");
+        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, device_claim_tag(key, 3), 0), "⛔ a claim verified for another slot");
+        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, device_claim_tag(lanes(&[0x51, 0x08]), 2), 0), "⛔ a claim verified under another seed's key");
+        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], nf, lc, crate::slot_ledger::slot_claim_native(key, 2), 0), "⛔ a claim verified unbucketed");
+        // ⭐ V3 piece 1b: a note outside the claim's bucket lays no claim (the honest prover; the gate's law is pinned apart)
+        let off = AssetSpendValidityWitness { owner: owner_with_key_word(NoteOwner::from_test_key(lanes(&[0xACC, 9])), device_claim_key_word(key, 2) ^ 1), ..spend(1) }; // ⭐ U1g': one refining bit off
+        assert!(prove_asset_slot_claim_bytes(&off, &key, 2).is_none(), "⛔ a claim was laid from a note outside its bucket");
+        // ⛔ an ORDINARY coin transfer proves through this gate as the claim (lc_blind, 0): it must prove from a note in ANY bucket
+        let (tc, tcms, tnf, tlc, tt1) = prove_asset_slot_claim_bytes(&off, &off.lc_blind, 0).expect("⛔ an ordinary coin transfer from another bucket did not prove");
+        assert!(verify_asset_slot_claim_bytes(&tc, tcms[0], tcms[1], tnf, tlc, tt1, 0), "⛔ an ordinary coin transfer from another bucket did not verify");
+        assert_eq!(tt1, ordinary_claim_tag_of_seed(off.lc_blind, &off.owner.seed), "a coin transfer's claim sits under its note's key word");
+        assert!(!verify_asset_slot_claim_bytes(&c, cms[0], cms[1], lanes(&[9, 9]), lc, t1, 0), "⛔ a claim verified for another nullifier");
+        assert!(!verify_asset_spend_validity_carrier_bytes(&c, cms[0], cms[1], nf, lc, 0), "⛔ a claim's carrier verified as a plain transfer");
         let (p, pcms, pnf, plc) = prove_asset_spend_validity_carrier_bytes(&spend(1)).expect("the transfer proves");
-        assert!(!verify_asset_slot_claim_bytes(&p, pcms[0], pcms[1], pnf, plc, t1), "⛔ a plain transfer verified as a claim");
+        assert!(!verify_asset_slot_claim_bytes(&p, pcms[0], pcms[1], pnf, plc, t1, 0), "⛔ a plain transfer verified as a claim");
         let (_c2, _cms2, nf2, _lc2, t2) = prove_asset_slot_claim_bytes(&spend(2), &key, 2).expect("the second claim proves");
         assert_eq!(t1, t2, "⛔ two claims of one slot publish two tags: the set could not arbitrate them");
         assert_ne!(nf, nf2, "two notes share a nullifier");
+    }
+
+    /// ⭐ PILLAR 11 PIN (lane eco, 2026-12-06) — THE SLOT CLAIM'S LAW HOLDS ON EXACTLY THE ROW THE PROVER LAYS:
+    /// `AssetSlotClaimGate::all_residuals` on the row [`asset_slot_claim_row`] lays (the prover's own spelling) is zero in every
+    /// residual, and the row proves and verifies (so the row the pin reads IS the proven one). LYING — another published tag
+    /// (a lane moved), another slot `d` in the row, another key in the row: each leaves a residual standing.
+    /// TWO-PARTY-REVIEWED: one row read by its own law; the prover–verifier boundary is pinned above (`verify_asset_slot_claim_bytes`).
+    #[test]
+    fn pillar11_the_slot_claim_law_holds_on_the_laid_row_and_refuses_each_lie() {
+        let lanes = crate::poseidon2_compress::lanes_of;
+        let key = lanes(&[0x51, 0x07]);
+        let w = AssetSpendValidityWitness {
+            value_in: 90_000,
+            owner: owner_with_key_word(NoteOwner::from_test_key(lanes(&[0xACC, 1])), device_claim_key_word(key, 2)),
+            value_out: 90_000,
+            fee: 0,
+            lc_blind: lanes(&[0xACC, 101]),
+            out0_value: 90_000,
+            out0_opening: lanes(&[0xACC, 201]),
+            out1_value: 0,
+            out1_opening: lanes(&[0xACC, 301]),
+            asset: wrapped_asset_tag_u32(2),
+            epoch: 0,
+        };
+        let (row, cms, nf, lc, t1) = asset_slot_claim_row(&w, &key, 2).expect("the claim row lays");
+        let ea = |d: &DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|i| d[i].into()) };
+        let gate = |t1: &DigestF| AssetSlotClaimGate {
+            inner: AssetSpendValidityGate {
+                gamma: Ea4::from(Fa4::from_u64(0x5107)),
+                out0_cm: ea(&cms[0]),
+                out1_cm: ea(&cms[1]),
+                nullifier: ea(&nf),
+                epoch: core::array::from_fn(|c| to_f(&epoch_words(0))[c].into()),
+                leaf_commit: ea(&lc),
+                bond: None,
+                second: None,
+                in_kind: None,
+            },
+            tag1: ea(t1),
+        };
+        let standing = |row: &[Fa4], t1: &DigestF| -> usize {
+            let vals: Vec<Ea4> = row.iter().map(|&v| Ea4::from(v)).collect();
+            let oob = crate::air_zerocheck::OobLatch::new();
+            let local = crate::air_zerocheck::Row::new(&vals, &oob);
+            let rs = gate(t1).all_residuals(&local, &|_, _| Ea4::ZERO, &[]);
+            assert!(!oob.hit(), "the law read past the row");
+            assert!(!rs.is_empty(), "the law pushed nothing");
+            rs.iter().filter(|r| **r != Ea4::ZERO).count()
+        };
+        assert_eq!(standing(&row, &t1), 0, "⛔ the honest claim row leaves a residual standing");
+        let u = |v: DigestF| -> Digest { core::array::from_fn(|c| p3_field::PrimeField64::as_canonical_u64(&v[c])) };
+        let (c, pcms, pnf, plc, pt1) = prove_asset_slot_claim_bytes(&w, &key, 2).expect("the claim proves");
+        assert_eq!((pcms, pnf, plc, pt1), ([u(cms[0]), u(cms[1])], u(nf), u(lc), u(t1)), "the prover proves the row the pin reads");
+        assert!(verify_asset_slot_claim_bytes(&c, pcms[0], pcms[1], pnf, plc, pt1, 0), "⛔ the honest claim does not verify");
+        let mut moved = t1;
+        moved[4] += Fa4::ONE;
+        assert!(standing(&row, &moved) > 0, "⛔ another published tag held");
+        let mut moved = t1;
+        moved[0] += Fa4::ONE;
+        assert!(standing(&row, &moved) > 0, "⛔ another key word held");
+        let mut lie = row.clone();
+        lie[ASC_D] = Fa4::from_u64(3);
+        assert!(standing(&lie, &t1) > 0, "⛔ another slot in the row held");
+        let mut lie = row.clone();
+        lie[ASC_KEY + 1] += Fa4::ONE;
+        assert!(standing(&lie, &t1) > 0, "⛔ another key in the row held");
     }
 }
 
@@ -14760,7 +16464,13 @@ pub struct AssetRebondWitness {
 fn asset_spend_validity_row_inner(
     w: &AssetSpendValidityWitness,
     second: Option<(u64, NoteOwner)>,
+    // ⭐⭐ NW1-KIND-d: the kind input 1 and output 1 open at (0, or ORDER_KIND for the coin burn of an order leaf)
+    in_kind: u64,
 ) -> Option<(Vec<Fa4>, [DigestF; 2], DigestF, DigestF, DigestF, Option<DigestF>)> {
+    if in_kind != 0 && (in_kind != ORDER_KIND || second.is_some()) {
+        return None;
+    }
+    let kind_ext = vault_gate::NoteExt { kind: in_kind, ..vault_gate::NoteExt::PLAIN };
     let total = match second {
         Some((v2, _)) => w.value_in.checked_add(v2)?,
         None => w.value_in,
@@ -14789,9 +16499,9 @@ fn asset_spend_validity_row_inner(
     // A + E range-bound conservation blocks, then B: two-round opening under the tag.
     fill_u64_conservation_row(&mut row, total, w.value_out, w.fee, U64ConsBases::at(tail + SV_TAIL_A))?;
     fill_u64_conservation_row(&mut row, w.value_out, w.out0_value, w.out1_value, U64ConsBases::at(tail + SV_TAIL_E))?;
-    // input 1 opens over ITS value (the total's split when a second input rides, the total itself otherwise)
-    let leaf = fill_note_open(
-        &mut row, w.value_in, w.asset, &sk,
+    // input 1 opens over ITS value (the total's split when a second input rides, the total itself otherwise), at its kind
+    let leaf = fill_note_open_ext(
+        &mut row, w.value_in, w.asset, &kind_ext, &sk,
         tail + SV_TAIL_IN_BLK, tail + SV_TAIL_IN_OUT, SV_NOH_BLK, SV_LEAF,
     );
     let _ = value_in;
@@ -14821,8 +16531,10 @@ fn asset_spend_validity_row_inner(
         row[base] = val;
         row[base + 1..base + 1 + DIGEST_LANES].copy_from_slice(&sk_j);
         let (iblk, iout) = if j == 0 { (SV_TAIL_O0_BLK, SV_TAIL_O0_OUT) } else { (SV_TAIL_O1_BLK, SV_TAIL_O1_OUT) };
-        let cm = fill_note_open(
-            &mut row, *ov, w.asset, &sk_j, tail + iblk, tail + iout,
+        // ⭐⭐ NW1-KIND-d: the change keeps the input's kind; output 0 is plain
+        let ext = if j == 1 { kind_ext } else { vault_gate::NoteExt::PLAIN };
+        let cm = fill_note_open_ext(
+            &mut row, *ov, w.asset, &ext, &sk_j, tail + iblk, tail + iout,
             base + 1 + DIGEST_LANES, base + 1 + DIGEST_LANES + crate::pow_pq_air::P2_COLS,
         );
         out_cms[j] = cm;
@@ -14833,7 +16545,9 @@ fn asset_spend_validity_row_inner(
     row[SV_BLIND..SV_BLIND + DIGEST_LANES].copy_from_slice(&blind);
     crate::pow_pq_air::lay_perm_row_flat(&mut row, SV_CB2, pose_state(&inner, &blind));
     let leaf_commit: DigestF = core::array::from_fn(|c| row[SV_CB2 + crate::pow_pq_air::PERM_OUT + c]);
-    Some((row, out_cms, nf, leaf_commit, leaf, nf2))
+    // ⭐ B4: the PUBLIC tag over the private nf and the stated epoch's words; it is what this builder returns in nf's place
+    let tag = fill_epoch_tag(&mut row, &nf, ASV_TG_H, ASV_TG_L, &epoch_words(w.epoch), (ASV_OWNER + OWN_SEED, ASV_BUCKET));
+    Some((row, out_cms, tag, leaf_commit, leaf, nf2))
 }
 
 /// Public IO for an asset carrier: the domain, the two output commitments, the nullifier and the
@@ -14843,12 +16557,14 @@ fn asset_validity_public_bind(
     out_cms: &[DigestF; 2],
     nullifier: &DigestF,
     leaf_commit: &DigestF,
+    epoch: &DigestF,
 ) -> Vec<Fa4> {
     let mut b = vec![Fa4::from_u64(ASSET_SPEND_VALIDITY_DOMAIN)];
     b.extend_from_slice(&out_cms[0]);
     b.extend_from_slice(&out_cms[1]);
     b.extend_from_slice(nullifier);
     b.extend_from_slice(leaf_commit);
+    b.extend_from_slice(epoch); // ⭐ B4: the stated epoch's words
     b
 }
 
@@ -14856,7 +16572,7 @@ fn asset_validity_public_bind(
 pub const ASSET_BOND_VALIDITY_DOMAIN: u64 = 0x4153_4254_424e_4431; // "ASBTBND1"
 
 /// The welded asset bond's public bind: `domain ‖ out0 ‖ out1 ‖ nullifier ‖ leaf_commit ‖ W limbs ‖ asset tag`.
-fn asset_bond_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, bond: u64, tag: &[Fa4; 3]) -> Vec<Fa4> {
+fn asset_bond_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_commit: &DigestF, bond: u64, tag: &[Fa4; 3], epoch: &DigestF) -> Vec<Fa4> {
     let mut b = vec![Fa4::from_u64(ASSET_BOND_VALIDITY_DOMAIN)];
     b.extend_from_slice(&out_cms[0]);
     b.extend_from_slice(&out_cms[1]);
@@ -14864,6 +16580,7 @@ fn asset_bond_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, leaf_comm
     b.extend_from_slice(leaf_commit);
     b.extend_from_slice(&bond_limbs_f(bond));
     b.extend_from_slice(tag);
+    b.extend_from_slice(epoch); // ⭐ B4: the stated epoch's words
     b
 }
 
@@ -14887,16 +16604,20 @@ pub fn prove_asset_bond_validity_carrier_bytes(w: &AssetSpendValidityWitness, bo
     let tag_f: [Fa4; 3] = core::array::from_fn(|c| Fa4::from_u64(w.asset[c]));
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
     let limbs = bond_limbs(bond);
+    let ep_w = epoch_words(w.epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSpendValidityGate {
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
-        nullifier: nf_ea,
+        nullifier: nf_ea, epoch: ep_ea,
         leaf_commit: lc_ea,
         bond: Some((limbs, tag_ea)),
         second: None,
+        in_kind: None,
     };
-    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_bond_public_bind(&out_cms, &nf, &commit, bond, &tag_f))?;
+    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_bond_public_bind(&out_cms, &nf, &commit, bond, &tag_f, &ep_f))?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit)))
 }
@@ -14911,6 +16632,8 @@ pub fn verify_asset_bond_validity_carrier_bytes(
     leaf_commit: Digest,
     bond: u64,
     asset: [u64; 3],
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
     if bytes.is_empty() || leaf_commit == crate::poseidon2_compress::ZERO_DIGEST {
         return false;
@@ -14926,19 +16649,23 @@ pub fn verify_asset_bond_validity_carrier_bytes(
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| lc_f[c].into());
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
     let limbs = bond_limbs(bond);
+    let ep_w = epoch_words(epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSpendValidityGate {
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
-        nullifier: nf_ea,
+        nullifier: nf_ea, epoch: ep_ea,
         leaf_commit: lc_ea,
         bond: Some((limbs, tag_ea)),
         second: None,
+        in_kind: None,
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &asset_bond_public_bind(&[o0, o1], &nfv, &lc_f, bond, &tag_f),
+        &asset_bond_public_bind(&[o0, o1], &nfv, &lc_f, bond, &tag_f, &ep_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, asset_spend_row_width()),
     )
 }
@@ -14946,7 +16673,7 @@ pub fn verify_asset_bond_validity_carrier_bytes(
 /// The prover behind [`prove_asset_spend_validity_carrier_bytes`].
 /// ⭐ SATOSHI §9 — the RE-BOND carrier's domain word: never the single bond's, so neither shape verifies as the other.
 pub const ASSET_REBOND_VALIDITY_DOMAIN: u64 = 0x4153_5242_424e_4432; // "ASRBBND2"
-fn asset_rebond_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, nf2: &DigestF, cm2: &DigestF, leaf_commit: &DigestF, bond: u64, tag: &[Fa4; 3]) -> Vec<Fa4> {
+fn asset_rebond_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, nf2: &DigestF, cm2: &DigestF, leaf_commit: &DigestF, bond: u64, tag: &[Fa4; 3], epoch: &DigestF) -> Vec<Fa4> {
     let mut b = vec![Fa4::from_u64(ASSET_REBOND_VALIDITY_DOMAIN)];
     b.extend_from_slice(&out_cms[0]);
     b.extend_from_slice(&out_cms[1]);
@@ -14956,6 +16683,7 @@ fn asset_rebond_public_bind(out_cms: &[DigestF; 2], nullifier: &DigestF, nf2: &D
     b.extend_from_slice(tag);
     b.extend_from_slice(nf2);
     b.extend_from_slice(cm2);
+    b.extend_from_slice(epoch); // ⭐ B4: the stated epoch's words
     b
 }
 /// ⭐ SATOSHI §9 — prove the RE-BOND: `(fresh note, currently locked note) → (new locked note of PUBLIC weight `bond`, change)`
@@ -14969,7 +16697,7 @@ pub fn prove_asset_rebond_validity_carrier_bytes(w: &AssetRebondWitness, bond: u
     if w.fresh.out0_value != bond {
         return None;
     }
-    let (row, out_cms, nf, commit, _leaf, nf2) = asset_spend_validity_row_inner(&w.fresh, Some((w.locked_value, w.locked_owner)))?;
+    let (row, out_cms, nf, commit, _leaf, nf2) = asset_spend_validity_row_inner(&w.fresh, Some((w.locked_value, w.locked_owner)), 0)?;
     let nf2 = nf2?;
     let cm2: DigestF = core::array::from_fn(|c| row[SV_IN2_LEAF + c]);
     let cols: Vec<Vec<Fa4>> = (0..row.len()).map(|col| vec![row[col]; LIGHT_CARRIER_ROWS]).collect();
@@ -14978,16 +16706,20 @@ pub fn prove_asset_rebond_validity_carrier_bytes(w: &AssetRebondWitness, bond: u
     let tag_f: [Fa4; 3] = core::array::from_fn(|c| Fa4::from_u64(w.fresh.asset[c]));
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
     let limbs = bond_limbs(bond);
+    let ep_w = epoch_words(w.fresh.epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSpendValidityGate {
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
-        nullifier: nf_ea,
+        nullifier: nf_ea, epoch: ep_ea,
         leaf_commit: lc_ea,
         bond: Some((limbs, tag_ea)),
         second: Some((nf2_ea, cm2_ea)),
+        in_kind: None,
     };
-    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_rebond_public_bind(&out_cms, &nf, &nf2, &cm2, &commit, bond, &tag_f))?;
+    let carrier = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_rebond_public_bind(&out_cms, &nf, &nf2, &cm2, &commit, bond, &tag_f, &ep_f))?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(nf2), u(commit)))
 }
@@ -15005,6 +16737,8 @@ pub fn verify_asset_rebond_validity_carrier_bytes(
     leaf_commit: Digest,
     bond: u64,
     asset: [u64; 3],
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
     if bytes.is_empty() || leaf_commit == crate::poseidon2_compress::ZERO_DIGEST || nullifier == nullifier_locked {
         return false; // one note opened twice is not two inputs
@@ -15016,19 +16750,23 @@ pub fn verify_asset_rebond_validity_carrier_bytes(
     let (o0_ea, o1_ea, nf_ea, nf2_ea, cm2_ea, lc_ea) = (ea(o0), ea(o1), ea(nfv), ea(nf2v), ea(cm2v), ea(lc_f));
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
     let limbs = bond_limbs(bond);
+    let ep_w = epoch_words(epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSpendValidityGate {
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
-        nullifier: nf_ea,
+        nullifier: nf_ea, epoch: ep_ea,
         leaf_commit: lc_ea,
         bond: Some((limbs, tag_ea)),
         second: Some((nf2_ea, cm2_ea)),
+        in_kind: None,
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &asset_rebond_public_bind(&[o0, o1], &nfv, &nf2v, &cm2v, &lc_f, bond, &tag_f),
+        &asset_rebond_public_bind(&[o0, o1], &nfv, &nf2v, &cm2v, &lc_f, bond, &tag_f, &ep_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, asset_rebond_row_width()),
     )
 }
@@ -15043,19 +16781,23 @@ fn build_asset_carrier(
     let o1_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| out_cms[1][c].into());
     let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| nf[c].into());
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| commit[c].into());
+    let ep_w = epoch_words(w.epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSpendValidityGate {
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
-        nullifier: nf_ea,
+        nullifier: nf_ea, epoch: ep_ea,
         leaf_commit: lc_ea,
         bond: None,
         second: None,
+        in_kind: None,
     };
     let carrier = crate::committed_air::prove_air_blinded_bytes(
         cols,
         make,
-        &asset_validity_public_bind(&out_cms, &nf, &commit),
+        &asset_validity_public_bind(&out_cms, &nf, &commit, &ep_f),
     )?;
     let u = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((carrier, [u(out_cms[0]), u(out_cms[1])], u(nf), u(commit)))
@@ -15068,6 +16810,8 @@ fn check_asset_carrier(
     out1_cm: Digest,
     nullifier: Digest,
     leaf_commit: Digest,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
     // ⛔ No `depth` (2026-09-30): one constant shape; the Merkle path is deleted at source (see the untagged gate).
     if bytes.is_empty() {
@@ -15099,19 +16843,23 @@ fn check_asset_carrier(
     let o1_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| o1[c].into());
     let nf_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| nfv[c].into());
     let lc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| lc_f[c].into());
+    let ep_w = epoch_words(epoch);
+    let ep_f = to_f(&ep_w);
+    let ep_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| ep_f[c].into());
     let make = move |g: Ea4| AssetSpendValidityGate {
         gamma: g,
         out0_cm: o0_ea,
         out1_cm: o1_ea,
-        nullifier: nf_ea,
+        nullifier: nf_ea, epoch: ep_ea,
         leaf_commit: lc_ea,
         bond: None,
         second: None,
+        in_kind: None,
     };
     crate::committed_air::verify_air_blinded_bytes(
         bytes,
         make,
-        &asset_validity_public_bind(&[o0, o1], &nfv, &lc_f),
+        &asset_validity_public_bind(&[o0, o1], &nfv, &lc_f, &ep_f),
         (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, asset_spend_row_width()),
     )
 }
@@ -15155,8 +16903,10 @@ pub fn verify_asset_spend_validity_carrier_bytes(
     out1_cm: Digest,
     nullifier: Digest,
     leaf_commit: Digest,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> bool {
-    check_asset_carrier(bytes, out0_cm, out1_cm, nullifier, leaf_commit)
+    check_asset_carrier(bytes, out0_cm, out1_cm, nullifier, leaf_commit, epoch)
 }
 
 /// The asset-tagged MINT gate — [`MintValidityGate`] plus the tag. Row (29 cols, height 32):
@@ -15255,6 +17005,11 @@ fn asset_mint_public_bind(out0_cm: &DigestF, value: u64, asset: &[Fa4; 3]) -> Ve
 
 /// Build the one live mint row, then spread it across the trace's columns.
 fn asset_mint_cols(value: u64, tag: [u64; 3], sk: &Digest) -> (Vec<Vec<Fa4>>, DigestF) {
+    asset_mint_cols_kind(value, tag, 0, sk)
+}
+
+/// [`asset_mint_cols`] with the minted note's kind lane (⭐⭐ NW1-KIND; 0 lays exactly the row it always laid).
+fn asset_mint_cols_kind(value: u64, tag: [u64; 3], kind: u64, sk: &Digest) -> (Vec<Vec<Fa4>>, DigestF) {
     const H: usize = MINT_TRACE_ROWS;
     let val_f = Fa4::from_u64(value);
     let sk_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(sk[c]));
@@ -15273,7 +17028,8 @@ fn asset_mint_cols(value: u64, tag: [u64; 3], sk: &Digest) -> (Vec<Vec<Fa4>>, Di
     for k in 0..(SC_LIMBS * SC_LIMB_BITS) {
         row[rb.bits + k] = Fa4::from_u64((value >> k) & 1);
     }
-    let cm = fill_note_open(&mut row, value, tag, &sk_f, AM_INNER_BLK, AM_INNER_OUT, AM_OUTER_BLK, AM_CM);
+    let ext = vault_gate::NoteExt { kind, lock1: NO_LOCK, lock2: NO_LOCK };
+    let cm = fill_note_open_ext(&mut row, value, tag, &ext, &sk_f, AM_INNER_BLK, AM_INNER_OUT, AM_OUTER_BLK, AM_CM);
     let mut cols: Vec<Vec<Fa4>> = (0..AM_WIDTH).map(|_| vec![Fa4::ZERO; H]).collect();
     // The padding rows carry the live row, not zeros — a permutation is not zero-preserving the way the
     // retired 1-round fold was, so an all-zero row is simply an invalid Poseidon2 trace.
@@ -15323,7 +17079,7 @@ pub fn prove_asset_mint_validity_bytes(
 /// own pins (its `cfg(test)` NEVER runs bound), the proven tier (`MONEROUSD_TEST_CERTS=proven`) and the real-node journeys.
 /// WHERE IT CAN EXIST: test-support builds only; a node binary has no bound path (`bound_mode()` is false there), and a
 /// bound carrier NEVER passes the real verifier — it is refused by its marker before any parse.
-const BOUND_ASSET_MINT_MARKER: &[u8; 16] = b"MUSD-BOUND-AMINT";
+const BOUND_ASSET_MINT_MARKER: &[u8; 16] = b"BOUNDDBL-AMINT-1"; // never `MUSD…`: see BATCH_MARK_TAG
 
 fn bound_asset_mint_carrier(value: u64, asset: [u64; 3], cm: &Digest) -> Vec<u8> {
     let mut h = blake3::Hasher::new();
@@ -15419,6 +17175,10 @@ pub struct AssetMintValidityCommittedGate {
     /// The PUBLIC asset (the door decided which asset; the amount is committed, the asset is not).
     pub asset: [Ea4; 3],
     pub delta_commit: [Ea4; DIGEST_LANES],
+    /// ⭐⭐ NW1-KIND — the minted note's KIND, decided by the door as the asset is (`bridge_assets::mint_kind_of`): 0 for every asset
+    /// but a bridge coin, whose mint lays an ORDER LEAF ([`ORDER_KIND`]). A constant welded into the note's kind lane, so a coin can
+    /// never be minted as a payment note and a USDm mint can never be read as an order leaf. No column, no public input.
+    pub kind: Ea4,
 }
 
 impl crate::air_zerocheck::AirConstraint for AssetMintValidityCommittedGate {
@@ -15437,7 +17197,9 @@ impl crate::air_zerocheck::AirConstraint for AssetMintValidityCommittedGate {
         let mut rs: Vec<Ea4> = Vec::new();
         rs.push(sel * (sel - one));
         let rb = U64RangeBases::at(AM_VAL_BASE);
-        let tag_lane = |c: usize| if c < 3 { tag(c) } else { zero };
+        // ⭐⭐ NW1-KIND: the kind lane is the door's constant (0 for every asset but a bridge coin), the locks zero
+        let kind = self.kind;
+        let tag_lane = |c: usize| if c < 3 { tag(c) } else if c == NOTE_KIND_LANE { kind } else { zero };
         let sk_col = |c: usize| local[AM_SK + c];
         push_note_open(&mut rs, local, rb.limbs, &tag_lane, &sk_col, AM_INNER_BLK, AM_INNER_OUT, AM_OUTER_BLK, AM_CM);
         rs.extend((0..DIGEST_LANES).map(|c| sel * (cm(c) - self.out0_cm[c])));
@@ -15468,18 +17230,22 @@ impl crate::air_zerocheck::AirConstraint for AssetMintValidityCommittedGate {
     }
 }
 
-/// Transcript bind: domain ‖ out0_cm ‖ asset ‖ delta_commit. No value anywhere.
-fn asset_mint_committed_public_bind(out0_cm: &DigestF, asset: &[Fa4; 3], delta_commit: &DigestF) -> Vec<Fa4> {
-    let mut b = Vec::with_capacity(1 + 2 * DIGEST_LANES + 3);
+/// Transcript bind: domain ‖ out0_cm ‖ asset ‖ delta_commit [‖ kind]. No value anywhere. ⭐⭐ NW1-KIND: a nonzero kind is bound
+/// after the rest, so every kind-0 mint keeps the exact transcript it had (no saved proof or stage changes reading).
+fn asset_mint_committed_public_bind(out0_cm: &DigestF, asset: &[Fa4; 3], delta_commit: &DigestF, kind: u64) -> Vec<Fa4> {
+    let mut b = Vec::with_capacity(2 + 2 * DIGEST_LANES + 3);
     b.push(Fa4::from_u64(ASSET_MINT_VALIDITY_COMMITTED_DOMAIN));
     b.extend_from_slice(out0_cm);
     b.extend_from_slice(asset);
     b.extend_from_slice(delta_commit);
+    if kind != 0 {
+        b.push(Fa4::from_u64(kind));
+    }
     b
 }
 
-fn asset_mint_committed_cols(value: u64, tag: [u64; 3], sk: &Digest, d_blind: &Digest) -> (Vec<Vec<Fa4>>, DigestF, Digest) {
-    let (mut cols, cm) = asset_mint_cols(value, tag, sk);
+fn asset_mint_committed_cols(value: u64, tag: [u64; 3], kind: u64, sk: &Digest, d_blind: &Digest) -> (Vec<Vec<Fa4>>, DigestF, Digest) {
+    let (mut cols, cm) = asset_mint_cols_kind(value, tag, kind, sk);
     let h = cols[0].len();
     while cols.len() < AMC_WIDTH {
         cols.push(vec![Fa4::ZERO; h]);
@@ -15503,33 +17269,97 @@ fn asset_mint_committed_cols(value: u64, tag: [u64; 3], sk: &Digest, d_blind: &D
 
 /// DB-80b: prove an asset-tagged mint of `value` in `asset` to a note owned by `sk`, publishing only
 /// `out0_cm`, the asset and `delta_commit = solvency_commit_256(value, d_blind)`.
+/// ⭐⭐ NW1-KIND: `kind` is the minted note's kind, the door's decision (`bridge_assets::mint_kind_of`): 0, or [`ORDER_KIND`] for a
+/// bridge coin. Required, so no caller mints a coin without naming what it mints (renamed in place: every caller was re-read).
 /// Returns `(bytes, out0_cm, delta_commit)`.
 #[must_use]
 pub fn prove_asset_mint_validity_committed_bytes(
     value: u64,
     asset: [u64; 3],
+    kind: u64,
     sk: &Digest,
     d_blind: &Digest,
 ) -> Option<(Vec<u8>, Digest, Digest)> {
     use p3_field::PrimeField64;
-    let (cols, cm, dc) = asset_mint_committed_cols(value, asset, sk, d_blind);
+    if kind != 0 && kind != ORDER_KIND {
+        return None;
+    }
+    let (cols, cm, dc) = asset_mint_committed_cols(value, asset, kind, sk, d_blind);
     let cm_u: Digest = core::array::from_fn(|c| cm[c].as_canonical_u64());
     let tag_f: [Fa4; 3] = core::array::from_fn(|c| Fa4::from_u64(asset[c]));
     let out0: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| cm[c].into());
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
     let dc_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(dc[c]));
     let dc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| Ea4::from(dc_f[i]));
-    let make = move |g: Ea4| AssetMintValidityCommittedGate { gamma: g, out0_cm: out0, asset: tag_ea, delta_commit: dc_ea };
-    let bytes = crate::committed_air::prove_air_blinded_bytes(cols, make, &asset_mint_committed_public_bind(&cm, &tag_f, &dc_f))?;
+    let kind_ea: Ea4 = Fa4::from_u64(kind).into();
+    let make = move |g: Ea4| AssetMintValidityCommittedGate { gamma: g, out0_cm: out0, asset: tag_ea, delta_commit: dc_ea, kind: kind_ea };
+    let bind = asset_mint_committed_public_bind(&cm, &tag_f, &dc_f, kind);
+    if crate::sim_double::armed() {
+        // ⭐ MINT-DOUBLE: every row of the trace is checked natively against the gate; only then is the statement marked
+        return asset_mint_rows_hold(&cols, &make).then(|| (asset_mint_mark(&bind), cm_u, dc));
+    }
+    let bytes = crate::committed_air::prove_air_blinded_bytes(cols, make, &bind)?;
     Some((bytes, cm_u, dc))
+}
+
+/// ⭐ MINT-DOUBLE (lane speed5-tests, 2026-12-09) — the simulator's double of an asset mint's validity carrier, the shape of
+/// SPARTAN-DOUBLE (`spartan_ccs::spartan_double`) and WRAP-DOUBLE (`usdm_agg::absence_u`). Armed only in a `sim-double` test build
+/// ([`crate::sim_double::armed`], always `false` in a node or wallet release). The prover checks EVERY row of its trace natively
+/// against the gate ([`asset_mint_rows_hold`]: the γ-batched residual is zero at a γ drawn from the trace itself), then marks
+/// exactly the statement the verifier binds (`asset_mint_committed_public_bind`: out0_cm ‖ asset ‖ delta_commit [‖ kind]); the
+/// door accepts a mark only for the statement IT computes. MEASURED why: a cover claim's refund mint (`cover_claim →
+/// prove_asset_mint_validity_committed_bytes`) was the hottest frame of the ui-live-btc-exit quick proof's step thread (147 of
+/// 206 samples under `cover_order`, 12-09), a real WHIR prove per cover. Held to the real prover by
+/// `asset_mint_validity_committed_gate_tests::the_mint_double_marks_only_a_holding_trace_and_the_door_holds_it_to_its_statement`.
+const ASSET_MINT_MARK_TAG: &[u8] = b"SIMDBL-ASSET-MINT"; // never `MUSD…`: see BATCH_MARK_TAG
+
+fn asset_mint_mark(bind: &[Fa4]) -> Vec<u8> {
+    use p3_field::PrimeField64;
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim double v1: the statement of one asset mint's validity carrier");
+    h.update(&(bind.len() as u64).to_le_bytes());
+    for x in bind {
+        h.update(&x.as_canonical_u64().to_le_bytes());
+    }
+    let mut m = ASSET_MINT_MARK_TAG.to_vec();
+    m.extend_from_slice(h.finalize().as_bytes());
+    m
+}
+
+/// Does every row of `cols` zero the gate `make(γ)` builds, at a γ drawn from the trace (a blake3 of every cell)? Row-local, as
+/// the gate is (`AssetMintValidityCommittedGate::eval` reads only its own row); a read past the row's width is a refusal.
+fn asset_mint_rows_hold(cols: &[Vec<Fa4>], make: &impl Fn(Ea4) -> AssetMintValidityCommittedGate) -> bool {
+    use crate::air_zerocheck::AirConstraint;
+    use p3_field::PrimeField64;
+    let h = cols.first().map_or(0, Vec::len);
+    if h == 0 || cols.iter().any(|c| c.len() != h) {
+        return false;
+    }
+    let mut hs = blake3::Hasher::new_derive_key("MUSD sim double v1: the gamma an asset mint's native row check draws");
+    for c in cols {
+        for x in c {
+            hs.update(&x.as_canonical_u64().to_le_bytes());
+        }
+    }
+    let d = hs.finalize();
+    let word = |i: usize| u64::from_le_bytes(d.as_bytes()[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    let gamma = Ea4::from(Fa4::from_u64(word(0))) + Ea4::from(Fa4::from_u64(word(1))) * Ea4::from(Fa4::from_u64(word(2)) + Fa4::ONE);
+    let gate = make(gamma);
+    let oob = crate::air_zerocheck::OobLatch::new();
+    let at = |_c: usize, _p: &[Ea4]| Ea4::ZERO;
+    let all = (0..h).all(|i| {
+        let row: Vec<Ea4> = cols.iter().map(|c| Ea4::from(c[i])).collect();
+        gate.eval(&crate::air_zerocheck::Row::new(&row, &oob), &at, &[]) == Ea4::ZERO
+    });
+    all && !oob.hit()
 }
 
 /// VERIFY a committed asset-tagged mint against the commitment the node is about to RECORD, the asset it
 /// AUTHORIZED and the committed delta its solvency carrier opens. No over-mint, no wrong asset, no
-/// pairing with another carrier's figure — and no amount on the wire.
+/// pairing with another carrier's figure — and no amount on the wire. ⭐⭐ NW1-KIND: and the KIND the door decided
+/// (`bridge_assets::mint_kind_of`), so a coin is credited only as an order leaf and nothing else as one.
 #[must_use]
-pub fn verify_asset_mint_validity_committed_bytes(bytes: &[u8], out0_cm: Digest, asset: [u64; 3], delta_commit: Digest) -> bool {
-    if bytes.is_empty() {
+pub fn verify_asset_mint_validity_committed_bytes(bytes: &[u8], out0_cm: Digest, asset: [u64; 3], kind: u64, delta_commit: Digest) -> bool {
+    if bytes.is_empty() || (kind != 0 && kind != ORDER_KIND) {
         return false;
     }
     let cm_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(out0_cm[c]));
@@ -15538,13 +17368,67 @@ pub fn verify_asset_mint_validity_committed_bytes(bytes: &[u8], out0_cm: Digest,
     let tag_ea: [Ea4; 3] = core::array::from_fn(|c| tag_f[c].into());
     let dc_f: DigestF = core::array::from_fn(|c| Fa4::from_u64(delta_commit[c]));
     let dc_ea: [Ea4; DIGEST_LANES] = core::array::from_fn(|i| dc_f[i].into());
-    let make = move |g: Ea4| AssetMintValidityCommittedGate { gamma: g, out0_cm: cm_ea, asset: tag_ea, delta_commit: dc_ea };
-    crate::committed_air::verify_air_blinded_bytes(bytes, make, &asset_mint_committed_public_bind(&cm_f, &tag_f, &dc_f), (MINT_TRACE_ROWS.trailing_zeros() as usize, AMC_WIDTH))
+    let kind_ea: Ea4 = Fa4::from_u64(kind).into();
+    let make = move |g: Ea4| AssetMintValidityCommittedGate { gamma: g, out0_cm: cm_ea, asset: tag_ea, delta_commit: dc_ea, kind: kind_ea };
+    let bind = asset_mint_committed_public_bind(&cm_f, &tag_f, &dc_f, kind);
+    if crate::sim_double::armed() && bytes.starts_with(ASSET_MINT_MARK_TAG) {
+        // ⭐ MINT-DOUBLE: a mark verifies only for the statement this door computes
+        return bytes == asset_mint_mark(&bind).as_slice();
+    }
+    crate::committed_air::verify_air_blinded_bytes(bytes, make, &bind, (MINT_TRACE_ROWS.trailing_zeros() as usize, AMC_WIDTH))
 }
 
 #[cfg(test)]
 mod asset_mint_validity_committed_gate_tests {
     use super::*;
+
+    /// ⭐ MINT-DOUBLE (lane speed5-tests, 2026-12-09) — THE DOUBLE MARKS ONLY A HOLDING TRACE AND THE DOOR HOLDS IT TO ITS
+    /// STATEMENT. Armed (this thread), the prover's mark verifies for exactly its (out0_cm, asset, kind, delta_commit) and for no
+    /// other; a flipped mark byte is refused; the native row check passes the honest trace and REFUSES it with one cell changed;
+    /// the armed door still verifies a REAL carrier (proved disarmed); disarmed, the door refuses the mark (the real verifier never
+    /// reads one). RED PLAN: make `asset_mint_rows_hold` return true (the tampered trace is marked) or drop the bind from the mark.
+    #[cfg(feature = "sim-double")]
+    #[test]
+    fn the_mint_double_marks_only_a_holding_trace_and_the_door_holds_it_to_its_statement() {
+        let sk: Digest = [3, 1, 4, 1, 5, 9, 2, 6];
+        let blind: Digest = [7, 7, 7, 7, 1, 2, 3, 4];
+        let value: u64 = 1_000_000;
+        let (wbtc, wdai) = (wrapped_asset_tag_u32(1), wrapped_asset_tag_u32(2));
+        let (real, rcm, rdc) = prove_asset_mint_validity_committed_bytes(value, wbtc, 0, &sk, &blind).expect("CALIBRATION: the real carrier proves disarmed");
+        crate::sim_double::arm(true);
+        let (mark, cm, dc) = prove_asset_mint_validity_committed_bytes(value, wbtc, ORDER_KIND, &sk, &blind).expect("the double marks");
+        assert!(mark.starts_with(ASSET_MINT_MARK_TAG) && mark.len() < 64, "the double hands out a mark, not a WHIR carrier");
+        assert!(verify_asset_mint_validity_committed_bytes(&mark, cm, wbtc, ORDER_KIND, dc), "the mark verifies for its own statement");
+        let mut cm2 = cm;
+        cm2[0] ^= 1;
+        let mut dc2 = dc;
+        dc2[3] ^= 1;
+        assert!(!verify_asset_mint_validity_committed_bytes(&mark, cm2, wbtc, ORDER_KIND, dc), "⛔ the mark verified for another note");
+        assert!(!verify_asset_mint_validity_committed_bytes(&mark, cm, wdai, ORDER_KIND, dc), "⛔ the mark verified for another asset");
+        assert!(!verify_asset_mint_validity_committed_bytes(&mark, cm, wbtc, 0, dc), "⛔ the mark verified for another kind");
+        assert!(!verify_asset_mint_validity_committed_bytes(&mark, cm, wbtc, ORDER_KIND, dc2), "⛔ the mark verified for another delta");
+        let mut flipped = mark.clone();
+        *flipped.last_mut().expect("a mark has bytes") ^= 1;
+        assert!(!verify_asset_mint_validity_committed_bytes(&flipped, cm, wbtc, ORDER_KIND, dc), "⛔ a flipped mark verified");
+        // the native row check: the honest trace holds, one changed cell does not
+        let (mut cols, cmf, dcu) = asset_mint_committed_cols(value, wbtc, ORDER_KIND, &sk, &blind);
+        let dcf: DigestF = core::array::from_fn(|c| Fa4::from_u64(dcu[c]));
+        let kind_ea: Ea4 = Fa4::from_u64(ORDER_KIND).into();
+        let make = move |g: Ea4| AssetMintValidityCommittedGate {
+            gamma: g,
+            out0_cm: core::array::from_fn(|c| cmf[c].into()),
+            asset: core::array::from_fn(|c| Fa4::from_u64(wbtc[c]).into()),
+            delta_commit: core::array::from_fn(|c| dcf[c].into()),
+            kind: kind_ea,
+        };
+        assert!(asset_mint_rows_hold(&cols, &make), "CALIBRATION: the honest trace holds natively");
+        cols[AM_VAL][0] += Fa4::ONE;
+        assert!(!asset_mint_rows_hold(&cols, &make), "⛔ the native check passed a trace whose value was changed");
+        // a REAL carrier still verifies at the armed door; disarmed, the door never reads a mark
+        assert!(verify_asset_mint_validity_committed_bytes(&real, rcm, wbtc, 0, rdc), "the armed door verifies a real carrier");
+        crate::sim_double::arm(false);
+        assert!(!verify_asset_mint_validity_committed_bytes(&mark, cm, wbtc, ORDER_KIND, dc), "⛔ the disarmed door accepted a mark");
+    }
 
     /// DB-80b calibration: the committed asset gate proves for the honest (value, asset, blind), its
     /// commitment IS the solvency commit of (value, blind), and a forged commitment, another value's
@@ -15556,24 +17440,50 @@ mod asset_mint_validity_committed_gate_tests {
         let value: u64 = 1_000_000;
         let wbtc = wrapped_asset_tag_u32(1);
         let wdai = wrapped_asset_tag_u32(2);
-        let (bytes, cm, dc) = prove_asset_mint_validity_committed_bytes(value, wbtc, &sk, &blind).expect("proves");
+        let (bytes, cm, dc) = prove_asset_mint_validity_committed_bytes(value, wbtc, 0, &sk, &blind).expect("proves");
         let expect = crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(value), blind);
         assert_eq!(dc, expect, "the gate's commitment IS the solvency commit of (value, blind)");
-        assert!(verify_asset_mint_validity_committed_bytes(&bytes, cm, wbtc, dc), "honest proof verifies");
+        assert!(verify_asset_mint_validity_committed_bytes(&bytes, cm, wbtc, 0, dc), "honest proof verifies");
         let mut dc2 = dc;
         dc2[0] ^= 1;
-        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm, wbtc, dc2), "a forged delta commitment is refused");
+        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm, wbtc, 0, dc2), "a forged delta commitment is refused");
         let other = crate::confidential_solvency::solvency_commit_256(crate::confidential_solvency::u256_from_u64(value + 1), blind);
-        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm, wbtc, other), "another value's commitment is refused");
-        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm, wdai, dc), "another asset is refused");
+        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm, wbtc, 0, other), "another value's commitment is refused");
+        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm, wdai, 0, dc), "another asset is refused");
         let mut cm2 = cm;
         cm2[1] ^= 1;
-        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm2, wbtc, dc), "another note is refused");
-        assert!(!verify_asset_mint_validity_committed_bytes(&[], cm, wbtc, dc), "no carrier, no credit");
+        assert!(!verify_asset_mint_validity_committed_bytes(&bytes, cm2, wbtc, 0, dc), "another note is refused");
+        assert!(!verify_asset_mint_validity_committed_bytes(&[], cm, wbtc, 0, dc), "no carrier, no credit");
         // the public (uncommitted) asset gate's proof is NOT a committed proof: a different domain and bind
         let (pub_bytes, pub_cm) = prove_asset_mint_validity_bytes(value, wbtc, &sk).expect("the public gate proves");
         assert_eq!(pub_cm, cm, "same note either way");
-        assert!(!verify_asset_mint_validity_committed_bytes(&pub_bytes, cm, wbtc, dc), "a public-amount carrier is refused at the committed gate");
+        assert!(!verify_asset_mint_validity_committed_bytes(&pub_bytes, cm, wbtc, 0, dc), "a public-amount carrier is refused at the committed gate");
+    }
+
+    /// ⭐⭐ NW1-KIND-a (docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md, last section) — A COIN MINT LAYS AN ORDER LEAF AND
+    /// NOTHING ELSE DOES. The committed mint at `ORDER_KIND` proves, its note IS `order_leaf_cm`, and it verifies only at the kind it
+    /// was proven at: the order-leaf proof read as a plain note (kind 0) is refused, a plain mint read as an order leaf is refused,
+    /// and a kind that is neither is refused by prover and verifier. CALIBRATION: the kind-0 mint's note is still `asset_note_cm`.
+    /// RED when the gate's kind weld is removed (`tag_lane` lane 3 back to zero): the honest order-leaf proof no longer verifies.
+    #[test]
+    fn nw1_kind_a_coin_mint_lays_an_order_leaf_and_verifies_only_at_its_kind() {
+        let sk: Digest = [3, 1, 4, 1, 5, 9, 2, 6];
+        let blind: Digest = [7, 7, 7, 7, 1, 2, 3, 4];
+        let value: u64 = 40_000;
+        let coin = wrapped_asset_tag_u32(7);
+        let (leaf_bytes, leaf_cm, dc) = prove_asset_mint_validity_committed_bytes(value, coin, ORDER_KIND, &sk, &blind).expect("the order leaf proves");
+        assert_eq!(leaf_cm, order_leaf_cm(value, coin, sk), "the minted note IS the order leaf");
+        assert_ne!(leaf_cm, asset_note_cm(value, coin, sk), "an order leaf is not the plain note of the same opening");
+        assert!(verify_asset_mint_validity_committed_bytes(&leaf_bytes, leaf_cm, coin, ORDER_KIND, dc), "⛔ NW1-KIND-a: the honest order leaf did not verify");
+        assert!(!verify_asset_mint_validity_committed_bytes(&leaf_bytes, leaf_cm, coin, 0, dc), "⛔ NW1-KIND-a: an order leaf's mint verified as a plain note");
+        let (plain_bytes, plain_cm, pdc) = prove_asset_mint_validity_committed_bytes(value, coin, 0, &sk, &blind).expect("the plain mint proves");
+        assert_eq!(plain_cm, asset_note_cm(value, coin, sk), "CALIBRATION: a kind-0 mint lays the plain note it always laid");
+        assert!(verify_asset_mint_validity_committed_bytes(&plain_bytes, plain_cm, coin, 0, pdc), "CALIBRATION: the plain mint verifies at kind 0");
+        assert!(!verify_asset_mint_validity_committed_bytes(&plain_bytes, plain_cm, coin, ORDER_KIND, pdc), "⛔ NW1-KIND-a: a plain mint verified as an order leaf");
+        assert!(!verify_asset_mint_validity_committed_bytes(&plain_bytes, leaf_cm, coin, ORDER_KIND, pdc), "⛔ NW1-KIND-a: a plain mint's proof credited the order leaf");
+        let odd = ORDER_KIND + 1;
+        assert!(prove_asset_mint_validity_committed_bytes(value, coin, odd, &sk, &blind).is_none(), "⛔ NW1-KIND-a: a kind that is neither proved");
+        assert!(!verify_asset_mint_validity_committed_bytes(&leaf_bytes, leaf_cm, coin, odd, dc), "⛔ NW1-KIND-a: a kind that is neither verified");
     }
 }
 
@@ -15611,6 +17521,7 @@ mod asset_tagged_value_tests {
             out1_value: out1,
             out1_opening: OUT1_SK,
             asset,
+            epoch: 0,
         }
     }
 
@@ -15630,25 +17541,25 @@ mod asset_tagged_value_tests {
         let locked_cm = asset_note_cm(7_000, sat, locked.opening());
         let w = AssetRebondWitness { fresh: a_witness(5_000, 12_000, 0, 0, sat), locked_value: 7_000, locked_owner: locked };
         let (carrier, cms, nf, nf2, lc) = prove_asset_rebond_validity_carrier_bytes(&w, 12_000).expect("the re-bond proves");
-        let v = |c: &[u8], nf2: Digest, cm2: Digest, bond: u64, tag: [u64; 3]| verify_asset_rebond_validity_carrier_bytes(c, cms[0], cms[1], nf, nf2, cm2, lc, bond, tag);
+        let v = |c: &[u8], nf2: Digest, cm2: Digest, bond: u64, tag: [u64; 3]| verify_asset_rebond_validity_carrier_bytes(c, cms[0], cms[1], nf, nf2, cm2, lc, bond, tag, 0);
         assert_ne!(nf, nf2, "two inputs, two nullifiers");
         assert_eq!(nf2, locked.nullifier(&locked_cm), "the locked note's nullifier is P(nk, cm) — DB-395's one nullifier rule, the wallet's note_nullifier");
         assert!(v(&carrier, nf2, locked_cm, 12_000, sat), "honest verifies");
         assert!(!v(&carrier, nf2, locked_cm, 12_001, sat), "⛔ a moved weight verified");
-        assert!(!verify_asset_rebond_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, nf, locked_cm, lc, 12_000, sat), "⛔ one note opened twice verified");
+        assert!(!verify_asset_rebond_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, nf, locked_cm, lc, 12_000, sat, 0), "⛔ one note opened twice verified");
         assert!(!v(&carrier, poseidon_pair(SK, asset_note_cm(7_000, sat, SK)), locked_cm, 12_000, sat), "⛔ a swapped locked nullifier verified");
         // ⛔ THE PHANTOM INPUT: the carrier must name WHICH note it consumed; stating another commitment (the one the fold reads
         // from bond_locked[vid]) must refuse, or a note of any value could ride as the locked input.
         assert!(!v(&carrier, nf2, asset_note_cm(7_000, sat, SK), 12_000, sat), "⛔ the carrier verified against a locked note it did not open");
         assert!(!v(&carrier, nf2, asset_note_cm(70_000, sat, locked.opening()), 12_000, sat), "⛔ the carrier verified against a locked note of another value");
         assert!(!v(&carrier, nf2, locked_cm, 12_000, USDM_ASSET_TAG), "⛔ a USDm-stated tag verified");
-        assert!(!verify_asset_bond_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, 12_000, sat), "⛔ the re-bond carrier verified as a single-input bond");
+        assert!(!verify_asset_bond_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, 12_000, sat, 0), "⛔ the re-bond carrier verified as a single-input bond");
         let single = prove_asset_bond_validity_carrier_bytes(&a_witness(12_000, 12_000, 0, 0, sat), 12_000).expect("a single bond proves");
-        assert!(!verify_asset_rebond_validity_carrier_bytes(&single.0, single.1[0], single.1[1], single.2, nf2, locked_cm, single.3, 12_000, sat), "⛔ a single-input carrier verified as a re-bond");
+        assert!(!verify_asset_rebond_validity_carrier_bytes(&single.0, single.1[0], single.1[1], single.2, nf2, locked_cm, single.3, 12_000, sat, 0), "⛔ a single-input carrier verified as a re-bond");
         assert!(prove_asset_rebond_validity_carrier_bytes(&AssetRebondWitness { fresh: a_witness(5_000, 12_001, 0, 0, sat), locked_value: 7_000, locked_owner: locked }, 12_001).is_none(), "⛔ an inflating split built a row");
         assert!(prove_asset_rebond_validity_carrier_bytes(&w, 11_999).is_none(), "the weight is output 0's value");
         let (c2, cms2, nf_2, nf2_2, lc2) = prove_asset_rebond_validity_carrier_bytes(&AssetRebondWitness { fresh: a_witness(5_000, 9_000, 3_000, 0, sat), locked_value: 7_000, locked_owner: locked }, 9_000).expect("a re-bond with change proves");
-        assert!(verify_asset_rebond_validity_carrier_bytes(&c2, cms2[0], cms2[1], nf_2, nf2_2, locked_cm, lc2, 9_000, sat), "change is conserved too");
+        assert!(verify_asset_rebond_validity_carrier_bytes(&c2, cms2[0], cms2[1], nf_2, nf2_2, locked_cm, lc2, 9_000, sat, 0), "change is conserved too");
     }
     #[test]
     fn asset_zero_cm_matches_the_legacy_usdm_note_cm() {
@@ -15767,7 +17678,7 @@ mod asset_tagged_value_tests {
         let (carrier, cms, nf, lc) =
             prove_asset_spend_validity_carrier_bytes(&w).expect("an honest wBTC transfer proves");
         assert!(
-            verify_asset_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc),
+            verify_asset_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, 0),
             "and verifies against the recorded outputs"
         );
         // The outputs really are wBTC notes at the claimed amounts.
@@ -15806,13 +17717,13 @@ mod asset_tagged_value_tests {
         assert_eq!((cms1, nf1, lc1), (cms2, nf2, lc2),
             "CALIBRATION: two proofs of one witness state one set of publics — re-derive before trusting either.");
         assert!(
-            verify_asset_spend_validity_carrier_bytes(&c1, cms1[0], cms1[1], nf1, lc1)
-                && verify_asset_spend_validity_carrier_bytes(&c2, cms2[0], cms2[1], nf2, lc2)
-                && verify_asset_spend_validity_carrier_bytes(&c2, cms1[0], cms1[1], nf1, lc1),
+            verify_asset_spend_validity_carrier_bytes(&c1, cms1[0], cms1[1], nf1, lc1, 0)
+                && verify_asset_spend_validity_carrier_bytes(&c2, cms2[0], cms2[1], nf2, lc2, 0)
+                && verify_asset_spend_validity_carrier_bytes(&c2, cms1[0], cms1[1], nf1, lc1, 0),
             "both carriers verify with no root anywhere — that is the fact the wiring rule exists for"
         );
         // ⭐ And the statement itself says so: no root appears anywhere in the public bind.
-        let bind = asset_validity_public_bind(&[to_f(&cms1[0]), to_f(&cms1[1])], &to_f(&nf1), &to_f(&lc1));
+        let bind = asset_validity_public_bind(&[to_f(&cms1[0]), to_f(&cms1[1])], &to_f(&nf1), &to_f(&lc1), &to_f(&epoch_words(0)));
         assert_eq!(
             bind.len(),
             1 + 4 * DIGEST_LANES,
@@ -15830,13 +17741,13 @@ mod asset_tagged_value_tests {
         let usdm_out0 = asset_note_cm(400, USDM_ASSET_TAG, OUT0_SK);
         let usdm_out1 = asset_note_cm(600, USDM_ASSET_TAG, OUT1_SK);
         assert!(
-            !verify_asset_spend_validity_carrier_bytes(&carrier, usdm_out0, usdm_out1, nf, lc),
+            !verify_asset_spend_validity_carrier_bytes(&carrier, usdm_out0, usdm_out1, nf, lc, 0),
             "a wBTC spend must NOT settle as USDm outputs"
         );
         let weth_out0 = asset_note_cm(400, weth(), OUT0_SK);
         let weth_out1 = asset_note_cm(600, weth(), OUT1_SK);
         assert!(
-            !verify_asset_spend_validity_carrier_bytes(&carrier, weth_out0, weth_out1, nf, lc),
+            !verify_asset_spend_validity_carrier_bytes(&carrier, weth_out0, weth_out1, nf, lc, 0),
             "nor as another token's outputs"
         );
     }
@@ -15860,7 +17771,7 @@ mod asset_tagged_value_tests {
         let (mut carrier, cms, nf, lc) = prove_asset_spend_validity_carrier_bytes(&w).unwrap();
         let last = carrier.len() - 1;
         carrier[last] ^= 0xFF;
-        assert!(!verify_asset_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc));
+        assert!(!verify_asset_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, 0));
     }
 
     /// A cross-bind that arrives as all zeros (an ABSENT wire field decodes that way) must not verify.
@@ -15871,7 +17782,7 @@ mod asset_tagged_value_tests {
         let w = a_witness(1_000, 400, 600, 0, wbtc());
         let (carrier, cms, nf, _lc) = prove_asset_spend_validity_carrier_bytes(&w).unwrap();
         assert!(
-            !verify_asset_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::ZERO_DIGEST),
+            !verify_asset_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, crate::poseidon2_compress::ZERO_DIGEST, 0),
             "zero is not 'no binding' — it is a binding anyone can produce"
         );
     }
@@ -15984,6 +17895,8 @@ fn fill_spent_input(
     limbs: U64RangeBases,
     inner: (usize, usize),
     blind: Digest,
+    // ⭐ B4: the epoch the spend states; the second value returned is its PUBLIC tag (the nullifier stays private)
+    epoch: u64,
 ) -> (DigestF, DigestF, DigestF) {
     let val = Fa4::from_u64(value);
     // DB-395: the opening lanes hold `o = P(P(ask, nk), seed)`, laid by the block's owner block; the nullifier is keyed by `nk`.
@@ -15999,6 +17912,7 @@ fn fill_spent_input(
     fill_u64_range_row(row, value, limbs);
     let leaf = fill_note_open(row, value, tag_u, &sk, inner.0, inner.1, base + NI_NOH, base + NI_LEAF);
     let nf = fill_pose_round(row, &nk, &leaf, base + NI_NFH, base + NI_NF);
+    let tag = fill_epoch_tag(row, &nf, base + NI_TG_H, base + NI_TG_L, &epoch_words(epoch), (base + NI_TAG_SEED, base + NI_BUCKET));
     // DB-363: two chained blocks — the inner's output is written into the outer's left lanes by `fill_pose_round`, the
     // blinding fills the outer's right lanes, and the outer's output IS the public commitment.
     let inner_out = fill_pose_round(row, &leaf, &nf, base + NI_CB, base + NI_CB2);
@@ -16006,7 +17920,7 @@ fn fill_spent_input(
     row[base + NI_BLIND..base + NI_BLIND + DIGEST_LANES].copy_from_slice(&blind_f);
     crate::pow_pq_air::lay_perm_row_flat(row, base + NI_CB2, pose_state(&inner_out, &blind_f));
     let lc: DigestF = core::array::from_fn(|c| row[base + NI_CB2 + crate::pow_pq_air::PERM_OUT + c]);
-    (leaf, nf, lc)
+    (leaf, tag, lc)
 }
 
 /// Write a note-opening (output) block at `base` and return its commitment. `opening` is the output's `P(spk, seed)` (DB-395).
@@ -16039,7 +17953,14 @@ pub const NI_CB2: usize = NI_CB + crate::pow_pq_air::P2_COLS;
 pub const NI_BLIND: usize = NI_CB2 + crate::pow_pq_air::P2_COLS;
 /// ⛔ DB-395 — the spent note's OWNER block, at the input block's end.
 pub const NI_OWNER: usize = NI_BLIND + DIGEST_LANES;
-pub const NI_WIDTH: usize = NI_OWNER + OWNER_BLK_WIDTH;
+// U1g' uses the same owner seed for a note's epoch tag in orders and payments.
+// NI_SK remains the opening used for the note commitment on both sides of the book.
+const NI_TAG_SEED: usize = NI_OWNER + OWN_SEED;
+pub const NI_WIDTH: usize = NI_BUCKET + BUCKET_COLS;
+/// ⭐ PERFECT-CHAIN B4 — a spent input's epoch-tag blocks ([`push_epoch_tag`]), after its owner block.
+pub const NI_TG_H: usize = NI_OWNER + OWNER_BLK_WIDTH;
+pub const NI_TG_L: usize = NI_TG_H + crate::pow_pq_air::P2_COLS;
+pub const NI_BUCKET: usize = NI_TG_L + crate::pow_pq_air::P2_COLS;
 
 /// An OUTPUT note block's layout.
 pub const NO_VAL: usize = 0;
@@ -16059,6 +17980,8 @@ fn spent_input_constraints(
     leaf_commit: &[Ea4; DIGEST_LANES],
     limbs: U64RangeBases,
     inner: (usize, usize),
+    // ⭐ B4: the PUBLIC words of the epoch the spend states
+    epoch: &[Ea4; DIGEST_LANES],
 ) {
     let value = local[base + NI_VAL];
     let sk = |c: usize| local[base + NI_SK + c];
@@ -16075,7 +17998,8 @@ fn spent_input_constraints(
     push_note_open(rs, local, limbs.limbs, &tag_lane, &sk, inner.0, inner.1, base + NI_NOH, base + NI_LEAF);
     // NULLIFIER — nf == compress(nk, leaf), welded to the public one the node records.
     push_pose_round(rs, local, &nk, &leaf, base + NI_NFH, base + NI_NF);
-    rs.extend((0..DIGEST_LANES).map(|c| nf(c) - nullifier[c]));
+    // ⭐ B4: the public `nullifier` is the epoch tag `P(P(nf, H), L)` over the PRIVATE nf
+    push_epoch_tag(rs, local, &nf, base + NI_TG_H, base + NI_TG_L, epoch, nullifier, (base + NI_TAG_SEED, base + NI_BUCKET));
     // MEMBERSHIP CROSS-BIND — leaf_commit == P(P(leaf, nullifier), blind). No Merkle path and no root: membership is
     // proven by the note-membership carrier over the O(1) accumulator, which commits the SAME blinded value
     // (`note_membership_air::note_leaf_commitment`), and the two proofs meet here.
@@ -16085,8 +18009,7 @@ fn spent_input_constraints(
     // NI_CB compresses (leaf, nullifier); its output lanes are WELDED into the outer block's left input lanes at NI_CB2 (the
     // `out` of `push_pose_round` IS those lanes, so no block's output is decorative); the outer block's right lanes are the
     // blinding at NI_BLIND (a hiding witness, named in `free_columns`) and its output is the public commitment.
-    let nfp = |c: usize| nullifier[c];
-    push_pose_round(rs, local, &leaf, &nfp, base + NI_CB, base + NI_CB2);
+    push_pose_round(rs, local, &leaf, &nf, base + NI_CB, base + NI_CB2); // ⭐ B4: over the private nf
     crate::pow_pq_air::push_perm_residuals(local, base + NI_CB2, rs);
     for c in 0..DIGEST_LANES {
         rs.push(local[base + NI_CB2 + DIGEST_LANES + c] - local[base + NI_BLIND + c]);
@@ -16197,6 +18120,8 @@ pub struct MakerHalfWitness {
     /// DB-363: the per-order blinding of the membership cross-bind — drawn ONCE by `fresh_lc_blind` where the order is
     /// assembled and passed to BOTH this half and the lot note's membership carrier. Test fixtures use fixed lanes.
     pub lc_blind: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states.
+    pub tag_epoch: u64,
 }
 
 /// What a resting order publishes.
@@ -16210,6 +18135,8 @@ pub struct MakerHalfPublic {
     pub leaf_commit: Digest,
     /// The commitment of the maker's PRE-BUILT payout note, proven here to hold `pay_b` of `asset_b`.
     pub payout_cm: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (its tag is the note's for it).
+    pub tag_epoch: u64,
 }
 
 /// The maker gate: the resting note opens to ONE LOT of `asset_a` and is nullified, and the pre-built
@@ -16229,7 +18156,10 @@ pub struct MakerHalfGate {
     pub pay_b: [Ea4; SC_LIMBS],
     pub asset_a: [Ea4; 3],
     pub asset_b: [Ea4; 3],
+    /// ⭐ B4: the spent note's PUBLIC epoch tag (its nullifier is private)
     pub nullifier: [Ea4; DIGEST_LANES],
+    /// ⭐ B4: the PUBLIC words of the epoch the spend states
+    pub epoch: [Ea4; DIGEST_LANES],
     pub leaf_commit: [Ea4; DIGEST_LANES],
     pub payout_cm: [Ea4; DIGEST_LANES],
 }
@@ -16250,7 +18180,7 @@ impl crate::air_zerocheck::AirConstraint for MakerHalfGate {
         let mut rs: Vec<Ea4> = Vec::new();
         let lot_rb = U64RangeBases::at(MK_LOT);
         let pay_rb = U64RangeBases::at(MK_PAY);
-        spent_input_constraints(&mut rs, local, 0, &self.asset_a, &self.nullifier, &self.leaf_commit, lot_rb, (MK_IN_INNER, MK_IN_INNER + POSE_BLK));
+        spent_input_constraints(&mut rs, local, 0, &self.asset_a, &self.nullifier, &self.leaf_commit, lot_rb, (MK_IN_INNER, MK_IN_INNER + POSE_BLK), &self.epoch);
         note_out_constraints(&mut rs, local, OIB, &self.asset_b, &self.payout_cm, pay_rb, (MK_OUT_INNER, MK_OUT_INNER + POSE_BLK));
         // The resting note is EXACTLY one lot, and the payout is EXACTLY the level's price — welded LIMB
         // for limb to the public terms, so no reduced-element alias.
@@ -16281,7 +18211,7 @@ pub fn prove_order_maker_half(
     }
     let (tag_a, tag_b) = t.tags();
     let mut row = vec![Fa4::ZERO; MK_WIDTH];
-    let (_leaf, nf, lc) = fill_spent_input(&mut row, 0, t.lot, &w.owner, &tag_a, U64RangeBases::at(MK_LOT), (MK_IN_INNER, MK_IN_INNER + POSE_BLK), w.lc_blind);
+    let (_leaf, nf, lc) = fill_spent_input(&mut row, 0, t.lot, &w.owner, &tag_a, U64RangeBases::at(MK_LOT), (MK_IN_INNER, MK_IN_INNER + POSE_BLK), w.lc_blind, w.tag_epoch);
     let payout_cm = fill_note_out(&mut row, OIB, t.pay_b, w.payout_opening, &tag_b, U64RangeBases::at(MK_PAY), (MK_OUT_INNER, MK_OUT_INNER + POSE_BLK));
     let cols: Vec<Vec<Fa4>> = (0..row.len()).map(|c| vec![row[c]; LIGHT_CARRIER_ROWS]).collect();
     let e3 = |v: [Fa4; 3]| -> [Ea4; 3] { core::array::from_fn(|c| v[c].into()) };
@@ -16294,18 +18224,20 @@ pub fn prove_order_maker_half(
         asset_a: e3(tag_a),
         asset_b: e3(tag_b),
         nullifier: e4(nf),
+        epoch: e4(to_f(&epoch_words(w.tag_epoch))),
         leaf_commit: e4(lc),
         payout_cm: e4(payout_cm),
     };
     let mut bind = t.bind(ORDER_MAKER_DOMAIN);
     bind.extend_from_slice(&nf);
+    bind.extend_from_slice(&to_f(&epoch_words(w.tag_epoch))); // ⭐ B4: the stated epoch's words
     bind.extend_from_slice(&lc);
     bind.extend_from_slice(&payout_cm);
     let bytes = crate::committed_air::prove_air_blinded_bytes(cols, make, &bind)?;
     let u4 = |v: DigestF| -> Digest { core::array::from_fn(|c| v[c].as_canonical_u64()) };
     Some((
         bytes,
-        MakerHalfPublic { nullifier: u4(nf), leaf_commit: u4(lc), payout_cm: u4(payout_cm) },
+        MakerHalfPublic { nullifier: u4(nf), leaf_commit: u4(lc), payout_cm: u4(payout_cm), tag_epoch: w.tag_epoch },
     ))
 }
 
@@ -16328,11 +18260,13 @@ pub fn verify_order_maker_half(bytes: &[u8], t: &OrderTerms, p: &MakerHalfPublic
         asset_a: e3(tag_a),
         asset_b: e3(tag_b),
         nullifier: e4(nf),
+        epoch: e4(to_f(&epoch_words(p.tag_epoch))),
         leaf_commit: e4(lc),
         payout_cm: e4(cm),
     };
     let mut bind = t.bind(ORDER_MAKER_DOMAIN);
     bind.extend_from_slice(&nf);
+    bind.extend_from_slice(&to_f(&epoch_words(p.tag_epoch))); // ⭐ B4: the stated epoch's words
     bind.extend_from_slice(&lc);
     bind.extend_from_slice(&cm);
     crate::committed_air::verify_air_blinded_bytes(bytes, make, &bind, (LIGHT_CARRIER_ROWS.trailing_zeros() as usize, MK_WIDTH))
@@ -16354,6 +18288,8 @@ pub struct TakerHalfWitness {
     /// DB-363: the per-fill blinding of the membership cross-bind — drawn ONCE by `fresh_lc_blind` where the fill is
     /// assembled and passed to BOTH this half and the paying note's membership carrier. Test fixtures use fixed lanes.
     pub lc_blind: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states.
+    pub tag_epoch: u64,
 }
 
 /// What a fill publishes from the taker's side.
@@ -16365,6 +18301,8 @@ pub struct TakerHalfPublic {
     pub change_cm: Digest,
     /// The taker's payout note — one lot of asset `a`.
     pub payout_cm: Digest,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (its tag is the note's for it).
+    pub tag_epoch: u64,
 }
 
 /// The taker gate: their note is opened and nullified, their change and payout notes open correctly, and
@@ -16397,7 +18335,10 @@ pub struct TakerHalfGate {
     pub pay_b_plus_fee: [Ea4; SC_LIMBS],
     pub asset_a: [Ea4; 3],
     pub asset_b: [Ea4; 3],
+    /// ⭐ B4: the spent note's PUBLIC epoch tag (its nullifier is private)
     pub nullifier: [Ea4; DIGEST_LANES],
+    /// ⭐ B4: the PUBLIC words of the epoch the spend states
+    pub epoch: [Ea4; DIGEST_LANES],
     pub leaf_commit: [Ea4; DIGEST_LANES],
     pub change_cm: [Ea4; DIGEST_LANES],
     pub payout_cm: [Ea4; DIGEST_LANES],
@@ -16424,7 +18365,7 @@ impl crate::air_zerocheck::AirConstraint for TakerHalfGate {
         let in_rb = U64RangeBases { limbs: cons.r#in, bits: cons.in_bits };
         let chg_rb = U64RangeBases { limbs: cons.out, bits: cons.out_bits };
         let lot_rb = U64RangeBases::at(TK_LOT);
-        spent_input_constraints(&mut rs, local, 0, &self.asset_b, &self.nullifier, &self.leaf_commit, in_rb, (TK_IN_INNER, TK_IN_INNER + POSE_BLK));
+        spent_input_constraints(&mut rs, local, 0, &self.asset_b, &self.nullifier, &self.leaf_commit, in_rb, (TK_IN_INNER, TK_IN_INNER + POSE_BLK), &self.epoch);
         note_out_constraints(&mut rs, local, OIB, &self.asset_b, &self.change_cm, chg_rb, (TK_CHG_INNER, TK_CHG_INNER + POSE_BLK));
         note_out_constraints(&mut rs, local, OIB + ONB, &self.asset_a, &self.payout_cm, lot_rb, (TK_PAY_INNER, TK_PAY_INNER + POSE_BLK));
         for i in 0..SC_LIMBS {
@@ -16464,7 +18405,7 @@ pub fn prove_order_taker_half(
     fill_u64_conservation_row(&mut row, w.value_in, change, pay_plus_fee, cons)?;
     let in_rb = U64RangeBases { limbs: cons.r#in, bits: cons.in_bits };
     let chg_rb = U64RangeBases { limbs: cons.out, bits: cons.out_bits };
-    let (_leaf, nf, lc) = fill_spent_input(&mut row, 0, w.value_in, &w.owner, &tag_b, in_rb, (TK_IN_INNER, TK_IN_INNER + POSE_BLK), w.lc_blind);
+    let (_leaf, nf, lc) = fill_spent_input(&mut row, 0, w.value_in, &w.owner, &tag_b, in_rb, (TK_IN_INNER, TK_IN_INNER + POSE_BLK), w.lc_blind, w.tag_epoch);
     let change_cm = fill_note_out(&mut row, OIB, change, w.change_opening, &tag_b, chg_rb, (TK_CHG_INNER, TK_CHG_INNER + POSE_BLK));
     let payout_cm = fill_note_out(&mut row, OIB + ONB, t.lot, w.payout_opening, &tag_a, U64RangeBases::at(TK_LOT), (TK_PAY_INNER, TK_PAY_INNER + POSE_BLK));
     let cols: Vec<Vec<Fa4>> = (0..row.len()).map(|c| vec![row[c]; LIGHT_CARRIER_ROWS]).collect();
@@ -16478,12 +18419,14 @@ pub fn prove_order_taker_half(
         asset_a: e3(tag_a),
         asset_b: e3(tag_b),
         nullifier: e4(nf),
+        epoch: e4(to_f(&epoch_words(w.tag_epoch))),
         leaf_commit: e4(lc),
         change_cm: e4(change_cm),
         payout_cm: e4(payout_cm),
     };
     let mut bind = t.bind_with_fee(ORDER_TAKER_DOMAIN, Some(fee));
     bind.extend_from_slice(&nf);
+    bind.extend_from_slice(&to_f(&epoch_words(w.tag_epoch))); // ⭐ B4: the stated epoch's words
     bind.extend_from_slice(&lc);
     bind.extend_from_slice(&change_cm);
     bind.extend_from_slice(&payout_cm);
@@ -16496,6 +18439,7 @@ pub fn prove_order_taker_half(
             leaf_commit: u4(lc),
             change_cm: u4(change_cm),
             payout_cm: u4(payout_cm),
+            tag_epoch: w.tag_epoch,
         },
     ))
 }
@@ -16526,12 +18470,14 @@ pub fn verify_order_taker_half(
         asset_a: e3(tag_a),
         asset_b: e3(tag_b),
         nullifier: e4(nf),
+        epoch: e4(to_f(&epoch_words(p.tag_epoch))),
         leaf_commit: e4(lc),
         change_cm: e4(ch),
         payout_cm: e4(po),
     };
     let mut bind = t.bind_with_fee(ORDER_TAKER_DOMAIN, Some(fee));
     bind.extend_from_slice(&nf);
+    bind.extend_from_slice(&to_f(&epoch_words(p.tag_epoch))); // ⭐ B4: the stated epoch's words
     bind.extend_from_slice(&lc);
     bind.extend_from_slice(&ch);
     bind.extend_from_slice(&po);
@@ -16601,7 +18547,7 @@ mod order_book_tests {
         MakerHalfWitness {
             owner: NoteOwner::from_test_key(MAKER_SK),
             payout_opening: MAKER_PAYOUT_SK,
-            lc_blind: crate::poseidon2_compress::lanes_of(&[0x363, 1, 2, 3]),
+            lc_blind: crate::poseidon2_compress::lanes_of(&[0x363, 1, 2, 3]), tag_epoch: 0
         }
     }
 
@@ -16628,7 +18574,7 @@ mod order_book_tests {
             owner: NoteOwner::from_test_key(TAKER_SK),
             change_opening: TAKER_CHANGE_SK,
             payout_opening: TAKER_PAYOUT_SK,
-            lc_blind: crate::poseidon2_compress::lanes_of(&[0x363, 4, 5, 6]),
+            lc_blind: crate::poseidon2_compress::lanes_of(&[0x363, 4, 5, 6]), tag_epoch: 0
         }
     }
 
@@ -16649,6 +18595,9 @@ mod order_book_tests {
         let t = terms();
         let (mb, mp) = prove_order_maker_half(&maker_w(), &t).expect("the maker rests an order");
         let leaf = super::asset_note_cm(t.lot, t.asset_a, NoteOwner::from_test_key(MAKER_SK).opening());
+        // The carrier binds the underlying note. The public field is its epoch tag.
+        let maker_nf = note_nullifier(&maker_w().owner.nk, &leaf);
+        assert_ne!(mp.leaf_commit, crate::note_membership_air::note_leaf_commitment(leaf, mp.nullifier, maker_w().lc_blind));
         assert_ne!(
             mp.leaf_commit,
             super::poseidon_pair(leaf, mp.nullifier),
@@ -16656,7 +18605,7 @@ mod order_book_tests {
         );
         assert_eq!(
             mp.leaf_commit,
-            crate::note_membership_air::note_leaf_commitment(leaf, mp.nullifier, maker_w().lc_blind),
+            crate::note_membership_air::note_leaf_commitment(leaf, maker_nf, maker_w().lc_blind),
             "the half and the membership carrier commit the SAME blinded value, or no order could ever settle"
         );
         assert!(verify_order_maker_half(&mb, &t, &mp), "CALIBRATION: the honest blinded maker half verifies");
@@ -16670,6 +18619,8 @@ mod order_book_tests {
         );
         let (tb, tp) = prove_taker(&taker_w(10_000_000), &t).expect("the taker fills");
         let tleaf = super::asset_note_cm(10_000_000, t.asset_b, NoteOwner::from_test_key(TAKER_SK).opening());
+        let taker_nf = note_nullifier(&taker_w(10_000_000).owner.nk, &tleaf);
+        assert_ne!(tp.leaf_commit, crate::note_membership_air::note_leaf_commitment(tleaf, tp.nullifier, taker_w(10_000_000).lc_blind));
         assert_ne!(
             tp.leaf_commit,
             super::poseidon_pair(tleaf, tp.nullifier),
@@ -16677,7 +18628,7 @@ mod order_book_tests {
         );
         assert_eq!(
             tp.leaf_commit,
-            crate::note_membership_air::note_leaf_commitment(tleaf, tp.nullifier, taker_w(10_000_000).lc_blind),
+            crate::note_membership_air::note_leaf_commitment(tleaf, taker_nf, taker_w(10_000_000).lc_blind),
             "the taker half and its membership carrier commit one value"
         );
         assert!(verify_order_taker_half(&tb, &t, &tp, TEST_FEE_BPS), "CALIBRATION: the honest blinded taker half verifies");
@@ -16983,6 +18934,79 @@ mod order_book_tests {
         assert!(verify_order_fill(&mb, &mp, &tb, &tp, &t, 0), "and the fill settles");
     }
 
+    #[test]
+    fn both_order_halves_match_the_wallet_epoch_tags() {
+        let t = terms();
+        for epoch in [0, 3] {
+            let maker = MakerHalfWitness { tag_epoch: epoch, ..maker_w() };
+            let taker = TakerHalfWitness { tag_epoch: epoch, ..taker_w(10_000_000) };
+            let (mb, mp) = prove_order_maker_half(&maker, &t).expect("synthetic maker");
+            let (tb, tp) = prove_taker(&taker, &t).expect("synthetic taker");
+            let expected = |owner: &NoteOwner, amount, asset| {
+                let leaf = asset_note_cm(amount, asset, owner.opening());
+                let nf = note_nullifier(&owner.nk, &leaf);
+                epoch_tag_keyed(&nf, epoch, &owner.seed)
+            };
+            let matches = [
+                mp.nullifier == expected(&maker.owner, t.lot, t.asset_a),
+                tp.nullifier == expected(&taker.owner, taker.value_in, t.asset_b),
+            ];
+            assert_eq!(matches, [true, true], "both order tags must match the wallet at epoch {epoch}");
+            assert!(verify_fill(&mb, &mp, &tb, &tp, &t));
+            let mut wrong = tp;
+            wrong.nullifier[0] ^= 1;
+            assert!(!verify_fill(&mb, &mp, &tb, &wrong, &t));
+            let mut wrong = mp;
+            wrong.nullifier[0] ^= 1;
+            assert!(!verify_fill(&mb, &wrong, &tb, &tp, &t));
+        }
+    }
+
+    /// ⭐ PILLAR 11 PIN (lane eco, 2026-12-06) — [`spent_input_constraints`] HOLDS ON EXACTLY THE INPUT THE PROVER LAYS: a maker's
+    /// spent-input block laid by [`fill_spent_input`] (the prover's own spelling, the maker's layout) makes every residual zero
+    /// under its own public tag, epoch and leaf commitment. LYING — another public nullifier, another leaf commitment, another
+    /// asset tag, another stated epoch, or one cell of the opening moved: each leaves a residual standing.
+    /// TWO-PARTY-REVIEWED: one block read by its own law; the maker–taker boundary is pinned above (`verify_order_fill`).
+    #[test]
+    fn pillar11_the_spent_input_law_holds_on_the_laid_input_and_refuses_each_lie() {
+        let (t, w) = (terms(), maker_w());
+        let (tag_a, tag_b) = t.tags();
+        let limbs = U64RangeBases::at(MK_LOT);
+        let inner = (MK_IN_INNER, MK_IN_INNER + POSE_BLK);
+        let mut row = vec![Fa4::ZERO; MK_WIDTH];
+        let (_leaf, nf, lc) = fill_spent_input(&mut row, 0, t.lot, &w.owner, &tag_a, limbs, inner, w.lc_blind, w.tag_epoch);
+        let e3 = |v: [Fa4; 3]| -> [Ea4; 3] { core::array::from_fn(|c| v[c].into()) };
+        let e4 = |v: DigestF| -> [Ea4; DIGEST_LANES] { core::array::from_fn(|c| v[c].into()) };
+        let standing = |row: &[Fa4], tag: [Fa4; 3], nf: DigestF, lc: DigestF, epoch: u64| -> usize {
+            let vals: Vec<Ea4> = row.iter().map(|&v| Ea4::from(v)).collect();
+            let oob = crate::air_zerocheck::OobLatch::new();
+            let local = crate::air_zerocheck::Row::new(&vals, &oob);
+            let mut rs: Vec<Ea4> = Vec::new();
+            spent_input_constraints(&mut rs, &local, 0, &e3(tag), &e4(nf), &e4(lc), limbs, inner, &e4(to_f(&epoch_words(epoch))));
+            assert!(!oob.hit(), "the law read past the row");
+            assert!(!rs.is_empty(), "the law pushed nothing");
+            rs.iter().filter(|r| **r != Ea4::ZERO).count()
+        };
+        assert_eq!(standing(&row, tag_a, nf, lc, w.tag_epoch), 0, "⛔ the honest spent input leaves a residual standing");
+        let mut moved = nf;
+        moved[2] += Fa4::ONE;
+        assert!(standing(&row, tag_a, moved, lc, w.tag_epoch) > 0, "⛔ another public nullifier held");
+        let mut moved = lc;
+        moved[5] += Fa4::ONE;
+        assert!(standing(&row, tag_a, nf, moved, w.tag_epoch) > 0, "⛔ another leaf commitment held");
+        assert!(standing(&row, tag_b, nf, lc, w.tag_epoch) > 0, "⛔ the input opened under another asset's tag");
+        assert!(standing(&row, tag_a, nf, lc, w.tag_epoch + 1) > 0, "⛔ the input held under another stated epoch");
+        let mut lie = row.clone();
+        lie[NI_SK] += Fa4::ONE;
+        assert!(standing(&lie, tag_a, nf, lc, w.tag_epoch) > 0, "⛔ a moved opening lane held");
+        let mut moved = nf;
+        moved[0] += Fa4::ONE;
+        assert!(standing(&row, tag_a, moved, lc, w.tag_epoch) > 0, "a changed tag word held");
+        let mut lie = row.clone();
+        lie[NI_TAG_SEED] += Fa4::ONE;
+        assert!(standing(&lie, tag_a, nf, lc, w.tag_epoch) > 0, "a moved owner seed lane held");
+    }
+
 }
 
 #[cfg(test)]
@@ -17049,7 +19073,7 @@ mod production_depth_roundtrip {
             out1_opening: crate::poseidon2_compress::lanes_of(&[1, 2, 3, 4]), // change back to SELF — the wallet's shape (same sk as the input)
         };
         let (bytes, cms, nf, lc) = prove_spend_validity_carrier_with_commit_bytes(&w, crate::whir_rec_block::test_clue_digest(0)).expect("proves (one constant shape)");
-        let ok = verify_spend_validity_carrier_bytes(&bytes, cms[0], cms[1], nf, lc, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100);
+        let ok = verify_spend_validity_carrier_bytes(&bytes, cms[0], cms[1], nf, lc, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0);
         eprintln!("[d32] carrier={} bytes verify={ok}", bytes.len());
         assert!(ok, "the depth-32 spend-validity carrier must verify");
     }
@@ -17348,7 +19372,7 @@ mod forged_spend_carrier_probe {
         let (honest, cms, nf, commit) =
             prove_spend_validity_carrier_with_commit_bytes(&w, crate::whir_rec_block::test_clue_digest(0)).expect("honest spend proves");
         assert!(
-            verify_spend_validity_carrier_bytes(&honest, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100),
+            verify_spend_validity_carrier_bytes(&honest, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0),
             "CONTROL: the honest spend carrier must verify through the production gate"
         );
 
@@ -17363,7 +19387,7 @@ mod forged_spend_carrier_probe {
             *v = Ea4::ZERO;
         }
         let forged = postcard::to_allocvec(&b).expect("re-encodes");
-        let passes = verify_spend_validity_carrier_bytes(&forged, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100);
+        let passes = verify_spend_validity_carrier_bytes(&forged, cms[0], cms[1], nf, commit, crate::whir_rec_block::test_clue_digest(0), crate::whir_rec_block::spend_tag1(&w), 100, crate::whir_rec_block::fee_commitment(100, &w.lc_blind), 0);
         eprintln!(
             "[§BG] ZEROED-ROW spend-validity carrier vs the PRODUCTION gate: verifies={passes} \
              (honest {} B, forged {} B)",
@@ -17379,3 +19403,127 @@ mod forged_spend_carrier_probe {
         );
     }
 }
+
+/// ⭐ U1 / B4 layer 7 — THE BUCKET AND EPOCH-TAG LAWS, pinned on rows their own tracers lay (`fill_bucket`, `fill_epoch_tag`), each
+/// helper named so a change to any of them is reached by a test (pillar 11): `push_bucket`, `push_lane_split`, `bucket_at`,
+/// `refine_at`, `key_word_at`, `push_epoch_tag`.
+/// CALIBRATION — an honest split of every opening lane tried reads ZERO on every residual and recombines to the lane's KEY WORD
+/// (`key_word_of`), and an honest epoch tag reads zero under its own epoch's words.
+/// LYING PROVER — refused: a tag lane 0 that is not the key word; one bit flipped; a cell that is not a bit; a wrong product cell;
+/// the lane's OTHER 31-bit split `o0 + p` with the tag it would publish (one note, two tags) — refused by the canonical law ALONE,
+/// every other residual of that row reading zero, so the canonical law is shown to be the one that carries it; another epoch's
+/// words; a published tag lane changed; another opening's key word in lane 0.
+#[cfg(test)]
+mod bucket_law_pins {
+    use super::*;
+
+    /// KoalaBear's modulus: a lane `o0 < 2^24 − 1` has exactly one other 31-bit split, `o0 + P`.
+    const P: u64 = 0x7f00_0001;
+    /// The row the pins lay: the opening lane, its split, the epoch tag's two permutation blocks.
+    const O: usize = 0;
+    const BITS: usize = 1;
+    const HB: usize = BITS + BUCKET_COLS;
+    const LB: usize = HB + crate::pow_pq_air::P2_COLS;
+    const W: usize = LB + crate::pow_pq_air::P2_COLS;
+    /// The canonical law's index among `push_bucket`'s residuals: 31 booleans, the recombination, 6 products, then it.
+    const CANON: usize = LANE_BITS + 1 + 6;
+
+    fn lift(row: &[Fa4]) -> Vec<Ea4> {
+        row.iter().map(|&v| Ea4::from(v)).collect()
+    }
+
+    fn zero(rs: &[Ea4]) -> bool {
+        rs.iter().all(|r| *r == Ea4::ZERO)
+    }
+
+    /// `push_bucket`'s residuals on `row` (opening `o0`, published lane 0 `tag0`) and what the three readers recombine.
+    fn bucket(row: &[Fa4], o0: u64, tag0: u64) -> (Vec<Ea4>, [Ea4; 3]) {
+        let l = lift(row);
+        let oob = crate::air_zerocheck::OobLatch::new();
+        let local = crate::air_zerocheck::Row::new(&l, &oob);
+        let mut rs = Vec::new();
+        push_bucket(&mut rs, &local, Ea4::from(Fa4::from_u64(o0)), BITS, Ea4::from(Fa4::from_u64(tag0)));
+        let read = [bucket_at(&local, BITS), refine_at(&local, BITS), key_word_at(&local, BITS)];
+        assert!(!oob.hit(), "a bucket law read outside its row");
+        (rs, read)
+    }
+
+    fn split(o0: u64) -> Vec<Fa4> {
+        let mut row = vec![Fa4::ZERO; HB];
+        row[O] = Fa4::from_u64(o0 % P);
+        fill_bucket(&mut row, o0, BITS);
+        row
+    }
+
+    #[test]
+    fn u1_an_honest_split_reads_zero_and_its_key_word_and_every_lying_split_is_refused() {
+        let ea = |v: u64| Ea4::from(Fa4::from_u64(v));
+        for o0 in [0u64, 1, 0x1fff, 0x2000, 0x00ab_cdef, (1 << 24) - 2, (1 << 24) - 1, 0x7eff_ffff, P - 1] {
+            let row = split(o0);
+            let kw = key_word_of(o0);
+            let (rs, [b, r, k]) = bucket(&row, o0, kw);
+            assert!(zero(&rs), "⛔ CALIBRATION: the honest split of {o0:#x} is refused");
+            assert_eq!(b, ea(o0 & ((1 << BUCKET_BITS) - 1)), "bucket_at of {o0:#x}");
+            assert_eq!(r, ea((o0 >> BUCKET_BITS) & ((1 << KEY_REFINE_BITS) - 1)), "refine_at of {o0:#x}");
+            assert_eq!(k, ea(kw), "key_word_at of {o0:#x}");
+            assert!(!zero(&bucket(&row, o0, kw ^ 1).0), "⛔ LYING PROVER: a lane 0 off the key word passed for {o0:#x}");
+            let mut flip = row.clone();
+            flip[BITS + 3] = Fa4::ONE - flip[BITS + 3];
+            assert!(!zero(&bucket(&flip, o0, kw).0), "⛔ LYING PROVER: a flipped bit passed for {o0:#x}");
+            let mut two = row.clone();
+            two[BITS + 5] = Fa4::from_u64(2);
+            assert!(!zero(&bucket(&two, o0, kw).0), "⛔ LYING PROVER: a cell that is not a bit passed for {o0:#x}");
+            let mut prod = row.clone();
+            prod[BITS + LANE_BITS + 2] += Fa4::ONE;
+            assert!(!zero(&bucket(&prod, o0, kw).0), "⛔ LYING PROVER: a wrong product cell passed for {o0:#x}");
+        }
+        // ONE NOTE, TWO TAGS: the other split of a lane below 2^24 − 1, publishing its own key word
+        let mut tried = 0;
+        for o0 in [0u64, 1, 0x1fff, 0x00ab_cdef, (1 << 24) - 2] {
+            let other = o0 + P;
+            assert!(other < 1 << LANE_BITS, "{o0:#x} + p has 31 bits");
+            let row = split(other);
+            let (rs, _) = bucket(&row, o0, key_word_of(other) % P);
+            assert_ne!(rs[CANON], Ea4::ZERO, "⛔⛔ LYING PROVER: the split {other:#x} of {o0:#x} passed the canonical law");
+            assert!(rs.iter().enumerate().all(|(i, r)| i == CANON || *r == Ea4::ZERO), "the other split is refused by the canonical law alone");
+            tried += 1;
+        }
+        assert_eq!(tried, 5);
+        // a lane at or past 2^24 − 1 has no other split: o0 + p needs a 32nd bit
+        assert!((1u64 << 24) - 1 + P >= 1 << LANE_BITS);
+    }
+
+    /// `push_epoch_tag`'s residuals on `row` for nullifier `nf`, epoch `e`, published `tag`.
+    fn epoch(row: &[Fa4], nf: &DigestF, e: u64, tag: &DigestF) -> Vec<Ea4> {
+        let l = lift(row);
+        let oob = crate::air_zerocheck::OobLatch::new();
+        let local = crate::air_zerocheck::Row::new(&l, &oob);
+        let mut rs = Vec::new();
+        let t: [Ea4; DIGEST_LANES] = core::array::from_fn(|c| Ea4::from(tag[c]));
+        push_epoch_tag(&mut rs, &local, &|c| Ea4::from(nf[c]), HB, LB, &ea_digest(&epoch_words(e)), &t, (O, BITS));
+        assert!(!oob.hit(), "the epoch tag law read outside its row");
+        rs
+    }
+
+    #[test]
+    fn b4_an_epoch_tag_laid_by_its_tracer_reads_zero_and_every_lying_tag_is_refused() {
+        let nf: DigestF = core::array::from_fn(|i| Fa4::from_u64(1_000 + 17 * i as u64));
+        for (o0, e) in [(0x0012_3456u64, 0u64), (0x7eff_ffff, 7), (5, 1 << 20)] {
+            let mut row = vec![Fa4::ZERO; W];
+            row[O] = Fa4::from_u64(o0);
+            let tag = fill_epoch_tag(&mut row, &nf, HB, LB, &epoch_words(e), (O, BITS));
+            assert_eq!(tag[0], Fa4::from_u64(key_word_of(o0)), "the published lane 0 is the opening's key word");
+            assert!(zero(&epoch(&row, &nf, e, &tag)), "⛔ CALIBRATION: an honest epoch tag at epoch {e} is refused");
+            assert!(!zero(&epoch(&row, &nf, e + 1, &tag)), "⛔ LYING PROVER: epoch {e}'s tag passed under epoch {}'s words", e + 1);
+            for c in 0..DIGEST_LANES {
+                let mut t = tag;
+                t[c] += Fa4::ONE;
+                assert!(!zero(&epoch(&row, &nf, e, &t)), "⛔ LYING PROVER: tag lane {c} changed and passed at epoch {e}");
+            }
+            let mut t = tag;
+            t[0] = Fa4::from_u64(key_word_of(o0 ^ 0x40));
+            assert!(!zero(&epoch(&row, &nf, e, &t)), "⛔ LYING PROVER: another opening's key word in lane 0 passed at epoch {e}");
+        }
+    }
+}
+

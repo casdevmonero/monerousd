@@ -3109,6 +3109,7 @@ dependencies = [
  "ff",
  "getrandom 0.4.3",
  "hex",
+ "incrementalmerkletree",
  "jubjub",
  "orchard",
  "pasta_curves",
@@ -3126,6 +3127,7 @@ dependencies = [
  "zcash_primitives",
  "zcash_proofs",
  "zcash_protocol",
+ "zcash_transparent",
  "zip32",
 ]
 

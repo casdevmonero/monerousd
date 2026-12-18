@@ -51,8 +51,40 @@ export const send = (asset, to, atomic) => ask('sendAsset', { asset, to, atomic 
 // `buy` is the asset received, `pay` the asset spent; `budget` is in atomic units of `pay`. The whole lattice (64 price
 // levels) is read: an NFT priced at a few dollars rests far above the levels a cheap token uses.
 const ALL = { fromLevel: 0, span: 64 };
-export const quote = (buy, pay, budget) => ask('swapQuote', { assetA: buy, assetB: pay, budget: Math.floor(budget), ...ALL }, READ);
-export const fill = (buy, pay, budget, minOut) => ask('swapExecute', { assetA: buy, assetB: pay, budget: Math.floor(budget), minOut: Math.floor(minOut), ...ALL }, SLOW);
+// The token and NFT pages use the full quoted amount as their floor.
+// A single order must be able to deliver it without any other trades.
+function bookUnits(n) {
+  const s = typeof n === 'string' || typeof n === 'bigint' || Number.isSafeInteger(n) ? String(n) : '';
+  if (!/^[1-9]\d{0,19}$/.test(s) || BigInt(s) > 0xffffffffffffffffn) throw Error('Invalid order amount.');
+  return s;
+}
+export function bookAmount(n) {
+  const digits = bookUnits(n).padStart(9,'0');
+  return (digits.slice(0,-8)+'.'+digits.slice(-8)).replace(/0+$/, '').replace(/\.$/, '');
+}
+export async function quote(buy, pay, amount) {
+  const budget = bookUnits(amount);
+  const q = await ask('swapQuote', { assetA:buy, assetB:pay, budget, oneOrder:true, ...ALL }, READ);
+  if (q?.liquidity === false) return q;
+  if (q?.liquidity !== true || q.rungs !== 1 || BigInt(bookUnits(q.total_in)) > BigInt(budget))
+    throw Error('Cannot verify a single order for this amount.');
+  return {...q, total_in:bookUnits(q.total_in), total_out:bookUnits(q.total_out)};
+}
+// All book pages use the same single-order receipt. Admission is a
+// submission result. The wallet separately observes final settlement.
+export async function fill(buy, pay, amount, minimum) {
+  const budget = bookUnits(amount), minOut = bookUnits(minimum);
+  const r = await ask('swapExecute', {assetA:buy, assetB:pay, budget, minOut, oneOrder:true, ...ALL}, SLOW);
+  const cash = pay === USDM ? budget : buy === USDM ? minOut : '0';
+  if (r?.complete !== true || r.planned_rungs !== 1 || r.settled_rungs !== 1 ||
+      !Array.isArray(r.refused) || r.refused.length || Object.hasOwn(r,'error') || Object.hasOwn(r,'reason') ||
+      (r.ok !== undefined && r.ok !== true) || (r.queued !== undefined && r.queued !== false) ||
+      (r.status !== undefined && r.status !== 'OK') || r.paid_atomic !== budget || r.received_atomic !== minOut ||
+      r.total_in !== Number(budget) || r.total_out !== Number(minOut) ||
+      r.app_fee_atomic !== String(BigInt(cash) * 25n / 10000n))
+    throw Error('Cannot verify this order. Check your wallet before placing another.');
+  return r;
+}
 export const depth = (give, get) => ask('bookDepth', { assetA: give, assetB: get, ...ALL }, READ);
 
 export async function height() {

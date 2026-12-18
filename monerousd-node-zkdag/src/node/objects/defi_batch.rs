@@ -139,8 +139,61 @@ pub fn apply_chain_defi(node: &mut crate::node::Node, blob: &[u8], block_ts: u64
     match verdict {
         Ok(()) => DefiApply::Applied,
         Err(why) => {
-            eprintln!("[fold-refuse] class={class:?} why={why}"); // DIGITAL-CASH-PRIVACY-REVIEWED: a class and a fixed reason only
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a class, a fixed reason and public chain facts (the object's pair and batch, the
+            // book's open batch, its slot-part mask and open stamp) only; no order, share, amount or key
+            eprintln!("[fold-refuse] class={class:?} why={why}{}", refused_where(node, class, payload));
             DefiApply::Refused(why)
         }
+    }
+}
+
+/// ⭐ A REFUSED DEFI OBJECT NAMES WHERE IT STOOD (lane speed5-tests, 2026-12-10): the pair and batch it was for, and the pair's
+/// book (its open batch, which of its slot parts applied, its open stamp). MEASURED why: `ui-live-coin-swaps` on 68f5443e7 held
+/// the person's SAT for its whole run behind "a custodian's audit does not verify", and the line named no pool and no batch, so
+/// five pools' refusals (three of them empty pools that settle by expiry) could not be told apart. Public facts only: every
+/// field is the chain's own (the book is a function of the folded objects).
+fn refused_where(node: &crate::node::Node, class: crate::chain_object::Class, payload: &[u8]) -> String {
+    use crate::chain_object::Class;
+    let ident = match class {
+        Class::DefiSlots => DefiSlotsTx::decode(payload).map(|t| (t.pair, t.batch)),
+        Class::DefiSettle => DefiSettleTx::decode(payload).map(|t| (t.pair, t.batch)),
+        Class::DefiExpire => DefiExpireTx::decode(payload).map(|t| (t.pair, t.batch)),
+        _ => None,
+    };
+    let Some((pair, batch)) = ident else { return String::new() };
+    let book = node.peg().defi_book_of(pair).map_or_else(String::new, |b| {
+        format!(" (book: batch {}, slot parts {:#06b}, slotted {}, opened_ms {})", b.batch, b.slot_parts, b.slotted, b.opened_ms)
+    });
+    format!(" — pair {pair} batch {batch}{book}")
+}
+
+#[cfg(test)]
+mod refused_where_tests {
+    use crate::chain_object::{frame, Class};
+    use crate::defi_batch::*;
+    use usdm_decider::br15_audit as ba;
+
+    /// A refused DeFi object's line names the pair and batch it was for, and the pair's book; any other class names nothing.
+    #[test]
+    fn a_refused_settlement_names_its_pair_and_batch() {
+        let mut node = crate::node::Node::new(crate::node::tests::genesis_block()).expect("a node from genesis");
+        // the shape `DefiSettleTx::decode` admits: one phase-1 digest and one part of AUDIT_STATEMENTS statements
+        let w: Word = [0; 4];
+        let published = vec![(w, vec![w; ba::AUDIT_REPS], vec![w; ba::AUDIT_REPS]); ba::AUDIT_STATEMENTS];
+        let part = CustodianPart { published, new_pool: [0; 4], new_fee: [0; 4], new_close: [0; 4], audit: Vec::new() };
+        let t = DefiSettleTx { pair: 1, batch: 7, tick: 0, sells: false, j_min: 0, excluded: Vec::new(), phase1: vec![[0; 4]], first: 0, parts: vec![part], leaves: Vec::new() };
+        let payload = t.encode().expect("the settlement encodes");
+        assert!(DefiSettleTx::decode(&payload).is_some(), "CALIBRATION: the test's settlement is one the fold decodes");
+        let line = super::refused_where(&node, Class::DefiSettle, &payload);
+        assert!(line.contains("pair 1 batch 7"), "⛔ the refusal does not name the pair and batch: {line:?}");
+        if node.peg().defi_book_of(1).is_some() {
+            assert!(line.contains("(book: batch "), "⛔ the refusal does not name the pair's book: {line:?}");
+        }
+        assert!(
+            matches!(super::apply_chain_defi(&mut node, &frame(Class::DefiSettle, &payload), 0, 0, Some(1)), DefiApply::Refused(_)),
+            "CALIBRATION: a settlement for a batch the book never opened is refused at the fold"
+        );
+        assert_eq!(super::refused_where(&node, Class::OrderPost, &payload), "", "⛔ a non-DeFi class named a pair");
+        assert_eq!(super::refused_where(&node, Class::DefiSettle, b"\x00"), "", "⛔ an undecodable object named a pair");
     }
 }

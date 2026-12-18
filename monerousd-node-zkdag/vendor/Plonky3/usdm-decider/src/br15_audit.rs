@@ -368,11 +368,15 @@ pub fn poly_eval(c: &[F], x: u64) -> F {
 
 /// ⭐ THE NODES' CHECK ON A PUBLISHED SHARING: the n published shares (party i at x = i + 1) lie on ONE polynomial of degree
 /// at most `deg`, and — when `zero` — its constant is 0. Interpolates through the first `deg + 1` points (Lagrange) and requires
-/// every other point to agree. `false` for too few shares to check anything (`n ≤ deg + 1` proves nothing).
+/// every other point to agree. `false` for too few shares to fix the polynomial (`n < deg + 1`).
+/// ⛔ A-F295 (lane speed5-tests, 2026-12-10): exactly `deg + 1` shares FIX the polynomial, so the zero check is the secret's
+/// own reconstruction and the degree claim is true of any such vector (no other point is left to disagree). This was
+/// `n ≤ deg + 1 → false`, which refused every settlement of the launch's ONE founding custodian (n = 1, t = (n − 1)/3 = 0):
+/// no DeFi batch could ever settle on the one-seat chain the charter launches. From n = 2 up nothing changes (n ≥ 2t + 2).
 #[must_use]
 pub fn sharing_holds(shares: &[F], deg: usize, zero: bool) -> bool {
     let n = shares.len();
-    if n <= deg + 1 {
+    if n < deg + 1 {
         return false;
     }
     let at = |x: u64| -> F {
@@ -449,7 +453,7 @@ pub const ORDER_BUCKETS: usize = 4;
 /// ([`DEPOSIT_JOIN_LINE`], joins the pool), a withdrawal's units ([`WITHDRAW_UNITS_LINE`]) and units × entry index
 /// ([`WITHDRAW_INDEX_LINE`]). Every order deals every line (a sharing of 0 where it has nothing), so the shares never say
 /// which kind an order is.
-pub const EARN_LINES: usize = 4;
+pub const EARN_LINES: usize = 6;
 /// What an order's share commitment opens: its X line, one Y line per bucket, then the [`EARN_LINES`].
 pub const ORDER_LINES: usize = 1 + ORDER_BUCKETS + EARN_LINES;
 /// A deposit's sold half `⌊a/2⌋`.
@@ -460,6 +464,12 @@ pub const DEPOSIT_JOIN_LINE: usize = DEPOSIT_SOLD_LINE + 1;
 pub const WITHDRAW_UNITS_LINE: usize = DEPOSIT_SOLD_LINE + 2;
 /// A withdrawal's units × its position's entry index (Earn step 3's income; a sharing of 0 until then).
 pub const WITHDRAW_INDEX_LINE: usize = DEPOSIT_SOLD_LINE + 3;
+/// ⭐ E1c — a COIN DEPOSIT's sold half `⌊a/2⌋` (docs/E1C-TWO-SIDED-JOIN-DEEP-AUDIT-20261128.md, "Decided, revised"): the SAT
+/// deposit mirrored, on the pair's other asset. It is priced by the search as a buy with no maximum (it enters the tick's Y side
+/// at every candidate), and the SAT it buys stays in the pool.
+pub const COIN_SOLD_LINE: usize = DEPOSIT_SOLD_LINE + 4;
+/// ⭐ E1c — a coin deposit's other half `a − ⌊a/2⌋`: it joins the pool beside the SAT its sold half bought.
+pub const COIN_JOIN_LINE: usize = DEPOSIT_SOLD_LINE + 5;
 /// What a pool commitment opens: X, Y, and the two FLOORS `F_X`, `F_Y` (spec §18.10): the launch position's virtual depth,
 /// which no batch may pay out — `X ≥ F_X` keeps the position's real SAT the only SAT it sells, `Y ≥ F_Y` keeps its virtual
 /// USDm unpaid.
@@ -476,7 +486,7 @@ pub const POOL_LINES: usize = 4;
 /// backing B (what income is paid from), the open window's fresh fees E and sampled presence A, the CLOSED window's E_c and
 /// A_c, and the merge's allocation `alloc = ⌊dG·2A_c / 2^EARN_RATE_BITS⌋` — ΣWU, ΣWUI, Ψ and alloc are 0 wherever their
 /// batch kind does not book them.
-pub const AUDIT_VALUES: usize = 23;
+pub const AUDIT_VALUES: usize = 25;
 /// The statements of one batch: the tick pair, each pool side's booking bounds (lower and upper), each side's floor, the
 /// three fee bookings' exact truncations (lower and upper each), and the merge's truncation (lower and upper).
 pub const AUDIT_STATEMENTS: usize = 16;
@@ -704,9 +714,21 @@ pub fn batch_statements(n0: &F, d0: &F, n1: &F, d1: &F, dg: &F) -> [([F; AUDIT_V
         ([z, z, z, z, z, z, z, z, z, z, z, fnum, z, neg(&fden)], z),
         ([z, z, z, z, z, z, z, z, z, z, z, neg(&fnum), z, fden], fgap),
     ];
-    let all: Vec<([F; AUDIT_VALUES], F)> = rows.into_iter().map(|(r, c)| (pad(r), c)).chain(merge_rows(dg)).collect();
+    let mut all: Vec<([F; AUDIT_VALUES], F)> = rows.into_iter().map(|(r, c)| (pad(r), c)).chain(merge_rows(dg)).collect();
+    // ⭐ E1c (J2–J4) — the coin deposits' sold halves (ΣCS) are buys with no maximum: the tick brackets the pool with them on
+    // its Y side at every candidate (rows 1–2; in an EMPTY pool a SAT deposit's sold half and a coin deposit's cross each other,
+    // so the first providers' own amounts set the first price), and the Y floor counts both halves (row 8: the coin they bring
+    // is in the pool before any seller is paid from it)
+    all[0].0[V_CS] = *d0;
+    all[1].0[V_CS] = neg(d1);
+    all[7].0[V_CS] = one;
+    all[7].0[V_CJ] = one;
     core::array::from_fn(|i| all[i])
 }
+
+/// ⭐ E1c — value indices of the coin deposits' sums (ΣCS sold halves, ΣCJ joined halves): the last two of [`AUDIT_VALUES`].
+pub const V_CS: usize = 23;
+pub const V_CJ: usize = 24;
 
 /// Value indices of the Earn batch's own values.
 pub const V_WU: usize = 14;
@@ -791,6 +813,15 @@ fn values(w: &AuditWitness) -> [F; AUDIT_VALUES] {
             dj = fadd(&dj, &lines[DEPOSIT_JOIN_LINE]);
         }
     }
+    // ⭐ E1c (J2): the coin deposits' two halves, counted exactly where the SAT deposits' are (the leaf's deposit lane is one bit
+    // for both kinds)
+    let (mut cs, mut cj) = (fsmall(0), fsmall(0));
+    if trades && w.deposits {
+        for (lines, _) in &w.orders {
+            cs = fadd(&cs, &lines[COIN_SOLD_LINE]);
+            cj = fadd(&cj, &lines[COIN_JOIN_LINE]);
+        }
+    }
     // ⭐ Earn step 2 piece 6: an Earn batch whose withdrawals are paid sums their units and units × entry index
     let (mut wu, mut wui) = (fsmall(0), fsmall(0));
     if w.earn && w.sells {
@@ -801,7 +832,7 @@ fn values(w: &AuditWitness) -> [F; AUDIT_VALUES] {
     }
     [
         w.pool[0], w.pool[1], dx, dy[0], dy[1], w.booked[0], w.booked[1], w.pool[2], w.pool[3], w.fees[0], w.fees[1], ds, dj, w.fees[2], wu, wui,
-        w.fees[3], w.fee[0], w.fee[1], w.fee[2], w.close[0], w.close[1], w.alloc,
+        w.fees[3], w.fee[0], w.fee[1], w.fee[2], w.close[0], w.close[1], w.alloc, cs, cj,
     ]
 }
 
@@ -816,7 +847,8 @@ pub fn new_pool_shares(w: &AuditWitness) -> [F; POOL_LINES] {
     // X + ΔX − φ_s − q_X + ΣDS − φ_d + ΣDX (Earn step 2: the deposits' SAT joins, less the sold halves' fee)
     let x = fsub(&fsub(&fadd(&v[0], &v[2]), &v[9]), &v[5]);
     let x = fsub(&fadd(&fadd(&x, &v[11]), &v[12]), &v[13]);
-    [x, fsub(&fadd(&v[1], &v[4]), &v[6]), v[7], v[8]]
+    // E1c (J3): the coin deposits' two halves enter Y; the SAT their sold halves bought stays in X (Y + ΔY₂ − q_Y + ΣCS + ΣCJ)
+    [x, fadd(&fadd(&fsub(&fadd(&v[1], &v[4]), &v[6]), &v[V_CS]), &v[V_CJ]), v[7], v[8]]
 }
 
 /// ⭐⭐ EARN STEP 3 — THE NEW FEE STATE, natively, in the one order every batch applies it (each step a public selection by
@@ -877,6 +909,22 @@ pub fn close_commit(lines: &[F; CLOSE_LINES], salt: &[Fa4; 4]) -> [Fa4; 4] {
 #[must_use]
 pub fn launch_close_salt(pair: u8, i: usize) -> [Fa4; 4] {
     let mut h = blake3::Hasher::new_derive_key("USDMD-BR15-LAUNCH-CLOSE-SALT-v1");
+    h.update(&[pair]);
+    h.update(&(i as u64).to_le_bytes());
+    let mut x = h.finalize_xof();
+    core::array::from_fn(|_| {
+        let mut b = [0u8; 8];
+        x.fill(&mut b);
+        Fa4::from_u64(u64::from_le_bytes(b))
+    })
+}
+
+/// ⭐ B3-POOL — the pool-line salt of custodian `i` of a pair that opens EMPTY (no launch donation: the SAT/ETH pool from the
+/// Solstice upgrade). Public, like the launch's fee and close salts: an empty pool's share is the public zero, so every node derives
+/// its commitment and no custodian holds a secret for it until a provider's deposit or a settlement moves it (each re-salts it).
+#[must_use]
+pub fn empty_pool_salt(pair: u8, i: usize) -> [Fa4; 4] {
+    let mut h = blake3::Hasher::new_derive_key("USDMD-BR15-EMPTY-POOL-SALT-v1");
     h.update(&[pair]);
     h.update(&(i as u64).to_le_bytes());
     let mut x = h.finalize_xof();
@@ -990,44 +1038,64 @@ fn lin_small(b: &mut R1csBuilder, base: Option<Nn>, terms: &[(&Nn, i64, usize)])
     acc.unwrap_or_else(|| Nn::constant(&[0; 4]))
 }
 
-/// A `lin_small` chunk's bounds: each column's magnitude, the negative coefficients' weight (for the offset `2·neg + 2`) and
-/// the value's bound. `None` past what the bounds can hold.
-fn lin_small_bounds(part: &[(&Nn, i64, usize)], with_acc: bool) -> Option<(Vec<u128>, u64, Big)> {
-    let width = LIMBS + part.iter().map(|t| t.2).max().unwrap_or(0);
-    let mut mags = vec![0u128; width];
-    let mut neg: u64 = 0;
-    let mut v_max = if with_acc { big_from(&NN_MAX) } else { [0u64; 9] };
-    if with_acc {
-        for m in mags.iter_mut().take(LIMBS) {
-            *m += LIMB_MAX;
+/// Running column magnitudes, negative weight and upper bound for one
+/// prefix. A new column starts at zero because every previous term ends
+/// below it. No state survives a chunk or crosses audit statements.
+struct SmallBounds {
+    mags: Vec<u128>,
+    neg: u64,
+    v_max: Big,
+}
+
+impl SmallBounds {
+    fn new(with_acc: bool) -> Self {
+        Self {
+            mags: vec![if with_acc { LIMB_MAX } else { 0 }; LIMBS],
+            neg: 0,
+            v_max: if with_acc { big_from(&NN_MAX) } else { [0u64; 9] },
         }
     }
-    for (_, c, sh) in part {
-        for m in mags.iter_mut().skip(*sh).take(LIMBS) {
+
+    fn push(&mut self, c: i64, sh: usize) -> Option<()> {
+        let width = LIMBS.checked_add(sh)?;
+        if c < 0 {
+            let bits = u32::try_from(LIMB_BITS.checked_mul(sh)?).ok()?;
+            self.neg = self.neg.checked_add(c.unsigned_abs().checked_shl(bits)?)?;
+        } else {
+            let shifted = big_shl_limbs(&big_from(&NN_MAX), sh)?;
+            self.v_max = big_add(&self.v_max, &big_mul_small(&shifted, c.unsigned_abs()));
+        }
+        if self.mags.len() < width {
+            self.mags.resize(width, 0);
+        }
+        for m in &mut self.mags[sh..width] {
             *m += u128::from(c.unsigned_abs()) * LIMB_MAX;
         }
-        if *c < 0 {
-            neg = neg.checked_add(c.unsigned_abs().checked_shl(u32::try_from(12 * sh).ok()?)?)?;
-        } else {
-            v_max = big_add(&v_max, &big_mul_small(&big_shl_limbs(&big_from(&NN_MAX), *sh)?, c.unsigned_abs()));
-        }
+        Some(())
     }
-    Some((mags, neg, v_max))
+}
+
+fn lin_small_bounds(part: &[(&Nn, i64, usize)], with_acc: bool) -> Option<(Vec<u128>, u64, Big)> {
+    let mut bounds = SmallBounds::new(with_acc);
+    for &(_, c, sh) in part {
+        bounds.push(c, sh)?;
+    }
+    Some((bounds.mags, bounds.neg, bounds.v_max))
 }
 
 /// How many of `terms`, from the first, one `lin_small` reduction takes: the longest prefix whose plan is wrap-free.
 fn lin_small_chunk(terms: &[(&Nn, i64, usize)], with_acc: bool) -> usize {
-    let mut n = 0;
-    while n < terms.len() {
-        let fits = lin_small_bounds(&terms[..=n], with_acc).is_some_and(|(mags, neg, v_max)| {
-            neg.checked_mul(2).and_then(|x| x.checked_add(2)).is_some_and(|q_off| plan_reduction(&mags, mags.len(), q_off, &v_max).is_some())
-        });
-        if !fits {
-            break;
+    let mut bounds = SmallBounds::new(with_acc);
+    for (n, &(_, c, sh)) in terms.iter().enumerate() {
+        if bounds.push(c, sh).is_none() {
+            return n;
         }
-        n += 1;
+        let offset = bounds.neg.checked_mul(2).and_then(|x| x.checked_add(2));
+        if offset.and_then(|q| plan_reduction(&bounds.mags, bounds.mags.len(), q, &bounds.v_max)).is_none() {
+            return n;
+        }
     }
-    n
+    terms.len()
 }
 
 /// The public input layout of a custodian audit: its pool commitment, its fee commitment, its close commitment, each order's
@@ -1261,6 +1329,9 @@ fn audit_constraints(mut b: R1csBuilder, w: &AuditWitness, ch: &AuditChallenges,
     let dep_on = trades && w.deposits;
     let ds = sum(&mut b, if dep_on { lines.iter().map(|l| (&l[DEPOSIT_SOLD_LINE], 1i64, 0usize)).collect() } else { Vec::new() });
     let dj = sum(&mut b, if dep_on { lines.iter().map(|l| (&l[DEPOSIT_JOIN_LINE], 1i64, 0usize)).collect() } else { Vec::new() });
+    // ⭐ E1c (J2) — the coin deposits' two halves, on the SAT deposits' own bit
+    let cs = sum(&mut b, if dep_on { lines.iter().map(|l| (&l[COIN_SOLD_LINE], 1i64, 0usize)).collect() } else { Vec::new() });
+    let cj = sum(&mut b, if dep_on { lines.iter().map(|l| (&l[COIN_JOIN_LINE], 1i64, 0usize)).collect() } else { Vec::new() });
     // ⭐ Earn step 2 piece 6 — an Earn batch whose withdrawals are paid: their units and units × entry index
     let paid = w.earn && w.sells;
     let wu = sum(&mut b, if paid { lines.iter().map(|l| (&l[WITHDRAW_UNITS_LINE], 1i64, 0usize)).collect() } else { Vec::new() });
@@ -1306,8 +1377,9 @@ fn audit_constraints(mut b: R1csBuilder, w: &AuditWitness, ch: &AuditChallenges,
     }
     // the new pool commitment: (X + ΔX − φ_s − q_X, Y + ΔY₂ − q_Y, F_X, F_Y)
     {
+        // E1c (J3): the coin deposits' two halves enter Y
         let nx_ = pool[0].lin(&[(&dx, 1), (&phis, -1), (&qx, -1), (&ds, 1), (&dj, 1), (&phid, -1)], 1, &mut b);
-        let ny_ = pool[1].lin(&[(&dy2, 1), (&qy, -1)], 1, &mut b);
+        let ny_ = pool[1].lin(&[(&dy2, 1), (&qy, -1), (&cs, 1), (&cj, 1)], 1, &mut b);
         let ns = salt_w(&mut b, &w.new_pool_salt);
         let c = chain_commit_w(&[nx_, ny_, pool[2].clone(), pool[3].clone()], &ns, &mut b);
         let want = take(&b, 4);
@@ -1352,7 +1424,7 @@ fn audit_constraints(mut b: R1csBuilder, w: &AuditWitness, ch: &AuditChallenges,
     };
     let vals: [&Nn; AUDIT_VALUES] = [
         &pool[0], &pool[1], &dx, &dy1, &dy2, &qx, &qy, &pool[2], &pool[3], &phis, &phib, &ds, &dj, &phid, &wu, &wui, &psi, &fee[0], &fee[1], &fee[2], &close[0],
-        &close[1], &alloc,
+        &close[1], &alloc, &cs, &cj,
     ];
     for (si, st) in w.statements.iter().enumerate() {
         let (bits, wm, sm, um) = &sts[si];
@@ -1409,6 +1481,19 @@ fn audit_constraints(mut b: R1csBuilder, w: &AuditWitness, ch: &AuditChallenges,
 /// from the values-only sizing pass, which counts every constraint the laid build makes). `None` when the witness does not
 /// fit its layout.
 fn audit_io_and_width(w: &AuditWitness, ch: &AuditChallenges) -> Option<(Vec<Fa4>, usize, usize)> {
+    audit_sized(w, ch).map(|s| (s.io, s.nv, s.rows))
+}
+
+/// What the values-only sizing pass of `w`'s audit finds: its publics, width, row count and the rows `w` does not satisfy
+/// under those publics (AUDIT-ONE-PASS: exactly the streamed build's unsatisfied rows, pinned by `audit_one_pass_*`).
+struct AuditSized {
+    io: Vec<Fa4>,
+    nv: usize,
+    rows: usize,
+    unsat: usize,
+}
+
+fn audit_sized(w: &AuditWitness, ch: &AuditChallenges) -> Option<AuditSized> {
     let shaped = w.statements.len() == AUDIT_STATEMENTS
         && w.orders.iter().all(|(l, _)| l.len() == ORDER_LINES)
         && w.statements.iter().enumerate().all(|(si, s)| {
@@ -1430,7 +1515,7 @@ fn audit_io_and_width(w: &AuditWitness, ch: &AuditChallenges) -> Option<(Vec<Fa4
     let published = audit_published(w, ch);
     let forms: Vec<([F; AUDIT_VALUES], F)> = w.statements.iter().map(|s| (s.coeffs, s.c0)).collect();
     let io = audit_io(&pool_commit, &fee_c, &close_c, &order_commits, &phase1, &new_pool, &new_fee, &new_close, ch, &forms, &published);
-    let sized = audit_constraints(R1csBuilder::new_values_only(SIZING_VARS, &io)?, w, ch, &io, true)?;
+    let sized = audit_constraints(R1csBuilder::new_sizing(SIZING_VARS, &io)?, w, ch, &io, true)?;
     let vars = sized.last_var() + 1 - (1usize << (SIZING_VARS - 1));
     let rows = sized.constraints();
     let need = vars.max(1 + io.len());
@@ -1438,7 +1523,7 @@ fn audit_io_and_width(w: &AuditWitness, ch: &AuditChallenges) -> Option<(Vec<Fa4
     while (1usize << (nv - 1)) < need {
         nv += 1;
     }
-    Some((io, nv, rows))
+    Some(AuditSized { io, nv, rows, unsat: sized.unsatisfied() })
 }
 
 /// ⭐⭐ ONE CUSTODIAN'S AUDIT, PROVEN WITHOUT LAYING ITS MATRICES (lane vaults, 2026-11-15): the circuit of
@@ -1451,7 +1536,17 @@ fn audit_io_and_width(w: &AuditWitness, ch: &AuditChallenges) -> Option<(Vec<Fa4
 /// every node checks it. cons: the circuit is built twice per prove (MEASURED in the pin).
 #[must_use]
 pub fn custodian_audit_prove(w: &AuditWitness, ch: &AuditChallenges) -> Option<(Vec<Fa4>, Vec<u8>)> {
-    let (io, nv, _) = audit_io_and_width(w, ch)?;
+    let AuditSized { io, nv, rows, unsat } = audit_sized(w, ch)?;
+    // ⭐ AUDIT-ONE-PASS (netsim builds only): the sizing pass has checked every constraint; armed, a satisfied audit takes the
+    // Spartan double's mark of its statement without forming the circuit a second time. An unsatisfied one falls through to
+    // the streamed build, which refuses it exactly as before. The shape is the one `finish_stream` and `AuditVerifier` form.
+    if unsat == 0 && rows > 0 {
+        let m_vars = ((usize::BITS - (rows - 1).leading_zeros()) as usize).max(1);
+        let shape = crate::spartan_ccs::R1cs { m_vars, n_vars: nv, io_len: io.len(), a: Vec::new(), b: Vec::new(), c: Vec::new() };
+        if let Some(mark) = crate::spartan_ccs::double_mark_checked(&shape, &io) {
+            return Some((io, mark));
+        }
+    }
     let b = audit_constraints(R1csBuilder::new_streaming(nv, &io, crate::spartan_gadgets::Sink::Abc(Default::default()))?, w, ch, &io, false)?;
     let (shape, sink, wit) = b.finish_stream()?;
     let crate::spartan_gadgets::Sink::Abc(abc) = sink else { return None };
@@ -1488,6 +1583,46 @@ pub fn audit_verify(
     AuditVerifier::new(n_orders, select, sells, earn, kind, ch, forms).is_some_and(|v| v.verify(io, proof))
 }
 
+/// Everything a verifier's sizing pass reads: the dummy witness is a function of these alone ([`audit_dummy`]).
+#[derive(Clone, PartialEq, Eq)]
+struct VerifierKey {
+    n_orders: usize,
+    select: [[bool; ORDER_BUCKETS]; 2],
+    sells: bool,
+    earn: bool,
+    kind: FeeKind,
+    ch: AuditChallenges,
+    forms: Vec<([F; AUDIT_VALUES], F)>,
+}
+
+/// The verifier sizing passes this process has run (pins read it to see a memo hit).
+static VERIFIER_SIZINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// ⭐ VERIFIER-SIZING MEMO (lane speed5-tests, 2026-12-10): the verifier's `(dio, nv, rows)` for `key`, from the last
+/// [`VERIFIER_MEMO`] keys this process sized. The sizing pass is a pure function of the key (its dummy witness is
+/// [`audit_dummy`] of the key, its challenges the key's), so a hit is exactly the pass's answer; an equal key is compared whole,
+/// never by a digest. MEASURED why (`sample` of ui-live-coin-swaps, 5479e8a00): every settlement verdict (mempool, block door,
+/// fold, re-fold, on each node) formed the 133 M-entry circuit again under the one AUDIT_GATE the custodians' proofs wait on.
+/// SAFE AT SCALE: at most [`VERIFIER_MEMO`] entries (each one batch's challenges, forms and publics: kilobytes), whatever the
+/// height or nodes. AI RESISTANT: (a) — the verdict is the same replay against the same shape; the memo never decides one.
+fn verifier_sizing(key: VerifierKey, dummy: &AuditWitness) -> Option<(Vec<Fa4>, usize, usize)> {
+    static MEMO: std::sync::Mutex<Vec<(VerifierKey, (Vec<Fa4>, usize, usize))>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, hit)) = MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
+        return Some(hit.clone());
+    }
+    VERIFIER_SIZINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sized = audit_io_and_width(dummy, &key.ch)?;
+    let mut memo = MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if memo.len() >= VERIFIER_MEMO {
+        memo.remove(0);
+    }
+    memo.push((key, sized.clone()));
+    Some(sized)
+}
+
+/// How many verifier sizings the memo keeps: a settlement of each pair in flight, with room for an Earn epoch.
+const VERIFIER_MEMO: usize = 8;
+
 /// [`audit_verify`] for every part of one settlement: the circuit's public shape formed ONCE (one values-only sizing pass),
 /// then one replay per part (each part's proof has its own point).
 pub struct AuditVerifier<'a> {
@@ -1503,7 +1638,7 @@ impl<'a> AuditVerifier<'a> {
     #[must_use]
     pub fn new(n_orders: usize, select: [[bool; ORDER_BUCKETS]; 2], sells: bool, earn: bool, kind: FeeKind, ch: &'a AuditChallenges, forms: &[([F; AUDIT_VALUES], F)]) -> Option<Self> {
         let dummy = audit_dummy(n_orders, select, sells, earn, kind, forms);
-        let (dio, nv, rows) = audit_io_and_width(&dummy, ch)?;
+        let (dio, nv, rows) = verifier_sizing(VerifierKey { n_orders, select, sells, earn, kind, ch: ch.clone(), forms: forms.to_vec() }, &dummy)?;
         if rows == 0 {
             return None;
         }
@@ -1616,7 +1751,7 @@ pub fn sell_paid(a: u64, s_num: u128, s_den: u128) -> Option<u64> {
 }
 
 /// The claim nullifier's domain lanes (`"BR15CLM"`): an order's claim and its refund both spend `P(a_blind, this)`.
-const CLAIM_NF_DOMAIN: [u64; 8] = [0x4252_3135, 0x434C_4D00, 0, 0, 0, 0, 0, 1];
+pub const CLAIM_NF_DOMAIN: [u64; 8] = [0x4252_3135, 0x434C_4D00, 0, 0, 0, 0, 0, 1];
 /// ⭐ EARN STEP 2 PIECE 6 — a withdrawal's SECOND claim (its coin leg) spends `P(a_blind, this)` (`"BR15CLM"`, leg 2).
 pub const CLAIM_NF_DOMAIN_COIN: [u64; 8] = [0x4252_3135, 0x434C_4D00, 0, 0, 0, 0, 0, 2];
 /// ⭐ EARN STEP 3 — the income index's fixed point: `I` is SAT per unit × 2^INCOME_SHIFT.
@@ -1629,8 +1764,7 @@ fn l16_128(v: u128) -> [u64; 8] {
 /// `solvency_commit_256(v, blind)` for a value below 2^64 — the order's burned amount and the claim's minted amount.
 #[must_use]
 pub fn amount_commit(v: u64, blind: &[u64; 8]) -> [u64; 8] {
-    let l: [u64; 8] = core::array::from_fn(|i| if i < 4 { (v >> (16 * i)) & 0xFFFF } else { 0 });
-    crate::whir_rec_block::poseidon_pair(crate::whir_rec_block::poseidon_pair(l, [0; 8]), *blind)
+    crate::whir_rec_block::poseidon_pair(crate::whir_rec_block::poseidon_pair(amount_lanes(v), [0; 8]), *blind)
 }
 
 /// ⭐ §18.14 — what an order's limit commitment opens to: its bucket for a buy, `SELL_BUCKET_BASE` above it for a sell, so a claim can never take another side than its order's.
@@ -1646,8 +1780,15 @@ pub const DEPOSIT_BUCKET_BASE: u64 = 2 * SELL_BUCKET_BASE;
 /// The code an order's limit commitment opens to, every kind.
 #[must_use]
 pub fn kind_code(bucket: u64, sell: bool, deposit: bool) -> u64 {
-    side_bucket(bucket, sell) + if deposit { SELL_BUCKET_BASE } else { 0 }
+    match (deposit, sell) {
+        (true, false) => bucket + COIN_DEPOSIT_BUCKET_BASE,
+        _ => side_bucket(bucket, sell) + if deposit { SELL_BUCKET_BASE } else { 0 },
+    }
 }
+
+/// ⭐ E1c — a COIN DEPOSIT's code: `COIN_DEPOSIT_BUCKET_BASE` above the buy codes, past a withdrawal's, so no branch of the claim
+/// relation that opens another kind's code opens it (a coin deposit spends the pair's coin, as a buy does, and never fills).
+pub const COIN_DEPOSIT_BUCKET_BASE: u64 = 4 * SELL_BUCKET_BASE;
 
 /// The limit commitment's domain lanes (`"BR15LIM"`).
 const LIMIT_DOMAIN: [u64; 2] = [0x4252_3135, 0x4C49_4D00];
@@ -1665,9 +1806,7 @@ pub fn limit_commit(bucket: u64, blind: &[u64; 8]) -> [u64; 8] {
 /// A trade's are both 0: the old commitment.
 #[must_use]
 pub fn limit_commit_x(bucket: u64, blind: &[u64; 8], entry: u64, now: u64) -> [u64; 8] {
-    let m = (1u64 << 30) - 1;
-    let l: [u64; 8] = [bucket, LIMIT_DOMAIN[0], LIMIT_DOMAIN[1], entry & m, (entry >> 30) & m, now & m, (now >> 30) & m, 0];
-    crate::whir_rec_block::poseidon_pair(crate::whir_rec_block::poseidon_pair(l, [0; 8]), *blind)
+    crate::whir_rec_block::poseidon_pair(crate::whir_rec_block::poseidon_pair(limit_lanes_x(bucket, entry, now), [0; 8]), *blind)
 }
 
 /// ⭐ THE CLAIM LEAF a settlement inserts into the note set for each of its orders (every node computes it from public data):
@@ -1701,14 +1840,35 @@ pub const INDEX_BITS: u32 = 60;
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn claim_leaf_x(order_commit: &[u64; 8], limit_cm: &[u64; 8], p_num: u128, p_den: u128, j_min: u64, s_num: u128, s_den: u128, x: LeafExtra) -> [u64; 8] {
+    let tick = claim_tick(p_num, p_den, j_min, s_num, s_den, x);
+    let order = crate::whir_rec_block::poseidon_pair(*order_commit, *limit_cm);
+    crate::whir_rec_block::poseidon_pair(order, tick)
+}
+
+/// ⭐⭐ A-F120 K1d — the claim leaf's PRICE TICK (`claim_leaf_x`'s second half, the one computation): the batch's buy and sell price
+/// and its fill lanes. A keeper enrolment proof of a claim opens the leaf as `P(P(order_commit, limit_cm), tick)` with the tick a
+/// witness the leaf binds; the wallet computes it here, so the two can never differ.
+#[must_use]
+pub fn claim_tick(p_num: u128, p_den: u128, j_min: u64, s_num: u128, s_den: u128, x: LeafExtra) -> [u64; 8] {
     let buy = crate::whir_rec_block::poseidon_pair(l16_128(p_num), l16_128(p_den));
     let sell = crate::whir_rec_block::poseidon_pair(l16_128(s_num), l16_128(s_den));
     let price = crate::whir_rec_block::poseidon_pair(buy, sell);
     // an Earn leaf's sell slot carries the withdrawal's coin rate, and its sells never fill there: the fill lane is 0
     let lanes = [j_min, u64::from(s_num != 0 && !x.earn), u64::from(x.earn), u64::from(x.dep), 0, 0, 0, 0];
-    let tick = crate::whir_rec_block::poseidon_pair(price, lanes);
-    let order = crate::whir_rec_block::poseidon_pair(*order_commit, *limit_cm);
-    crate::whir_rec_block::poseidon_pair(order, tick)
+    crate::whir_rec_block::poseidon_pair(price, lanes)
+}
+
+/// ⭐⭐ A-F120 K1d — the LIMIT commitment's opening lanes `limit_commit_x` hashes (before its blind), so a proof can open it.
+#[must_use]
+pub fn limit_lanes_x(bucket: u64, entry: u64, now: u64) -> [u64; 8] {
+    let m = (1u64 << 30) - 1;
+    [bucket, LIMIT_DOMAIN[0], LIMIT_DOMAIN[1], entry & m, (entry >> 30) & m, now & m, (now >> 30) & m, 0]
+}
+
+/// ⭐⭐ A-F120 K1d — the AMOUNT commitment's opening lanes `amount_commit` hashes (before its blind).
+#[must_use]
+pub fn amount_lanes(v: u64) -> [u64; 8] {
+    core::array::from_fn(|i| if i < 4 { (v >> (16 * i)) & 0xFFFF } else { 0 })
 }
 
 /// The largest `u` with `u²·n ≤ q²·d` (`u ≤ q·√(d/n)`), in exact 256-bit products (`q < 2^64`, `n, d < 2^128`).
@@ -1755,13 +1915,15 @@ pub struct PositionWitness {
     pub s_num: u128,
     pub s_den: u128,
     pub extra: LeafExtra,
+    /// ⭐ E1c — a COIN deposit's position (its order spent the pair's coin; never with `from_withdrawal`)
+    pub coin: bool,
 }
 
 impl PositionWitness {
-    /// The order's code: a deposit's, or a withdrawal's.
+    /// The order's code: a SAT or coin deposit's, or a withdrawal's.
     #[must_use]
     pub fn code(&self) -> u64 {
-        if self.from_withdrawal { self.bucket + WITHDRAW_BUCKET_BASE } else { kind_code(self.bucket, true, true) }
+        if self.from_withdrawal { self.bucket + WITHDRAW_BUCKET_BASE } else { kind_code(self.bucket, !self.coin, true) }
     }
     /// The leaf this position is.
     #[must_use]
@@ -1784,6 +1946,12 @@ impl PositionWitness {
     pub fn deposit_coin(&self) -> Option<u64> {
         sell_paid(self.x / 2, self.s_num, self.s_den)
     }
+    /// ⭐ E1c — a COIN deposit's bought SAT `s = ⌊(h − ⌈h·f⌉)·p_num/p_den⌋` at the leaf's buy price (`None` past 2^64).
+    #[must_use]
+    pub fn deposit_sat(&self) -> Option<u64> {
+        let h = self.x / 2;
+        claim_out(h - claim_fee(h), self.p_num, self.p_den)
+    }
     /// The most units this position is: a deposit's largest `u` with `u²·s_num ≤ q²·s_den` (u ≤ q/√p_t); a carried
     /// withdrawal's own units. `None` for a leaf that is not a position (an Earn leaf; a deposit that did not count — its
     /// batch was no deposit batch, or its sells were off).
@@ -1798,8 +1966,12 @@ impl PositionWitness {
         if self.s_num == 0 || !self.extra.dep {
             return None;
         }
-        let q = self.deposit_coin()?;
         let (sn, sd) = (self.s_num, self.s_den);
+        if self.coin {
+            // u ≤ s·√p_t: `u²·s_den ≤ s²·s_num`
+            return Some(largest_root_fit(self.deposit_sat()?, sd, sn));
+        }
+        let q = self.deposit_coin()?;
         Some(largest_root_fit(q, sn, sd))
     }
 }
@@ -1817,11 +1989,19 @@ pub fn claim_leaf_commit(leaf: &[u64; 8], nf: &[u64; 8], lc_blind: &[u64; 8]) ->
     crate::whir_rec_block::poseidon_pair(crate::whir_rec_block::poseidon_pair(*leaf, *nf), *lc_blind)
 }
 
-/// The public input of a claim: its nullifier, its leaf cross-bind, its minted amount's commitment, and whether it is a
-/// refund (the minted asset is the order's own USDm, not SAT).
+/// The public input of a claim: its nullifier's epoch tag (⭐ B4), its leaf cross-bind, its minted amount's commitment,
+/// whether it is a refund (the minted asset is the order's own USDm, not SAT), and the stated epoch's four words
+/// (`whir_rec_block::epoch_words`).
 #[must_use]
-pub fn claim_io(nf: &[u64; 8], lc: &[u64; 8], out_commit: &[u64; 8], refund: bool) -> Vec<Fa4> {
-    nf.iter().chain(lc).chain(out_commit).map(|v| Fa4::from_u64(*v)).chain(std::iter::once(Fa4::from_u64(u64::from(refund)))).collect()
+pub fn claim_io(tag: &[u64; 8], lc: &[u64; 8], out_commit: &[u64; 8], refund: bool, tag_epoch: u64) -> Vec<Fa4> {
+    let w = crate::whir_rec_block::epoch_words(tag_epoch);
+    tag.iter()
+        .chain(lc)
+        .chain(out_commit)
+        .map(|v| Fa4::from_u64(*v))
+        .chain(std::iter::once(Fa4::from_u64(u64::from(refund))))
+        .chain(w[..4].iter().map(|v| Fa4::from_u64(*v)))
+        .collect()
 }
 
 /// The private side of a claim (only the order's owner holds it).
@@ -1844,8 +2024,8 @@ pub struct ClaimWitness {
     /// `entry`, and a withdrawal's `now` (its batch's opening index); 0 for a trade
     pub entry: u64,
     pub now: u64,
-    /// ⭐ EARN STEP 2 — whether the order was a SAT DEPOSIT (only with `sell`; its limit commitment's code binds it): never
-    /// filled, it mints its SAT back wherever the leaf's deposit lane is 0 (a refund leaf — expiry, complaint set — any batch
+    /// ⭐ EARN STEP 2 — whether the order was a DEPOSIT (a SAT deposit with `sell`, ⭐ E1c a COIN deposit without; its limit
+    /// commitment's code binds which): never filled, it mints its own asset back wherever the leaf's deposit lane is 0 (a refund leaf — expiry, complaint set — any batch
     /// but a deposit batch, or a deposit batch whose sells were off: a deposit's sold half is a sell) and nothing where it is
     /// 1 (its SAT joined the pool; its position is that leaf)
     pub deposit: bool,
@@ -1862,6 +2042,8 @@ pub struct ClaimWitness {
     /// ⭐ spec §18.12 — a COVER claim: it mints 0; its leg names any leaf (`.0`) under the nullifier
     /// `P(secret, CLAIM_COVER_DOMAIN)` (`.1` the secret) — its own domain, so no cover can retire a real order's claim
     pub cover: Option<([u64; 8], [u64; 8])>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the claim's spend states (its published tag is its nullifier's for it).
+    pub tag_epoch: u64,
 }
 
 impl ClaimWitness {
@@ -1952,14 +2134,32 @@ impl ClaimWitness {
             self.extra,
         )
     }
-    /// `(nf, lc, out_commit, refund)` — what the claim publishes.
+    /// ⭐ PERFECT-CHAIN B4 — the claim's PRIVATE `(leaf, nullifier)`: the entry an absence carrier holds for it (a record files
+    /// only its tag, [`Self::publics`]'s first value, so a carrier keyed by the tag would never find it).
     #[must_use]
-    pub fn publics(&self) -> ([u64; 8], [u64; 8], [u64; 8], bool) {
-        let (leaf, nf) = match self.cover {
+    pub fn spend_entry(&self) -> ([u64; 8], [u64; 8]) {
+        match self.cover {
             Some((leaf, secret)) => (leaf, crate::whir_rec_block::poseidon_pair(secret, CLAIM_COVER_DOMAIN)),
             None => (self.leaf(), if self.leg == 1 { crate::whir_rec_block::poseidon_pair(self.amount_blind, CLAIM_NF_DOMAIN_COIN) } else { claim_nullifier(&self.amount_blind) }),
-        };
-        (nf, claim_leaf_commit(&leaf, &nf, &self.lc_blind), amount_commit(self.out, &self.out_blind), self.pays_y())
+        }
+    }
+    /// ⭐⭐ A-F120 K1d — this claim's ENROLMENT OPENING for its keepers: `(amount, blind, limit code, entry, now, tick, nullifier
+    /// domain index)` — exactly what [`Self::leaf`] and [`Self::spend_entry`] hash (domain 0 `CLAIM_NF_DOMAIN`, 1 `CLAIM_NF_DOMAIN_COIN`).
+    /// `None` for a COVER claim: it holds value 0, so there is nothing to keep.
+    #[must_use]
+    pub fn enrol_opening(&self) -> Option<(u64, [u64; 8], u64, u64, u64, [u64; 8], u8)> {
+        if self.cover.is_some() {
+            return None;
+        }
+        let tick = claim_tick(self.p_num, self.p_den, self.j_min, self.s_num, self.s_den, self.extra);
+        Some((self.amount, self.amount_blind, self.code(), self.entry, self.now, tick, u8::from(self.leg == 1)))
+    }
+    /// `(tag, lc, out_commit, refund)` — what the claim publishes (⭐ B4: the tag of [`Self::spend_entry`]'s nullifier).
+    #[must_use]
+    pub fn publics(&self) -> ([u64; 8], [u64; 8], [u64; 8], bool) {
+        let (leaf, nf) = self.spend_entry();
+        // ⭐ PERFECT-CHAIN B4: the claim publishes its nullifier's EPOCH TAG; the private nf binds through the cross-bind
+        (crate::whir_rec_block::epoch_tag_b0(&nf, self.tag_epoch), claim_leaf_commit(&leaf, &nf, &self.lc_blind), amount_commit(self.out, &self.out_blind), self.pays_y())
     }
 }
 
@@ -1972,6 +2172,35 @@ fn bit_wires(b: &mut R1csBuilder, v: u128, nbits: usize) -> Vec<Lc> {
             w
         })
         .collect()
+}
+
+/// ⛔ A-F255 (lane eco, 2026-12-07; docs/POOL-BUY-STALL-DEEP-AUDIT-20261207.md §8) — THE KEY WORD of the lane `l` (its value
+/// `bits_of`) inside an R1CS: the lane's CANONICAL 31-bit split, then `whir_rec_block::key_word_of` read from the bits (the low
+/// `BUCKET_BITS` bits on top, the next `KEY_REFINE_BITS` below). The split is the spend gate's own (`whir_rec_block::
+/// push_lane_split`): 31 self-squared bits summing to `l`, and the product of the top 7 bits times the low 24 bits is zero, so the
+/// one other split a KoalaBear lane has (`v + p`, `p = 2^31 − 2^24 + 1`, top 7 bits all one and low 24 bits `v + 1 ≠ 0`) is
+/// refused and one lane has ONE word. `bits_of` is the prover's claim of the lane's integer: an honest prover passes the lane's
+/// canonical value; any other claim is unsatisfiable. COST: 31 bit checks, 6 products, 2 equalities.
+/// AI RESISTANT: (a) — a lying prover's word is a false statement the constraints refuse (pinned by
+/// `af255_tests::af255_a_lane_has_one_key_word_and_the_other_split_is_refused`).
+fn key_word_wire(b: &mut R1csBuilder, l: &Lc, bits_of: u64) -> Lc {
+    use crate::whir_rec_block::{BUCKET_BITS, KEY_REFINE_BITS, LANE_BITS};
+    let bits = bit_wires(b, u128::from(bits_of), LANE_BITS);
+    let weigh = |r: std::ops::Range<usize>, shift: i64| {
+        r.fold(Lc::constant(Fa4::ZERO), |a, i| {
+            let e = i as i64 + shift;
+            a.add(&bits[i].scale(Fa4::from_u64(1u64 << e)))
+        })
+    };
+    b.enforce_eq(&weigh(0..LANE_BITS, 0), l);
+    // t = Π b24..b30 (6 products); canonical: t · (the low 24 bits) = 0
+    let mut t = b.mul(&bits[24], &bits[25]);
+    for k in 26..LANE_BITS {
+        t = b.mul(&t, &bits[k]);
+    }
+    b.constrain(&t, &weigh(0..24, 0), &Lc::constant(Fa4::ZERO));
+    let (bk, rf) = (BUCKET_BITS as usize, KEY_REFINE_BITS as usize);
+    weigh(0..bk, rf as i64).add(&weigh(bk..bk + rf, -(bk as i64)))
 }
 
 /// A value from its bit wires: its 12-bit limbs (the share-field relation) and its 16-bit limbs (the commitments).
@@ -2009,16 +2238,24 @@ fn limit_gadget_x(b: &mut R1csBuilder, bucket: &Lc, blind: &[Lc; 8], entry: [&Lc
 /// is unlinkable to the order it fills.
 #[must_use]
 pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
-    if c.bucket >= ORDER_BUCKETS as u64 || c.j_min > ORDER_BUCKETS as u64 || (c.cover.is_some() && (c.out != 0 || c.amount != 0)) || (c.deposit && !c.sell) {
+    claim_circuit_with(c, true)
+}
+
+/// [`claim_circuit`]; `memo` lets the witness try the verifier's one claim shape first ([`claim_shape`], ⭐ SHAPE MEMO): its
+/// sizing pass's cells laid under that shape ([`shaped_triple`]), kept only when the shape is satisfied, else the full build as
+/// before. The verifier's own shape is formed with `memo` false (it IS the memo's source).
+fn claim_circuit_with(c: &ClaimWitness, memo: bool) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
+    let sized_w: std::cell::RefCell<Vec<Fa4>> = std::cell::RefCell::new(Vec::new());
+    if c.bucket >= ORDER_BUCKETS as u64 || c.j_min > ORDER_BUCKETS as u64 || (c.cover.is_some() && (c.out != 0 || c.amount != 0)) {
         return None;
     }
     if (c.withdraw && (c.sell || c.deposit)) || c.leg > 1 || (c.leg == 1 && !c.withdraw) || c.entry >> INDEX_BITS != 0 || c.now >> INDEX_BITS != 0 {
         return None;
     }
     let (nf, lc, oc, refund) = c.publics();
-    let io = claim_io(&nf, &lc, &oc, refund);
+    let io = claim_io(&nf, &lc, &oc, refund, c.tag_epoch);
     let build = |nv: usize, sizing: bool| -> Option<(usize, Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)>)> {
-        let mut b = if sizing { R1csBuilder::new_values_only(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
+        let mut b = if sizing { R1csBuilder::new_sizing(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
         let w8 = |b: &mut R1csBuilder, v: &[u64; 8]| -> [Lc; 8] { core::array::from_fn(|i| b.witness(Fa4::from_u64(v[i]))) };
         let k8 = |v: &[u64; 8]| -> [Lc; 8] { core::array::from_fn(|i| Lc::constant(Fa4::from_u64(v[i]))) };
         let (an, al16) = value_from_bits(&mut b, c.amount);
@@ -2047,17 +2284,18 @@ pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<
         let db = bit_wires(&mut b, diff, 3);
         b.enforce_eq(&lin(&db), &bucket.add(&Lc::constant(Fa4::from_u64(4))).add(&jmin.scale(Fa4::ZERO - Fa4::ONE)));
         let buy_fill = db[2].clone();
-        // ⭐ EARN STEP 2 — THE DEPOSIT BIT: only on a SAT order (`dep·(1 − sv) = 0`); a deposit never fills
+        // ⭐ EARN STEP 2 — THE DEPOSIT BIT, on either side (⭐ E1c: `sv = 0` is a COIN deposit, the SAT deposit mirrored); a
+        // deposit never fills
         let dep = b.witness(Fa4::from_u64(u64::from(c.deposit)));
         b.constrain(&dep, &dep, &dep);
         let not_sv = Lc::constant(Fa4::ONE).add(&sv.scale(Fa4::ZERO - Fa4::ONE));
-        b.constrain(&dep, &not_sv, &Lc::constant(Fa4::ZERO));
         let not_dep = Lc::constant(Fa4::ONE).add(&dep.scale(Fa4::ZERO - Fa4::ONE));
-        // the order's own fill: the sells' for a sell (never a deposit's), its bucket's for a buy
+        // the order's own fill: the sells' for a sell, its bucket's for a buy, never a deposit's (either side)
         let m1_raw = b.mul(&sv, &sfill);
         let m1 = b.mul(&m1_raw, &not_dep);
         let m2 = b.mul(&sv, &buy_fill);
-        let fill_raw = m1.add(&buy_fill).add(&m2.scale(Fa4::ZERO - Fa4::ONE));
+        let buy_only = b.mul(&buy_fill.add(&m2.scale(Fa4::ZERO - Fa4::ONE)), &not_dep);
+        let fill_raw = m1.add(&buy_only);
         // ⭐ EARN STEP 2 PIECE 6 — THE WITHDRAWAL BIT (never a sell or a deposit) and its LEG (0: SAT and income, 1: coin; only a
         // withdrawal has a leg 1), and the leaf's EARN lane: a withdrawal is "filled" exactly at an Earn leaf, never as a trade
         let wd = b.witness(Fa4::from_u64(u64::from(c.withdraw)));
@@ -2095,10 +2333,13 @@ pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<
         let obl = w8(&mut b, &c.out_blind);
         let lcb = w8(&mut b, &c.lc_blind);
         let bc = commit_gadget(&mut b, &al16, &ab);
-        // the kind's code ([`kind_code`]): + SELL_BUCKET_BASE for a sell, + SELL_BUCKET_BASE more for a deposit
+        // the kind's code ([`kind_code`]): + SELL_BUCKET_BASE for a sell, + SELL_BUCKET_BASE more for a deposit, and a COIN
+        // deposit at COIN_DEPOSIT_BUCKET_BASE (`dep·(1 − sv)` adds the difference)
+        let cdep = b.mul(&dep, &not_sv);
         let side_b = bucket
             .add(&sv.scale(Fa4::from_u64(SELL_BUCKET_BASE)))
             .add(&dep.scale(Fa4::from_u64(SELL_BUCKET_BASE)))
+            .add(&cdep.scale(Fa4::from_u64(COIN_DEPOSIT_BUCKET_BASE - SELL_BUCKET_BASE)))
             .add(&wd.scale(Fa4::from_u64(WITHDRAW_BUCKET_BASE)));
         let limit = limit_gadget_x(&mut b, &side_b, &ab, [&lin(&ent_lo), &lin(&ent_hi)], [&lin(&now_lo), &lin(&now_hi)]);
         let pl: [Lc; 8] = core::array::from_fn(|i| pl16[i].clone());
@@ -2147,9 +2388,32 @@ pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<
         let inner = pair_gadget(&mut b, &leaf, &nfw);
         let lcw = pair_gadget(&mut b, &inner, &lcb);
         let ocw = commit_gadget(&mut b, &ol16, &obl);
+        // ⭐ PERFECT-CHAIN B4: the published value is the epoch tag `P(P(nf, H), L)` over the private nf, the epoch's words
+        // the four io cells after the refund flag
+        let zl = || Lc::constant(Fa4::ZERO);
+        let hw: [Lc; 8] = core::array::from_fn(|i| match i {
+            0 => Lc::constant(Fa4::from_u64(crate::whir_rec_block::TAG_HI_DOMAIN)),
+            1..=3 => b.io(24 + i),
+            _ => zl(),
+        });
+        let lw: [Lc; 8] = core::array::from_fn(|i| match i {
+            0 => Lc::constant(Fa4::from_u64(crate::whir_rec_block::TAG_LO_DOMAIN)),
+            1 => b.io(28),
+            _ => zl(),
+        });
+        let hk = pair_gadget(&mut b, &nfw, &hw);
+        let tg = pair_gadget(&mut b, &hk, &lw);
         for i in 0..8 {
             let (x, y, z) = (b.io(i), b.io(8 + i), b.io(16 + i));
-            b.enforce_eq(&nfw[i], &x);
+            // ⭐ B4 layer 7: a DeFi entry's tag is published in bucket 0 (lane 0 zero; its nullifier domain is its own)
+            if i == 0 {
+                b.enforce_eq(&Lc::constant(Fa4::ZERO), &x);
+            } else if i == 1 {
+                // ⛔ SOUND-SPENDGATE-FREE-PERM: the published tag is its compression FOLDED (`whir_rec_block::fold_tag_lanes`)
+                b.enforce_eq(&tg[1].add(&tg[0]), &x);
+            } else {
+                b.enforce_eq(&tg[i], &x);
+            }
             b.enforce_eq(&lcw[i], &y);
             b.enforce_eq(&ocw[i], &z);
         }
@@ -2194,8 +2458,7 @@ pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<
         // over `a − φ_a`; a filled BUY is paid `g − φ_g` where `g = out + φ_g` is its fill before the fee; a refund and a cover
         // pay as before (their selector is 0). Both φ are determined whatever the side, used only where the selector is 1.
         let sell_filled = m1.clone();
-        let buy_filled_raw = buy_fill.add(&m2.scale(Fa4::ZERO - Fa4::ONE));
-        let buy_filled = b.mul(&buy_filled_raw, &not_wd);
+        let buy_filled = b.mul(&buy_only, &not_wd);
         let buy_filled_v = c.cover.is_none() && !c.sell && !c.withdraw && c.fills();
         let g_v = if buy_filled_v { claim_out(c.amount, c.p_num, c.p_den).unwrap_or(0) } else { c.out };
         let (phi_a, _) = value_from_bits(&mut b, claim_fee(c.amount));
@@ -2242,6 +2505,7 @@ pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<
         gap.enforce_below_pow2(128, &mut b);
         let vars = b.last_var() + 1 - (1usize << (nv - 1));
         if sizing {
+            sized_w.replace(b.witness_values(vars));
             return Some((vars, None));
         }
         Some((vars, b.finish().map(|(r, w)| (r, io.clone(), w))))
@@ -2252,12 +2516,23 @@ pub fn claim_circuit(c: &ClaimWitness) -> Option<(crate::spartan_ccs::R1cs, Vec<
     while (1usize << (nv - 1)) < need {
         nv += 1;
     }
+    if memo {
+        if let Some(t) = claim_shape().and_then(|s| shaped_triple(s, nv, &io, &sized_w.take())) {
+            return Some(t);
+        }
+    }
     build(nv, false)?.1
 }
 
-/// ⭐ THE VERIFIER'S CLAIM CIRCUIT: formed over an all-zero witness (the relation's shape is fixed), never taken from a prover.
+/// ⭐ THE VERIFIER'S CLAIM CIRCUIT: formed over an all-zero witness (the relation's shape is fixed), never taken from a prover;
+/// formed once a process ([`claim_shape`]).
 #[must_use]
 pub fn claim_r1cs() -> Option<crate::spartan_ccs::R1cs> {
+    claim_shape().cloned()
+}
+
+/// [`claim_r1cs`] formed from nothing (the memo's source).
+fn claim_r1cs_built() -> Option<crate::spartan_ccs::R1cs> {
     let dummy = ClaimWitness {
         amount: 0,
         amount_blind: [0; 8],
@@ -2277,9 +2552,19 @@ pub fn claim_r1cs() -> Option<crate::spartan_ccs::R1cs> {
         out: 0,
         out_blind: [0; 8],
         lc_blind: [0; 8],
-        cover: None,
+        cover: None, tag_epoch: 0
     };
-    claim_circuit(&dummy).map(|(r, _, _)| r)
+    claim_circuit_with(&dummy, false).map(|(r, _, _)| r)
+}
+
+/// ⭐ SHAPE MEMO (lane speed5-tests, 2026-12-09) — the verifier's ONE claim shape ([`claim_r1cs`]), formed once a process. Every
+/// claim a custodian proves built the whole claim circuit twice (a sizing pass, then the instance), and every node formed this
+/// shape for every claim it checked (`DefiClaim::self_valid`). MEASURED why: `cover_claim → claim_proof → claim_circuit` was the
+/// second frame of the ui-live-btc-exit quick proof's step thread once MINT-DOUBLE removed the first (73 samples, 12-09).
+/// A constant: one shape.
+fn claim_shape() -> Option<&'static crate::spartan_ccs::R1cs> {
+    static SHAPE: std::sync::OnceLock<Option<crate::spartan_ccs::R1cs>> = std::sync::OnceLock::new();
+    SHAPE.get_or_init(claim_r1cs_built).as_ref()
 }
 
 // ───────────────────────────── the order's share proof (spec §18.8 item 1, §18.10) ─────────────────────────────
@@ -2326,6 +2611,28 @@ pub struct OrderDealing {
     /// the nullifier of a buyer's pending order and burn that buyer's note; equal to a note's `P(nk, cm)` only by a Poseidon
     /// collision.
     pub cover: Option<([u64; 8], [u64; 8])>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the order's spend STATES: its public value is the epoch tag `P(P(nf, H(e)), L(e))` of
+    /// the nullifier its leg binds (`whir_rec_block::epoch_tag`), never the raw nullifier (a raw one would never meet a later
+    /// epoch's tag of the same note, and the note would spend twice).
+    pub tag_epoch: u64,
+    /// ⭐⭐ NW1-KIND-b (lane eco, 2026-12-06; docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md "NW1 REFUTED AND REDECIDED") —
+    /// THE SPENT NOTE IS AN ORDER LEAF: a bridge coin's note of kind [`crate::whir_rec_block::ORDER_KIND`], which the coin's
+    /// deposit and a coin claim lay (`peg::mint_kind_of`) and which no branch of the payment row opens — only this order and
+    /// the coin's burn. A HIDDEN witness bit like the side: true only on the coin side (`!on_x`), never for a cover or a
+    /// withdrawal (the circuit refuses each); false spends a plain note, as before (a coin note minted before NW1-KIND stays
+    /// spendable both ways: pillar 5).
+    pub order_leaf: bool,
+    /// ⭐⭐ NW1-SPLIT (lane eco, 2026-12-07; docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md "NW1-SPLIT") — THE ORDER'S
+    /// CHANGE: the spent note holds `L = amount + change` ([`Self::held`]); the order deals `amount` and lays `change` back at
+    /// the SAME owner `(ask, nk)` and the SAME tag and kind lane (a leaf's change is a leaf, a plain note's change is plain) —
+    /// Bitcoin's change output, inside the order's own proof, so a held coin is swapped in part without a split object anyone
+    /// could count. 0 for a cover and a withdrawal (they spend no note: the circuit refuses any other), and 0 is the order of
+    /// exactly its note, as before.
+    pub change: u64,
+    /// The change note's seed (`o = P(P(ask, nk), seed)`): the KEM seed of the record sealed to the owner's own key, so a
+    /// restore from the seed finds the change as it finds any sealed note. Fresh per order even at a change of 0 (a fixed seed
+    /// would lay one commitment for two orders of one owner and link them).
+    pub change_seed: [u64; 8],
 }
 
 /// The order-cover nullifier domain (`"BR15OCV"`).
@@ -2336,15 +2643,37 @@ pub const CLAIM_COVER_DOMAIN: [u64; 8] = [0x4252_3135, 0x4343_5600, 0, 0, 0, 0, 
 /// The spent note of an order slot: its commitment `asset_note_cm(a, tag, P(P(ask, nk), seed))`, `tag` the side's asset.
 #[must_use]
 pub fn slot_note_cm(amount: u64, tag: [u64; 3], owner: &[[u64; 8]; 3]) -> [u64; 8] {
+    slot_note_cm_kind(amount, tag, 0, owner)
+}
+
+/// ⭐⭐ NW1-KIND-b — [`slot_note_cm`] at a note kind: 0 for a plain note, [`crate::whir_rec_block::ORDER_KIND`] for a coin's
+/// order leaf (`asset_note_cm_kind`; every other lane of the tag zero, as on every note the mint door lays).
+#[must_use]
+pub fn slot_note_cm_kind(amount: u64, tag: [u64; 3], kind: u64, owner: &[[u64; 8]; 3]) -> [u64; 8] {
     let wr = |a: [u64; 8], b: [u64; 8]| crate::whir_rec_block::poseidon_pair(a, b);
     let o = wr(wr(owner[0], owner[1]), owner[2]);
-    crate::whir_rec_block::asset_note_cm(amount, tag, o)
+    crate::whir_rec_block::asset_note_cm_kind(amount, tag, kind, o)
 }
 
 impl OrderDealing {
     /// The spent note's commitment, its nullifier `P(nk, cm)` and the member leg's cross-bind `P(P(cm, nf), lc_blind)`.
     #[must_use]
     pub fn spend_publics(&self) -> ([u64; 8], [u64; 8], [u64; 8]) {
+        self.spend_publics_kind(self.spend_kind())
+    }
+    /// ⭐⭐ NW1-KIND-b — the kind lane of the spent note: [`crate::whir_rec_block::ORDER_KIND`] for a coin's order leaf, 0 for a plain note.
+    #[must_use]
+    pub fn spend_kind(&self) -> u64 {
+        if self.order_leaf { crate::whir_rec_block::ORDER_KIND } else { 0 }
+    }
+    /// [`Self::spend_publics`] with the spent note at kind lane `kind` (the honest one is [`Self::spend_kind`]).
+    #[must_use]
+    pub fn spend_publics_kind(&self, kind: u64) -> ([u64; 8], [u64; 8], [u64; 8]) {
+        self.spend_publics_held(kind, self.held())
+    }
+    /// [`Self::spend_publics_kind`] of a note holding `held` (the honest one is [`Self::held`]; a lying prover states another).
+    #[must_use]
+    pub fn spend_publics_held(&self, kind: u64, held: u64) -> ([u64; 8], [u64; 8], [u64; 8]) {
         if let Some(pos) = &self.withdraw {
             let (cm, nf) = (pos.leaf(), pos.nullifier());
             return (cm, nf, claim_leaf_commit(&cm, &nf, &self.lc_blind));
@@ -2352,11 +2681,56 @@ impl OrderDealing {
         let (cm, nf) = match self.cover {
             Some((leaf, secret)) => (leaf, crate::whir_rec_block::poseidon_pair(secret, ORDER_COVER_DOMAIN)),
             None => {
-                let cm = slot_note_cm(self.amount, if self.on_x { self.x_tag } else { self.y_tag }, &self.owner);
+                let cm = slot_note_cm_kind(held, self.side_tag(), kind, &self.owner);
                 (cm, crate::whir_rec_block::poseidon_pair(self.owner[1], cm))
             }
         };
         (cm, nf, claim_leaf_commit(&cm, &nf, &self.lc_blind))
+    }
+    /// ⛔ A-F255 — the lane the published tag's KEY WORD is read from: a withdrawal's position blind lane 0 (bound by its
+    /// position's leaf and nullifier), else the owner seed's lane 0 (a real order's: bound by its note, U1g'; a cover's: the lane
+    /// its custodian drew, `defi_custody::cover_order`).
+    #[must_use]
+    pub fn key_lane(&self) -> u64 {
+        self.withdraw.as_ref().map_or(self.owner[2][0], |p| p.x_blind[0])
+    }
+    /// ⛔ A-F255 — WHAT THE ORDER PUBLISHES: its spent nullifier's epoch tag for the stated epoch under [`Self::key_lane`]'s key
+    /// word. For a real order it is the very tag a payment of the same note publishes (`whir_rec_block::epoch_tag_keyed`), so the
+    /// two paths meet in one set key and the custodians' wrapper door reads the word the note was entered under
+    /// (`canon_chain::tag_bucket`). Was `epoch_tag_b0` (lane 0 zero), which no real note's wrapper verifies.
+    #[must_use]
+    pub fn published_tag(&self) -> [u64; 8] {
+        self.published_tag_of(&self.spend_publics().1)
+    }
+    /// [`Self::published_tag`] of the nullifier `nf`: the honest one is [`Self::spend_publics`]'s; the share circuit's builder
+    /// passes the nullifier of the note it states (`spend_publics_held`), so a lying prover's stated note publishes ITS tag.
+    #[must_use]
+    pub fn published_tag_of(&self, nf: &[u64; 8]) -> [u64; 8] {
+        let mut t = crate::whir_rec_block::epoch_tag(nf, self.tag_epoch);
+        t[0] = crate::whir_rec_block::key_word_of(self.key_lane());
+        t
+    }
+    /// The spent note's asset: `x_tag` for a sell, `y_tag` for a buy.
+    #[must_use]
+    pub fn side_tag(&self) -> [u64; 3] {
+        if self.on_x { self.x_tag } else { self.y_tag }
+    }
+    /// ⭐⭐ NW1-SPLIT — the spent note's whole value `amount + change` (saturating: a sum past 2^64 is refused by the builder).
+    #[must_use]
+    pub fn held(&self) -> u64 {
+        self.amount.saturating_add(self.change)
+    }
+    /// ⭐⭐ NW1-SPLIT — the change note's commitment, a public of the share proof: `asset_note_cm_kind(change, the side's tag,
+    /// the spent note's kind, P(P(ask, nk), change_seed))` — the owner's own spend key, so the change is the spender's and nobody
+    /// else's. Every order carries one (a cover's and a withdrawal's commit 0), so its presence says nothing.
+    #[must_use]
+    pub fn change_cm(&self) -> [u64; 8] {
+        self.change_cm_kind(self.spend_kind())
+    }
+    /// [`Self::change_cm`] at kind lane `kind` (the honest one is [`Self::spend_kind`]).
+    #[must_use]
+    pub fn change_cm_kind(&self, kind: u64) -> [u64; 8] {
+        slot_note_cm_kind(self.change, self.side_tag(), kind, &[self.owner[0], self.owner[1], self.change_seed])
     }
     /// Each line's constant: `a` on the X line for a sell, on the bucket's Y line for a buy; a deposit's two halves on the
     /// deposit lines; 0 elsewhere.
@@ -2374,9 +2748,11 @@ impl OrderDealing {
                         fsmall(0)
                     }
                 } else if self.deposit {
-                    if l == DEPOSIT_SOLD_LINE {
+                    // ⭐ E1c — a SAT deposit's halves on the deposit lines, a COIN deposit's on the coin lines
+                    let (sold, join) = if self.on_x { (DEPOSIT_SOLD_LINE, DEPOSIT_JOIN_LINE) } else { (COIN_SOLD_LINE, COIN_JOIN_LINE) };
+                    if l == sold {
                         fsmall(half)
-                    } else if l == DEPOSIT_JOIN_LINE {
+                    } else if l == join {
                         fsmall(self.amount - half)
                     } else {
                         fsmall(0)
@@ -2414,15 +2790,16 @@ impl OrderDealing {
     pub fn limit_commit(&self) -> [u64; 8] {
         match &self.withdraw {
             Some(pos) => limit_commit_x(self.bucket as u64 + WITHDRAW_BUCKET_BASE, &self.amount_blind, pos.entry_index(), self.index),
-            None if self.deposit => limit_commit_x(kind_code(self.bucket as u64, true, true), &self.amount_blind, self.index, 0),
+            None if self.deposit => limit_commit_x(kind_code(self.bucket as u64, self.on_x, true), &self.amount_blind, self.index, 0),
             None => limit_commit(kind_code(self.bucket as u64, self.on_x, self.deposit), &self.amount_blind),
         }
     }
 }
 
 /// The public input of an order's share proof: the amount commitment, the side flag, the limit commitment, then each
-/// custodian's share commitment, then the binding, then the spent note's nullifier and the member leg's cross-bind, then
-/// (Earn step 3) its batch's opening income index as two 30-bit lanes.
+/// custodian's share commitment, then the binding, then the spent note's nullifier's EPOCH TAG (⭐ B4) and the member leg's
+/// cross-bind, then (Earn step 3) its batch's opening income index as two 30-bit lanes, then the stated epoch's four words, then
+/// (⭐⭐ NW1-SPLIT) the change note's commitment ([`OrderDealing::change_cm`]) — last, so no earlier offset moves.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn order_share_io(
@@ -2433,6 +2810,8 @@ pub fn order_share_io(
     nf: &[u64; 8],
     lc: &[u64; 8],
     index: u64,
+    tag_epoch: u64,
+    change_cm: &[u64; 8],
 ) -> Vec<Fa4> {
     let mut io: Vec<Fa4> = amount_commit.iter().map(|v| Fa4::from_u64(*v)).collect();
     // §18.14: the side is a witness now; this slot stays zero so the proof's public offsets do not move
@@ -2445,7 +2824,16 @@ pub fn order_share_io(
     io.extend(nf.iter().chain(lc).map(|v| Fa4::from_u64(*v)));
     io.push(Fa4::from_u64(index & ((1 << 30) - 1)));
     io.push(Fa4::from_u64((index >> 30) & ((1 << 30) - 1)));
+    // ⭐ PERFECT-CHAIN B4: the stated epoch's four words (`whir_rec_block::epoch_words`), from which the circuit forms the tag
+    io.extend(crate::whir_rec_block::epoch_words(tag_epoch)[..4].iter().map(|v| Fa4::from_u64(*v)));
+    io.extend(change_cm.iter().map(|v| Fa4::from_u64(*v)));
     io
+}
+
+/// ⭐⭐ NW1-SPLIT — where the change commitment's eight cells start in [`order_share_io`] for a roster of `n`.
+#[must_use]
+pub const fn order_change_io_offset(n: usize) -> usize {
+    17 + 4 * n + 8 + 16 + 2 + 4
 }
 
 /// `x · bit` on an element's limbs (a limb times a bit stays a limb): one constraint per limb.
@@ -2459,11 +2847,25 @@ fn nn_select(b: &mut R1csBuilder, x: &Nn, bit: &Lc) -> Nn {
 /// order carries for it. A custodian that opens its commitment holds correct shares without learning `a` or the bucket.
 #[must_use]
 pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
+    order_share_circuit_with(d, true)
+}
+
+/// [`order_share_circuit`]; `memo` lets the dealing try the verifier's shape for its roster first ([`order_shape`]). The
+/// verifier's own shape is formed with `memo` false (it IS the memo's source).
+fn order_share_circuit_with(d: &OrderDealing, memo: bool) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
     let t = d.coeffs.first().map_or(0, Vec::len);
-    if d.bucket >= ORDER_BUCKETS || d.coeffs.len() != ORDER_LINES || d.coeffs.iter().any(|c| c.len() != t) || (d.cover.is_some() && d.amount != 0) || (d.deposit && !d.on_x) {
+    if d.bucket >= ORDER_BUCKETS || d.coeffs.len() != ORDER_LINES || d.coeffs.iter().any(|c| c.len() != t) || (d.cover.is_some() && d.amount != 0) {
         return None;
     }
     if d.index >> INDEX_BITS != 0 {
+        return None;
+    }
+    // ⭐⭐ NW1-KIND-b: an order leaf is only ever a coin's note, spent for real (the constraints below refuse the same three)
+    if d.order_leaf && (d.on_x || d.cover.is_some() || d.withdraw.is_some()) {
+        return None;
+    }
+    // ⭐⭐ NW1-SPLIT: the note's value fits 64 bits; a cover and a withdrawal spend no note and lay no change
+    if d.amount.checked_add(d.change).is_none() || ((d.cover.is_some() || d.withdraw.is_some()) && d.change != 0) {
         return None;
     }
     if let Some(pos) = &d.withdraw {
@@ -2472,12 +2874,44 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             return None;
         }
     }
+    let shape = if memo { order_shape(d.salts.len(), t, d.x_tag, d.y_tag) } else { None };
+    order_share_circuit_shaped(d, Fa4::from_u64(u64::from(d.order_leaf)), d.spend_kind(), d.change_cm(), d.held(), shape.as_deref())
+}
+
+/// ⭐⭐ NW1-KIND-b — the order circuit with its hidden kind bit `k` and the kind lane `kind` its spent note states, AFTER the
+/// dealing's guards ([`order_share_circuit`] passes the honest pair: k ∈ {0, 1}, kind = k·ORDER_KIND). Every relation is the
+/// one the verifier's shape states; a lying prover that builds any other (k, kind) — a field element that maps ORDER_KIND onto
+/// a vault's clock kind, a k on the SAT side — holds a consistent witness and is refused by the bit's own constraints only
+/// (`nw1_kind_b_an_order_leaf_is_spent_by_its_order_and_no_other_kind_is`).
+///
+/// ⭐⭐ NW1-SPLIT — `change_cm` is the change commitment the io STATES (the honest one is [`OrderDealing::change_cm`]); a lying
+/// prover that states another (a change at another owner, of another kind or tag) or spends a note holding `held` while laying
+/// more than `held − amount` back (the honest `held` is [`OrderDealing::held`]) holds a consistent witness and is refused by
+/// the change relation only (`nw1_split_an_order_lays_its_change_at_its_own_owner_and_kind`).
+fn order_share_circuit_at(d: &OrderDealing, k: Fa4, kind: u64, change_cm: [u64; 8], held: u64) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
+    order_share_circuit_shaped(d, k, kind, change_cm, held, None)
+}
+
+/// [`order_share_circuit_at`], handed a SHAPE to try first (⭐ ORDER-SHAPE MEMO): the dealing's cells are assigned by the
+/// values-only sizing pass, and when they satisfy `shape` (its width and io length the dealing's) the triple is `shape`'s;
+/// otherwise the circuit is built in full exactly as before. Whatever it returns is a satisfied (R1CS, io, w) triple.
+fn order_share_circuit_shaped(
+    d: &OrderDealing,
+    k: Fa4,
+    kind: u64,
+    change_cm: [u64; 8],
+    held: u64,
+    shape: Option<&crate::spartan_ccs::R1cs>,
+) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
+    let sized_w: std::cell::RefCell<Vec<Fa4>> = std::cell::RefCell::new(Vec::new());
     let commits = d.share_commits();
-    let (_, nf, lc) = d.spend_publics();
-    let io = order_share_io(&d.amount_commit(), &d.limit_commit(), &commits, &d.binding, &nf, &lc, d.index);
+    let (_, nf, lc) = d.spend_publics_held(kind, held);
+    // ⛔ A-F255: the published tag under the key lane's word (`OrderDealing::published_tag_of`), never lane 0 zero; ⭐⭐ NW1: of
+    // the note the builder states (`spend_publics_held`)
+    let io = order_share_io(&d.amount_commit(), &d.limit_commit(), &commits, &d.binding, &d.published_tag_of(&nf), &lc, d.index, d.tag_epoch, &change_cm);
     let n = d.salts.len();
     let build = |nv: usize, sizing: bool| -> Option<(usize, Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)>)> {
-        let mut b = if sizing { R1csBuilder::new_values_only(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
+        let mut b = if sizing { R1csBuilder::new_sizing(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
         let (an, al16) = value_from_bits(&mut b, d.amount);
         let ab: [Lc; 8] = core::array::from_fn(|i| b.witness(Fa4::from_u64(d.amount_blind[i])));
         let c = commit_gadget(&mut b, &al16, &ab);
@@ -2488,12 +2922,14 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
         // ⭐ §18.14 — THE SIDE, HIDDEN: v = 1 sells X, v = 0 buys X with Y
         let v_side = b.witness(Fa4::from_u64(u64::from(d.on_x)));
         b.constrain(&v_side, &v_side, &v_side);
-        // ⭐ EARN STEP 2 — THE DEPOSIT BIT, HIDDEN: w = 1 deposits SAT (only with v = 1: `w·(1 − v) = 0`), and its amount is
-        // the sum of its two halves: `a = 2·h + o`, h a 64-bit value and o a bit, so h = ⌊a/2⌋
+        // ⭐ EARN STEP 2 — THE DEPOSIT BIT, HIDDEN: w = 1 deposits (with v = 1 SAT; ⭐ E1c with v = 0 the pair's COIN, the SAT
+        // deposit mirrored: `c = w·(1 − v)`), and its amount is the sum of its two halves: `a = 2·h + o`, h a 64-bit value and o
+        // a bit, so h = ⌊a/2⌋
         let w_dep = b.witness(Fa4::from_u64(u64::from(d.deposit)));
         b.constrain(&w_dep, &w_dep, &w_dep);
         let not_v_dep = Lc::constant(Fa4::ONE).add(&v_side.scale(Fa4::ZERO - Fa4::ONE));
-        b.constrain(&w_dep, &not_v_dep, &Lc::constant(Fa4::ZERO));
+        let c_dep = b.mul(&w_dep, &not_v_dep);
+        let s_dep = w_dep.add(&c_dep.scale(Fa4::ZERO - Fa4::ONE));
         let (hn, _) = value_from_bits(&mut b, d.amount / 2);
         let odd = b.witness(Fa4::from_u64(d.amount & 1));
         b.constrain(&odd, &odd, &odd);
@@ -2523,8 +2959,11 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             s_num: 0,
             s_den: 1,
             extra: LeafExtra::default(),
+            coin: false,
         });
-        let (pleaf, pnf, wui, lim_lo, lim_hi) = {
+        // ⛔ A-F255: `xb0` is the position blind's lane 0, the key lane of a withdrawal's published tag (bound here by the
+        // position's commitment and nullifier)
+        let (pleaf, pnf, wui, lim_lo, lim_hi, xb0) = {
             let w8p = |b: &mut R1csBuilder, v: &[u64; 8]| -> [Lc; 8] { core::array::from_fn(|i| b.witness(Fa4::from_u64(v[i]))) };
             let linb = |bits: &[Lc]| bits.iter().enumerate().fold(Lc::constant(Fa4::ZERO), |a, (i, x)| a.add(&x.scale(Fa4::from_u64(1 << i))));
             let (xn, xl16) = value_from_bits(&mut b, pos.x);
@@ -2532,8 +2971,15 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             let pbc = commit_gadget(&mut b, &xl16, &xbl);
             let fw = b.witness(Fa4::from_u64(u64::from(pos.from_withdrawal)));
             b.constrain(&fw, &fw, &fw);
+            // ⭐ E1c — a COIN deposit's position (never a carried withdrawal: `pc·fw = 0`), its code COIN_DEPOSIT_BUCKET_BASE
+            let pc = b.witness(Fa4::from_u64(u64::from(pos.coin)));
+            b.constrain(&pc, &pc, &pc);
+            b.constrain(&pc, &fw, &Lc::constant(Fa4::ZERO));
             let pbk = bit_wires(&mut b, u128::from(pos.bucket), 2);
-            let pcode = linb(&pbk).add(&Lc::constant(Fa4::from_u64(kind_code(0, true, true)))).add(&fw.scale(Fa4::from_u64(SELL_BUCKET_BASE)));
+            let pcode = linb(&pbk)
+                .add(&Lc::constant(Fa4::from_u64(kind_code(0, true, true))))
+                .add(&fw.scale(Fa4::from_u64(SELL_BUCKET_BASE)))
+                .add(&pc.scale(Fa4::from_u64(COIN_DEPOSIT_BUCKET_BASE - kind_code(0, true, true))));
             // the position's order names its entry in its limit lanes (a deposit's: its batch's opening index; a carried
             // withdrawal's: its own), and a carried withdrawal its own "now" beside it (a deposit's "now" lanes are 0)
             let elo = bit_wires(&mut b, u128::from(pos.entry & ((1 << 30) - 1)), 30);
@@ -2548,8 +2994,8 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             let pdb = bit_wires(&mut b, pos.p_den, 128);
             let psn = bit_wires(&mut b, pos.s_num, 128);
             let psd = bit_wires(&mut b, pos.s_den, 128);
-            let (_, ppl) = value_of_bits(&ppb);
-            let (_, pdl) = value_of_bits(&pdb);
+            let (ppn, ppl) = value_of_bits(&ppb);
+            let (pdn, pdl) = value_of_bits(&pdb);
             let (snn, psnl) = value_of_bits(&psn);
             let (sdn, psdl) = value_of_bits(&psd);
             let l8 = |v: &[Lc]| -> [Lc; 8] { core::array::from_fn(|i| v[i].clone()) };
@@ -2592,16 +3038,32 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             let (phn, _) = value_from_bits(&mut b, claim_fee(pos.x / 2));
             let fee_h = lin_small(&mut b, None, &[(&phn, 1 << (FEE_SHIFT as usize - LIMB_BITS), 1), (&hn2, -(FEE_NUM as i64), 0)]);
             fee_h.enforce_below_pow2(FEE_SHIFT as usize, &mut b);
-            let q_v = if pos.s_num == 0 { 0 } else { claim_out(pos.x / 2 - claim_fee(pos.x / 2), pos.s_num, pos.s_den).unwrap_or(0) };
+            let q_v = if pos.s_num == 0 || pos.coin { 0 } else { claim_out(pos.x / 2 - claim_fee(pos.x / 2), pos.s_num, pos.s_den).unwrap_or(0) };
             let (qn, _) = value_from_bits(&mut b, q_v);
             let h_net = hn2.sub(&phn, &mut b);
             let e = h_net.mul(&snn, &mut b).sub(&qn.mul(&sdn, &mut b), &mut b);
             e.enforce_below_pow2(128, &mut b);
             sdn.lin(&[(&e, -1)], 1, &mut b).sub(&Nn::constant(&fsmall(1)), &mut b).enforce_below_pow2(128, &mut b);
             let ud = nn_select(&mut b, &an, &zd);
-            let lhs = ud.mul(&ud, &mut b).mul(&snn, &mut b);
+            // ⭐ E1c — the side's units: a SAT deposit's `u ≤ q/√p_t` (`u²·s_num ≤ q²·s_den`), a COIN deposit's `u ≤ s·√p_t`
+            // (`u²·s_den ≤ s²·s_num`) with `s = ⌊(h − ⌈h·f⌉)·p_num/p_den⌋` the SAT its sold half bought at the leaf's BUY price
+            // `p_{t+1}` (fewer SAT than at p_t: toward the pool), so `u² ≤ s·(s·p_t) ≤ s·(a − h)`, never more than the geometric mean
+            // of what joined (`s·p_t ≤ (h − ⌈h·f⌉)·p_t/p_{t+1} < a − h`)
+            let not_pc = Lc::constant(Fa4::ONE).add(&pc.scale(Fa4::ZERO - Fa4::ONE));
+            let u_sat = nn_select(&mut b, &ud, &not_pc);
+            let u_coin = nn_select(&mut b, &ud, &pc);
+            let lhs = u_sat.mul(&u_sat, &mut b).mul(&snn, &mut b);
             let rhs = qn.mul(&qn, &mut b).mul(&sdn, &mut b);
             rhs.sub(&lhs, &mut b).enforce_below_pow2(220, &mut b);
+            let s_v = if pos.coin { claim_out(pos.x / 2 - claim_fee(pos.x / 2), pos.p_num, pos.p_den).unwrap_or(0) } else { 0 };
+            let (sbn, _) = value_from_bits(&mut b, s_v);
+            let h_c = nn_select(&mut b, &h_net, &pc);
+            let e2 = h_c.mul(&ppn, &mut b).sub(&sbn.mul(&pdn, &mut b), &mut b);
+            e2.enforce_below_pow2(128, &mut b);
+            pdn.lin(&[(&e2, -1)], 1, &mut b).sub(&Nn::constant(&fsmall(1)), &mut b).enforce_below_pow2(128, &mut b);
+            let lhs_c = u_coin.mul(&u_coin, &mut b).mul(&sdn, &mut b);
+            let rhs_c = sbn.mul(&sbn, &mut b).mul(&snn, &mut b);
+            rhs_c.sub(&lhs_c, &mut b).enforce_below_pow2(220, &mut b);
             let zf = b.mul(&z_w, &fw);
             let uf = nn_select(&mut b, &an, &zf);
             xn.sub(&uf, &mut b).enforce_below_pow2(64, &mut b);
@@ -2614,7 +3076,8 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             // the new withdrawal's own entry lanes: its position's entry, 0 for every other order
             let lim_lo = b.mul(&z_w, &elo_l);
             let lim_hi = b.mul(&z_w, &ehi_l);
-            (pleaf, pnf, wui, lim_lo, lim_hi)
+            let xb0 = xbl[0].clone();
+            (pleaf, pnf, wui, lim_lo, lim_hi, xb0)
         };
         // ⭐ §18.12 — the spend of the order's note: spk = P(ask, nk), o = P(spk, seed), cm = asset_note_cm(a, the side's asset, o),
         // nf = P(nk, cm), lc = P(P(cm, nf), lc_blind) — the amount on the note IS the amount dealt (the same limbs)
@@ -2622,27 +3085,73 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             let w8 = |b: &mut R1csBuilder, v: &[u64; 8]| -> [Lc; 8] { core::array::from_fn(|i| b.witness(Fa4::from_u64(v[i]))) };
             let z = || Lc::constant(Fa4::ZERO);
             let (ask, nk, seed) = (w8(&mut b, &d.owner[0]), w8(&mut b, &d.owner[1]), w8(&mut b, &d.owner[2]));
+            // ⛔ A-F255 — THE PUBLISHED TAG'S KEY WORD (U1g'): the key lane is the seed's lane 0 (a real order: the seed `o` binds
+            // into the note below; a cover: a free lane), or a withdrawal's position blind lane 0 (`z` selects), and lane 0 of the
+            // tag is its word (`OrderDealing::published_tag`)
+            let kl = {
+                let diff = xb0.add(&seed[0].scale(Fa4::ZERO - Fa4::ONE));
+                let m = b.mul(&z_w, &diff);
+                seed[0].add(&m)
+            };
+            let kw = key_word_wire(&mut b, &kl, d.key_lane());
             let lcb = w8(&mut b, &d.lc_blind);
             let spk = pair_gadget(&mut b, &ask, &nk);
             let o = pair_gadget(&mut b, &spk, &seed);
             // ⭐ §18.14 — the spent note's asset by the hidden side: v·x_tag + (1 − v)·y_tag (linear: the tags are public constants of the pair's circuit)
             let (tx, ty) = (crate::poseidon2_compress::lanes_of(&d.x_tag), crate::poseidon2_compress::lanes_of(&d.y_tag));
-            let tag: [Lc; 8] = core::array::from_fn(|i| {
-                v_side.scale(Fa4::from_u64(tx[i])).add(&Lc::constant(Fa4::ONE).add(&v_side.scale(Fa4::ZERO - Fa4::ONE)).scale(Fa4::from_u64(ty[i])))
-            });
-            let inner = pair_gadget(&mut b, &tag, &o);
-            let lanes: [Lc; 8] = core::array::from_fn(|i| if i < 4 { al16[i].clone() } else { z() });
-            let cm_real = pair_gadget(&mut b, &lanes, &inner);
-            let nf_real = pair_gadget(&mut b, &nk, &cm_real);
-            // the branch: s = 1 spends the note above; s = 0 is a COVER — amount 0 (every limb times (1 − s) is 0), and the
+            // the branch: s = 1 spends the note below; s = 0 is a COVER — amount 0 (every limb times (1 − s) is 0), and the
             // leaf and nullifier the leg binds are free witnesses
             let s = b.witness(Fa4::from_u64(u64::from(d.cover.is_none())));
             b.constrain(&s, &s, &s);
             let not_s = Lc::constant(Fa4::ONE).add(&s.scale(Fa4::ZERO - Fa4::ONE));
+            // ⭐⭐ NW1-KIND-b — THE ORDER-LEAF BIT, HIDDEN: k = 1 spends a coin's ORDER LEAF (tag lane `NOTE_KIND_LANE` =
+            // ORDER_KIND, the kind its mint welded: `peg::mint_kind_of`), k = 0 a plain note. Only on the coin side (`k·v = 0`),
+            // only for a real spend (`k·(1 − s) = 0`: a cover's free leaf is no note), never for a withdrawal (`k·z = 0`: it
+            // spends a position). The kind lane is k·ORDER_KIND and nothing else, so no other kind (a vault's clock or lock
+            // branch, `vault_gate`) is opened here. Three bit constraints and one product: the circuit's size moves by four rows.
+            let k_leaf = b.witness(k);
+            b.constrain(&k_leaf, &k_leaf, &k_leaf);
+            b.constrain(&k_leaf, &v_side, &z());
+            b.constrain(&k_leaf, &not_s, &z());
+            b.constrain(&k_leaf, &z_w, &z());
+            let order_kind = Fa4::from_u64(crate::whir_rec_block::ORDER_KIND);
+            let tag: [Lc; 8] = core::array::from_fn(|i| {
+                let side = v_side.scale(Fa4::from_u64(tx[i])).add(&Lc::constant(Fa4::ONE).add(&v_side.scale(Fa4::ZERO - Fa4::ONE)).scale(Fa4::from_u64(ty[i])));
+                if i == crate::whir_rec_block::NOTE_KIND_LANE { side.add(&k_leaf.scale(order_kind)) } else { side }
+            });
+            // ⭐⭐ NW1-SPLIT — THE NOTE'S WHOLE VALUE AND ITS CHANGE: the spent note holds `L` (its own 64 bits), the order deals
+            // `a` and lays `c` (its own 64 bits) back: `c + a = L` over the integers (each below 2^64, so no wrap). The change
+            // is laid at the SAME spend key `spk` (the owner's own `(ask, nk)`: nobody else's), the SAME `tag` (the side's asset
+            // AND the kind lane `k·ORDER_KIND`: a leaf's change is a leaf, which no payment row opens; a plain note's is plain),
+            // its own seed: `cm_c = P(limbs(c), P(tag, P(spk, seed_c)))` = `asset_note_cm_kind(c, tag, kind, o_c)`, the io's
+            // last eight cells. A cover (`s = 0`) and a withdrawal (`z = 1`) spend no note: their change is 0.
+            let (held_n, held16) = value_from_bits(&mut b, held);
+            let (ch_n, ch16) = value_from_bits(&mut b, d.change);
+            ch_n.lin(&[(&an, 1)], 1, &mut b).enforce_eq(&held_n, &mut b);
+            for l in ch16.iter() {
+                b.constrain(l, &not_s, &z());
+                b.constrain(l, &z_w, &z());
+            }
+            let inner = pair_gadget(&mut b, &tag, &o);
+            let lanes: [Lc; 8] = core::array::from_fn(|i| if i < 4 { held16[i].clone() } else { z() });
+            let cm_real = pair_gadget(&mut b, &lanes, &inner);
+            let nf_real = pair_gadget(&mut b, &nk, &cm_real);
             for l in al16.iter() {
                 b.constrain(l, &not_s, &z());
             }
-            let (free_cm, free_secret) = d.cover.unwrap_or((d.spend_publics().0, [0; 8]));
+            {
+                let seed_c = w8(&mut b, &d.change_seed);
+                let o_c = pair_gadget(&mut b, &spk, &seed_c);
+                let inner_c = pair_gadget(&mut b, &tag, &o_c);
+                let lanes_c: [Lc; 8] = core::array::from_fn(|i| if i < 4 { ch16[i].clone() } else { z() });
+                let cm_c = pair_gadget(&mut b, &lanes_c, &inner_c);
+                let off_c = order_change_io_offset(n);
+                for (i, ci) in cm_c.iter().enumerate() {
+                    let want = b.io(off_c + i);
+                    b.enforce_eq(ci, &want);
+                }
+            }
+            let (free_cm, free_secret) = d.cover.unwrap_or((d.spend_publics_held(kind, held).0, [0; 8]));
             let fc = w8(&mut b, &free_cm);
             let fs = w8(&mut b, &free_secret);
             let dom: [Lc; 8] = core::array::from_fn(|i| Lc::constant(Fa4::from_u64(ORDER_COVER_DOMAIN[i])));
@@ -2669,9 +3178,32 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
             let x = pair_gadget(&mut b, &cm, &nfw);
             let lcw = pair_gadget(&mut b, &x, &lcb);
             let off = 17 + 4 * n + 8;
+            // ⭐ PERFECT-CHAIN B4: the published value is the epoch tag `P(P(nf, H), L)` over the private nf; the epoch's words
+            // are the four io cells after the index lanes (`order_share_io`)
+            let ew = off + 16 + 2;
+            let zl = || Lc::constant(Fa4::ZERO);
+            let hw: [Lc; 8] = core::array::from_fn(|i| match i {
+                0 => Lc::constant(Fa4::from_u64(crate::whir_rec_block::TAG_HI_DOMAIN)),
+                1..=3 => b.io(ew + i - 1),
+                _ => zl(),
+            });
+            let lw: [Lc; 8] = core::array::from_fn(|i| match i {
+                0 => Lc::constant(Fa4::from_u64(crate::whir_rec_block::TAG_LO_DOMAIN)),
+                1 => b.io(ew + 3),
+                _ => zl(),
+            });
+            let hk = pair_gadget(&mut b, &nfw, &hw);
+            let tg = pair_gadget(&mut b, &hk, &lw);
             for i in 0..8 {
                 let (wn, wl) = (b.io(off + i), b.io(off + 8 + i));
-                b.enforce_eq(&nfw[i], &wn);
+                if i == 0 {
+                    b.enforce_eq(&kw, &wn); // ⛔ A-F255: the key lane's word (was bucket 0, which no real note's wrapper verifies)
+                } else if i == 1 {
+                    // ⛔ SOUND-SPENDGATE-FREE-PERM: folded, the spelling of `whir_rec_block::fold_tag_lanes`
+                    b.enforce_eq(&tg[1].add(&tg[0]), &wn);
+                } else {
+                    b.enforce_eq(&tg[i], &wn);
+                }
                 b.enforce_eq(&lcw[i], &wl);
             }
         }
@@ -2686,10 +3218,12 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
         let one_hot = h.iter().fold(Lc::constant(Fa4::ZERO), |a, x| a.add(x));
         b.enforce_eq(&one_hot, &Lc::constant(Fa4::ONE));
         let bucket = h.iter().enumerate().fold(Lc::constant(Fa4::ZERO), |a, (j, x)| a.add(&x.scale(Fa4::from_u64(j as u64))));
-        // the kind's code ([`kind_code`]): + SELL_BUCKET_BASE for a sell, + SELL_BUCKET_BASE more for a deposit
+        // the kind's code ([`kind_code`]): + SELL_BUCKET_BASE for a sell, + SELL_BUCKET_BASE more for a deposit, and a COIN
+        // deposit at COIN_DEPOSIT_BUCKET_BASE
         let side_b = bucket
             .add(&v_side.scale(Fa4::from_u64(SELL_BUCKET_BASE)))
             .add(&w_dep.scale(Fa4::from_u64(SELL_BUCKET_BASE)))
+            .add(&c_dep.scale(Fa4::from_u64(COIN_DEPOSIT_BUCKET_BASE - SELL_BUCKET_BASE)))
             .add(&z_w.scale(Fa4::from_u64(WITHDRAW_BUCKET_BASE)));
         // ⭐ Earn step 3 — the order's own index lanes from its PUBLIC batch index (the io's last two lanes): a deposit's entry
         // is the batch's index (`w·idx`), a withdrawal's entry is its position's and its "now" the batch's (`z·idx`); a
@@ -2718,13 +3252,18 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
                 if l == 0 {
                     nn_select(&mut b, &an, &sell_only)
                 } else if l <= ORDER_BUCKETS {
-                    let on_v = b.mul(&h[l - 1], &not_v);
+                    // a buy (no side, no coin deposit: `(1 − v) − c`)
+                    let on_v = b.mul(&h[l - 1], &not_v.add(&c_dep.scale(Fa4::ZERO - Fa4::ONE)));
                     let on = b.mul(&on_v, &not_z);
                     nn_select(&mut b, &an, &on)
                 } else if l == DEPOSIT_SOLD_LINE {
-                    nn_select(&mut b, &hn, &w_dep)
+                    nn_select(&mut b, &hn, &s_dep)
                 } else if l == DEPOSIT_JOIN_LINE {
-                    nn_select(&mut b, &rest, &w_dep)
+                    nn_select(&mut b, &rest, &s_dep)
+                } else if l == COIN_SOLD_LINE {
+                    nn_select(&mut b, &hn, &c_dep)
+                } else if l == COIN_JOIN_LINE {
+                    nn_select(&mut b, &rest, &c_dep)
                 } else if l == WITHDRAW_UNITS_LINE {
                     nn_select(&mut b, &an, &z_w)
                 } else {
@@ -2754,6 +3293,7 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
         }
         let vars = b.last_var() + 1 - (1usize << (nv - 1));
         if sizing {
+            sized_w.replace(b.witness_values(vars));
             return Some((vars, None));
         }
         Some((vars, b.finish().map(|(r, w)| (r, io.clone(), w))))
@@ -2764,13 +3304,41 @@ pub fn order_share_circuit(d: &OrderDealing) -> Option<(crate::spartan_ccs::R1cs
     while (1usize << (nv - 1)) < need {
         nv += 1;
     }
+    // ⭐ ORDER-SHAPE MEMO: the sizing pass already assigned every cell (values only); laid under a shape built once, it is
+    // handed out only when THAT shape is satisfied by it — the same triple a full build would hand out for an honest dealing
+    if let Some(t) = shape.and_then(|s| shaped_triple(s, nv, &io, &sized_w.take())) {
+        return Some(t);
+    }
     build(nv, false)?.1
+}
+
+/// ⭐ SHAPE MEMO — the ONE place a sizing pass's cells are laid under a shape built once: `w` (the witness half's first cells, from
+/// a values-only run at width `nv`) and `io` give `z`; the triple is `shape`'s only when `shape` has that width and io length and
+/// is SATISFIED by `z`. `None` sends the caller to its full build. Whatever it returns is a satisfied (R1CS, io, w) triple.
+fn shaped_triple(shape: &crate::spartan_ccs::R1cs, nv: usize, io: &[Fa4], w: &[Fa4]) -> Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)> {
+    if shape.n_vars != nv || shape.io_len != io.len() {
+        return None;
+    }
+    let cols = 1usize << nv;
+    if w.len() > cols / 2 {
+        return None;
+    }
+    let mut z = vec![Fa4::ZERO; cols];
+    z[0] = Fa4::ONE;
+    z[1..=io.len()].copy_from_slice(io);
+    z[cols / 2..cols / 2 + w.len()].copy_from_slice(w);
+    shape.is_satisfied(&z).then(|| (shape.clone(), io.to_vec(), z[cols / 2..].to_vec()))
 }
 
 /// ⭐ THE VERIFIER'S ORDER-SHARE CIRCUIT for a roster of `n` at threshold `t` (a buy: the amount on a Y line), formed over an
 /// all-zero dealing — the shape depends only on (n, t).
 #[must_use]
 pub fn order_share_r1cs(n: usize, t: usize, x_tag: [u64; 3], y_tag: [u64; 3]) -> Option<crate::spartan_ccs::R1cs> {
+    order_shape(n, t, x_tag, y_tag).map(|s| (*s).clone())
+}
+
+/// [`order_share_r1cs`] formed from nothing (the memo's miss).
+fn order_share_r1cs_built(n: usize, t: usize, x_tag: [u64; 3], y_tag: [u64; 3]) -> Option<crate::spartan_ccs::R1cs> {
     let dummy = OrderDealing {
         amount: 0,
         amount_blind: [0; 8],
@@ -2787,9 +3355,40 @@ pub fn order_share_r1cs(n: usize, t: usize, x_tag: [u64; 3], y_tag: [u64; 3]) ->
         lc_blind: [0; 8],
         cover: None,
         index: 0,
+        tag_epoch: 0,
+        order_leaf: false,
+        change: 0,
+        change_seed: [0; 8],
     };
-    order_share_circuit(&dummy).map(|(r, _, _)| r)
+    order_share_circuit_with(&dummy, false).map(|(r, _, _)| r)
 }
+
+/// ⭐ ORDER-SHAPE MEMO (lane speed5-tests, 2026-12-09) — the verifier's order-share shape for a roster `(n, t)` and pair tags,
+/// formed once a process ([`order_share_r1cs`] over an all-zero dealing; the shape depends only on these). Every node forms it
+/// for every order it checks (`DefiOrder::self_valid`), and every custodian proving a cover built the whole circuit twice (a
+/// sizing pass, then the instance) per order. MEASURED why (`sample` of the ui-live-btc-exit and ui-live-coin-swaps quick
+/// proofs, 12-09): `cover_order → order_share_circuit → chain_commit_w` was the hottest frame of the step thread. Now the prover
+/// lays its sizing pass's cells under this shape and keeps it only when the shape is satisfied
+/// ([`order_share_circuit_shaped`]); anything else is built in full as before. Bounded: [`ORDER_SHAPES_MAX`] shapes, cleared
+/// when full (a constant: one per roster size and pair the process meets).
+fn order_shape(n: usize, t: usize, x_tag: [u64; 3], y_tag: [u64; 3]) -> Option<std::sync::Arc<crate::spartan_ccs::R1cs>> {
+    type Key = (usize, usize, [u64; 3], [u64; 3]);
+    static SHAPES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, std::sync::Arc<crate::spartan_ccs::R1cs>>>> = std::sync::OnceLock::new();
+    let m = SHAPES.get_or_init(Default::default);
+    let key = (n, t, x_tag, y_tag);
+    if let Some(s) = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        return Some(s.clone());
+    }
+    let s = std::sync::Arc::new(order_share_r1cs_built(n, t, x_tag, y_tag)?);
+    let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.len() >= ORDER_SHAPES_MAX {
+        g.clear();
+    }
+    g.insert(key, s.clone());
+    Some(s)
+}
+
+const ORDER_SHAPES_MAX: usize = 64;
 
 // ───────────────────────────── the keyless launch position (spec §18.3, §18.10) ─────────────────────────────
 
@@ -2868,7 +3467,7 @@ pub fn pool_open_circuit(d: &PoolDealing) -> Option<(crate::spartan_ccs::R1cs, V
     let io = pool_open_io(&d.position_cm(), d.position, &commits);
     let lines = d.lines();
     let build = |nv: usize, sizing: bool| -> Option<(usize, Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)>)> {
-        let mut b = if sizing { R1csBuilder::new_values_only(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
+        let mut b = if sizing { R1csBuilder::new_sizing(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
         let (vn, pl16) = value_from_bits(&mut b, d.position);
         for (k, limb) in pl16.iter().enumerate() {
             let x = b.io(8 + k);
@@ -3019,7 +3618,7 @@ pub fn handover_deal_circuit(d: &HandoverDealing) -> Option<(crate::spartan_ccs:
     let (pool_c, fee_c, close_c) = d.commits();
     let io = handover_deal_io(&pool_c, &fee_c, &close_c, &d.sub_commits(), &d.binding);
     let build = |nv: usize, sizing: bool| -> Option<(usize, Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)>)> {
-        let mut b = if sizing { R1csBuilder::new_values_only(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
+        let mut b = if sizing { R1csBuilder::new_sizing(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
         let lines: Vec<Nn> = d.lines.iter().map(|v| Nn::alloc(&mut b, v)).collect();
         // the pool's lines open the dealer's pool commitment, the fee state its fee commitment, the closed lines its close
         // commitment
@@ -3158,7 +3757,7 @@ pub fn handover_accept_circuit(a: &HandoverAccept) -> Option<(crate::spartan_ccs
     let io = handover_accept_io(&subs_c, &a.new_commit(), &a.new_fee_commit(), &a.new_close_commit());
     let lam = lagrange_at_zero(a.subs.len());
     let build = |nv: usize, sizing: bool| -> Option<(usize, Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)>)> {
-        let mut b = if sizing { R1csBuilder::new_values_only(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
+        let mut b = if sizing { R1csBuilder::new_sizing(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
         let mut acc: Vec<Option<Nn>> = vec![None; STATE_LINES];
         for (i, (lines, salt)) in a.subs.iter().enumerate() {
             let ns: Vec<Nn> = lines.iter().map(|v| Nn::alloc(&mut b, v)).collect();
@@ -3368,7 +3967,7 @@ pub fn epoch_audit_circuit(w: &EpochWitness, ch: &AuditChallenges) -> Option<(cr
     let forms: Vec<([F; AUDIT_VALUES], F)> = w.statements.iter().map(|s| (s.coeffs, s.c0)).collect();
     let io = epoch_io(&commits, &phase1, ch, &forms, &published);
     let build = |nv: usize, sizing: bool| -> Option<(usize, Option<(crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>)>)> {
-        let mut b = if sizing { R1csBuilder::new_values_only(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
+        let mut b = if sizing { R1csBuilder::new_sizing(nv, &io)? } else { R1csBuilder::new(nv, &io)? };
         let mut cursor = 0usize;
         let mut take = |b: &R1csBuilder, n: usize| -> Vec<Lc> {
             let v: Vec<Lc> = (cursor..cursor + n).map(|i| b.io(i)).collect();
@@ -3688,6 +4287,29 @@ mod tests {
     use crate::spartan_ccs::{prove_committed, verify_committed};
     use crate::spartan_gadgets::{Lc, R1csBuilder};
     use p3_field::PrimeCharacteristicRing;
+
+    #[test]
+    fn running_bounds_preserve_shifted_columns_and_stop_at_the_first_refusal() {
+        use super::{lin_small_bounds, lin_small_chunk, Nn, LIMBS, LIMB_MAX};
+        let x = Nn::constant(&[1, 0, 0, 0]);
+        let terms = [(&x, 2, 2), (&x, -3, 0), (&x, 1, 1)];
+        for acc in [false, true] {
+            let (mags, neg, _) = lin_small_bounds(&terms, acc).unwrap();
+            let mut want = vec![0; LIMBS + 2];
+            for k in 0..LIMBS {
+                want[k] += (3 + u128::from(acc)) * LIMB_MAX;
+                want[k + 1] += LIMB_MAX;
+                want[k + 2] += 2 * LIMB_MAX;
+            }
+            assert_eq!(mags, want);
+            assert_eq!(neg, 3);
+            assert_eq!(lin_small_chunk(&terms, acc), terms.len());
+            let mut split = terms.to_vec();
+            split.extend([(&x, -1, 6), (&x, 1, 0)]);
+            assert!(lin_small_bounds(&split, acc).is_none());
+            assert_eq!(lin_small_chunk(&split, acc), terms.len());
+        }
+    }
 
     /// `n` chained multiplications `x_{i+1} = x_i · x_i + i` with the first and last public: one R1CS row each.
     fn chain(log_rows: usize) -> (crate::spartan_ccs::R1cs, Vec<Fa4>, Vec<Fa4>) {
@@ -4142,6 +4764,79 @@ mod tests {
         (0..t[0].len()).filter(|&r| t[0][r] * t[1][r] != t[2][r]).collect()
     }
 
+    /// The rows of `w`'s audit that do not hold under `io`, counted by a VALUES-ONLY run (AUDIT-ONE-PASS).
+    fn values_only_unsat(w: &super::AuditWitness, ch: &super::AuditChallenges, io: &[super::Fa4]) -> usize {
+        use super::*;
+        audit_constraints(R1csBuilder::new_values_only(SIZING_VARS, io).expect("builder"), w, ch, io, true).expect("the audit sizes").unsatisfied()
+    }
+
+    /// ⭐ AUDIT-ONE-PASS (lane speed5-tests, 2026-12-10) — THE SIZING PASS DECIDES SATISFACTION EXACTLY AS THE STREAMED BUILD.
+    /// For an honest custodian and for a moved pool share read under the old commitment, the values-only run counts exactly
+    /// the rows the streamed build finds with `(A·z)·(B·z) ≠ C·z`. RED PLAN: drop the count in `R1csBuilder::constrain` /
+    /// `enforce_eq` (the moved share's rows read 0).
+    /// TWO-PARTY-REVIEWED: one witness read by two builders (the values-only pass the double trusts and the streamed build the
+    /// real prover checks); a hostile witness (a moved share) must be counted by both alike.
+    #[test]
+    fn audit_one_pass_the_values_only_run_counts_exactly_the_streamed_builds_unsatisfied_rows() {
+        use super::*;
+        let _one_audit = audit_gate();
+        let (ws, p1) = batch(4, 1, None, 1_999, 0);
+        let ch = AuditChallenges::derive(&transcript(&p1));
+        let io = audit_publics(&ws[1], &ch);
+        assert_eq!(values_only_unsat(&ws[1], &ch, &io), 0, "the honest custodian's sizing pass finds every row holding");
+        assert!(bad_rows_under(&ws[1], &ch, &io).is_empty(), "CALIBRATION: the streamed build agrees");
+        let mut moved = ws[1].clone();
+        moved.pool[0] = fadd(&moved.pool[0], &fsmall(1));
+        let streamed = bad_rows_under(&moved, &ch, &io).len();
+        assert!(streamed > 0, "CALIBRATION: a moved pool share under the old commitment has unsatisfied rows");
+        assert_eq!(values_only_unsat(&moved, &ch, &io), streamed, "⛔ AUDIT-ONE-PASS: the sizing pass missed rows the streamed build refuses");
+    }
+
+    /// ⭐ AUDIT-ONE-PASS, ARMED (netsim builds only): a satisfied audit is marked from its sizing pass alone and the node's
+    /// verifier accepts exactly that statement's mark; a moved published limb is refused; disarmed, the mark is refused.
+    /// TWO-PARTY-REVIEWED: the custodian's prover and a node's `AuditVerifier`, each forming the statement on its own side.
+    #[cfg(feature = "sim-double")]
+    #[test]
+    fn audit_one_pass_an_armed_audit_is_marked_from_one_pass_and_the_node_holds_it_to_its_statement() {
+        use super::*;
+        struct Disarm;
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                crate::sim_double::arm(false);
+            }
+        }
+        let _one_audit = audit_gate();
+        let (ws, p1) = batch(4, 1, None, 1_999, 0);
+        let ch = AuditChallenges::derive(&transcript(&p1));
+        let w = &ws[0];
+        crate::sim_double::arm(true);
+        let disarm = Disarm;
+        let t0 = std::time::Instant::now();
+        let (io, mark) = custodian_audit_prove(w, &ch).expect("armed, the honest audit is marked");
+        let took = t0.elapsed();
+        assert!(mark.len() < 64, "armed, the audit is the double's mark ({} B)", mark.len());
+        let forms: Vec<([F; AUDIT_VALUES], F)> = w.statements.iter().map(|s| (s.coeffs, s.c0)).collect();
+        let verifier = AuditVerifier::new(w.orders.len(), w.select, w.sells, w.earn, kind_of(w), &ch, &forms).expect("a node forms the circuit");
+        assert!(verifier.verify(&io, &mark), "the node accepts its own statement's mark");
+        let mut bad = io.clone();
+        let last = bad.len() - 1;
+        bad[last] += Fa4::ONE;
+        assert!(!verifier.verify(&bad, &mark), "a moved published limb is refused");
+        // VERIFIER-SIZING MEMO: the same batch's verifier formed again (the block door after the mempool) takes the memo
+        let sizings = VERIFIER_SIZINGS.load(std::sync::atomic::Ordering::Relaxed);
+        let again = AuditVerifier::new(w.orders.len(), w.select, w.sells, w.earn, kind_of(w), &ch, &forms).expect("a node forms the circuit again");
+        assert_eq!(VERIFIER_SIZINGS.load(std::sync::atomic::Ordering::Relaxed), sizings, "⛔ the same batch's verifier sized its circuit again");
+        assert!(again.verify(&io, &mark) && !again.verify(&bad, &mark), "the memoized verifier gives the same verdicts");
+        // the memo's own answer for this key is the sizing pass's, read without sizing again
+        let key = VerifierKey { n_orders: w.orders.len(), select: w.select, sells: w.sells, earn: w.earn, kind: kind_of(w), ch: ch.clone(), forms: forms.clone() };
+        let hit = verifier_sizing(key, &audit_dummy(w.orders.len(), w.select, w.sells, w.earn, kind_of(w), &forms)).expect("the memo answers its key");
+        assert_eq!(VERIFIER_SIZINGS.load(std::sync::atomic::Ordering::Relaxed), sizings, "⛔ a memo hit sized the circuit");
+        assert_eq!((hit.0, hit.1), (again.dio.clone(), again.nv), "the memo's answer is the verifier's own shape");
+        drop(disarm);
+        assert!(!verifier.verify(&io, &mark), "disarmed, the mark meets the real verifier and is refused");
+        eprintln!("[br15-audit] AUDIT-ONE-PASS: an armed audit marked in {} ms", took.as_millis());
+    }
+
     /// Every node's checks over the batch's publications.
     fn nodes_accept(ws: &[super::AuditWitness], ch: &super::AuditChallenges, t: usize) -> bool {
         use super::*;
@@ -4157,6 +4852,25 @@ mod tests {
     fn transcript(p1: &[[super::Fa4; 4]]) -> Vec<u8> {
         use p3_field::PrimeField64;
         p1.iter().flat_map(|d| d.iter().flat_map(|v| v.as_canonical_u64().to_le_bytes())).collect()
+    }
+
+    /// ⛔ A-F295 (lane speed5-tests, 2026-12-10): a sharing of exactly `deg + 1` shares is checked — the zero check
+    /// reconstructs the secret, and any such vector is of degree `deg` — while fewer cannot fix the polynomial. RED on the
+    /// code before (`n ≤ deg + 1 → false`): the one-custodian launch roster (n = 1, t = 0) could never settle a batch.
+    #[test]
+    fn af295_a_one_custodian_sharing_opens_to_its_own_value_and_too_few_shares_check_nothing() {
+        use super::*;
+        assert!(sharing_holds(&[fsmall(0)], 0, true), "⛔ A-F295: a lone custodian's zero is a degree-0 sharing of 0");
+        assert!(!sharing_holds(&[fsmall(5)], 0, true), "a lone custodian's 5 does not open to zero");
+        assert!(sharing_holds(&[fsmall(5)], 0, false), "⛔ A-F295: one share is a degree-0 sharing (of itself)");
+        // two shares fix a degree-1 line: 3x opens to 0, (3, 7) is a line that does not
+        assert!(sharing_holds(&[fsmall(3), fsmall(6)], 1, true), "⛔ A-F295: 3x through x = 1, 2 is a degree-1 sharing of 0");
+        assert!(!sharing_holds(&[fsmall(3), fsmall(7)], 1, true), "the line through (1, 3), (2, 7) does not open to zero");
+        // fewer than deg + 1 shares fix nothing
+        assert!(!sharing_holds(&[fsmall(0)], 1, true), "one share cannot check a degree-1 sharing");
+        assert!(!sharing_holds(&[], 0, true), "no share checks nothing");
+        // with redundancy the old behaviour stands: a point off the line is refused
+        assert!(!sharing_holds(&[fsmall(3), fsmall(6), fsmall(10)], 1, true), "a third share off the line is refused");
     }
 
     /// ⭐⭐ §BR-15 — THE CUSTODIAN AUDIT PINS THE TICK AND THE BOOKING: four custodians (t = 1) audit an honest batch (the tick
@@ -4224,6 +4938,54 @@ mod tests {
         assert!(nodes_accept(&edge, &edge_ch, t), "CALIBRATION: a batch that sells exactly down to its floor is accepted");
     }
 
+    /// ⭐ SHAPE MEMO (lane speed5-tests, 2026-12-09) — A CLAIM'S MEMO HANDS OUT EXACTLY THE FULL BUILD'S TRIPLE. For a filled buy,
+    /// a refund and a maximum below the price, `claim_circuit` (the witness laid under the verifier's one memoized shape) returns
+    /// the same matrices, io and witness as the circuit built in full (`claim_circuit_with(_, false)`), and its proof verifies
+    /// against `claim_r1cs`. A LIE (a filled buy paid one unit more) is not satisfied by the shape, so it gets the full build's
+    /// triple unchanged and its own constraints still refuse it. RED PLAN: return the shape without `is_satisfied` in
+    /// `shaped_triple` (the lie's triple becomes the shape's).
+    #[test]
+    fn claim_shape_memo_hands_out_exactly_the_full_builds_triple() {
+        use super::*;
+        let base = ClaimWitness {
+            amount: 1_000_000_007,
+            amount_blind: [7; 8],
+            bucket: 2,
+            sell: false, deposit: false, withdraw: false, leg: 0, extra: LeafExtra::default(), entry: 0, now: 0,
+            p_num: 1u128 << 23,
+            p_den: 3_000_001,
+            j_min: 1,
+            s_num: 3_000_000,
+            s_den: 1u128 << 23,
+            out: 0,
+            out_blind: [9; 8],
+            lc_blind: [11; 8],
+            cover: None, tag_epoch: 0
+        };
+        let same = |a: &crate::spartan_ccs::R1cs, b: &crate::spartan_ccs::R1cs| {
+            a.m_vars == b.m_vars && a.n_vars == b.n_vars && a.io_len == b.io_len && a.a == b.a && a.b == b.b && a.c == b.c
+        };
+        let shape = claim_r1cs().expect("the verifier's shape forms");
+        let w = ClaimWitness { out: buy_paid(base.amount, base.p_num, base.p_den).expect("fits"), ..base };
+        let refund = ClaimWitness { p_num: 1, p_den: 1, j_min: ORDER_BUCKETS as u64, out: w.amount, ..w.clone() };
+        let low = ClaimWitness { bucket: 0, out: w.amount, ..w.clone() };
+        for (j, c) in [&w, &refund, &low].into_iter().enumerate() {
+            let full = claim_circuit_with(c, false).expect("the full build forms");
+            let (r, i, wit) = claim_circuit(c).expect("the memo path forms");
+            assert!(same(&r, &full.0) && i == full.1 && wit == full.2, "⛔ the memo's triple is not the full build's (claim {j})");
+            assert!(same(&r, &shape), "the honest shape is the verifier's");
+            if j == 0 {
+                let bytes = crate::spartan_ccs::prove_committed(&r, &i, &wit).expect("proves");
+                assert!(crate::spartan_ccs::verify_committed(&shape, &i, &bytes), "⛔ the memo's proof does not verify against the verifier's shape");
+            }
+        }
+        let lie = ClaimWitness { out: w.out + 1, ..w.clone() };
+        let lie_full = claim_circuit_with(&lie, false).expect("the lie's full build forms");
+        let lie_memo = claim_circuit(&lie).expect("the lie's build forms");
+        assert!(same(&lie_memo.0, &lie_full.0) && lie_memo.1 == lie_full.1 && lie_memo.2 == lie_full.2, "⛔ the memo changed a lie's triple");
+        assert!(!lie_memo.0.is_satisfied(&lie_memo.0.lay_z(&lie_memo.1, &lie_memo.2).expect("lays")), "CONTROL: the lie is refused by its own constraints");
+    }
+
     /// ⭐⭐ §BR-15 — A CLAIM IS EXACTLY ITS ORDER'S FILL AT THE TICK, AND NAMES NO ORDER: the honest claim holds, proves and
     /// verifies with only (nullifier, leaf cross-bind, output commitment) public; its leaf is the settlement's `claim_leaf`; a
     /// refund is the same relation at (1, 1) and spends the SAME nullifier. TAMPERS — one unit more (the over-claim), a price
@@ -4247,7 +5009,7 @@ mod tests {
             out: 0,
             out_blind: [9; 8],
             lc_blind: [11; 8],
-            cover: None,
+            cover: None, tag_epoch: 0
         };
         let w = ClaimWitness { out: buy_paid(base.amount, base.p_num, base.p_den).expect("fits"), ..base };
         let g = u128::from(w.amount) * w.p_num / w.p_den;
@@ -4263,20 +5025,28 @@ mod tests {
         }
         let t0 = std::time::Instant::now();
         let bytes = crate::spartan_ccs::prove_committed(&r1cs, &io, &wit).expect("proves");
-        let (vnf, vlc, voc, vref) = w.publics();
+        let (tag, vlc, voc, vref) = w.publics();
+        // The tag is public. Only the private nullifier enters the leaf commitment.
+        let vnf = claim_nullifier(&w.amount_blind);
+        assert_eq!(tag, crate::whir_rec_block::epoch_tag_b0(&vnf, w.tag_epoch));
+        assert_ne!(tag, vnf);
         assert!(!vref, "a bucket at or above j_min fills");
         let shape = claim_r1cs().expect("the verifier forms the shape");
-        assert!(crate::spartan_ccs::verify_committed(&shape, &claim_io(&vnf, &vlc, &voc, false), &bytes), "an independent verifier accepts it");
-        assert!(!crate::spartan_ccs::verify_committed(&shape, &claim_io(&vnf, &vlc, &voc, true), &bytes), "⛔ a fill verified as a refund");
+        assert!(crate::spartan_ccs::verify_committed(&shape, &claim_io(&tag, &vlc, &voc, false, 0), &bytes), "an independent verifier accepts it");
+        assert!(!crate::spartan_ccs::verify_committed(&shape, &claim_io(&tag, &vlc, &voc, true, 0), &bytes), "⛔ a fill verified as a refund");
+        assert!(!crate::spartan_ccs::verify_committed(&shape, &claim_io(&vnf, &vlc, &voc, false, 0), &bytes), "the public input must be the epoch tag");
         eprintln!("[br15-claim] claim (private order, tick, bucket and amounts): {} rows, proved in {} ms ({} B)", r1cs.rows(), t0.elapsed().as_millis(), bytes.len());
         let leaf = claim_leaf(&amount_commit(w.amount, &w.amount_blind), &limit_commit(w.bucket, &w.amount_blind), w.p_num, w.p_den, w.j_min, w.s_num, w.s_den);
         assert_eq!(vlc, claim_leaf_commit(&leaf, &vnf, &w.lc_blind), "the claim binds the settlement's leaf");
+        assert_ne!(vlc, claim_leaf_commit(&leaf, &tag, &w.lc_blind), "the epoch tag cannot replace the private nullifier");
         // the refund of an expired batch: the leaf at (1, 1) with nothing filling (j_min = ORDER_BUCKETS), out = a
         let refund = ClaimWitness { p_num: 1, p_den: 1, j_min: ORDER_BUCKETS as u64, out: w.amount, ..w.clone() };
         let (rr, ri, rw) = claim_circuit(&refund).expect("builds");
         assert!(rr.is_satisfied(&rr.lay_z(&ri, &rw).expect("lays")), "a refund returns exactly the order's amount");
         assert!(refund.publics().3, "an expired batch's claim is a refund");
-        assert_eq!(refund.publics().0, vnf, "⛔ a refund spends another nullifier than the claim (both could pay)");
+        assert_eq!(w.spend_entry().1, vnf, "the claim spends its private nullifier");
+        assert_eq!(refund.spend_entry().1, vnf, "a refund and a fill must spend the same private nullifier");
+        assert_eq!(refund.publics().0, tag, "a refund and a fill must publish the same tag in the same epoch");
         // ⭐ §18.10 — a MAXIMUM BELOW THE PRICE: the same settled leaf, the order's bucket below j_min — it refunds a, at the
         // leaf the settlement inserted for every order of the batch
         let low = ClaimWitness { bucket: 0, out: w.amount, ..w.clone() };
@@ -4287,7 +5057,7 @@ mod tests {
         // amount with refund = false is unsatisfiable
         let sneak = ClaimWitness { bucket: 0, out: w.out, ..w.clone() };
         let (_, _, sw) = claim_circuit(&sneak).expect("builds");
-        let mut sio = claim_io(&sneak.publics().0, &sneak.publics().1, &sneak.publics().2, false);
+        let mut sio = claim_io(&sneak.publics().0, &sneak.publics().1, &sneak.publics().2, false, 0);
         assert!(!lr.is_satisfied(&lr.lay_z(&sio, &sw).expect("lays")), "⛔ an order above its maximum was paid the fill");
         sio[24] = Fa4::ONE;
         assert!(!lr.is_satisfied(&lr.lay_z(&sio, &sw).expect("lays")), "⛔ a refund paid the fill's amount");
@@ -4310,10 +5080,10 @@ mod tests {
         assert!(crate::spartan_ccs::verify_committed(&shape, &ic, &cb), "a cover claim verifies against the one claim shape");
         assert!(claim_circuit(&ClaimWitness { out: 5, ..cov.clone() }).is_none(), "the builder refuses a cover that mints");
         let mut stolen = ic.clone();
-        stolen[..8].copy_from_slice(&claim_io(&vnf, &vlc, &voc, false)[..8]); // the real claim's nullifier
+        stolen[..8].copy_from_slice(&claim_io(&tag, &vlc, &voc, false, 0)[..8]); // the real claim's epoch tag
         assert!(!rc.is_satisfied(&rc.lay_z(&stolen, &wc).expect("lays")), "⛔ a cover claim retired a real order's claim nullifier");
         let mut minted = ic.clone();
-        minted[16..24].copy_from_slice(&claim_io(&vnf, &vlc, &voc, false)[16..24]); // the real fill's output commitment
+        minted[16..24].copy_from_slice(&claim_io(&tag, &vlc, &voc, false, 0)[16..24]); // the real fill's output commitment
         assert!(!rc.is_satisfied(&rc.lay_z(&minted, &wc).expect("lays")), "⛔ a cover claim minted the real fill's amount");
         // TAMPER: another amount under the honest publics
         let (_, _, wa) = claim_circuit(&ClaimWitness { amount: w.amount + 1, ..w.clone() }).expect("builds");
@@ -4327,7 +5097,7 @@ mod tests {
     fn a_sell_pays_y_at_the_sellers_price_and_the_side_cannot_change() {
         use super::*;
         let shape = claim_r1cs().expect("the shape forms");
-        let sell = ClaimWitness { amount: 1_000_000_007, amount_blind: [7; 8], bucket: 2, sell: true, deposit: false, withdraw: false, leg: 0, extra: LeafExtra::default(), entry: 0, now: 0, p_num: 1u128 << 23, p_den: 3_000_001, j_min: 1, s_num: 3_000_000, s_den: 1u128 << 23, out: 0, out_blind: [9; 8], lc_blind: [11; 8], cover: None };
+        let sell = ClaimWitness { amount: 1_000_000_007, amount_blind: [7; 8], bucket: 2, sell: true, deposit: false, withdraw: false, leg: 0, extra: LeafExtra::default(), entry: 0, now: 0, p_num: 1u128 << 23, p_den: 3_000_001, j_min: 1, s_num: 3_000_000, s_den: 1u128 << 23, out: 0, out_blind: [9; 8], lc_blind: [11; 8], cover: None, tag_epoch: 0 };
         let sell = ClaimWitness { out: sell_paid(sell.amount, sell.s_num, sell.s_den).expect("fits"), ..sell };
         let (r, i, w) = claim_circuit(&sell).expect("builds");
         assert!(r.is_satisfied(&r.lay_z(&i, &w).expect("lays")), "an honest sell holds");
@@ -4365,6 +5135,263 @@ mod tests {
         assert!(!r.is_satisfied(&r.lay_z(&i, &fw).expect("lays")), "⛔ a buyer's witness opened a seller's publics");
     }
 
+    /// ⭐ ORDER-SHAPE MEMO (lane speed5-tests, 2026-12-09) — THE MEMO HANDS OUT EXACTLY THE FULL BUILD'S TRIPLE. For a sell, a coin
+    /// deposit and a buy that spends a coin's order leaf, `order_share_circuit` (the dealing's cells laid under the verifier's
+    /// memoized shape) returns the same matrices, io and witness as the circuit built in full (`order_share_circuit_at`, no
+    /// memo), and its proof verifies against the verifier's shape. A LIE (a k that is no bit, the NW1-KIND-b lie 2) is not satisfied by the shape, so the memo hands it nothing of its
+    /// own: the lie's triple is the full build's, exactly as before the memo, and its own constraints still refuse it.
+    #[test]
+    fn order_shape_memo_hands_out_exactly_the_full_builds_triple() {
+        use super::*;
+        let (n, t) = (4usize, 1usize);
+        let (x_tag, y_tag) = ([0x51, 0x52, 0x53], [3, 0, 0]);
+        let base = |on_x: bool, deposit: bool, order_leaf: bool| OrderDealing {
+            amount: 70_000,
+            amount_blind: [4; 8],
+            bucket: 1,
+            on_x,
+            deposit,
+            withdraw: None,
+            x_tag,
+            y_tag,
+            coeffs: (0..ORDER_LINES).map(|l| (0..t).map(|k| fsmall(1 + 7 * l as u64 + k as u64)).collect()).collect(),
+            salts: (0..n).map(|i| [Fa4::from_u64(i as u64 + 1), Fa4::from_u64(2), Fa4::from_u64(3), Fa4::from_u64(4)]).collect(),
+            binding: [7; 8],
+            owner: [[11; 8], [12; 8], [13; 8]],
+            lc_blind: [14; 8],
+            cover: None,
+            tag_epoch: 0,
+            index: 3 << 32,
+            order_leaf,
+            change: 0,
+            change_seed: [15; 8],
+        };
+        let same = |a: &crate::spartan_ccs::R1cs, b: &crate::spartan_ccs::R1cs| {
+            a.m_vars == b.m_vars && a.n_vars == b.n_vars && a.io_len == b.io_len && a.a == b.a && a.b == b.b && a.c == b.c
+        };
+        let shape = order_share_r1cs(n, t, x_tag, y_tag).expect("the verifier's shape forms");
+        for (j, (on_x, deposit, leaf)) in [(true, false, false), (false, true, false), (false, false, true)].into_iter().enumerate() {
+            let d = base(on_x, deposit, leaf);
+            let full = order_share_circuit_at(&d, Fa4::from_u64(u64::from(d.order_leaf)), d.spend_kind(), d.change_cm(), d.held()).expect("the full build forms");
+            let (r, i, w) = order_share_circuit(&d).expect("the memo path forms");
+            assert!(same(&r, &full.0) && i == full.1 && w == full.2, "⛔ the memo's triple is not the full build's (on_x {on_x}, deposit {deposit}, leaf {leaf})");
+            assert!(same(&r, &shape), "the honest shape is the verifier's");
+            if j == 0 {
+                let bytes = crate::spartan_ccs::prove_committed(&r, &i, &w).expect("proves");
+                assert!(crate::spartan_ccs::verify_committed(&shape, &i, &bytes), "⛔ the memo's proof does not verify against the verifier's shape");
+            }
+        }
+        // LIE: k = 2^22 + 5 on an order-leaf buy (no bit, NW1-KIND-b lie 2) — the shape refuses it, so the full build's triple
+        // comes back unchanged
+        let d = base(false, false, true);
+        let k = Fa4::from_u64((1 << 22) + 5);
+        let kind = crate::whir_rec_block::ORDER_KIND;
+        let lie_full = order_share_circuit_at(&d, k, kind, d.change_cm_kind(kind), d.held()).expect("the lie's full build forms");
+        let lie_memo = order_share_circuit_shaped(&d, k, kind, d.change_cm_kind(kind), d.held(), Some(&shape)).expect("the lie's build forms");
+        assert!(same(&lie_memo.0, &lie_full.0) && lie_memo.1 == lie_full.1 && lie_memo.2 == lie_full.2, "⛔ the memo changed a lie's triple");
+        assert!(!lie_memo.0.is_satisfied(&lie_memo.0.lay_z(&lie_memo.1, &lie_memo.2).expect("lays")), "CONTROL: the lie is refused by its own constraints");
+        assert!(!shape.is_satisfied(&shape.lay_z(&lie_memo.1, &lie_memo.2).expect("lays")), "CONTROL: the shape refuses the lie");
+    }
+
+    /// ⭐⭐ NW1-KIND-b (lane eco, 2026-12-06) — A COIN'S ORDER LEAF IS SPENT BY ITS ORDER, AND NO OTHER KIND IS. A buy and a coin
+    /// deposit that spend the coin's order leaf (`order_leaf_cm`: the note the coin's mint lays, `peg::mint_kind_of`) prove and
+    /// verify against the ONE verifier shape (`order_share_r1cs`, formed from public data alone: the bit is hidden); the spent
+    /// note is exactly that leaf and its nullifier is not the plain note's. LIES, each a CONSISTENT witness a lying prover builds
+    /// with `order_share_circuit_at` (it holds the source): (1) a plain note's witness under the order leaf's publics, and the
+    /// order leaf's under the plain note's — the kind is bound; (2) a k that maps ORDER_KIND onto a VAULT'S CLOCK KIND
+    /// (2^22 + 5: a time-locked note, a liquidity lock, spent through the order door before its hour) — refused by `k·k = k`
+    /// alone; (3) k = 1 on the SAT side — refused by `k·v = 0`; (4) k = 1 in a cover — refused by `k·(1 − s) = 0`; the native
+    /// builder refuses (3) and (4) outright. CHAIN-OBJECT: the order rides the order object the block carries; this pin decides
+    /// proof law only. RED PLAN: drop `b.constrain(&k_leaf, &k_leaf, &k_leaf)` (lie 2 then holds) or
+    /// `b.constrain(&k_leaf, &v_side, &z())` (lie 3 then holds).
+    #[test]
+    fn nw1_kind_b_an_order_leaf_is_spent_by_its_order_and_no_other_kind_is() {
+        use super::*;
+        use p3_field::Field;
+        let (n, t) = (4usize, 1usize);
+        let (x_tag, y_tag) = ([0x51, 0x52, 0x53], [3, 0, 0]);
+        let base = |on_x: bool, order_leaf: bool| OrderDealing {
+            amount: 70_000,
+            amount_blind: [4; 8],
+            bucket: 1,
+            on_x,
+            deposit: false,
+            withdraw: None,
+            x_tag,
+            y_tag,
+            coeffs: (0..ORDER_LINES).map(|l| (0..t).map(|k| fsmall(1 + 7 * l as u64 + k as u64)).collect()).collect(),
+            salts: (0..n).map(|i| [Fa4::from_u64(i as u64 + 1), Fa4::from_u64(2), Fa4::from_u64(3), Fa4::from_u64(4)]).collect(),
+            binding: [7; 8],
+            owner: [[11; 8], [12; 8], [13; 8]],
+            lc_blind: [14; 8],
+            cover: None,
+            tag_epoch: 0,
+            index: 3 << 32,
+            order_leaf,
+            change: 0,
+            change_seed: [15; 8],
+        };
+        let holds = |d: &OrderDealing, k: Fa4, kind: u64| -> bool {
+            let (r, i, w) = order_share_circuit_at(d, k, kind, d.change_cm_kind(kind), d.held()).expect("builds");
+            r.is_satisfied(&r.lay_z(&i, &w).expect("lays"))
+        };
+        let order_kind = crate::whir_rec_block::ORDER_KIND;
+        let shape = order_share_r1cs(n, t, x_tag, y_tag).expect("forms");
+        let wr = crate::whir_rec_block::poseidon_pair;
+        // HONEST: a buy and a coin deposit of the coin's order leaf
+        for deposit in [false, true] {
+            let d = OrderDealing { deposit, ..base(false, true) };
+            let (r, i, w) = order_share_circuit(&d).expect("an order-leaf order builds");
+            assert!(r.is_satisfied(&r.lay_z(&i, &w).expect("lays")), "an honest order-leaf spend holds");
+            let bytes = crate::spartan_ccs::prove_committed(&r, &i, &w).expect("proves");
+            assert!(crate::spartan_ccs::verify_committed(&shape, &i, &bytes), "⛔ an order-leaf spend does not verify against the one shape");
+            let sk = wr(wr(d.owner[0], d.owner[1]), d.owner[2]);
+            assert_eq!(d.spend_publics().0, crate::whir_rec_block::order_leaf_cm(70_000, y_tag, sk), "⛔ the order spent no order leaf");
+            let plain = OrderDealing { order_leaf: false, ..d.clone() };
+            assert_ne!(d.spend_publics().1, plain.spend_publics().1, "⛔ the order leaf's nullifier is the plain note's");
+            assert!(holds(&d, Fa4::ONE, order_kind), "the inner builder at the honest pair is the public one");
+        }
+        // LIE 1: the kind is bound — neither note's witness opens the other's publics
+        let (leaf, plain) = (base(false, true), base(false, false));
+        let (rl, il, wl) = order_share_circuit(&leaf).expect("builds");
+        let (rp, ip, wp) = order_share_circuit(&plain).expect("builds");
+        assert!(!rl.is_satisfied(&rl.lay_z(&il, &wp).expect("lays")), "⛔ a plain note's witness spent the order leaf");
+        assert!(!rp.is_satisfied(&rp.lay_z(&ip, &wl).expect("lays")), "⛔ the order leaf's witness spent a plain note");
+        // LIE 2: a field k with k·ORDER_KIND = a vault's clock kind, every other relation consistent
+        let clock = (1u64 << crate::whir_rec_block::HOUR_BITS) + 5;
+        let k_lie = Fa4::from_u64(clock) * Fa4::from_u64(order_kind).inverse();
+        assert_eq!(k_lie * Fa4::from_u64(order_kind), Fa4::from_u64(clock), "the lie's kind lane is the vault's clock kind");
+        assert!(!holds(&leaf, k_lie, clock), "⛔ NW1-KIND-b: a vault's clock note was spent through the order door");
+        // LIE 3: an order leaf on the SAT side
+        let sat = base(true, true);
+        assert!(order_share_circuit(&sat).is_none(), "⛔ the builder dealt an order leaf on the SAT side");
+        assert!(!holds(&sat, Fa4::ONE, order_kind), "⛔ NW1-KIND-b: an order leaf was spent on the SAT side");
+        // LIE 4: the bit set in a cover (its leaf is a free witness, never a note)
+        let cover = OrderDealing { amount: 0, cover: Some(([21; 8], [22; 8])), ..base(false, true) };
+        assert!(order_share_circuit(&cover).is_none(), "⛔ the builder dealt an order leaf in a cover");
+        assert!(!holds(&cover, Fa4::ONE, order_kind), "⛔ NW1-KIND-b: a cover set the order-leaf bit");
+        assert!(holds(&OrderDealing { order_leaf: false, ..cover }, Fa4::ZERO, 0), "the same cover without the bit holds");
+    }
+
+    /// ⭐⭐ NW1-SPLIT (lane eco, 2026-12-07; docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md "NW1-SPLIT") — AN ORDER SPENDS A
+    /// COIN'S LEAF IN PART AND LAYS THE REST BACK AS A LEAF AT ITS OWN OWNER. HONEST: a buy dealing 70,000 of a 100,000 order leaf
+    /// proves and verifies against the verifier's one shape; the note it spends IS the 100,000 leaf (`order_leaf_cm`, under the
+    /// nullifier the wallet holds for it) and its change commitment, the io's last eight cells, is `order_leaf_cm(30,000, coin,
+    /// P(P(ask, nk), seed_c))` — a leaf at the spender's own key. LIES, each stated by a lying prover (it holds the source)
+    /// through `order_share_circuit_at` with every other relation consistent, each refused by the change relation alone:
+    /// (1) the change at a STRANGER's spend key (a leaf handed to someone else: a wrapped coin moving); (2) the change as a PLAIN
+    /// note (kind 0: a coin note a payment opens); (3) 30,001 laid back from a 100,000 leaf dealing 70,000 (value from nothing);
+    /// (4) the change in SAT's tag; (5) a COVER laying a change of value; (6) a WITHDRAWAL laying one (its note witness is free:
+    /// without its own bound it would mint at will); (7) the honest proof under another change commitment. The builder refuses
+    /// (5) and (6) outright. CHAIN-OBJECT: the order and its change note ride the DefiSlots object the block carries; this pin
+    /// decides proof law only. TWO-PARTY-REVIEWED: the prover's witness against the VERIFIER's own shape (`order_share_r1cs`,
+    /// formed from public data alone), the boundary every node's order door checks (`DefiOrderTx::self_valid`).
+    /// RED PLAN: drop `ch_n.lin(&[(&an, 1)], 1, &mut b).enforce_eq(&held_n, &mut b);` (lie 3 holds), the change block's
+    /// `b.enforce_eq(ci, &want);` (lie 1 holds), the change limbs' `b.constrain(l, &not_s, &z());` (lie 5 holds) or
+    /// `b.constrain(l, &z_w, &z());` (lie 6 holds).
+    #[test]
+    fn nw1_split_an_order_lays_its_change_at_its_own_owner_and_kind() {
+        use super::*;
+        let (n, t) = (4usize, 1usize);
+        let (x_tag, y_tag) = ([0x51, 0x52, 0x53], [3, 0, 0]);
+        let order_kind = crate::whir_rec_block::ORDER_KIND;
+        let wr = crate::whir_rec_block::poseidon_pair;
+        let d = OrderDealing {
+            amount: 70_000,
+            amount_blind: [4; 8],
+            bucket: 1,
+            on_x: false,
+            deposit: false,
+            withdraw: None,
+            x_tag,
+            y_tag,
+            coeffs: (0..ORDER_LINES).map(|l| (0..t).map(|k| fsmall(1 + 7 * l as u64 + k as u64)).collect()).collect(),
+            salts: (0..n).map(|i| [Fa4::from_u64(i as u64 + 1), Fa4::from_u64(2), Fa4::from_u64(3), Fa4::from_u64(4)]).collect(),
+            binding: [7; 8],
+            owner: [[11; 8], [12; 8], [13; 8]],
+            lc_blind: [14; 8],
+            cover: None,
+            tag_epoch: 0,
+            index: 3 << 32,
+            order_leaf: true,
+            change: 30_000,
+            change_seed: [16; 8],
+        };
+        let states = |d: &OrderDealing, kind: u64, change_cm: [u64; 8], held: u64| -> bool {
+            let (r, i, w) = order_share_circuit_at(d, Fa4::from_u64(u64::from(d.order_leaf)), kind, change_cm, held).expect("builds");
+            r.is_satisfied(&r.lay_z(&i, &w).expect("lays"))
+        };
+        // HONEST
+        let shape = order_share_r1cs(n, t, x_tag, y_tag).expect("forms");
+        let (r, io, w) = order_share_circuit(&d).expect("a partial order of a leaf builds");
+        assert!(r.is_satisfied(&r.lay_z(&io, &w).expect("lays")), "an honest partial order holds");
+        let bytes = crate::spartan_ccs::prove_committed(&r, &io, &w).expect("proves");
+        assert!(crate::spartan_ccs::verify_committed(&shape, &io, &bytes), "⛔ NW1-SPLIT: a partial order does not verify against the one shape");
+        let spk = wr(d.owner[0], d.owner[1]);
+        assert_eq!(d.spend_publics().0, crate::whir_rec_block::order_leaf_cm(100_000, y_tag, wr(spk, d.owner[2])), "⛔ the order did not spend the whole 100,000 leaf");
+        let change_want = crate::whir_rec_block::order_leaf_cm(30_000, y_tag, wr(spk, d.change_seed));
+        assert_eq!(d.change_cm(), change_want, "⛔ the change is not a 30,000 leaf at the spender's own key");
+        let off = order_change_io_offset(n);
+        assert_eq!(io.len(), off + 8, "the change is the io's last eight cells");
+        assert_eq!(io[off..].to_vec(), change_want.iter().map(|v| Fa4::from_u64(*v)).collect::<Vec<_>>(), "⛔ the io does not state the change");
+        assert!(states(&d, order_kind, d.change_cm(), d.held()), "the inner builder at the honest statement is the public one");
+        // LIE 1: the change at a stranger's spend key
+        let stranger = slot_note_cm_kind(30_000, y_tag, order_kind, &[[91; 8], [92; 8], d.change_seed]);
+        assert!(!states(&d, order_kind, stranger, d.held()), "⛔ NW1-SPLIT: an order laid its change at a stranger's key");
+        // LIE 2: the change as a plain coin note
+        assert!(!states(&d, order_kind, d.change_cm_kind(0), d.held()), "⛔ NW1-SPLIT: a leaf's change came back a plain coin note");
+        // LIE 3: more laid back than the leaf holds beyond the order
+        let over = OrderDealing { change: 30_001, ..d.clone() };
+        assert!(!states(&over, order_kind, over.change_cm(), 100_000), "⛔ NW1-SPLIT: an order laid back more than its leaf held");
+        // LIE 4: the change in another asset
+        let sat_change = slot_note_cm_kind(30_000, x_tag, order_kind, &[d.owner[0], d.owner[1], d.change_seed]);
+        assert!(!states(&d, order_kind, sat_change, d.held()), "⛔ NW1-SPLIT: an order's change came back in another asset");
+        // LIE 5: a cover laying a change of value
+        let cover = OrderDealing { amount: 0, change: 5, order_leaf: false, cover: Some(([21; 8], [22; 8])), ..d.clone() };
+        assert!(order_share_circuit(&cover).is_none(), "⛔ the builder dealt a cover with change");
+        assert!(!states(&cover, 0, cover.change_cm(), cover.held()), "⛔ NW1-SPLIT: a cover laid a change from nothing");
+        let cover0 = OrderDealing { change: 0, ..cover.clone() };
+        assert!(states(&cover0, 0, cover0.change_cm(), cover0.held()), "the same cover laying 0 holds");
+        // LIE 6: a withdrawal laying a change at an owner of its choosing (its note witness is free)
+        let one = 1u128 << 23;
+        let pos = PositionWitness {
+            x: 100_001,
+            x_blind: [5; 8],
+            bucket: 0,
+            from_withdrawal: false,
+            entry: 7 << 32,
+            now: 0,
+            p_num: one,
+            p_den: one,
+            j_min: 1,
+            s_num: one,
+            s_den: one,
+            extra: LeafExtra { earn: false, dep: true },
+            coin: false,
+        };
+        let umax = pos.units_max().expect("a counted deposit is a position");
+        let wd0 = OrderDealing {
+            amount: umax,
+            bucket: 0,
+            withdraw: Some(pos),
+            owner: [[91; 8], [92; 8], [0; 8]],
+            index: 9 << 32,
+            order_leaf: false,
+            change: 0,
+            x_tag: [0x51, 0x52, 0x53],
+            y_tag: [2, 0, 0],
+            ..d.clone()
+        };
+        assert!(states(&wd0, 0, wd0.change_cm(), wd0.held()), "an honest withdrawal laying 0 holds");
+        let wd = OrderDealing { change: 1_000_000, ..wd0.clone() };
+        assert!(order_share_circuit(&wd).is_none(), "⛔ the builder dealt a withdrawal with change");
+        assert!(!states(&wd, 0, wd.change_cm(), wd.held()), "⛔ NW1-SPLIT: a withdrawal minted a change at an owner of its choosing");
+        // LIE 7: the honest proof under another change commitment
+        let mut other = io.clone();
+        other[off] += Fa4::ONE;
+        assert!(!crate::spartan_ccs::verify_committed(&shape, &other, &bytes), "⛔ NW1-SPLIT: a partial order's proof verified under another change");
+    }
+
     /// ⭐ §18.14 — AN ORDER'S SIDE IS HIDDEN AND ITS NOTE MUST BE THE SIDE'S ASSET: a sell and a buy verify against one shape with the same public layout; a sell's shares put the amount on
     /// the X line and spend an X note; dealing the amount on a line its note's asset does not pay for has no witness. CALIBRATION: both honest sides hold.
     #[test]
@@ -4387,7 +5414,11 @@ mod tests {
             owner: [[11; 8], [12; 8], [13; 8]],
             lc_blind: [14; 8],
             cover: None,
+            tag_epoch: 0,
             index: 3 << 32,
+            order_leaf: false,
+            change: 0,
+            change_seed: [15; 8],
         };
         let shape = order_share_r1cs(n, t, x_tag, y_tag).expect("forms");
         for on_x in [true, false] {
@@ -4407,7 +5438,8 @@ mod tests {
         assert!(!rb.is_satisfied(&rb.lay_z(&ib, &ws).expect("lays")), "⛔ a sell's witness opened a buy's publics");
         // ⭐ EARN STEP 2 — A SAT DEPOSIT is a third hidden kind under the SAME shape: it proves and verifies against the one
         // statement, its shares reconstruct to ⌊a/2⌋ on the sold line and the rest on the join line (nothing on the X line),
-        // its code is its own (a sell's publics refuse its witness), and a deposit of the coin side does not build
+        // its code is its own (a sell's publics refuse its witness); ⭐ E1c a deposit of the COIN side is the fourth kind, on its own
+        // lines and its own code
         for amount in [70_000u64, 70_001] {
             let dep = OrderDealing { amount, deposit: true, ..base(true) };
             let (r, i, w) = order_share_circuit(&dep).expect("a deposit builds");
@@ -4425,7 +5457,29 @@ mod tests {
             let (rs, is, _) = order_share_circuit(&base(true)).expect("builds");
             assert!(!rs.is_satisfied(&rs.lay_z(&is, &w).expect("lays")), "⛔ a deposit's witness opened a sell's publics");
         }
-        assert!(order_share_circuit(&OrderDealing { deposit: true, ..base(false) }).is_none(), "⛔ a deposit of the coin side built");
+        // ⭐ E1c — A COIN DEPOSIT: the same shape, its halves on the coin lines (nothing on any bucket's Y line, nothing on the
+        // SAT deposit's lines), its code COIN_DEPOSIT_BUCKET_BASE (a buy's publics refuse its witness), its note the coin's
+        for amount in [70_000u64, 70_001] {
+            let cd = OrderDealing { amount, deposit: true, ..base(false) };
+            let (r, i, w) = order_share_circuit(&cd).expect("a coin deposit builds");
+            assert!(r.is_satisfied(&r.lay_z(&i, &w).expect("lays")), "an honest coin deposit holds");
+            let bytes = crate::spartan_ccs::prove_committed(&r, &i, &w).expect("proves");
+            assert!(crate::spartan_ccs::verify_committed(&shape, &i, &bytes), "⛔ a coin deposit does not verify against the one shape");
+            let at = |l: usize| {
+                let ys: Vec<F> = (0..n).map(|k| cd.shares(k)[l]).collect();
+                let lag = |k: usize| (0..n).filter(|j| *j != k).fold(fsmall(1), |acc, j| fmul(&acc, &fmul(&fsmall(j as u64 + 1), &finv(&fsub(&fsmall(j as u64 + 1), &fsmall(k as u64 + 1))))));
+                (0..n).fold(fsmall(0), |acc, k| fadd(&acc, &fmul(&ys[k], &lag(k))))
+            };
+            assert_eq!(at(COIN_SOLD_LINE), fsmall(amount / 2), "⛔ the coin deposit's sold half is not ⌊a/2⌋");
+            assert_eq!(at(COIN_JOIN_LINE), fsmall(amount - amount / 2), "⛔ the coin deposit's join half is not the rest");
+            for l in (1..=ORDER_BUCKETS).chain([DEPOSIT_SOLD_LINE, DEPOSIT_JOIN_LINE, 0]) {
+                assert_eq!(at(l), fsmall(0), "⛔ a coin deposit put its amount on line {l}");
+            }
+            assert_eq!(cd.limit_commit(), limit_commit_x(COIN_DEPOSIT_BUCKET_BASE, &cd.amount_blind, cd.index, 0), "the coin deposit's code is its own");
+            assert_eq!(cd.spend_publics().0, slot_note_cm(amount, y_tag, &cd.owner), "⛔ a coin deposit spends no coin note");
+            let (rb, ib, _) = order_share_circuit(&OrderDealing { amount, ..base(false) }).expect("builds");
+            assert!(!rb.is_satisfied(&rb.lay_z(&ib, &w).expect("lays")), "⛔ a coin deposit's witness opened a buy's publics");
+        }
     }
 
     /// ⭐ EARN STEP 2 PIECE 3 — A WITHDRAWAL SPENDS A POSITION, NEVER MORE UNITS THAN IT IS. A deposit of 100,001 SAT counted
@@ -4455,6 +5509,7 @@ mod tests {
             s_num: one,
             s_den: one,
             extra: LeafExtra { earn: false, dep: true },
+            coin: false,
         };
         let umax = pos.units_max().expect("a counted deposit is a position");
         assert!(umax > 49_000 && umax <= 50_000, "units ≈ the coin of the sold half at price 1: {umax}");
@@ -4473,8 +5528,12 @@ mod tests {
             owner: [[0; 8]; 3],
             lc_blind: [8; 8],
             cover: None,
+            tag_epoch: 0,
             // the Earn batch it rides opened at index 9·2^32: its "now"
             index: 9 << 32,
+            order_leaf: false,
+            change: 0,
+            change_seed: [15; 8],
         };
         let shape = order_share_r1cs(n, t, [0x51, 0x52, 0x53], [2, 0, 0]).expect("forms");
         let d = dealing(umax, &pos);
@@ -4535,7 +5594,7 @@ mod tests {
             out: 0,
             out_blind: [4; 8],
             lc_blind: [5; 8],
-            cover: None,
+            cover: None, tag_epoch: 0
         };
         let leg0 = ClaimWitness { out: leg0.paid().expect("fits"), ..leg0 };
         let leg1 = ClaimWitness { leg: 1, out: 0, ..leg0.clone() };
@@ -4611,7 +5670,7 @@ mod tests {
             out: 0,
             out_blind: [3; 8],
             lc_blind: [4; 8],
-            cover: None,
+            cover: None, tag_epoch: 0
         };
         let no_dep = LeafExtra { earn: false, dep: false };
         let refund = ClaimWitness { p_num: 1, p_den: 1, j_min: ORDER_BUCKETS as u64, s_num: 0, s_den: 1, out: 80_001, extra: no_dep, ..settled.clone() };
@@ -4644,7 +5703,21 @@ mod tests {
         }
         // the deposit's leaf is not a sell's: a sell's claim at the same terms names a different leaf
         assert_ne!(settled.leaf(), ClaimWitness { deposit: false, ..settled.clone() }.leaf(), "⛔ a deposit's leaf is a sell's");
-        assert!(claim_circuit(&ClaimWitness { sell: false, ..settled.clone() }).is_none(), "⛔ a deposit claim of the coin side built");
+        // ⭐ E1c — a COIN deposit's claim: nothing at its counted leaf (its coin joined), its coin back whole elsewhere, the coin
+        // asset (`pays_y`), and its own leaf (a SAT deposit's or a buy's claim at the same terms names another)
+        let coin_settled = ClaimWitness { sell: false, ..settled.clone() };
+        let coin_refund = ClaimWitness { sell: false, ..refund.clone() };
+        for c in [&coin_settled, &coin_refund] {
+            let (r, i, w) = claim_circuit(c).expect("a coin deposit's claim builds");
+            assert!(r.is_satisfied(&r.lay_z(&i, &w).expect("lays")), "an honest coin deposit's claim holds");
+            assert!(c.pays_y(), "⛔ a coin deposit's claim mints the SAT");
+        }
+        assert_eq!(coin_settled.paid(), Some(0), "a counted coin deposit mints nothing: its leaf is its position");
+        assert_eq!(coin_refund.paid(), Some(coin_refund.amount), "a coin deposit that did not count comes back whole");
+        assert_ne!(coin_settled.leaf(), settled.leaf(), "⛔ a coin deposit's leaf is a SAT deposit's");
+        assert_ne!(coin_settled.leaf(), ClaimWitness { deposit: false, ..coin_settled.clone() }.leaf(), "⛔ a coin deposit's leaf is a buy's");
+        let (r, i, w) = claim_circuit(&ClaimWitness { out: coin_settled.amount, ..coin_settled.clone() }).expect("builds");
+        assert!(!r.is_satisfied(&r.lay_z(&i, &w).expect("lays")), "⛔ a counted coin deposit took its coin back too");
     }
 
     /// The native share field on LARGE random elements: associativity, distributivity, inverses, and the nodes' sharing check on
@@ -4707,7 +5780,11 @@ mod tests {
             owner: [[11; 8], [12; 8], [13; 8]],
             lc_blind: [14; 8],
             cover: None,
+            tag_epoch: 0,
             index: 0,
+            order_leaf: false,
+            change: 0,
+            change_seed: [15; 8],
         };
         for l in 0..ORDER_LINES {
             let col: Vec<F> = (0..n).map(|i| d.shares(i)[l]).collect();
@@ -4740,7 +5817,7 @@ mod tests {
         // TAMPER (§18.12): the spend of a note this owner does not hold — another nullifier under the honest proof — is refused,
         // and a note whose value is not the amount dealt does not open the cross-bind
         let mut other_nf = io.clone();
-        let at = other_nf.len() - 16;
+        let at = 17 + 4 * d.salts.len() + 8; // the tag's first cell (`order_share_io`)
         other_nf[at] += Fa4::ONE;
         assert!(!crate::spartan_ccs::verify_committed(&r1cs, &other_nf, &bytes), "⛔ an order spent another nullifier than its note's");
         let wrong_owner = OrderDealing { owner: [[11; 8], [99; 8], [13; 8]], ..d.clone() };
@@ -4761,17 +5838,47 @@ mod tests {
         // TAMPER (the burn attack): a cover under the REAL order's nullifier — its nullifier is in the cover domain, so the
         // real nullifier has no cover witness
         let mut stolen = ioc.clone();
-        let at_nf = stolen.len() - 16;
-        stolen[at_nf..at_nf + 8].copy_from_slice(&io[io.len() - 16..io.len() - 8]);
+        // the io's layout (`order_share_io`): 17 cells, 4 a custodian, the 8-cell binding, then the 8-cell tag, … then (⭐⭐ NW1-SPLIT)
+        // the 8-cell change commitment last, where `order_change_io_offset` reads it
+        let at_bind = 17 + 4 * d.salts.len();
+        let at_nf = at_bind + 8;
+        assert_eq!(order_change_io_offset(d.salts.len()), at_nf + 16 + 2 + 4, "the change commitment follows every earlier cell");
+        assert_eq!(io.len(), at_nf + 16 + 2 + 4 + 8, "the order io's layout is the one these offsets read");
+        stolen[at_nf..at_nf + 8].copy_from_slice(&io[at_nf..at_nf + 8]);
         assert!(!rc.is_satisfied(&rc.lay_z(&stolen, &wc).expect("lays")), "⛔ a cover retired a real order's nullifier");
         let mut forged_io = ioc.clone();
         forged_io[..8].copy_from_slice(&io[..8]); // the real order's amount commitment on a cover
         assert!(!rc.is_satisfied(&rc.lay_z(&forged_io, &wr).expect("lays")), "⛔ a cover carried an amount commitment it cannot open");
         // TAMPER: the proof carried with another order's sealed shares (another binding) does not verify
         let mut rebound = io.clone();
-        let last = rebound.len() - 17;
-        rebound[last] += Fa4::ONE;
+        rebound[at_bind + 7] += Fa4::ONE;
         assert!(!crate::spartan_ccs::verify_committed(&r1cs, &rebound, &bytes), "⛔ a share proof verified under another order's binding");
+        // ⭐ PERFECT-CHAIN B4 — the published value is the stated epoch's tag: the RAW nullifier in its place (a lying prover's
+        // old shape, which a later epoch's tag of the same note would never meet) and the proof claimed at another epoch refuse
+        let (_, raw_nf, _) = d.spend_publics();
+        assert_ne!(d.published_tag(), raw_nf, "the tag is not the raw nullifier");
+        let mut raw = io.clone();
+        for (k, v) in raw_nf.iter().enumerate() {
+            raw[at_nf + k] = Fa4::from_u64(*v);
+        }
+        assert!(!crate::spartan_ccs::verify_committed(&r1cs, &raw, &bytes), "⛔ an order published its raw nullifier");
+        let other = order_share_io(
+            &d.amount_commit(),
+            &d.limit_commit(),
+            &d.share_commits(),
+            &d.binding,
+            &d.published_tag(),
+            &d.spend_publics().2,
+            d.index,
+            d.tag_epoch + 1,
+            &d.change_cm(),
+        );
+        assert_eq!(other.len(), io.len());
+        assert!(!crate::spartan_ccs::verify_committed(&r1cs, &other, &bytes), "⛔ an order's tag verified at another epoch's words");
+        let mut moved = d.clone();
+        moved.tag_epoch += 1;
+        let (_, io_moved, _) = order_share_circuit(&moved).expect("builds at the next epoch");
+        assert_ne!(io_moved[at_nf..at_nf + 8], io[at_nf..at_nf + 8], "⛔ one note's order tag is the same at two epochs");
     }
 
     /// ⭐ THE LAUNCH POSITION'S PROOF (spec §18.13): an honest dealing of the public 225,000-SAT donation at $1/SAT proves and
@@ -5163,5 +6270,121 @@ mod tests {
         let (ws, p1, _) = epoch_set(n, t, &[[500, 0], [0, 0]], EARN_DG_MAX);
         let ch = AuditChallenges::derive_n(&transcript(&p1), EPOCH_STATEMENTS);
         assert!(epoch_nodes_accept(&ws, &ch, t), "a window with no sample opens the top and allocates nothing");
+    }
+}
+
+/// ⛔ A-F255 (lane eco, 2026-12-07; docs/POOL-BUY-STALL-DEEP-AUDIT-20261207.md §8) — an order slot's published tag carries its key
+/// lane's word: a real order its note's (the very tag a payment of the note publishes), a cover its drawn lane's, a withdrawal its
+/// position blind's; and one lane has one word. Checked against the VERIFIER's own shape (`order_share_r1cs`, formed from public
+/// data alone). TWO-PARTY-REVIEWED: the prover's witness against the shape every node's order door forms.
+#[cfg(test)]
+mod af255_tests {
+    use super::*;
+
+    /// KoalaBear's modulus `2^31 − 2^24 + 1`.
+    const P: u64 = 0x7F00_0001;
+    const AT: usize = 17 + 4 * 4 + 8; // the tag's first io cell at four custodians (`order_share_io`)
+
+    fn order(seed0: u64, cover: Option<([u64; 8], [u64; 8])>, withdraw: Option<PositionWitness>) -> OrderDealing {
+        let (n, t) = (4usize, 1usize);
+        OrderDealing {
+            amount: if cover.is_some() { 0 } else if withdraw.is_some() { 1 } else { 250_000 },
+            amount_blind: [6; 8],
+            bucket: 0,
+            on_x: false,
+            deposit: false,
+            withdraw,
+            x_tag: [0x51, 0x52, 0x53],
+            y_tag: [2, 0, 0],
+            coeffs: (0..ORDER_LINES).map(|l| (0..t).map(|k| fsmall(3 + 5 * l as u64 + k as u64)).collect()).collect(),
+            salts: (0..n).map(|i| [Fa4::from_u64(i as u64 + 1), Fa4::from_u64(2), Fa4::from_u64(3), Fa4::from_u64(4)]).collect(),
+            binding: [7; 8],
+            owner: [[11; 8], [12; 8], [seed0, 13, 13, 13, 13, 13, 13, 13]],
+            lc_blind: [8; 8],
+            cover,
+            tag_epoch: 3,
+            index: 9 << 32,
+            // TWO-PARTY-REVIEWED: NW1-KIND/NW1-SPLIT's fields at their pre-NW1 meaning (a plain note dealt whole), the change seed
+            // fresh per order as the field requires
+            order_leaf: false,
+            change: 0,
+            change_seed: [seed0, 31, 31, 31, 31, 31, 31, 31],
+        }
+    }
+
+    fn shape() -> crate::spartan_ccs::R1cs {
+        order_share_r1cs(4, 1, [0x51, 0x52, 0x53], [2, 0, 0]).expect("the verifier's shape forms")
+    }
+
+    fn holds(r: &crate::spartan_ccs::R1cs, io: &[Fa4], w: &[Fa4]) -> bool {
+        r.is_satisfied(&r.lay_z(io, w).expect("lays"))
+    }
+
+    /// A real order publishes its note's word, so the tag IS a payment's tag of the note (one set key for both paths) and the
+    /// custodians' wrapper door reads the word the note was entered under; bucket 0 (the rule before) and any other word have no
+    /// witness. A cover publishes its drawn lane's word (never a constant 0 beside real words: no slot says which is real). A
+    /// withdrawal publishes its position blind's word, and a second word for one position has no witness.
+    #[test]
+    fn af255_an_order_publishes_its_notes_key_word_never_bucket_0() {
+        let s = shape();
+        let seed0 = 0x0123_4567u64;
+        let word = crate::whir_rec_block::key_word_of(seed0);
+        assert_ne!(word, 0, "PRECONDITION: the note's key word is not 0");
+        let d = order(seed0, None, None);
+        let (_, nf, _) = d.spend_publics();
+        let (_, io, w) = order_share_circuit(&d).expect("builds");
+        let payment = crate::whir_rec_block::epoch_tag_keyed(&nf, 3, &d.owner[2]);
+        let published: Vec<Fa4> = payment.iter().map(|v| Fa4::from_u64(*v)).collect();
+        assert_eq!(io[AT..AT + 8], published[..], "⛔ an order of a note publishes another tag than a payment of the same note");
+        assert!(holds(&s, &io, &w), "an honest order under its note's word holds in the verifier's shape");
+        for (what, v) in [("bucket 0 (the rule before A-F255)", 0u64), ("the next word", word + 1)] {
+            let mut lie = io.clone();
+            lie[AT] = Fa4::from_u64(v);
+            assert!(!holds(&s, &lie, &w), "⛔ an order published {what}");
+        }
+        let lane = 0x0ABC_DEF0u64;
+        let (_, ioc, wc) = order_share_circuit(&order(lane, Some(([21; 8], [22; 8])), None)).expect("a cover builds");
+        assert_eq!(ioc[AT], Fa4::from_u64(crate::whir_rec_block::key_word_of(lane)), "⛔ a cover does not publish its drawn lane's word");
+        assert!(holds(&s, &ioc, &wc), "a cover under its drawn word holds in the one shape");
+        let one = 1u128 << 23;
+        let blind0 = 0x0765_4321u64;
+        let pos = PositionWitness {
+            x: 100_001,
+            x_blind: [blind0, 5, 5, 5, 5, 5, 5, 5],
+            bucket: 0,
+            from_withdrawal: false,
+            entry: 7 << 32,
+            now: 0,
+            p_num: one,
+            p_den: one,
+            j_min: 1,
+            s_num: one,
+            s_den: one,
+            extra: LeafExtra { earn: false, dep: true },
+            coin: false,
+        };
+        let (_, iow, ww) = order_share_circuit(&order(seed0, None, Some(pos))).expect("a withdrawal builds");
+        assert_eq!(iow[AT], Fa4::from_u64(crate::whir_rec_block::key_word_of(blind0)), "⛔ a withdrawal does not publish its position blind's word");
+        assert!(holds(&s, &iow, &ww), "an honest withdrawal holds in the one shape");
+        let mut two = iow.clone();
+        two[AT] = Fa4::from_u64(word);
+        assert!(!holds(&s, &two, &ww), "⛔ one position published a second word (its owner lanes')");
+    }
+
+    /// LYING PROVER: a KoalaBear lane has one other 31-bit split, `v + p` (top 7 bits all one, low 24 bits `v + 1`), whose word
+    /// differs: an order of one note under two words would meet two set keys. The canonical law refuses that split; the one
+    /// canonical lane with its top 7 bits all one (`p − 1`, low 24 bits zero) holds (CALIBRATION).
+    #[test]
+    fn af255_a_lane_has_one_key_word_and_the_other_split_is_refused() {
+        let s = shape();
+        let (_, ioe, we) = order_share_circuit(&order(P - 1, None, None)).expect("builds");
+        assert!(holds(&s, &ioe, &we), "CALIBRATION: the lane p − 1 holds");
+        let (honest, liar) = (order(5, None, None), order(5 + P, None, None));
+        assert_eq!(honest.spend_publics(), liar.spend_publics(), "PRECONDITION: 5 and 5 + p are one lane, one note");
+        assert_ne!(honest.published_tag()[0], liar.published_tag()[0], "PRECONDITION: the other split names another word");
+        let (_, iol, wl) = order_share_circuit(&liar).expect("builds");
+        assert!(!holds(&s, &iol, &wl), "⛔ a lane split as v + p published a second key word for one note");
+        let (_, ioh, wh) = order_share_circuit(&honest).expect("builds");
+        assert!(holds(&s, &ioh, &wh), "the honest split of the same note holds");
     }
 }

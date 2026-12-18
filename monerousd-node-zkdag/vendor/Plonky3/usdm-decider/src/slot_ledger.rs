@@ -666,7 +666,8 @@ mod tests {
         let claim = slot_claim_native(key, 0);
         let list = |row1: Digest| -> Vec<Digest> {
             let mut v = vec![nf, row1];
-            v.extend((2..w as u64).map(|s| cover_tag_native(bound, s)));
+            // ⭐ V3 piece 1b: rows 2.. publish the payment's bucket (row 0's lane 0)
+            v.extend((2..w as u64).map(|s| crate::nf_sparse_air::cover_tag_in_bucket(bound, s, nf[0])));
             v
         };
         let wit = |pre: (Digest, Digest)| -> Vec<TagWitness> {

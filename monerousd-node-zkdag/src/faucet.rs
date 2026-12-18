@@ -317,6 +317,117 @@ pub fn seal_asset_note(
     Some((out, note_opening(spk, &ss)))
 }
 
+/// ⭐⭐ SOLSTICE D6 PHASE 1 (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "D6") — A PAIR NOTE: today's note with its 32-byte shared
+/// secret drawn from a PAIR SECRET and an index (`ss = pair_ss(pair, i)`) instead of an ML-KEM encapsulation, and no ciphertext:
+/// `cm(32) ‖ enc(32) ‖ vt(1)`. Every derived value — the amount/asset keystream, the view tag, the opening `P(spk, seed(ss))` and
+/// so the commitment — is the one `seal_asset_note` derives, so the spend circuit (which binds only `cm`) and every opening rule
+/// are unchanged. PRIVACY: each index gives a fresh pseudorandom `ss`, so two notes of one pair share no byte and no derived value
+/// (nothing on chain links them); only a holder of the pair secret computes any of them. PQ: blake3 keyed derivation only.
+/// SIZE (arithmetic): 65 B a note slot against 1,153 B — the padded lane's whole cost (the width audit's D6).
+pub const PAIR_NOTE_BYTES: usize = NOTE_CT_OFF + 32 + 1 + PAIR_MEMO_BYTES + PAIR_MEMO_MAC_BYTES;
+/// ⭐ D6′ 3d — a pair note's sealed MEMO (READ `wallet pq.rs:1094-1136`, DB-288 §9: a change note RECORDS the input it consumed —
+/// the input's nullifier — and a seed-only restore reads it to know which of its own notes are spent, with no spent set on any
+/// node; today's KEM change carries it in its encapsulation seed, authenticated by the FO check). 24 B: a nullifier prefix
+/// (a match among a wallet's own notes collides at 2^-192). Sealed under the note's secret, so it is pseudorandom to everyone
+/// else; a note with nothing to record seals zeros (pseudorandom all the same).
+pub const PAIR_MEMO_BYTES: usize = 24;
+/// The memo's MAC (`note_kdf(ss ‖ memo)`), so a flipped memo byte refuses at [`open_pair_memo`] as an FO check refuses today.
+pub const PAIR_MEMO_MAC_BYTES: usize = 8;
+const PAIR_MEMO_OFF: usize = NOTE_CT_OFF + 32 + 1;
+
+/// ⭐ D6 — note `i`'s shared secret under `pair` (one derivation for payer and payee).
+#[must_use]
+pub fn pair_ss(pair: &[u8; 32], i: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/pair-note-ss/v1");
+    h.update(pair);
+    h.update(&i.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// ⭐ D6 — the PAIR SECRET a contact establishes, from its ML-KEM-768 shared secret (payer: the encapsulation's; payee: the
+/// decapsulation's).
+#[must_use]
+pub fn contact_pair(kem_ss: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/contact-pair/v1");
+    h.update(kem_ss);
+    *h.finalize().as_bytes()
+}
+
+/// ⭐ D6 — a wallet's SELF pair (its own change and self-payments: no contact ever), from a secret only it holds (its `nk`).
+#[must_use]
+pub fn self_pair(owner_secret: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/self-pair/v1");
+    h.update(owner_secret);
+    *h.finalize().as_bytes()
+}
+
+/// ⭐ D6 — SEAL pair note `i` of `amount` in `asset` to the recipient's public `spk`. Returns the note and its opening.
+#[must_use]
+pub fn seal_pair_note(pair: &[u8; 32], i: u64, spk: &crate::spend_frontier::Digest4, amount: u64, asset: [u64; 3], memo: [u8; PAIR_MEMO_BYTES]) -> ([u8; PAIR_NOTE_BYTES], crate::spend_frontier::Digest4) {
+    let ss = pair_ss(pair, i);
+    let amt = amount.to_le_bytes();
+    let mut enc = note_kdf(&ss, b"MUSD-note-enc-v1");
+    for k in 0..8 {
+        enc[k] ^= amt[k];
+    }
+    asset_xor(&mut enc, asset);
+    let vt = note_kdf(&ss, b"MUSD-note-vt-v1")[0];
+    let cm = note_cm_asset(spk, &ss, amount, asset);
+    let mut out = [0u8; PAIR_NOTE_BYTES];
+    out[0..NOTE_CT_OFF].copy_from_slice(&cm);
+    out[NOTE_CT_OFF..NOTE_CT_OFF + 32].copy_from_slice(&enc);
+    out[NOTE_CT_OFF + 32] = vt;
+    let pad = note_kdf(&ss, b"MUSD-pair-memo-v1");
+    for k in 0..PAIR_MEMO_BYTES {
+        out[PAIR_MEMO_OFF + k] = memo[k] ^ pad[k];
+    }
+    let mac = pair_memo_mac(&ss, &memo);
+    out[PAIR_MEMO_OFF + PAIR_MEMO_BYTES..].copy_from_slice(&mac);
+    (out, note_opening(spk, &ss))
+}
+
+fn pair_memo_mac(ss: &[u8; 32], memo: &[u8; PAIR_MEMO_BYTES]) -> [u8; PAIR_MEMO_MAC_BYTES] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/pair-memo-mac/v1");
+    h.update(ss);
+    h.update(memo);
+    h.finalize().as_bytes()[..PAIR_MEMO_MAC_BYTES].try_into().expect("8 bytes")
+}
+
+/// ⭐ D6′ 3d — pair note `i`'s MEMO under `pair` (the record a change carries), `None` unless its MAC holds.
+#[must_use]
+pub fn open_pair_memo(note: &[u8], pair: &[u8; 32], i: u64) -> Option<[u8; PAIR_MEMO_BYTES]> {
+    if note.len() != PAIR_NOTE_BYTES {
+        return None;
+    }
+    let ss = pair_ss(pair, i);
+    let pad = note_kdf(&ss, b"MUSD-pair-memo-v1");
+    let memo: [u8; PAIR_MEMO_BYTES] = core::array::from_fn(|k| note[PAIR_MEMO_OFF + k] ^ pad[k]);
+    (pair_memo_mac(&ss, &memo)[..] == note[PAIR_MEMO_OFF + PAIR_MEMO_BYTES..]).then_some(memo)
+}
+
+/// ⭐ D6 — the recipient's side: `(amount, seed, asset)` iff `note` is pair note `i` under `pair` to `spk` — its view tag matches
+/// AND its commitment binds the recovered `(amount, asset)` under the recipient's opening (a flipped byte reads as not-ours, never
+/// as another amount, as `scan_asset_note`).
+#[must_use]
+pub fn open_pair_note(note: &[u8], pair: &[u8; 32], i: u64, spk: &crate::spend_frontier::Digest4) -> Option<(u64, crate::spend_frontier::Digest4, [u64; 3])> {
+    if note.len() != PAIR_NOTE_BYTES {
+        return None;
+    }
+    let ss = pair_ss(pair, i);
+    if note_kdf(&ss, b"MUSD-note-vt-v1")[0] != note[NOTE_CT_OFF + 32] {
+        return None;
+    }
+    let ks = note_kdf(&ss, b"MUSD-note-enc-v1");
+    let enc = &note[NOTE_CT_OFF..NOTE_CT_OFF + 32];
+    let mut amt = [0u8; 8];
+    for k in 0..8 {
+        amt[k] = enc[k] ^ ks[k];
+    }
+    let amount = u64::from_le_bytes(amt);
+    let asset = asset_from(enc, &ks);
+    (note_cm_asset(spk, &ss, amount, asset) == note[..NOTE_CT_OFF]).then(|| (amount, note_seed_from_ss(&ss), asset))
+}
+
 /// The recipient's side of [`seal_asset_note`]: `(amount, seed, asset tag)` iff the note was sealed to `dk`'s key AND its
 /// commitment binds the recovered `(amount, asset)` under THIS recipient's opening `P(spk, seed)` — a flipped tag or
 /// amount byte fails the binding and reads as not-ours, never as a re-denominated note (the wallet's
@@ -387,6 +498,44 @@ impl RecipientSecrets {
 
 #[cfg(all(test, feature = "pins-core"))]
 mod tests {
+
+    /// ⭐ SOLSTICE D6 P1 — A PAIR NOTE opens to its recipient at its index and nowhere else: the round trip at several amounts and
+    /// assets; refused under another pair, another index, another spend key and with any byte flipped; two indices of one pair
+    /// share no byte (nothing links them); its opening is the one `note_opening` gives for its derived secret (so the spend circuit
+    /// and every opening rule are today's). CALIBRATION: the round trip itself.
+    #[test]
+    fn d6_a_pair_note_opens_only_at_its_pair_and_index_and_links_nothing() {
+        let pair = contact_pair(&[7u8; 32]);
+        let other = self_pair(&[9u8; 32]);
+        let spk: crate::spend_frontier::Digest4 = core::array::from_fn(|k| 100 + k as u64);
+        let spk2: crate::spend_frontier::Digest4 = core::array::from_fn(|k| 200 + k as u64);
+        for (i, amount, asset) in [(0u64, 1u64, [0u64; 3]), (1, 123_456_789, [0; 3]), (7, u64::MAX >> 8, [5, 6, 7])] {
+            let memo: [u8; PAIR_MEMO_BYTES] = core::array::from_fn(|k| (i as u8).wrapping_add(k as u8));
+            let (note, opening) = seal_pair_note(&pair, i, &spk, amount, asset, memo);
+            assert_eq!(note.len(), PAIR_NOTE_BYTES);
+            assert_eq!(open_pair_memo(&note, &pair, i), Some(memo), "CALIBRATION: the memo comes back at its pair and index");
+            assert!(open_pair_memo(&note, &other, i).is_none() && open_pair_memo(&note, &pair, i + 1).is_none(), "⛔ the memo opened elsewhere");
+            let (a, seed, t) = open_pair_note(&note, &pair, i, &spk).expect("CALIBRATION: the note opens at its pair and index");
+            assert_eq!((a, t), (amount, asset), "the amount and the asset come back");
+            assert_eq!(usdm_decider::whir_rec_block::owner_opening(&spk, &seed), opening, "the opening is today's rule over its seed");
+            assert_eq!(opening, note_opening(&spk, &pair_ss(&pair, i)), "one opening rule");
+            assert!(open_pair_note(&note, &other, i, &spk).is_none(), "⛔ opened under another pair");
+            assert!(open_pair_note(&note, &pair, i + 1, &spk).is_none(), "⛔ opened at another index");
+            assert!(open_pair_note(&note, &pair, i, &spk2).is_none(), "⛔ opened to another spend key");
+            for k in 0..PAIR_NOTE_BYTES {
+                let mut bad = note;
+                bad[k] ^= 1;
+                if k < PAIR_MEMO_OFF {
+                    assert!(open_pair_note(&bad, &pair, i, &spk).map(|x| x.0) != Some(amount) || bad == note, "⛔ a flipped byte {k} opened to the same amount");
+                } else {
+                    assert!(open_pair_memo(&bad, &pair, i).is_none(), "⛔ a flipped memo byte {k} opened to a memo");
+                }
+            }
+        }
+        let (n0, _) = seal_pair_note(&pair, 0, &spk, 5, [0; 3], [0; PAIR_MEMO_BYTES]);
+        let (n1, _) = seal_pair_note(&pair, 1, &spk, 5, [0; 3], [0; PAIR_MEMO_BYTES]);
+        assert!(n0.iter().zip(&n1).filter(|(a, b)| a == b).count() < 8, "⛔ two notes of one pair share their bytes: they would link");
+    }
 
     /// ⭐⭐⭐ A DRIPPED NOTE IS SPENDABLE BY ITS RECIPIENT — the loop every settlement measurement needs.
     ///

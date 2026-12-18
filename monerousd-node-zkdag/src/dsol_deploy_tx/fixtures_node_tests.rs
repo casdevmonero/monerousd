@@ -22,7 +22,7 @@ use usdm_decider::poseidon2_compress::lanes_of;
 use usdm_decider::whir_rec_block::{NoteOwner, SpendValidityWitness, PROTOCOL_FEE_ATOMIC};
 
 /// A deployer: an ML-DSA-65 keypair and the publisher's ML-KEM-768 keys.
-pub(crate) struct Deployer {
+pub struct Deployer {
     pub pk: Vec<u8>,
     pub sk: Vec<u8>,
     pub view_ek: Vec<u8>,
@@ -30,7 +30,7 @@ pub(crate) struct Deployer {
     pub owner: usdm_decider::whir_rec_block::NoteOwner,
 }
 
-pub(crate) fn deployer() -> Deployer {
+pub fn deployer() -> Deployer {
     let (pk, sk) = crate::pqauth::ml_dsa_keypair();
     let (view_ek, _) = crate::pqkem::keypair();
     let owner = usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[0xd5_11, 7, 7, 7]));
@@ -38,7 +38,7 @@ pub(crate) fn deployer() -> Deployer {
 }
 
 /// The fee note's witness for a deploy whose cid is `cid` — the deployer's one USDm note of price + F + change.
-pub(crate) fn fee_witness(cid: &[u8; 32], tag: u64) -> SpendValidityWitness {
+pub fn fee_witness(cid: &[u8; 32], tag: u64) -> SpendValidityWitness {
     let price = dsol_deploy_fee_atomic();
     let value_in = price + PROTOCOL_FEE_ATOMIC + 70_000_000;
     SpendValidityWitness {
@@ -56,14 +56,14 @@ pub(crate) fn fee_witness(cid: &[u8; 32], tag: u64) -> SpendValidityWitness {
 
 /// The fee note's nullifier for `tag` — what the cid derives from. The witness's `out0_opening` depends on the cid, and
 /// the nullifier depends only on the input (value, owner), so the two are consistent by construction.
-pub(crate) fn fee_nullifier(tag: u64) -> [u8; 32] {
+pub fn fee_nullifier(tag: u64) -> [u8; 32] {
     let w = fee_witness(&[0u8; 32], tag);
     let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w).expect("a well-formed witness states its leaf");
     crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::whir_rec_block::note_nullifier(&w.owner.nk, &leaf))
 }
 
 /// Fund the deploy's fee note on `a` and every peer (one block, folded), as a wallet's note would be.
-pub(crate) fn fund_fee_note(a: &mut crate::node::Node, peers: &mut [&mut crate::node::Node], tag: u64, ts: u64) -> u64 {
+pub fn fund_fee_note(a: &mut crate::node::Node, peers: &mut [&mut crate::node::Node], tag: u64, ts: u64) -> u64 {
     let cid = dsol_cid(&fee_nullifier(tag));
     let w = fee_witness(&cid, tag);
     let (note, cm) = crate::node::tests::note_of_witness_for_test(&w);
@@ -80,12 +80,12 @@ pub(crate) fn fund_fee_note(a: &mut crate::node::Node, peers: &mut [&mut crate::
 }
 
 /// The fee leg: the burn carrier, the fee note's one-step member leg built from `a`'s own stream, the change and its clue.
-pub(crate) fn fee_leg(a: &crate::node::Node, cid: &[u8; 32], tag: u64) -> CreationFee {
+pub fn fee_leg(a: &crate::node::Node, cid: &[u8; 32], tag: u64) -> CreationFee {
     let price = dsol_deploy_fee_atomic();
     let w = fee_witness(cid, tag);
     let (_note, cm) = crate::node::tests::note_of_witness_for_test(&w);
     let (carrier, cms, nf, lc) =
-        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price).expect("the fee burn proves");
+        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price, 0).expect("the fee burn proves");
     assert_eq!(cms[0], deploy_burn_cm(cid, price), "CALIBRATION: the burn destroys exactly this deploy's price");
     assert_eq!(crate::spend_frontier::leaf_to_cm_bytes(nf), fee_nullifier(tag), "CALIBRATION: the carrier's nullifier is the one the cid derives from");
     let leaf = usdm_decider::whir_rec_block::spend_input_leaf(&w).expect("a well-formed witness states its leaf");
@@ -106,18 +106,18 @@ pub(crate) fn fee_leg(a: &crate::node::Node, cid: &[u8; 32], tag: u64) -> Creati
         membership_carrier,
         membership_tip,
         change_note,
-        change_clue,
+        change_clue, tag_epoch: 0,
     }
 }
 
 /// A signed, paid deploy of `code` whose state path is built on `tree` (the prover's replica of the chain's tree).
 /// The fixture contract's storage key `k_c` (D4): its commitment is what [`deploy`] records, and every fixture call's blob is
 /// encrypted under it.
-pub(crate) fn fixture_kc() -> usdm_decider::poseidon2_compress::Digest {
+pub fn fixture_kc() -> usdm_decider::poseidon2_compress::Digest {
     usdm_decider::poseidon2_compress::hash32_to_digest(blake3::hash(b"fixture k_c").as_bytes())
 }
 
-pub(crate) fn deploy(
+pub fn deploy(
     a: &crate::node::Node,
     who: &Deployer,
     tree: &crate::contract_state::ContractStateTree,

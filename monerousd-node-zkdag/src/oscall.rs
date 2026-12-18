@@ -38,7 +38,7 @@ pub fn path_of_stderr() -> Option<PathBuf> {
     // (a console, a pipe) means nothing to rotate, as on the other systems.
     #[cfg(not(unix))]
     {
-        std::env::var_os("MONEROUSD_STDERR_PATH").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file())
+        crate::penv::var_os("MONEROUSD_STDERR_PATH").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file())
     }
 }
 
@@ -95,6 +95,63 @@ pub fn term_flag() -> Arc<AtomicBool> {
 #[must_use]
 pub fn resident_kb() -> Option<u64> {
     memory_stats::memory_stats().map(|m| (m.physical_mem / 1024) as u64)
+}
+
+/// ⭐ ALLOC-CENSUS (2026-11-29; user: "runninng the wallet should be lean and constant time like the node") — THE ALLOCATOR'S OWN
+/// ACCOUNT of this process, in bytes: what the program holds (`allocated`), the pages those live objects sit in (`active`), what
+/// the allocator has mapped and kept (`resident`, `mapped`, `retained`) and its own metadata. Read through jemalloc's safe control
+/// crate (`tikv-jemalloc-ctl`, the audited wrapper over `mallctl`; this file holds no `unsafe`). `None` on a build that does not
+/// run jemalloc (MSVC, the `sysalloc` diagnostic build, a binary that declared no global allocator).
+///
+/// MEASURED why (the live origin, pid 5853, 2026-11-29 16:3x–16:5x): `/ram_census` accounted for 262 MB of stores while the
+/// footprint read 2,388 → 2,195 → 2,883 → 2,046 → 1,562 MB across one hour, falling by 1.3 GB during and after 100 half-megabyte
+/// requests; `vmmap` showed 16,915 anonymous extents (32–112 KB each), 2.7 GB, all swapped. The gigabytes were pages the allocator
+/// kept after the program freed them, not chain state — the same holder §CR found on libmalloc (227 MB retained against a 10 MB
+/// census), now on jemalloc with a 1 s decay that only ticks when its arena allocates. Without this census the growth alarm read
+/// an allocator's retention as the node's. `resident − allocated` is the retention; `allocated` is the figure NO GROWTH binds.
+/// DIGITAL-CASH-PRIVACY-REVIEWED: six byte counts of this process's own heap; nothing about any note, key or peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocatorCensus {
+    pub allocated: u64,
+    pub active: u64,
+    pub metadata: u64,
+    pub resident: u64,
+    pub mapped: u64,
+    pub retained: u64,
+}
+
+#[must_use]
+pub fn allocator_census() -> Option<AllocatorCensus> {
+    #[cfg(all(not(target_env = "msvc"), not(feature = "sysalloc")))]
+    {
+        use tikv_jemalloc_ctl::{epoch, stats};
+        // the statistics are a snapshot the allocator refreshes on request: advance the epoch, then read
+        epoch::advance().ok()?;
+        Some(AllocatorCensus {
+            allocated: stats::allocated::read().ok()? as u64,
+            active: stats::active::read().ok()? as u64,
+            metadata: stats::metadata::read().ok()? as u64,
+            resident: stats::resident::read().ok()? as u64,
+            mapped: stats::mapped::read().ok()? as u64,
+            retained: stats::retained::read().ok()? as u64,
+        })
+    }
+    #[cfg(not(all(not(target_env = "msvc"), not(feature = "sysalloc"))))]
+    {
+        None
+    }
+}
+
+/// The allocator census as one JSON object (`{}` when the build runs no jemalloc), for `/ram_census` and the wallet's own line.
+#[must_use]
+pub fn allocator_census_json() -> String {
+    match allocator_census() {
+        Some(a) => format!(
+            "{{\"allocated\":{},\"active\":{},\"metadata\":{},\"resident\":{},\"mapped\":{},\"retained\":{}}}",
+            a.allocated, a.active, a.metadata, a.resident, a.mapped, a.retained
+        ),
+        None => "{}".to_string(),
+    }
 }
 
 /// A user-facing notice in the platform's unified log (iOS: the only log an operator can read off a phone).

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-queued-sends"
+description = "Enables the wallet_queued_sends command without any pre-configured scope."
+commands.allow = ["wallet_queued_sends"]
+
+[[permission]]
+identifier = "deny-wallet-queued-sends"
+description = "Denies the wallet_queued_sends command without any pre-configured scope."
+commands.deny = ["wallet_queued_sends"]

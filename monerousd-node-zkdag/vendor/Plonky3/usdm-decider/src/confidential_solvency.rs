@@ -2773,9 +2773,19 @@ pub fn verify_peg_out_carrier_delta(
 // value range-checked by its opening; the supply moves by exactly the committed delta, split between two ledgers each of
 // which stays inside its own rule — a split moves no value out of thin air (each leg's backing gate holds at its own price).
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// ⭐⭐ USDM-ANY-COIN (lane claude-bridge, 2026-12-13; owner: "Adding coins as assets that can swap into usdm should be easy ... simple
+// like adding more supported assets"): the cover is sized by `COVER_SLOTS`, not by the coin count. Slot i is the chain's i-th USDm
+// ledger (`bridge_assets::COINS` rows with a USDm ledger, in table order); a slot no coin fills, and a ledger the chain never
+// priced, proves today's zero transition. A coin up to the eighth is a table row: no circuit, width or input changes. The total
+// sums eight legs, so each limb's carry is up to 3 bits (8·(2^16−1)+7 < 2^19): three boolean bit columns per limb.
+/// How many bridge (USDm) ledgers one cover proves: every peg moves all of them, so none is named.
+pub const COVER_SLOTS: usize = 8; // PRODUCTION-SCALE-REVIEWED: the production number of USDm ledger slots a peg cover proves (one per mintable coin), not a nullifier/block cover count
+/// Carry bits per limb of the cover's total (`COVER_SLOTS` legs plus a carry in stay under `2^(16 + CV_CARRY_BITS)`).
+const CV_CARRY_BITS: usize = 3;
+const _: () = assert!(COVER_SLOTS <= 1 << CV_CARRY_BITS, "the cover total's carry bits must hold COVER_SLOTS legs");
 const CV_TOT: usize = 0;
 const CV_CARRY: usize = CV_TOT + N_LIMB16;
-const CV_BLIND: usize = CV_CARRY + N_LIMB16;
+const CV_BLIND: usize = CV_CARRY + N_LIMB16 * CV_CARRY_BITS;
 const CV_COMMIT: usize = CV_BLIND + DIGEST_LANES;
 const CV_INTER: usize = CV_COMMIT + DIGEST_LANES;
 const CV_VBITS: usize = CV_INTER + T_OPEN;
@@ -2829,13 +2839,13 @@ pub struct CoverLeg {
 /// ledger order the chain fixes) and the one delta commitment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoverCommits {
-    pub legs: [TransitionCommits; 2],
+    pub legs: [TransitionCommits; COVER_SLOTS],
     pub delta_commit: Digest,
 }
 
 struct PinnedCoverAir {
     kind: CoverKind,
-    legs: [PinnedBoundTransitionAir; 2],
+    legs: [PinnedBoundTransitionAir; COVER_SLOTS],
     delta_commit: [Ea4; DIGEST_LANES],
 }
 impl AirConstraint for PinnedCoverAir {
@@ -2847,23 +2857,41 @@ impl AirConstraint for PinnedCoverAir {
     }
     fn eval(&self, local: &crate::air_zerocheck::Row<'_>, _at: &dyn Fn(usize, &[Ea4]) -> Ea4, _x: &[Ea4]) -> Ea4 {
         let w = self.kind.leg_width();
-        let a = local.prefix(w);
-        let rest = local.suffix(w);
-        let b = rest.prefix(w);
-        let t = rest.suffix(w);
         let mut cs: Vec<Ea4> = Vec::new();
-        push_bound_transition_constraints(&mut cs, &a, &self.legs[0]);
-        push_bound_transition_constraints(&mut cs, &b, &self.legs[1]);
-        // the total: a.delta + b.delta + carry_in == t.total + 2^16·carry_out, limb by limb, boolean carries, no final carry
-        let base = Ea4::from(Fa4::from_u64(1u64 << LIMB16_BITS));
-        for i in 0..N_LIMB16 {
-            let cin = if i == 0 { Ea4::ZERO } else { t[CV_CARRY + i - 1] };
-            let cout = t[CV_CARRY + i];
-            cs.push(a[T_MDELTA + i] + b[T_MDELTA + i] + cin - t[CV_TOT + i] - base * cout);
-            cs.push(cout * (cout - Ea4::ONE));
+        let mut rest = local.suffix(0);
+        let mut legs = Vec::with_capacity(COVER_SLOTS);
+        // ⛔ COORDINATE FRAME (lane claude-bridge, 2026-12-13): each leg and the total block are sub-rows, so their permutation
+        // blocks are recorded under their offset in the cover's row (`census_with_frame`, pow_pq_air's frame note). MEASURED: at
+        // eight slots the decorative-block census nudged absolute columns 80/252 for the TOTAL's commit-open block (its own
+        // CV_INTER) and read leg 0's cells instead — at two slots the same mismatch passed by coincidence, so the total's block
+        // was never really censused. Recorded in its true frame, every block is.
+        for (k, leg) in self.legs.iter().enumerate() {
+            let a = rest.prefix(w);
+            crate::pow_pq_air::census_with_frame(1, k * w, || push_bound_transition_constraints(&mut cs, &a, leg));
+            legs.push(a);
+            rest = rest.suffix(w);
         }
-        cs.push(t[CV_CARRY + N_LIMB16 - 1]);
-        push_commit_open_constraints(&mut cs, &t, CV_TOT, CV_BLIND, CV_COMMIT, CV_INTER, CV_VBITS);
+        let t = rest;
+        let t_at = COVER_SLOTS * w;
+        // the total: Σ legs' deltas + carry_in == t.total + 2^16·carry_out, limb by limb; each carry is CV_CARRY_BITS boolean
+        // bits (the value Σ 2^j·bit_j), and the last limb's carry is zero
+        let base = Ea4::from(Fa4::from_u64(1u64 << LIMB16_BITS));
+        let carry = |i: usize| -> Ea4 {
+            (0..CV_CARRY_BITS).map(|j| Ea4::from(Fa4::from_u64(1u64 << j)) * t[CV_CARRY + i * CV_CARRY_BITS + j]).fold(Ea4::ZERO, |s, x| s + x)
+        };
+        for i in 0..N_LIMB16 {
+            let cin = if i == 0 { Ea4::ZERO } else { carry(i - 1) };
+            let sum = legs.iter().map(|a| a[T_MDELTA + i]).fold(Ea4::ZERO, |s, x| s + x);
+            cs.push(sum + cin - t[CV_TOT + i] - base * carry(i));
+            for j in 0..CV_CARRY_BITS {
+                let bit = t[CV_CARRY + i * CV_CARRY_BITS + j];
+                cs.push(bit * (bit - Ea4::ONE));
+            }
+        }
+        for j in 0..CV_CARRY_BITS {
+            cs.push(t[CV_CARRY + (N_LIMB16 - 1) * CV_CARRY_BITS + j]);
+        }
+        crate::pow_pq_air::census_with_frame(1, t_at, || push_commit_open_constraints(&mut cs, &t, CV_TOT, CV_BLIND, CV_COMMIT, CV_INTER, CV_VBITS));
         for c in 0..DIGEST_LANES {
             cs.push(t[CV_COMMIT + c] - self.delta_commit[c]);
         }
@@ -2883,7 +2911,7 @@ fn cover_statement_bind(kind: CoverKind, c: &CoverCommits) -> Vec<Fa4> {
     v
 }
 
-fn cover_air(kind: CoverKind, c: &CoverCommits, backings: [Backing; 2], gamma: Ea4) -> PinnedCoverAir {
+fn cover_air(kind: CoverKind, c: &CoverCommits, backings: [Backing; COVER_SLOTS], gamma: Ea4) -> PinnedCoverAir {
     let leg = |i: usize| {
         let l = &c.legs[i];
         // the peg-in layout pins (current → a-side, post → s-side); the peg-out layout reads it backwards (post on the a-side)
@@ -2901,14 +2929,14 @@ fn cover_air(kind: CoverKind, c: &CoverCommits, backings: [Backing; 2], gamma: E
             gate: kind.gate(),
         }
     };
-    PinnedCoverAir { kind, legs: [leg(0), leg(1)], delta_commit: commit_to_ea4(c.delta_commit) }
+    PinnedCoverAir { kind, legs: core::array::from_fn(leg), delta_commit: commit_to_ea4(c.delta_commit) }
 }
 
 /// The cover's one-row trace (both legs, then the total block) and its commitments. `None` when either leg's own trace
 /// refuses (an underflow, a backing or redeem rule failing) or the deltas' sum overflows.
-fn cover_trace(kind: CoverKind, legs: &[CoverLeg; 2], d_blind: Digest) -> Option<(Vec<Vec<Fa4>>, CoverCommits)> {
+fn cover_trace(kind: CoverKind, legs: &[CoverLeg; COVER_SLOTS], d_blind: Digest) -> Option<(Vec<Vec<Fa4>>, CoverCommits)> {
     let mut cols: Vec<Vec<Fa4>> = Vec::new();
-    let mut commits = Vec::with_capacity(2);
+    let mut commits = Vec::with_capacity(COVER_SLOTS);
     for l in legs {
         let (c, tc) = match kind {
             CoverKind::PegIn => bound_transition_trace(l.reserve, l.minted, l.delta_reserve, l.delta_minted, l.r_blind, l.m_blind, l.nr_blind, l.nm_blind, l.backing, TransitionGate::Marginal)?,
@@ -2920,16 +2948,18 @@ fn cover_trace(kind: CoverKind, legs: &[CoverLeg; 2], d_blind: Digest) -> Option
         cols.extend(c);
         commits.push(tc);
     }
-    let total = add256(legs[0].delta_minted, legs[1].delta_minted)?;
-    let (al, bl) = (u256_to_limbs16(legs[0].delta_minted), u256_to_limbs16(legs[1].delta_minted));
+    let total = legs.iter().skip(1).try_fold(legs[0].delta_minted, |s, l| add256(s, l.delta_minted))?;
+    let limbs: Vec<_> = legs.iter().map(|l| u256_to_limbs16(l.delta_minted)).collect();
     let tl = u256_to_limbs16(total);
     let mut t: Vec<Vec<Fa4>> = vec![vec![Fa4::ZERO; 2]; CV_WIDTH];
     let mut cin = 0u64;
     for i in 0..N_LIMB16 {
-        let s = al[i] + bl[i] + cin;
+        let s = limbs.iter().map(|l| l[i]).sum::<u64>() + cin;
         cin = s >> LIMB16_BITS;
         t[CV_TOT + i].fill(Fa4::from_u64(tl[i]));
-        t[CV_CARRY + i].fill(Fa4::from_u64(cin));
+        for j in 0..CV_CARRY_BITS {
+            t[CV_CARRY + i * CV_CARRY_BITS + j].fill(Fa4::from_u64((cin >> j) & 1));
+        }
     }
     if cin != 0 {
         return None;
@@ -2942,17 +2972,17 @@ fn cover_trace(kind: CoverKind, legs: &[CoverLeg; 2], d_blind: Digest) -> Option
         t[CV_COMMIT + i].fill(Fa4::from_u64(dc[i]));
     }
     cols.extend(t);
-    Some((cols, CoverCommits { legs: [commits[0], commits[1]], delta_commit: dc }))
+    Some((cols, CoverCommits { legs: commits.try_into().ok()?, delta_commit: dc }))
 }
 
 /// ⭐⭐ §19.5b — PROVE a two-ledger cover: `legs` in the chain's ledger order (native, Monero), each with its own deltas (the
 /// ledger that does not move carries zeros), and `d_blind` the blind of the object's delta commitment (the peg-in's mint
 /// blind, the peg-out's burn blind). Returns the carrier and its commitments. `None` exactly when a leg's own gate refuses.
-pub fn prove_cover_carrier(kind: CoverKind, legs: &[CoverLeg; 2], d_blind: Digest) -> Option<(Vec<u8>, CoverCommits)> {
+pub fn prove_cover_carrier(kind: CoverKind, legs: &[CoverLeg; COVER_SLOTS], d_blind: Digest) -> Option<(Vec<u8>, CoverCommits)> {
     let (cols2, commits) = cover_trace(kind, legs, d_blind)?;
     let cols = replicate_rows(cols2, 1 << REC_DECIDER_FOLDING);
     let statement_bind = cover_statement_bind(kind, &commits);
-    let backings = [legs[0].backing, legs[1].backing];
+    let backings: [Backing; COVER_SLOTS] = core::array::from_fn(|i| legs[i].backing);
     let bytes = prove_value_carrier(cols, |g| cover_air(kind, &commits, backings, g), &statement_bind)?;
     Some((bytes, commits))
 }
@@ -2961,12 +2991,12 @@ pub fn prove_cover_carrier(kind: CoverKind, legs: &[CoverLeg; 2], d_blind: Diges
 /// backings and the object's one delta commitment. Fail-closed on any leg's rule, a sum that is not the committed delta, or a
 /// proof built for any other commitment set.
 #[must_use]
-pub fn verify_cover_carrier(bytes: &[u8], kind: CoverKind, commits: &CoverCommits, backings: [Backing; 2]) -> bool {
+pub fn verify_cover_carrier(bytes: &[u8], kind: CoverKind, commits: &CoverCommits, backings: [Backing; COVER_SLOTS]) -> bool {
     if backings.iter().any(|b| b.ks().is_none()) {
         return false; // DB-362: a wider multiplier admits the alias
     }
     let statement_bind = cover_statement_bind(kind, commits);
-    verify_value_carrier(bytes, |g| cover_air(kind, commits, backings, g), &statement_bind, (REC_DECIDER_FOLDING, 2 * kind.leg_width() + CV_WIDTH))
+    verify_value_carrier(bytes, |g| cover_air(kind, commits, backings, g), &statement_bind, (REC_DECIDER_FOLDING, COVER_SLOTS * kind.leg_width() + CV_WIDTH))
 }
 
 // ── #75 brick 4 — the confidential VALIDATOR-BOND accumulator carrier ─────────────────────────────────────
@@ -3251,6 +3281,139 @@ pub fn verify_transition_carrier(bytes: &[u8], commits: &[Digest; 3], domain: Tr
     }
     let statement_bind = transition_statement_bind(commits, domain);
     verify_value_carrier(bytes, transition_air(commits), &statement_bind, (REC_DECIDER_FOLDING, TR_WIDTH))
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// ⭐ USDM-ANY-COIN — THE VAULT SUM over every bridge slot (lane claude-bridge, 2026-12-13). A vault that signs a deposit on its
+// own word proves the USDm it stands behind — the sum of its bridge ledgers' minted totals — is within its bonds. The sum
+// was a `VaultSum` TRANSITION (`a + delta = s`, two ledgers); with `COVER_SLOTS` ledgers it is this one gate:
+// `Σ_k m_k = s`, every term and the sum OPENED to its commitment (so each limb is a canonical 16-bit integer, DB-362), the
+// limb carries three boolean bits (eight terms under 2^16 plus a carry under 8 stay under 2^19), the top carry zero. The
+// terms are the ledgers' own post minted commitments, in slot order; leaving one out changes the statement.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// One opening's block: value limbs, blind, commitment, the two-block fold and the value's range bits.
+const VS_V: usize = 0;
+const VS_BLIND: usize = VS_V + N_LIMB16;
+const VS_COMMIT: usize = VS_BLIND + DIGEST_LANES;
+const VS_INTER: usize = VS_COMMIT + DIGEST_LANES;
+const VS_VBITS: usize = VS_INTER + T_OPEN;
+const VS_OPEN_W: usize = VS_VBITS + RANGE16_COLS;
+/// The terms, then the sum.
+const VS_OPENINGS: usize = COVER_SLOTS + 1;
+const VS_CARRY: usize = VS_OPENINGS * VS_OPEN_W;
+const VS_WIDTH: usize = VS_CARRY + N_LIMB16 * CV_CARRY_BITS;
+const VAULT_SUM_WORD: u64 = 0x5641_5553_554D_3038; // "VAUSUM08"
+
+struct VaultSumAir {
+    gamma: Ea4,
+    commits: [[Ea4; DIGEST_LANES]; VS_OPENINGS],
+}
+impl AirConstraint for VaultSumAir {
+    fn is_row_local(&self) -> bool {
+        true
+    }
+    fn degree(&self, _nvars: usize) -> usize {
+        // ⛔ THIS GATE EMBEDS A PERMUTATION (the openings); declaring less truncates the sumcheck.
+        crate::pow_pq_air::PERM_MAX_DEGREE
+    }
+    fn eval(&self, local: &crate::air_zerocheck::Row<'_>, _at: &dyn Fn(usize, &[Ea4]) -> Ea4, _x: &[Ea4]) -> Ea4 {
+        let mut cs: Vec<Ea4> = Vec::new();
+        let two16 = Ea4::from(Fa4::from_u64(1 << LIMB16_BITS));
+        let carry = |i: usize| -> Ea4 {
+            (0..CV_CARRY_BITS).fold(Ea4::ZERO, |acc, j| acc + Ea4::from(Fa4::from_u64(1 << j)) * local[VS_CARRY + i * CV_CARRY_BITS + j])
+        };
+        let sum_at = COVER_SLOTS * VS_OPEN_W + VS_V;
+        for i in 0..N_LIMB16 {
+            let cin = if i == 0 { Ea4::ZERO } else { carry(i - 1) };
+            let terms = (0..COVER_SLOTS).fold(Ea4::ZERO, |acc, k| acc + local[k * VS_OPEN_W + VS_V + i]);
+            cs.push(terms + cin - local[sum_at + i] - two16 * carry(i));
+            for j in 0..CV_CARRY_BITS {
+                let b = local[VS_CARRY + i * CV_CARRY_BITS + j];
+                cs.push(b * (b - Ea4::ONE));
+            }
+        }
+        for j in 0..CV_CARRY_BITS {
+            cs.push(local[VS_CARRY + (N_LIMB16 - 1) * CV_CARRY_BITS + j]); // no carry out of the top limb
+        }
+        for (k, want) in self.commits.iter().enumerate() {
+            let o = k * VS_OPEN_W;
+            push_commit_open_constraints(&mut cs, local, o + VS_V, o + VS_BLIND, o + VS_COMMIT, o + VS_INTER, o + VS_VBITS);
+            for c in 0..DIGEST_LANES {
+                cs.push(local[o + VS_COMMIT + c] - want[c]);
+            }
+        }
+        let mut acc = Ea4::ZERO;
+        let mut gp = Ea4::ONE;
+        for c in cs {
+            acc += gp * c;
+            gp *= self.gamma;
+        }
+        acc
+    }
+}
+
+fn vault_sum_statement_bind(commits: &[Digest; VS_OPENINGS]) -> Vec<Fa4> {
+    let mut v = Vec::with_capacity(1 + VS_OPENINGS * DIGEST_LANES);
+    v.push(Fa4::from_u64(VAULT_SUM_WORD));
+    for d in commits {
+        for &x in d {
+            v.push(Fa4::from_u64(x));
+        }
+    }
+    v
+}
+
+fn vault_sum_air(commits: &[Digest; VS_OPENINGS]) -> impl Fn(Ea4) -> VaultSumAir {
+    let commits: [[Ea4; DIGEST_LANES]; VS_OPENINGS] = core::array::from_fn(|k| commit_to_ea4(commits[k]));
+    move |gamma| VaultSumAir { gamma, commits }
+}
+
+/// Lay `Σ terms = s` with every opening; `None` on a 256-bit overflow.
+fn vault_sum_trace(terms: &[U256; COVER_SLOTS], blinds: &[Digest; VS_OPENINGS]) -> Option<(Vec<Vec<Fa4>>, [Digest; VS_OPENINGS])> {
+    let s = terms.iter().try_fold(u256_from_u64(0), |acc, t| add256(acc, *t))?;
+    let limbs: [[u64; N_LIMB16]; VS_OPENINGS] = core::array::from_fn(|k| u256_to_limbs16(if k < COVER_SLOTS { terms[k] } else { s }));
+    let mut cols: Vec<Vec<Fa4>> = vec![vec![Fa4::ZERO; 2]; VS_WIDTH];
+    let mut commits = [[0u64; DIGEST_LANES]; VS_OPENINGS];
+    for k in 0..VS_OPENINGS {
+        let o = k * VS_OPEN_W;
+        fill_cols(&mut cols, o + VS_V, &limbs[k]);
+        fill_cols(&mut cols, o + VS_BLIND, &blinds[k]);
+        commits[k] = place_commit_open(&mut cols, limbs[k], blinds[k], o + VS_INTER, o + VS_VBITS);
+        fill_cols(&mut cols, o + VS_COMMIT, &commits[k]);
+    }
+    let mut cin = 0u64;
+    let mut bits = vec![0u64; N_LIMB16 * CV_CARRY_BITS];
+    for i in 0..N_LIMB16 {
+        let t = (0..COVER_SLOTS).map(|k| limbs[k][i]).sum::<u64>() + cin;
+        debug_assert_eq!(t & LIMB16_MASK, limbs[COVER_SLOTS][i]);
+        cin = t >> LIMB16_BITS;
+        for j in 0..CV_CARRY_BITS {
+            bits[i * CV_CARRY_BITS + j] = (cin >> j) & 1;
+        }
+    }
+    fill_cols(&mut cols, VS_CARRY, &bits);
+    Some((cols, commits))
+}
+
+/// PROVE the USDm a vault stands behind: `terms` its bridge ledgers' minted totals in slot order, `blinds` their minted blinds
+/// then the sum's. Returns the carrier and `[term commits…, sum commit]`. `None` on overflow.
+#[must_use]
+pub fn prove_vault_sum_carrier(terms: &[U256; COVER_SLOTS], blinds: &[Digest; COVER_SLOTS + 1]) -> Option<(Vec<u8>, [Digest; COVER_SLOTS + 1])> {
+    let (cols2, commits) = vault_sum_trace(terms, blinds)?;
+    let cols = replicate_rows(cols2, 1 << REC_DECIDER_FOLDING);
+    let bytes = prove_value_carrier(cols, vault_sum_air(&commits), &vault_sum_statement_bind(&commits))?;
+    Some((bytes, commits))
+}
+
+/// VERIFY a vault sum against `[term commits…, sum commit]`: fail-closed on any term or the sum not opening to its digest, a
+/// sum that is not the terms' integer sum, or any other statement.
+#[must_use]
+pub fn verify_vault_sum_carrier(bytes: &[u8], commits: &[Digest; COVER_SLOTS + 1]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    verify_value_carrier(bytes, vault_sum_air(commits), &vault_sum_statement_bind(commits), (REC_DECIDER_FOLDING, VS_WIDTH))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -5780,36 +5943,50 @@ mod tests {
         eprintln!("[db124-census] the delta peg-in, peg-out and yield gates pass the degree, free-witness and decorative-block censuses");
     }
 
-    fn cover_fixture(kind: CoverKind, mover: usize) -> ([CoverLeg; 2], Digest) {
+    /// USDM-ANY-COIN: the eight cover slots — Bitcoin's and Monero's ledgers (0, 1), three further coins' ledgers priced like
+    /// Bitcoin (2..=4: the rows Ether, SOL and Zcash fill), and three slots no coin fills (5..=7: zero ledgers at the unit-price
+    /// placeholder, as `PegLedger::cover_backings` gives an unpriced slot).
+    fn cover_fixture(kind: CoverKind, mover: usize) -> ([CoverLeg; COVER_SLOTS], Digest) {
         use crate::poseidon2_compress::lanes_of;
         let btc = 60_000u128 * u128::from(LIQ_PRICE_SCALE);
         let xmr = 15_000u128; // $150 per XMR, per piconero at the price scale
-        let ratio = |price: u128| match kind {
-            CoverKind::PegIn => Backing { ratio_bps: 15_000, price },
-            CoverKind::PegOut => Backing { ratio_bps: 10_000, price },
+        let gate_bps = match kind {
+            CoverKind::PegIn => 15_000,
+            CoverKind::PegOut => 10_000,
         };
+        let ratio = |price: u128| Backing { ratio_bps: gate_bps, price };
         let blinds = |k: u64| (lanes_of(&[k, 1]), lanes_of(&[k, 2]), lanes_of(&[k, 3]), lanes_of(&[k, 4]));
-        // two standing ledgers (Bitcoin's sats, Monero's piconero), each 300 % backed
-        let state = [(u256_from_u64(9_000_000), u256_from_u64(180_000_000_000)), (u256_from_u64(60_000_000_000_000), u256_from_u64(300_000_000_000))];
-        let (dr, dm) = match kind {
-            // $1,000 against $1,500 of sats, $100 against $150 of piconero (150 %)
-            CoverKind::PegIn => [(u256_from_u64(2_500_000), u256_from_u64(100_000_000_000)), (u256_from_u64(1_000_000_000_000), u256_from_u64(10_000_000_000))][mover],
-            // $40 at each ledger's price: 66,666 sats, or 266,666,666,666 piconero
-            CoverKind::PegOut => [(u256_from_u64(66_666), u256_from_u64(4_000_000_000)), (u256_from_u64(266_666_666_666), u256_from_u64(4_000_000_000))][mover],
+        // standing ledgers (Bitcoin's sats, Monero's piconero, three more priced as Bitcoin), each 300 % backed; empty slots hold zero
+        let state = |i: usize| match i {
+            1 => (u256_from_u64(60_000_000_000_000), u256_from_u64(300_000_000_000)),
+            0 | 2..=4 => (u256_from_u64(9_000_000), u256_from_u64(180_000_000_000)),
+            _ => (u256_from_u64(0), u256_from_u64(0)),
         };
-        let legs: [CoverLeg; 2] = core::array::from_fn(|i| {
+        let (dr, dm) = match (kind, mover) {
+            // $1,000 against $1,500 of sats, $100 against $150 of piconero (150 %)
+            (CoverKind::PegIn, 1) => (u256_from_u64(1_000_000_000_000), u256_from_u64(10_000_000_000)),
+            (CoverKind::PegIn, _) => (u256_from_u64(2_500_000), u256_from_u64(100_000_000_000)),
+            // $40 at each ledger's price: 66,666 sats, or 266,666,666,666 piconero
+            (CoverKind::PegOut, 1) => (u256_from_u64(266_666_666_666), u256_from_u64(4_000_000_000)),
+            (CoverKind::PegOut, _) => (u256_from_u64(66_666), u256_from_u64(4_000_000_000)),
+        };
+        let legs: [CoverLeg; COVER_SLOTS] = core::array::from_fn(|i| {
             let (rb, mb, nrb, nmb) = blinds(0xC0 + i as u64);
             let moves = i == mover;
             CoverLeg {
-                reserve: state[i].0,
-                minted: state[i].1,
+                reserve: state(i).0,
+                minted: state(i).1,
                 delta_reserve: if moves { dr } else { u256_from_u64(0) },
                 delta_minted: if moves { dm } else { u256_from_u64(0) },
                 r_blind: rb,
                 m_blind: mb,
                 nr_blind: nrb,
                 nm_blind: nmb,
-                backing: ratio(if i == 0 { btc } else { xmr }),
+                backing: match i {
+                    1 => ratio(xmr),
+                    0 | 2..=4 => ratio(btc),
+                    _ => Backing::at_unit_price(gate_bps),
+                },
             }
         });
         (legs, lanes_of(&[0xC0DE]))
@@ -5827,10 +6004,13 @@ mod tests {
     fn br19_5b_a_cover_moves_both_ledgers_and_verifies_alike_whichever_moved() {
         for kind in [CoverKind::PegIn, CoverKind::PegOut] {
             let mut proofs = Vec::new();
-            for mover in 0..2 {
+            // USDM-ANY-COIN: Bitcoin's, Monero's, a third coin's and a fifth coin's slot each move in turn
+            for mover in [0usize, 1, 2, 4] {
                 let (legs, db) = cover_fixture(kind, mover);
-                let backings = [legs[0].backing, legs[1].backing];
+                let backings: [Backing; COVER_SLOTS] = core::array::from_fn(|i| legs[i].backing);
+                let t0 = std::time::Instant::now();
                 let (bytes, c) = prove_cover_carrier(kind, &legs, db).expect("an honest cover proves");
+                eprintln!("[cover] {kind:?} slot {mover} moved: {} B, proved in {} ms ({COVER_SLOTS} slots)", bytes.len(), t0.elapsed().as_millis());
                 assert!(verify_cover_carrier(&bytes, kind, &c, backings), "⛔ {kind:?}: an honest cover (ledger {mover} moved) was refused");
                 for l in &c.legs {
                     assert_ne!((l.reserve_commit, l.minted_commit), (l.new_reserve_commit, l.new_minted_commit), "⛔ a ledger's pair did not change — the cover names the mover");
@@ -5842,20 +6022,24 @@ mod tests {
                 // TAMPER: the two legs' commitments swapped (a node reading the ledgers in another order)
                 let mut swapped = c;
                 swapped.legs.swap(0, 1);
-                assert!(!verify_cover_carrier(&bytes, kind, &swapped, [backings[1], backings[0]]), "⛔ {kind:?}: a cover verified with its legs swapped");
+                let mut sb = backings;
+                sb.swap(0, 1);
+                assert!(!verify_cover_carrier(&bytes, kind, &swapped, sb), "⛔ {kind:?}: a cover verified with its legs swapped");
                 proofs.push((bytes, c));
             }
             // TAMPER: one proof's bytes against the other proof's commitments
             let (legs, _) = cover_fixture(kind, 0);
-            let backings = [legs[0].backing, legs[1].backing];
+            let backings: [Backing; COVER_SLOTS] = core::array::from_fn(|i| legs[i].backing);
             assert!(!verify_cover_carrier(&proofs[0].0, kind, &proofs[1].1, backings), "⛔ {kind:?}: a cover verified against another cover's commitments");
-            // TAMPER: a leg breaking its own rule is unprovable
-            let (mut bad, db) = cover_fixture(kind, 1);
-            match kind {
-                CoverKind::PegOut => bad[1].delta_reserve = u256_from_u64(2 * 266_666_666_666),
-                CoverKind::PegIn => bad[1].delta_reserve = u256_from_u64(0), // a mint backed by no deposit
+            // TAMPER: a leg breaking its own rule is unprovable — Monero's, and a third coin's (USDM-ANY-COIN)
+            for m in [1usize, 2] {
+                let (mut bad, db) = cover_fixture(kind, m);
+                match kind {
+                    CoverKind::PegOut => bad[m].delta_reserve = u256_from_u64(if m == 1 { 2 * 266_666_666_666 } else { 2 * 66_666 }),
+                    CoverKind::PegIn => bad[m].delta_reserve = u256_from_u64(0), // a mint backed by no deposit
+                }
+                assert!(prove_cover_carrier(kind, &bad, db).is_none(), "⛔ {kind:?}: slot {m}'s leg past its own rule proved");
             }
-            assert!(prove_cover_carrier(kind, &bad, db).is_none(), "⛔ {kind:?}: a leg past its own rule proved");
             eprintln!("[cover] {kind:?}: {} B per cover proof", proofs[0].0.len());
         }
     }
@@ -5869,12 +6053,50 @@ mod tests {
             let (cols, c) = cover_trace(kind, &legs, db).expect("the honest cover lays");
             let cols = replicate_rows(cols, 1 << 2);
             let nvars = cols[0].len().trailing_zeros() as usize;
-            let g = cover_air(kind, &c, [legs[0].backing, legs[1].backing], Ea4::from(Fa4::from_u64(0xC0E5)));
+            let g = cover_air(kind, &c, core::array::from_fn(|i| legs[i].backing), Ea4::from(Fa4::from_u64(0xC0E5)));
             crate::air_zerocheck::debug_degree_census(&cols, &g, nvars, true, &Some(Vec::new()));
             crate::air_zerocheck::debug_free_witness_census(&cols, &g, nvars, true, &Some(Vec::new()));
             crate::air_zerocheck::debug_decorative_block_census(&cols, &g, nvars, true, &Some(Vec::new()));
         }
         eprintln!("[cover-census] the peg-in and peg-out cover gates pass the degree, free-witness and decorative-block censuses");
+    }
+
+    /// ⭐ USDM-ANY-COIN — the vault sum counts EVERY bridge slot: the honest sum of eight minted totals proves and verifies; a
+    /// sum one atom short (a vault hiding what it minted on one coin's ledger), a term left out, or the terms reordered verify
+    /// against nothing; and the gate passes the three censuses.
+    /// TWO-PARTY-REVIEWED: a pure prove/verify primitive with no shared state — the verifier sees only the bytes and the public
+    /// commitments, as the node does; the two-node path (custodian proves, a peer's fold verifies) is peg.rs's vault pins.
+    #[test]
+    fn usdm_any_coin_the_vault_sum_counts_every_slot_and_refuses_one_left_out() {
+        use crate::poseidon2_compress::lanes_of;
+        let terms: [U256; COVER_SLOTS] = core::array::from_fn(|k| u256_from_u64(1_000 * (k as u64 + 1) + 0xFFFF));
+        let blinds: [Digest; COVER_SLOTS + 1] = core::array::from_fn(|k| lanes_of(&[900 + k as u64]));
+        let (bytes, c) = prove_vault_sum_carrier(&terms, &blinds).expect("the honest sum proves");
+        assert!(verify_vault_sum_carrier(&bytes, &c), "⛔ the honest eight-slot vault sum did not verify");
+        let total: u64 = (0..COVER_SLOTS as u64).map(|k| 1_000 * (k + 1) + 0xFFFF).sum();
+        let mut short = c;
+        short[COVER_SLOTS] = solvency_commit_256(u256_from_u64(total - 1), blinds[COVER_SLOTS]);
+        assert!(!verify_vault_sum_carrier(&bytes, &short), "⛔ a sum one atom short verified");
+        let mut dropped = c;
+        dropped[7] = solvency_commit_256(u256_from_u64(0), blinds[7]);
+        assert!(!verify_vault_sum_carrier(&bytes, &dropped), "⛔ a sum with slot 7's minted total left out verified");
+        let mut swapped = c;
+        swapped.swap(2, 3);
+        assert!(!verify_vault_sum_carrier(&bytes, &swapped), "⛔ the terms in another order verified");
+        let mut lie = terms;
+        lie[7] = u256_from_u64(0);
+        let (lie_bytes, lie_c) = prove_vault_sum_carrier(&lie, &blinds).expect("a smaller honest sum proves");
+        let mut claimed = lie_c;
+        claimed[7] = c[7];
+        assert!(!verify_vault_sum_carrier(&lie_bytes, &claimed), "⛔ the real slot-7 commitment verified under a sum that left it out");
+        let (cols, cc) = vault_sum_trace(&terms, &blinds).expect("lays");
+        let cols = replicate_rows(cols, 1 << 2);
+        let nvars = cols[0].len().trailing_zeros() as usize;
+        let g = vault_sum_air(&cc)(Ea4::from(Fa4::from_u64(0x5A5A)));
+        crate::air_zerocheck::debug_degree_census(&cols, &g, nvars, true, &Some(Vec::new()));
+        crate::air_zerocheck::debug_free_witness_census(&cols, &g, nvars, true, &Some(Vec::new()));
+        crate::air_zerocheck::debug_decorative_block_census(&cols, &g, nvars, true, &Some(Vec::new()));
+        eprintln!("[vault-sum] {COVER_SLOTS} slots: {} B; short, dropped, swapped and omitted refused; censuses pass", bytes.len());
     }
 
     /// ⛔⛔ DB-470 (1) — A MINT IS BACKED BY ITS OWN DEPOSIT, NEVER BY THE SYSTEM'S SURPLUS. Measured before the fix: at a
@@ -6788,7 +7010,7 @@ mod tests {
             out0_opening: l(&[0x5747, 5, 5, 5]),
             out0_staked: true,
             out1_opening: l(&[0x5747, 6, 6, 6]),
-            reward_blind: l(&[0x5747, 7, 7, 7]),
+            reward_blind: l(&[0x5747, 7, 7, 7]), tag_epoch: 0
         };
         let (_stake, o) = prove_stake_carrier_bytes(&w, 1_030, 500).expect("the claim proves");
         assert!(o.reward > 0, "CALIBRATION: a real reward");

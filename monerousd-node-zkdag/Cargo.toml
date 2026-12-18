@@ -19,7 +19,7 @@ license = "Apache-2.0"
 # whose sources are this crate's src/ files compiled in place). Every other crate under this directory keeps its own build:
 # the vendored Plonky3 workspace, the census derive macro, the fuzz crate, the Kani proofs and the models.
 [workspace]
-members = ["ledger"]
+members = ["ledger", "ledger-base", "core"]
 exclude = ["vendor", "node-census-derive", "fuzz", "kani-proofs", "models"]
 
 [lib]
@@ -37,6 +37,10 @@ name = "tx_flood"
 path = "src/bin/tx_flood.rs"
 
 # The real-node checks' signer: prints what an operator or a watchtower would post, signed with a node's own seat key.
+[[bin]]
+name = "merge_worker"
+path = "src/bin/merge_worker.rs"
+
 [[bin]]
 name = "net_signer"
 path = "src/bin/net_signer.rs"
@@ -76,24 +80,27 @@ required-features = ["arti-onion"]
 default = ["arti-onion", "pins-core", "pins-node", "pins-harness"]
 # TEST FAMILIES (2026-10-22, scratchpad/refactor/gate_tests.py): the test mass is 51 % of the crate; a pin run
 # builds only its family (`--no-default-features --features arti-onion,<family>`); a plain `cargo test` builds all.
-pins-core = ["usdm-ledger/pins-core"]
-pins-node = ["usdm-ledger/pins-node"]
-pins-harness = ["usdm-ledger/pins-harness"]
+pins-core = ["usdm-ledger/pins-core", "usdm-node-core/pins-core"]
+pins-node = ["usdm-ledger/pins-node", "usdm-node-core/pins-node"]
+pins-harness = ["usdm-ledger/pins-harness", "usdm-node-core/pins-harness"]
 # `bridge-test-oracle` — DEV/TEST ONLY (never in a shipped release): exposes `btc_watch::inject_confirmed_for_test`
 # so the Buy-USDm mint gate can be driven e2e WITHOUT sending real BTC/XMR (no funds-loss risk). The deposit-
 # confirmation gate itself stays REAL; this only supplies the confirmation the live on-chain watcher would read.
 # Off by default, so a production build has no free-mint bypass.
-bridge-test-oracle = ["usdm-ledger/bridge-test-oracle"]
+bridge-test-oracle = ["usdm-ledger/bridge-test-oracle", "usdm-node-core/bridge-test-oracle"]
 # `bench-routes` — DEV/BENCH ONLY (never in a shipped release): the three on-demand measurement routes
 # (`/xsender_recursive_settle`, `/settled_tps_bench`, `/admission_drop_bench`). Each runs seconds of proving or a re-verify
 # of the whole mempool on an UNAUTHENTICATED GET, so on a public node one request per second is a CPU-exhaustion door.
 # Off by default: a shipped node answers them 404. The measurements themselves stay (the scripts build with this feature,
 # and the decider's `xsender_recursive_settle` bin measures the settle side standalone).
-bench-routes = []
+bench-routes = ["usdm-node-core/bench-routes"]
+# ⛔ SOL-RAM-1 (2026-11-27) — a DIAGNOSTIC build on the platform allocator, so macOS `malloc_history` (MallocStackLogging) can name
+# the call sites of the live heap; never a release (the release keeps jemalloc, main.rs §CR).
+sysalloc = ["usdm-ledger/sysalloc"]
 # `libp2p-onion-ffi` — link the prebuilt `libp2p_ffi` cdylib (the REAL Tor .onion gossip mesh,
 # onion_transport::OnionTransport). Default-ON for the native node. With it OFF (pure-Rust / iOS) the in-process
 # node peers over the wallet's embedded arti Tor — onion-only preserved on BOTH paths, only the impl differs.
-libp2p-onion-ffi = []
+libp2p-onion-ffi = ["usdm-node-core/libp2p-onion-ffi"]
 # SHARED-KERNEL PQ-PoUW (docs/POUW_SHARED_KERNEL_DESIGN.md): a memory-hard PoW hash whose ONLY compute
 # primitive is the prover's OWN Poseidon2-KoalaBear permutation (pure Rust, no FFI, no JIT → iOS-safe). Mining
 # hardware == proving hardware: a Poseidon2 speedup wins more blocks AND proves WHIR faster. This is now the
@@ -103,7 +110,7 @@ libp2p-onion-ffi = []
 # (its dialable `.onion`) AND dials peers' `.onion` services, moving fixed-size CELL_SIZE cells over Tor streams:
 # the iOS-safe, C-dylib-free replacement for `libp2p-onion-ffi`, so a phone/desktop node JOINS THE REAL MESH
 # (never a loopback island). Onion-only preserved by construction — the wire is a Tor v3 `.onion`, never an IP.
-arti-onion = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:tor-rtcompat", "dep:tokio", "dep:futures", "dep:safelog", "dep:tracing", "dep:tracing-subscriber"]
+arti-onion = ["usdm-node-core/arti-onion", "dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:tor-rtcompat", "dep:tokio", "dep:futures", "dep:safelog", "dep:tracing", "dep:tracing-subscriber"]
 
 # ⭐⭐⭐ THE ALLOCATOR IS A DELIBERATE CHOICE, NOT A DEFAULT (2026-09-16, §CR).
 #
@@ -120,12 +127,22 @@ arti-onion = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-p
 # no wire format and no gate: it changes when freed pages go back to the operating system.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6"
+# ALLOC-CENSUS (2026-11-29): the allocator's own account (allocated / active / resident / mapped / retained) read through
+# jemalloc's safe control crate, served by `/ram_census` and printed in `[mem-attr]` and the wallet's `[wallet-mem]` line, so a
+# footprint is split into "what the program holds" and "what the allocator kept" (`oscall::allocator_census`).
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }  # `stats` compiles jemalloc's own counters in (negligible cost, jemalloc.3)
+
+[build-dependencies]
+blake3 = "1"
 
 [dependencies]
+# Lowercase RPC responses, shared by the node and wallet.
+data-encoding = "2.11"
 # A-F113: OS randomness without a file descriptor (getentropy / getrandom(2)); already in the lockfile at 0.2.17
 getrandom = "0.2"
 # the ledger crate (node split stage B): its features follow this crate's, never its own defaults
 usdm-ledger = { path = "ledger", default-features = false }
+usdm-node-core = { path = "core", default-features = false } # the node core: `node` and what it needs, below the runtime and the RPC
 zeroize = { version = "1", features = ["derive"] }  # wipe secret key material (OMR clue secret)
 # socket2: SO_REUSEADDR on the loopback RPC bind so a RESTARTED node RECLAIMS its own port from a
 # TIME_WAIT socket a just-killed prior instance left behind (std TcpListener does not set it → the node
@@ -155,6 +172,9 @@ bitcoin_hashes = "0.14"
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Ed25519 external Monero bridge-custody curve; base layer stays post-quantum
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Solana's own Ed25519 signature for a coin held ON SOLANA (NATIVE HOLDINGS H4; the audited crate already in this lockfile, 2.2.0); base layer stays post-quantum
 bs58 = "0.5" # Solana's plain Base58 addresses and blockhashes (already in this lockfile, 0.5.1)
+zcash_address = "0.14" # B5-ROW: Zcash's own ZIP 316 address decoder (Bech32m + F4Jumble, encoding only, no curve), to tell a Zcash unified address with an Orchard receiver
+zcash_protocol = "0.11" # B5-ROW: its PoolType (Orchard), the same version zcash_address reads
+reddsa_frost = { package = "reddsa", version = "=0.5.2", default-features = false, features = ["std", "frost"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: the Zcash Foundation's re-randomized FROST over RedPallas (ZIP-312) for the Zcash vault's Orchard spend authority (row B5-ENGINE; crates.io 0.5.2, the last reddsa with its frost module); base layer stays post-quantum
 frost-rerandomized = { version = "=3.0.0", default-features = false } # the Zcash Foundation's re-randomized FROST: each Solana deposit account is the vault key plus its tag's tweak (row B4; crates.io 3.0.0, fetched with the crate below)
 frost-ed25519 = { version = "=3.0.0", default-features = false, features = ["serialization"] } # CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: the Zcash Foundation's audited FROST (RFC 9591) over Solana's own Ed25519, for the Solana vault's threshold key (spec §3.2, row B4; crates.io 3.0.0, 2026-04-23); base layer stays post-quantum
 base64 = "0.22" # Solana's RPC carries a message as base64 (already in this lockfile, 0.22.1)
@@ -165,7 +185,12 @@ base64 = "0.22" # Solana's RPC carries a message as base64 (already in this lock
 # T1 (2026-10-28): NO TLS stack behind ureq — every ureq caller is loopback (Bitcoin Core / monerod on this machine, the
 # regtest journey) or an `.onion` over the Tor SOCKS proxy (the Esplora onions in btc_watch); a clearnet https host is refused
 # at each caller, so the TLS feature only ever offered a path the design forbids.
-ureq = { version = "2", default-features = false, features = ["json", "socks-proxy"] }
+# ⭐ PRICE-SOURCES (lane o1, 2026-12-02; user that day: "i approve of the changes" — validators read exchange prices over HTTPS through
+# Tor exits): `tls` is back for ONE caller, `price_relay::fetch_exchange`, which reaches the URLs of `price_relay::EXCHANGES` only
+# through the node's Tor SOCKS agent (`btc_watch::agent`, `None` with no Tor: never a direct path). Every other caller still refuses
+# a clearnet host itself (`sol::SolRpc::at`, the chain readers). ureq's TLS uses rustls 0.23 with ring, the provider this crate
+# already names below; its roots are webpki-roots (Mozilla's set, compiled in). CLASSICAL-CRYPTO-EXEMPT: an exchange's certificate.
+ureq = { version = "2", default-features = false, features = ["json", "socks-proxy", "tls"] }
 # THE ONE TLS CRYPTO PROVIDER (lane funds-brb29, 2026-11-01). MEASURED on a real-process journey (usdmd_journey_tapjoin_58648
 # n0/node.log): the onion thread panicked in rustls 0.23.42 `crypto/mod.rs:249` — "Could not automatically determine the
 # process-level CryptoProvider from Rustls crate features" — because the lock graph enables NEITHER `ring` nor `aws-lc-rs`
@@ -234,6 +259,13 @@ safelog = { version = "0.8", optional = true }
 [dev-dependencies]
 # this crate's TESTS see the ledger's test hooks (what was `cfg(test)` in its production code); a release build never does
 usdm-ledger = { path = "ledger", default-features = false, features = ["test-hooks"] }
+usdm-node-core = { path = "core", default-features = false, features = ["test-hooks"] }
+# ⛔ SIMULATE FIRST (2026-11-29): the simulator's bound tree double (`usdm_agg::tree_ssa::arm_sim_double`, `NetSim::with_agg_double`) —
+# compiled into TEST builds only; a release build of this crate never has the feature (resolver 2)
+usdm-agg = { path = "vendor/Plonky3/usdm-agg", features = ["sim-double"] }
+# ⭐ ETH-SIM (2026-12-11): the REAL EVM the simulated Ethereum runs IonVault's own bytecode in (src/harness/eth_sim.rs), in place of
+# a real anvil process — TEST builds only, never linked into a node or wallet release (CLASSICAL-CRYPTO-EXEMPT: the foreign chain's own EVM)
+revm = { version = "=36.0.0", default-features = false, features = ["std"] }
 # The confidential-solvency WHIR prover — the PSM bridge e2e harness (tests/psm_bridge_e2e.rs) builds REAL
 # peg-in / peg-out carriers with it and drives them through the LIVE node RPC over real loopback HTTP, so the
 # harness exercises the SAME prove→verify path the live custodian orchestrator uses (no mock, no shortcut). It is
@@ -298,7 +330,21 @@ codegen-units = 256
 [profile.pin.package.usdmd-node]
 opt-level = 0
 # the ledger crate: the chain's hot crypto (the PoUW kernel: 31 ms per hash at opt 3, 867 ms at opt 0) — opt-level 1
+[profile.pin.package.usdm-node-core]
+opt-level = 0
+
 [profile.pin.package.usdm-ledger]
+opt-level = 1
+
+[profile.pin.package.usdm-ledger-base]
+opt-level = 1
+
+# the prover crates: in the pin profile every prove a netsim test reaches is its double (the real-work tripwire stops one that is
+# not), so they are compiled for compile speed (1), never for proving speed. The release profile keeps opt-level 3.
+[profile.pin.package.usdm-decider]
+opt-level = 1
+
+[profile.pin.package.usdm-agg]
 opt-level = 1
 
 # The PSM bridge e2e drives the REAL peg-in mint gate without sending real BTC/XMR, which needs the dev-only

@@ -123,7 +123,15 @@ fn evidence_fields(tx: &PqTx) -> Option<SpendEvidence> {
     if !tx.stake_notes.is_empty() || !tx.bond_notes.is_empty() {
         return None;
     }
-    if tx.output_notes.len() != 2 * PQ || tx.nullifiers.len() != crate::cover::TX_FIXED_NULLIFIER_COUNT {
+    let _ = PQ;
+    // ⭐⭐ PRIV-1: the width the switch names (2 under the constant chain: the spend's own two tags)
+    if tx.output_units().is_none_or(|u| u.len() != 2) || tx.nullifiers.len() != crate::cover::tx_tag_width() {
+        return None;
+    }
+    // ⭐⭐ PRIV-1, one encoding: under the constant chain a send has an empty spend-or-decoy field (its two tags are the spend
+    // proof's publics), so a send that fills it is not of this form
+    // O1-INFINITY-REVIEWED: a pure refusal over one tx's own fields; nothing is written, held or keyed.
+    if crate::canon_chain::canon_live() && !tx.spend_or_decoy.is_empty() {
         return None;
     }
     let tuple = crate::node::Node::spend_tuple_of(tx)?;
@@ -185,7 +193,8 @@ pub fn is_tree_form(tx: &PqTx) -> bool {
 #[must_use]
 pub fn tree_statement_commit(tx: &PqTx) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("MUSD/tree-form-statement/v1");
-    for part in [&tx.output_notes[..], &tx.member_tuple[..], &tx.membership_leaf_commit[..]] {
+    // ⭐ D6′: and its pair outputs (`PqTx::pair_notes`), so two payments differing only there never share an id
+    for part in [&tx.output_notes[..], &tx.member_tuple[..], &tx.membership_leaf_commit[..], &tx.pair_notes[..]] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
@@ -206,22 +215,68 @@ pub fn tree_statement_commit(tx: &PqTx) -> [u8; 32] {
         for e in &ends {
             h.update(&crate::canon_chain::digest_bytes(e));
         }
+        // ⛔ A-F173: and each wrapper's window block (`canon_tree_strip` now carries it), so the id names one window too
+        for w in tx.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default() {
+            h.update(&w.window_of);
+        }
     }
     *h.finalize().as_bytes()
 }
 
 /// ⭐ A-F114 (B′) — a tree-form body's absence witnesses: each wrapper's END kept, its proof bytes dropped (the wrapper is
 /// the canon leaf's middle carrier, verified in circuit by the holder; a peer needs only the end its statement names).
+/// ⛔⛔ A-F173 (lane o1, 2026-11-30) — THE WINDOW BLOCK TRAVELS WITH THE TREE FORM. A spend's stated root is `R* = comp(R, W(X0))`
+/// over its window block `X0` (`window_of`, CERT-SETTLE-CARRY T3), and every node that judges the tree form rebuilds `W` from
+/// `window_of` (`canon_chain::open_window` → `spend_window_root`: at the fold, and at a bundle member's admission). This strip kept
+/// end, now, R and the epoch but wrote `window_of: [0; 32]` (the field was added by 7d62545dd and this initializer was given a zero),
+/// so every node rebuilt the EMPTY window's `W` for a spend proven against its wallet's X0, and every tree-form payment lost at its
+/// fold with its outputs revoked. MEASURED (Solstice real nodes): run 6 (c15a625b) held 8 payments for aggregation and each node
+/// revoked 8 (`[respend] ⛔ DB-358`), change's payment to change_b among them; run 7 (37d004a6) the first loss and every later one
+/// "the spend's window root is not this node's for its records"; run 8 (b8c93554) the census at each loss "window blocks none (an
+/// empty window) … the stated root equals the optimistic one: false, the applied one: false"; node 1 refused peer bundle members
+/// 43 times in run 6 on the same string. The wallet always states its served X0 (`canon_carrier.rs` `window_of: anchor.x0`).
+/// The window block is also bound into the tree form's id (`tree_statement_commit`), so two forms differing only in it never share one.
+/// AI RESISTANT: (a) — the root the block proves fixes `R*`; a relayer or producer that changes `window_of` makes `W` and so `R*`
+/// unequal and the payment's fold refuse it, as a changed end does; nothing is accepted that the wallet did not prove.
 fn canon_tree_strip(ws: &[crate::nf_sparse::NfAbsenceWitness]) -> Vec<crate::nf_sparse::NfAbsenceWitness> {
     ws.iter()
         .map(|w| {
             let ends: Vec<crate::nf_sparse::CanonAbsence> = crate::nf_sparse::canon_wrappers(w)
                 .into_iter()
-                .map(|c| crate::nf_sparse::CanonAbsence { proof: Vec::new(), end: c.end })
+                .map(|c| crate::nf_sparse::CanonAbsence { proof: Vec::new(), end: c.end, now: c.now, r: c.r, epoch: c.epoch, window_of: c.window_of, lc: c.lc })
                 .collect();
-            crate::nf_sparse::NfAbsenceWitness { proof: postcard::to_allocvec(&ends).unwrap_or_default(), ..w.clone() }
+            crate::nf_sparse::NfAbsenceWitness { proof: stripped_absence_bytes(&ends).unwrap_or_default(), ..w.clone() }
         })
         .collect()
+}
+
+/// ⛔⛔ PRIV-L2 STRIPPED-FIXED-LEN (lane o1, 2026-12-01; docs/UX-A-PLUS-DEEP-AUDIT-20261201.md "run 14 privacy") — the bytes a tree-form
+/// body carries for its stripped wrapper statements, ONE length for every body: `postcard(ends)` zero-filled to `1 + n ×`
+/// [`STRIPPED_STATEMENT_BYTES`]. postcard writes each digest lane and the epoch as a VARINT, so the natural encoding's length followed
+/// the values (4 or 5 bytes a lane). MEASURED why (Solstice run 14, e512dc55, `uniform-shape` FAIL): 3,686 send bodies on both nodes
+/// read in 5 shapes, their `absence` field 186-189 bytes. Every reader decodes with `postcard::from_bytes`, which reads the statements
+/// and ignores the trailing fill, so no reader changes. SOUND: the fill is a deterministic function of the statements (every node's
+/// `tree_form_of` makes the same bytes; the bundle relay compares bytes, `taken_member_statement`). FORMAT (Solstice): tree-form bytes.
+/// `None` when the natural encoding is longer than the constant: one statement of canonical lanes (each < p < 2^32, a varint of at
+/// most 5 bytes) is at most 1 + 3 × 8 × 5 + 10 + 32 = 163 bytes; a non-canonical lane past that leaves the tree form with no statement,
+/// refused at its door (fail closed on that item). SCALE: 192 bytes a statement, ~30 more than the natural encoding (~1 KB a 32-slot
+/// block). AI RESISTANT (b): a length no reader interprets.
+/// ⭐⭐ SAT-PRIV step 4 (lane o1, 2026-12-02): a statement now also states its leg's leaf commit (`CanonAbsence::lc`, 8 lanes), so its
+/// worst case is 1 + 3 × 8 × 5 + 10 + 32 + 8 × 5 = 203 bytes; the constant is 208. MEASURED why: at 192 every statement whose lanes
+/// needed 5-byte varints (a random field element nearly always does) did not fit, `stripped_absence_bytes` answered `None`, and with
+/// it every pad (`pad::pad_tx`) and tree form: no test node produced even an empty block (ntest52 on 21ae1d3ed: 9 agg-tree pins red at
+/// "A produces", the pad pin at "a pad") — on real nodes every padded template would have failed. SCALE: 208 bytes a statement, two a
+/// payment (its legs A and B): 417 bytes of absence field a body, ~13 KB a 32-slot block.
+pub const STRIPPED_STATEMENT_BYTES: usize = 208;
+#[must_use]
+pub fn stripped_absence_bytes(ends: &[crate::nf_sparse::CanonAbsence]) -> Option<Vec<u8>> {
+    let mut b = postcard::to_allocvec(ends).ok()?;
+    let want = 1 + ends.len() * STRIPPED_STATEMENT_BYTES;
+    if b.len() > want {
+        return None;
+    }
+    b.resize(want, 0);
+    Some(b)
 }
 
 /// The statement of a send, as the tree takes it (`agg_root::PaymentStatement`): the arguments of the three carrier
@@ -244,19 +299,28 @@ fn statement_of(tx: &PqTx, e: &SpendEvidence) -> Option<crate::agg_root::Payment
             crate::member_transition::read_tuple(&tx.member_tuple)?
         },
         tags: tx.nullifiers.iter().map(|t| root(t.as_bytes())).collect::<Option<_>>()?,
-        absence: if crate::canon_chain::canon_live() { Some(canon_absence_statement(tx)?) } else { None },
+        absence: if crate::canon_chain::canon_live() { Some(canon_absence_statement(tx)?.0) } else { None },
+        epoch: e.tuple.tag_epoch,
+        // ⭐⭐ SC9-FEE-COMMIT: the spend's fee commitment, from its own tuple (a canonical digest, or no statement)
+        fee_cm: root(&e.tuple.fee_cm)?,
+        // ⭐⭐ SAT-PRIV step 4: leg B's cross-bind (its wrapper's statement), the canon form only
+        lc_b: if crate::canon_chain::canon_live() { Some(canon_absence_statement(tx)?.1) } else { None },
     })
 }
 
 /// ⭐ A-F114 (B′) — a send's wrapper statement as the tree's canon leaf takes it: `[nf tag lanes, binder = nf, lc, end]`
 /// (`absence_u::verify_spend`'s `spend_io`, exactly what the node's own door states in `canon_absence_refusal`), from the
 /// spend's own input (`canon_chain::canon_spend_input`) and its ONE wrapper's end. `None` without exactly one wrapper.
-fn canon_absence_statement(tx: &PqTx) -> Option<[crate::spend_frontier::Digest4; 4]> {
-    let (nf, lc) = crate::canon_chain::canon_spend_input(tx)?;
-    let ws = tx.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default();
-    let [w] = ws.as_slice() else { return None };
-    let binder = crate::spend_frontier::cm_bytes_to_root(&nf)?;
-    Some([crate::canon_chain::of_lanes(&crate::canon_chain::tag_lanes(&nf)), binder, lc, w.end])
+/// ⭐ B1b: the fifth part is the spend's STATED window root `R`; the pool door and the fold check it against the node's own
+/// window (`Node::canon_absence_refusal`), so a root the chain did not make loses there.
+fn canon_absence_statement(tx: &PqTx) -> Option<([crate::spend_frontier::Digest4; 3], crate::spend_frontier::Digest4)> {
+    // ⭐ B4: `[lc, end, R]` (`absence_u::spend_io_b4`): the nullifier is in no statement
+    // ⭐⭐ SAT-PRIV step 4: a payment carries TWO wrappers — leg A's, then leg B's (the fee stamp's or the dummy's) — over one end, one
+    // window root and one epoch (one carrier, one epoch a payment), and its published lc is `P(lc_a, lc_b')`. Returns leg A's statement
+    // and leg B's cross-bind. Anything else is no canon payment.
+    // one reading of a payment's legs: `canon_chain::canon_payment_legs`
+    let [(_, lc_a, a), (_, lc_b, _)] = crate::canon_chain::canon_payment_legs(tx)?;
+    Some(([lc_a, a.end, a.r], lc_b))
 }
 
 /// ⭐ MILESTONE 2 — THE EVIDENCE OF ONE TREE-FORM SEND and the statement its block's root must prove. NO proof runs
@@ -264,6 +328,61 @@ fn canon_absence_statement(tx: &PqTx) -> Option<[crate::spend_frontier::Digest4;
 /// root verifies over this statement in its carried place ([`block_spends_are_evidenced`]), which is the only door that
 /// admits a block carrying one. `None` for a body that is not tree form, whose blob is not its own statement's
 /// commitment, or that carries a carrier after all.
+/// ⛔ PADS-PRODUCE-JOB diagnosis (lane speed5-b4, 2026-11-27): the FIRST check [`tree_evidence_of`] refuses `tx` on, as a fixed
+/// string, or `None` when it is accepted. MEASURED why: on the m23 rig every padded block's tie exited before `prove_tie` with no
+/// line ("the payments root did not prove", 7 blocks then never again), and this door is the tie's first silent exit for a pad.
+/// DIGITAL-CASH-PRIVACY-REVIEWED: names a structural check only; no value, tag, amount or key.
+#[must_use]
+pub fn tree_evidence_refusal(tx: &PqTx) -> Option<&'static str> {
+    if !is_tree_form(tx) {
+        return Some("not tree form");
+    }
+    if tx.blob[4..] != tree_statement_commit(tx) {
+        return Some("blob is not its statement's commitment");
+    }
+    if !tx.member_carrier.is_empty() || !tx.spend_or_decoy.is_empty() || !tx.membership_carrier.is_empty() {
+        return Some("carries a carrier");
+    }
+    if crate::canon_chain::canon_live()
+        && tx.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default().iter().any(|w| !w.proof.is_empty())
+    {
+        return Some("wrapper bytes beside the end");
+    }
+    if tx.id != PqTx::content_id(&tx.blob) {
+        return Some("id is not its blob's");
+    }
+    if tx.output_units().is_none_or(|u| u.len() != 2) {
+        return Some("not two output units");
+    }
+    if tx.nullifiers.len() != crate::cover::tx_tag_width() {
+        return Some("tag count is not the width");
+    }
+    let Some(tuple) = crate::node::Node::spend_tuple_of(tx) else { return Some("no spend tuple") };
+    if tuple.tag1.iter().all(|b| *b == 0) {
+        return Some("zero claim tag");
+    }
+    if crate::node::Node::tx_filing_d(tx).is_none() {
+        return Some("no filing digest");
+    }
+    if crate::note_transition::clock_hours(tx.clock_ms).is_none() {
+        return Some("clock off the hour grid");
+    }
+    if !tx.member_tuple.is_empty() {
+        return Some("a member tuple under the switch");
+    }
+    if !tx.nullifiers.iter().all(|t| crate::spend_frontier::cm_bytes_to_root(t.as_bytes()).is_some()) {
+        return Some("a tag is not canonical");
+    }
+    let Some(e) = evidence_fields(tx) else { return Some("evidence fields (another check)") };
+    if canon_absence_statement(tx).is_none() {
+        return Some("no canon absence statement");
+    }
+    if statement_of(tx, &e).is_none() {
+        return Some("no statement (a digest is not canonical)");
+    }
+    None
+}
+
 #[must_use]
 pub fn tree_evidence_of(tx: &PqTx) -> Option<(SpendEvidence, crate::agg_root::PaymentStatement)> {
     if !is_tree_form(tx)
@@ -301,10 +420,8 @@ pub fn tree_form_of(tx: &PqTx, stamp_bits: u32) -> Option<(PqTx, crate::agg_root
     tree.blob = crate::agg_root::TREE_TAG.to_vec();
     tree.blob.extend_from_slice(&tree_statement_commit(&tree));
     tree.id = PqTx::content_id(&tree.blob);
-    tree.pow_stamp = 0;
-    while tree.stamp_work() < stamp_bits {
-        tree.pow_stamp = tree.pow_stamp.checked_add(1)?;
-    }
+    // Real and padding transactions search from the same three-byte varint floor.
+    tree.pow_stamp = tree.first_stamp_from(crate::pad::STAMP_BASE, stamp_bits)?;
     Some((tree, st))
 }
 
@@ -349,19 +466,27 @@ fn proofs_evidence(tx: &PqTx) -> Option<SpendEvidence> {
     // ⭐ A-F114 (B′): under the constant chain, the spend's one absence wrapper instead (pure: the proof alone, at the
     // admitted shape, for the spend's own `(nf, lc)`; its END is judged against the window by the pool and the fold)
     if crate::canon_chain::canon_live() {
-        let (nf, lc) = crate::canon_chain::canon_spend_input(tx)?;
-        let ws = tx.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default();
-        let [w] = ws.as_slice() else { return None };
-        let binder = crate::spend_frontier::cm_bytes_to_root(&nf)?;
+        // ⭐ B4: the wrapper states `(lc, end, R)`; the lane's tag is the spend carrier's (verified above at its stated epoch)
+        // ⭐⭐ SAT-PRIV step 4: both legs' wrappers (`canon_payment_legs`: one end, one root, lc = P(lc_a, lc_b)), each under its own
+        // cross-bind and the bucket the gate published (one key word a payment)
+        let legs = crate::canon_chain::canon_payment_legs(tx)?;
         let cl = crate::canon_chain::to_lanes;
-        if !usdm_agg::absence_u::verify_spend(&w.proof, crate::canon_chain::SPEND_SHAPE, &crate::canon_chain::tag_lanes(&nf), &cl(&binder), &cl(&lc), &cl(&w.end)) {
-            return None;
+        let beta = crate::canon_chain::tag_bucket(&legs[0].0)?; // ⭐ B4 layer 7: the bucket the gate published
+        for (_tag, leg_lc, w) in &legs {
+            if !usdm_agg::absence_u::verify_spend(&w.proof, crate::canon_chain::SPEND_SHAPE, &cl(leg_lc), &cl(&w.end), &cl(&w.r), beta) {
+                return None;
+            }
         }
     } else {
         let member = crate::member_transition::read_tuple(&tx.member_tuple)?;
         if tx.member_carrier.is_empty() || !usdm_decider::member_path_gate::verify_member_path_carrier(&tx.member_carrier, &member) {
             return None;
         }
+    }
+    // ⭐⭐ PRIV-1: under the constant chain the two carried tags ARE the spend carrier's nullifier and claim publics (the tuple
+    // reads rows 0 and 1, `Node::spend_tuple_of`), verified in step 1 at their stated epoch: no third proof states anything more
+    if crate::canon_chain::canon_live() {
+        return Some(e);
     }
     // 3. the cover arm: every carried tag is a real nullifier of the spender's or a correctly derived decoy
     let tags: Vec<Digest4> = tx.nullifiers.iter().map(|t| crate::spend_frontier::cm_bytes_to_root(t.as_bytes())).collect::<Option<_>>()?;
@@ -449,7 +574,8 @@ pub fn ledger_rows(published: &[usdm_decider::settlement_delta::LedgerPublished]
     published
         .iter()
         .map(|p| Row {
-            tuple: SpendTuple { out0_cm: b(p[PUB_OUT0]), out1_cm: b(p[PUB_OUT1]), nullifier: b(p[PUB_TAG0]), leaf_commit: b(p[PUB_LC]), tag1: b(p[PUB_TAG1]) },
+            // ⭐ B4: a ledger row states no epoch; its tuple is read for its cells, never re-verified (`ledger_rows_as_spends`)
+            tuple: SpendTuple { fee_cm: [0u8; 32], out0_cm: b(p[PUB_OUT0]), out1_cm: b(p[PUB_OUT1]), nullifier: b(p[PUB_TAG0]), leaf_commit: b(p[PUB_LC]), tag1: b(p[PUB_TAG1]), tag_epoch: 0 },
             filing_d: p[PUB_D],
             justified: core::array::from_fn(|k| p[PUB_FLAGS][k] != 0),
         })
@@ -498,7 +624,7 @@ pub fn rows_evidenced<'a>(
         if r.justified.iter().any(|j| *j) {
             return Err("a row states a spend's output beside a cell another object justifies");
         }
-        let Some(e) = evidence.iter().map(Arc::as_ref).find(|e| e.tuple == *t) else {
+        let Some(e) = evidence.iter().map(Arc::as_ref).find(|e| e.tuple.same_cells(t)) else { // ⛔ SOLSTICE M9: a row states no epoch
             return Err("a row states a spend no carried transaction proves");
         };
         if e.filing_d != r.filing_d {
@@ -541,7 +667,8 @@ pub fn block_spends_are_evidenced(block: &Block) -> Result<(), &'static str> {
     };
     // The carried transactions are the ones this block's id commits (`NoteTransition::bodies`): every node that holds
     // the block then holds the same transactions, so what each decides from them here and at the fold is one verdict.
-    if nt.bodies != crate::block::carried_commit(block.cover_key.as_ref(), &block.tx_bodies, &block.agg_tables) {
+    // ⭐ SC8 g3: one rule for a whole and a stripped body (`block::bodies_match_commit`: a wide block by its parts' commitments)
+    if !crate::block::bodies_match_commit(block, &nt.bodies) {
         return Err("the transactions beside this copy are not the ones the block commits");
     }
     // ⭐ lane agg — THE TREE-FORM BODIES' ROOT (`crate::agg_root`): a tree-form body carries no carrier at all; the
@@ -554,19 +681,67 @@ pub fn block_spends_are_evidenced(block: &Block) -> Result<(), &'static str> {
         if is_tree_form(&tx) {
             // a tree-form body whose fields state nothing is refused whole: a root cannot be judged over a hole
             let (_, st) = tree_evidence_of(&tx).ok_or("a tree-form transaction whose fields are not one statement")?;
+            // ⭐ B4 — THE EPOCH JOIN in tree form: a payment's gate proved its tag for the block's ONE stated epoch (the epoch
+            // the ledger's rows are held to and the fold joins to its wrapper), or no row of this block is evidenced
+            if st.epoch != nt.tag_epoch {
+                return Err("a tree-form transaction's tag is for another epoch than its block states");
+            }
             statements.push(st);
         }
     }
     if statements.is_empty() {
+        // ⭐ SOLSTICE V2-j (1): a block relayed without its payments' bodies (they ride to the span's custody committee and the
+        // payee) names its ONE root in its header; the root is checked against that io alone (`verify_block_root_io`), and the
+        // span proof binds every payment of it to that io in circuit — the statements this door would have read
+        if crate::canon_chain::canon_live() && block.header.solstice_pay > 0 {
+            let [root] = block.agg_tables.as_slice() else { return Err("a block naming payments carries other than one root") };
+            let w = crate::node::objects::span_proof_tx::header_root_io(&block.header);
+            let io: [usdm_decider::hiding_decider::Fa4; 8] = core::array::from_fn(|i| p3_field::PrimeCharacteristicRing::from_u32(w[i]));
+            // ⭐ SC3p: by the header's part shape (D5's consecutive form when it states none)
+            // ⭐⭐ SC9-PADS: a tied header's root is the tied kind (`node::root_is_tied`, the header's alone)
+            let counts = crate::block::block_part_counts(&block.header);
+            // ⭐⭐ OBJ-ROOM: the held count has its shape (a tied part 0's), and the tied kind is read at it
+            if !crate::node::held_is_shaped(&block.header) {
+                return Err("a block holds slots outside a tied part 0");
+            }
+            let ok = if crate::node::root_is_tied(&block.header) {
+                let held = crate::block::tied_held(&block.header);
+                usdm_agg::tree_ssa::verify_block_root_tied(&io, counts.len().max(1), block.header.solstice_ledger_bind as usize, held, root)
+            } else {
+                usdm_agg::tree_ssa::verify_block_root_io_parts(&io, &counts, block.header.solstice_ledger_bind as usize, root)
+            };
+            if !ok {
+                return Err("the block's one root does not verify against the io its header names");
+            }
+            return Ok(());
+        }
         if !block.agg_tables.is_empty() {
             return Err("a block with no tree-form transaction carries a root");
         }
     } else {
         // §14 THE BUNDLE RELAY: one root a bundle, the bundles' bodies contiguous in carried order, the roots in that order
         // (`agg_root::verify_roots`); one root is the case the one-root door was
-        if !crate::agg_root::verify_roots(&statements, &block.agg_tables) {
+        // ⭐ SOLSTICE V2-j (3): under the switch the ONE root is `block_tree(n)` (payments, then the ledger node)
+        let ok = if crate::canon_chain::canon_live() {
+            crate::node::solstice_root_proves(block, &statements)
+        } else {
+            crate::agg_root::verify_roots(&statements, &block.agg_tables)
+        };
+        if !ok {
             return Err("the block's roots do not prove its tree-form transactions' statements, run by run in carried order");
         }
+    }
+    // ⭐ SOLSTICE (ledger retirement, reader 4; the payload-slot law): under the switch nothing of consensus reads the ledger's
+    // rows or the payload any more — the fold's items are the root-proven statements (`respend_items`), the anchors are the
+    // root-proven wrappers (`native_spend_anchors_at_fold`), the fee count is the winning statements (`applied_spend_count_at_fold`),
+    // the canonical record is the fold's (`fold_block_native`), and the ledger's own laws are proven inside the ONE root (its
+    // ledger node). What this arm still checks — the ledger's cells against the payload's slots — is DELIVERY (which notes a
+    // scanning wallet finds in the record), and a check that reads the payload would refuse on the nodes that hold it and pass
+    // on those that do not: a fork. So under the switch it is no door. The payee's receipt (V6) carries what a payee needs; a
+    // record that fails to deliver to a scanning wallet is the open feature `chain:delivery-fraud-proof` (its custodians'
+    // bad-encoding fraud proof, BORROWED: Celestia), which is no door of this arm.
+    if crate::canon_chain::canon_live() {
+        return Ok(());
     }
     let evidence = block_evidence(block);
     if Some(nt.shape) != crate::note_transition::ledger_shape_wire() {
@@ -607,4 +782,49 @@ pub fn stated_spend_anchors(
     let evidence = block_evidence(block);
     let heads = rows_evidenced(rows, decoys, cover_notes, objects, &evidence, ledger_clock_ms).ok()?;
     Some(heads.into_iter().map(|e| (e.tuple, e.anchor, e.tags.clone())).collect())
+}
+
+#[cfg(test)]
+mod af173_tests {
+    /// ⛔ A-F173 — the tree form keeps its spend's window block and the id commits to it. RED before the fix: `canon_tree_strip`
+    /// wrote `window_of: [0; 32]` (MEASURED on real nodes, Solstice runs 6-8: every tree-form payment lost at its fold on "the spend's
+    /// window root is not this node's for its records", the census reading an empty window); GREEN after: the window block survives.
+    #[test]
+    fn af173_the_tree_form_keeps_its_spends_window_block_and_its_id_names_it() {
+        let wrapper = |x0: [u8; 32]| crate::nf_sparse::CanonAbsence { proof: vec![1, 2, 3], window_of: x0, ..Default::default() };
+        let witness = |x0: [u8; 32]| crate::nf_sparse::NfAbsenceWitness { proof: postcard::to_allocvec(&vec![wrapper(x0)]).expect("encodes"), ..Default::default() };
+        let stripped = super::canon_tree_strip(&[witness([7u8; 32])]);
+        let ws = crate::nf_sparse::canon_wrappers(&stripped[0]);
+        assert_eq!(ws.len(), 1, "one wrapper in, one out");
+        assert_eq!(ws[0].window_of, [7u8; 32], "⛔ A-F173: the tree form dropped its spend's window block");
+        assert!(ws[0].proof.is_empty(), "the wrapper's proof bytes still leave the tree form");
+        // CALIBRATION: two tree forms that differ only in the window block do not share an id
+        let tx = |x0: [u8; 32]| crate::mempool::PqTx {
+            fee_cm: [0u8; 32],
+            clock_ms: 0,
+            note_clues: Vec::new(),
+            account_targets: Vec::new(),
+            id: crate::hash::Hash32([0u8; 32]),
+            blob: Vec::new(),
+            weight: 1,
+            nullifiers: Vec::new(),
+            pow_stamp: 0,
+            output_notes: Vec::new(),
+            stake_notes: Vec::new(),
+            bond_notes: Vec::new(),
+            nullifier_witnesses: Vec::new(),
+            nullifier_absence: super::canon_tree_strip(&[witness(x0)]),
+            membership_carrier: Vec::new(),
+            membership_leaf_commit: [0u8; 32],
+            membership_tip: Vec::new(),
+            membership_folded_through: 0,
+            spend_or_decoy: Vec::new(),
+            member_carrier: Vec::new(),
+            member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
+        };
+        if crate::canon_chain::canon_live() {
+            assert_ne!(super::tree_statement_commit(&tx([7u8; 32])), super::tree_statement_commit(&tx([9u8; 32])), "⛔ the id does not name the window block");
+        }
+    }
 }

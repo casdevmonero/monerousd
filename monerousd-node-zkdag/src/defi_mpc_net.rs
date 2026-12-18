@@ -107,6 +107,26 @@ fn lagrange0(k: usize) -> Vec<F255> {
         .collect()
 }
 
+#[test]
+fn truncation_preserves_exact_units_at_each_public_width() {
+    let value = (1u128 << 91) + 131_071;
+    let widths = [0u32, 1, 17, 64, 91, 92, 100];
+    std::thread::scope(|scope| {
+        for (id, link) in MemComm::mesh(4).into_iter().enumerate() {
+            scope.spawn(move || {
+                let mut party = Party::new(link, &[id as u8 + 1; 32]);
+                let mine = if id == 0 { F255::from_u128(value) } else { F255::ZERO };
+                let share = party.deal_sum(&[(mine, party.t)]).expect("shared value")[0];
+                let batch = widths.map(|k| (share, k, 92));
+                let result = party.trunc_many(&batch).expect("truncated shares");
+                let opened = party.open_many(&result, party.t).expect("open each result");
+                assert_eq!(opened, widths.map(|k| F255::from_u128(value >> k)));
+                assert_ne!(opened[2], F255::from_u128((value >> 17) + 1));
+            });
+        }
+    });
+}
+
 impl<C: Comm> Party<C> {
     /// A custodian's engine keyed by 32 bytes of ITS OWN entropy.
     #[must_use]
@@ -210,7 +230,7 @@ impl<C: Comm> Party<C> {
     /// degree-2t sharing of 0 beside it, open `r² + 0` from the local products (re-randomized: the bare product shares would
     /// reveal `r` up to sign), and `b = (r/√(r²) + 1)/2`. A zero square is redrawn (every party sees the same opening).
     pub fn random_bits(&mut self, count: usize) -> NetResult<Vec<F255>> {
-        let half = F255::from_u128(2).inv();
+        let half = F255::inverse_pow2(1);
         let mut out = Vec::with_capacity(count);
         while out.len() < count {
             let need = count - out.len();
@@ -220,9 +240,10 @@ impl<C: Comm> Party<C> {
             let (r, z) = dealt.split_at(need);
             let sq: Vec<F255> = r.iter().zip(z).map(|(ri, zi)| ri.mul(*ri).add(*zi)).collect();
             let opened = self.open_many(&sq, 2 * t)?;
-            for (ri, a2) in r.iter().zip(opened) {
-                let Some(root) = (a2 != F255::ZERO).then(|| a2.sqrt()).flatten() else { continue };
-                out.push(ri.mul(root.inv().mul(half)).add(half));
+            for (a2, ri) in opened.into_iter().zip(r) {
+                if let Some(weight) = a2.opening_weight(half) {
+                    out.push(ri.mul(weight).add(half));
+                }
             }
         }
         Ok(out)
@@ -291,7 +312,8 @@ impl<C: Comm> Party<C> {
                 })
                 .collect();
         }
-        Ok(level.into_iter().map(|l| l[0].0).collect())
+        // Truncation by zero bits has no low part, so its borrow is zero.
+        Ok(level.into_iter().map(|l| l.first().map_or(F255::ZERO, |pair| pair.0)).collect())
     }
     /// ⭐ EXACT TRUNCATION `⌊v / 2^k⌋` for each `(v, k, bound)` (`v < 2^bound`, `bound + MASK255 < 255`; `k ≥ bound` gives 0).
     pub fn trunc_many(&mut self, vs: &[(F255, u32, u32)]) -> NetResult<Vec<F255>> {
@@ -316,7 +338,7 @@ impl<C: Comm> Party<C> {
         for (j, i) in live.iter().enumerate() {
             let (v, k, _) = vs[*i];
             let v_mod = c_lo[j].sub(r_los[j]).add(borrow[j].mul(F255::pow2(k)));
-            out[*i] = v.sub(v_mod).mul(F255::pow2(k).inv());
+            out[*i] = v.sub(v_mod).mul(F255::inverse_pow2(k));
         }
         Ok(out)
     }

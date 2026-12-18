@@ -23,6 +23,7 @@
 /// ⭐ NETSIM — the daemon's relay and producer loops on a simulated clock over a Tor-latency wire with BOTH lanes:
 /// the production pull relay no other in-process mesh runs (DB-326). A discovery instrument, calibrated first.
 pub mod netsim;
+pub mod sim_mesh; // ⭐ THE RIG REPLACED (user 2026-12-08): every node in ONE process, served on the rig's own ports (net.py NET_BACKEND=sim)
 #[cfg(feature = "pins-harness")] pub mod mix_journey; // §BR-6 B6-c: the entry mix on the simulated mesh
 pub use crate::test_census::sim_coverage; // what the simulator touched — every route and wire kind, vs the tree's universes (user 2026-10-06)
 /// ⛔ THE SEAM CENSUS — does anything in PRODUCTION call this subsystem? The instrument the DA gap
@@ -37,7 +38,12 @@ pub mod e2e_claims;
 /// that forgot its setup, and on 2026-09-16 we read one as the other for three turns.
 pub mod real_node_journey;
 #[cfg(feature = "pins-harness")]
+pub mod zec_sim; // ⭐ ZEC-SIM: the simulated Zcash (zec-light's own API, RedPallas-checked custody payouts) instead of zebrad + zec-light
+pub mod sol_sim; // ⭐ SOL-SIM: the simulated Solana (Ed25519-checked System transfers, in process) instead of solana-test-validator
+pub mod eth_sim; // ⭐ ETH-SIM: the simulated Ethereum (the real EVM, in process) the native-coin tests run instead of anvil
 pub mod ui_layer2; // ⭐ R7 LAYER 2: the shipped wallet UI against a simulated mesh (the `ui-harness` binary)
+#[cfg(feature = "pins-harness")]
+pub mod xmr_holding_rpc; // the shipped wallet's own Monero programs (monero-wallet-rpc + monerod) over the simulated Monero
 /// ⭐⭐⭐ THE VALUE-CREATION CENSUS — every site that brings value into existence must answer AUTHORITY,
 /// AMOUNT and ONCE. The instrument §AT, §AV and §AX each got past on the day they landed.
 pub mod value_creation;
@@ -64,6 +70,7 @@ pub mod custody; // CUSTODY KEY SAFETY (user 2026-09-28): every secret a node ho
 pub use crate::test_census::vacuity;
 #[cfg(feature = "pins-harness")] pub mod seam;
 pub mod fuzz;
+pub mod swarm; // THE SEED SWARM on the simulated network: faults drawn from a seed, invariants after the heal (user 2026-11-29)
 
 /// The repo's `scratchpad/` (untracked: the pin ledger, known reds, the hole list). Found by walking up from the crate, so a
 /// git WORKTREE (whose own root has no scratchpad) reads the main checkout's — MEASURED 2026-10-06: the sweep run from a

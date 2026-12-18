@@ -94,6 +94,8 @@ pub struct VidState {
     pub finality: Option<u128>,
     pub custody: Option<(Vec<u8>, [u8; 32])>,
     pub kem_ek: Option<Vec<u8>>,
+    /// ⭐ RL1 — the seat's lock vote key, journaled with it so a rewound fold step puts back the key the step's delegation replaced.
+    pub vote_key: Option<(u64, Vec<u8>)>,
     pub slashed: bool,
     /// ⭐ G2b (lane a 2026-10-22) — THE VIEW AT A HEIGHT travels with the seat through the fold journal: the height each
     /// seat kind ACTIVATES for finality (its canonical landing height plus `FINALITY_SEAT_ACTIVATION_DELAY`; `0` for a
@@ -111,6 +113,9 @@ pub struct VidState {
     pub delegated: Option<u128>,
     /// ⭐ §BR-3 17.6 — the seat's own-weight yield words `(index last settled at — None once unseated, accrued)`.
     pub own_yield: Option<(Option<u128>, u64)>,
+    /// ⭐⭐ FIN-JAIL — the seat's participation (`ValidatorSet::note_carried_vote`), journaled with it so a rewound fold step puts
+    /// back the participation the step's carried votes recorded.
+    pub last_voted_epoch: Option<u64>,
 }
 
 /// ⭐ G2b (lane a 2026-10-22) — A SEAT THAT LEFT THE SET, kept for the heights it still weighs on. Ethereum's
@@ -128,6 +133,16 @@ pub struct DepartedSeat {
 /// ⭐ §BR-3 17.3/17.6 — one id's seat words as the snapshot and the sync bundle carry them: `(id, delegated, own-yield last
 /// index, own-yield accrued)`.
 pub type SeatWords = ([u8; 32], u128, Option<u128>, u64);
+
+/// The most bytes a registered vote key may hold (a `VotePk`: five parameter and eight root elements, a depth; postcard's varints).
+pub const VOTE_KEY_BYTES_MAX: usize = 128;
+
+/// One vote public key from its postcard bytes, exactly (no trailing bytes), or `None`.
+#[must_use]
+pub fn decode_vote_pk(b: &[u8]) -> Option<usdm_decider::vote_sig::VotePk> {
+    let (pk, rest): (usdm_decider::vote_sig::VotePk, &[u8]) = postcard::take_from_bytes(b).ok()?;
+    (rest.is_empty() && pk.depth >= 2 && pk.depth <= usdm_decider::vote_sig::MAX_DEPTH && pk.depth % 2 == 0).then_some(pk)
+}
 
 /// The bonded validator set. `id` is a validator's PQ public-key hash.
 #[derive(Clone)]
@@ -162,6 +177,9 @@ pub struct ValidatorSet {
     finality_active_from: HashMap<[u8; 32], u64>,
     departed_bond: HashMap<[u8; 32], DepartedSeat>,
     departed_finality: HashMap<[u8; 32], DepartedSeat>,
+    /// ⭐⭐ FIN-JAIL — each seat's highest epoch with a carried vote folded in time ([`Self::note_carried_vote`]). Bounded by the
+    /// ids the set holds (pruned with them on import). O1-FOOTPRINT-REVIEWED: one u64 a seat, a constant of the bonded set.
+    last_voted_epoch: HashMap<[u8; 32], u64>,
     /// Per-bonded-validator bridge-custody points (the reserve is their live key-aggregate). A validator without
     /// registered custody is in the finality/mint quorum but not the reserve aggregate (fail-closed, never faked).
     custody: HashMap<[u8; 32], BridgeCustody>,
@@ -171,13 +189,22 @@ pub struct ValidatorSet {
     /// DSYNC bundle and the snapshot already carry keeps its shape.
     /// O1-FOOTPRINT-REVIEWED: bounded by PEG_ATTEST_SEALED_MAX (one entry per bonded custodian, dropped on remove)
     kem_eks: HashMap<[u8; 32], Vec<u8>>,
+    /// ⭐ CERT-SETTLE-HASHSIG RL1 — each seat's LOCK VOTE KEY (`usdm_decider::vote_sig::VotePk`, postcard), registered from its signed
+    /// delegation (`Class::VoteKey`, `vote_key_tx`), its own key generated from its own secret; a lock signed as a round vote
+    /// (`vote_sig::RoundLock`) verifies against it. Journaled with the seat (`VidState::vote_key`), removed with it, carried whole by the
+    /// checkpoint and the sync bundle (`seated_vote_keys` / `import_vote_keys`), exactly as `kem_eks` is.
+    /// O1-FOOTPRINT-REVIEWED: one entry per seated id (≤ `VOTE_KEY_BYTES_MAX` each), dropped on remove; a constant of the bonded set.
+    vote_keys: HashMap<[u8; 32], (u64, Vec<u8>)>,
     total_bond: u128,
     /// Validators SLASHED for equivocation (double-signing finality votes). Their bond is FORFEITED
     /// (burned — never returned) and they can NEVER re-admit: a permanent, protocol-enforced penalty
     /// so a stake-based finality attack LOSES money, not merely fails. This is the economic teeth.
-    /// ⭐ A-F114: from the network upgrade an id leaves this set once it holds nothing else (`settled_slashed`, pruned at
-    /// the bond step): the forfeited bond stays burned, and only the SAME key could bond again, which a fresh key can do
-    /// anyway. Before the upgrade it is kept for ever (the census reads it as growth until then).
+    /// ⭐ A-F114: under the canon rules (`params::canon_live()`) an id leaves this set once it holds nothing else
+    /// (`settled_slashed`, pruned in `Node::bond_step_at_fold`, node/value.rs): the forfeited bond stays burned, and only the SAME key could bond again, which a fresh key can do
+    /// anyway. `params::CANON_LIVE` is a constant, so every production node prunes; only a test thread that turns the switch
+    /// off keeps every slashing.
+    /// O1-FOOTPRINT-REVIEWED: at most one entry per id that still holds a bond lock, a bond height or an unbonding entry
+    /// (the filter in `Node::bond_step_at_fold`), so it is bounded by the bonded set, never by every slashing ever.
     slashed: HashSet<[u8; 32]>,
     /// Total bond burned by slashing (these units leave the bonded weight forever; observability).
     slashed_bond_burned: u128,
@@ -214,8 +241,10 @@ impl ValidatorSet {
             finality_active_from: HashMap::new(),
             departed_bond: HashMap::new(),
             departed_finality: HashMap::new(),
+            last_voted_epoch: HashMap::new(),
             custody: HashMap::new(),
             kem_eks: HashMap::new(),
+            vote_keys: HashMap::new(),
             total_bond: 0,
             slashed: HashSet::new(),
             slashed_bond_burned: 0,
@@ -238,12 +267,67 @@ impl ValidatorSet {
     /// Register a bonded custodian's ML-KEM encapsulation key (from its signed seat header). Kept only for a
     /// CURRENTLY-bonded id; refused past `PEG_ATTEST_SEALED_MAX` custodians (a proposal seals to at most that
     /// many, so an ek nobody could ever be sealed to is not stored). Idempotent per id.
+    /// ⛔ A-F185: would [`Self::register_custody_kem`] keep `id`'s key? (It already holds one, or the table has room below
+    /// `PEG_ATTEST_SEALED_MAX`.) The SAT bond door asks this before a seat, so custody weight never seats with a key the table drops.
+    #[must_use]
+    pub fn custody_kem_has_room(&self, id: &[u8; 32]) -> bool {
+        self.custody_kem_has_room_with(id, &std::collections::HashSet::new())
+    }
+
+    /// [`Self::custody_kem_has_room`] when the ids in `also_seating` (decided earlier in the same bond step) seat first: each of them that
+    /// holds no key yet takes a slot before `id`.
+    #[must_use]
+    pub fn custody_kem_has_room_with(&self, id: &[u8; 32], also_seating: &std::collections::HashSet<[u8; 32]>) -> bool {
+        if self.kem_eks.contains_key(id) {
+            return true;
+        }
+        let taken = also_seating.iter().filter(|v| *v != id && !self.kem_eks.contains_key(*v)).count();
+        self.kem_eks.len().saturating_add(taken) < crate::peg_attest::PEG_ATTEST_SEALED_MAX
+    }
+
     pub fn register_custody_kem(&mut self, id: [u8; 32], kem_ek: Vec<u8>) {
         if self.is_seated(&id)
             && (self.kem_eks.contains_key(&id)
                 || self.kem_eks.len() < crate::peg_attest::PEG_ATTEST_SEALED_MAX)
         {
             self.kem_eks.insert(id, kem_ek);
+        }
+    }
+
+    /// ⭐ RL1 — register `id`'s lock vote key at generation `serial` (the bytes its signed delegation named), kept only for a seated id,
+    /// only when the bytes decode as one vote public key, and only above the serial it holds (a rotation replaces the key; an older
+    /// delegation re-carried never puts a retired key back; the same one again is a no-op).
+    pub fn register_vote_key(&mut self, id: [u8; 32], serial: u64, vote_pk: Vec<u8>) -> bool {
+        if !self.is_seated(&id) || vote_pk.len() > VOTE_KEY_BYTES_MAX || decode_vote_pk(&vote_pk).is_none() {
+            return false;
+        }
+        if self.vote_keys.get(&id).is_some_and(|(s, k)| *s > serial || (*s == serial && *k != vote_pk)) {
+            return false;
+        }
+        self.vote_keys.insert(id, (serial, vote_pk));
+        true
+    }
+
+    /// The lock vote key registered for `id`'s seat, decoded.
+    #[must_use]
+    pub fn vote_key_of(&self, id: &[u8; 32]) -> Option<usdm_decider::vote_sig::VotePk> {
+        self.vote_keys.get(id).and_then(|(_, b)| decode_vote_pk(b))
+    }
+
+    /// Every seated id's registered vote key (sorted by id): what the checkpoint and the sync bundle carry ([`Self::import_vote_keys`]).
+    #[must_use]
+    pub fn seated_vote_keys(&self) -> Vec<([u8; 32], u64, Vec<u8>)> {
+        let mut out: Vec<([u8; 32], u64, Vec<u8>)> =
+            self.vote_keys.iter().filter(|(id, _)| self.is_seated(id)).map(|(id, (s, k))| (*id, *s, k.clone())).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Restore the vote keys a checkpoint or bundle carried (clears first; only seated ids are kept).
+    pub fn import_vote_keys(&mut self, keys: Vec<([u8; 32], u64, Vec<u8>)>) {
+        self.vote_keys.clear();
+        for (id, s, k) in keys {
+            self.register_vote_key(id, s, k);
         }
     }
 
@@ -401,10 +485,129 @@ impl ValidatorSet {
     /// over `[active_from, active_until)`. A SLASHED id weighs NOTHING in the numerator at any height (Ethereum counts only
     /// unslashed attesting balance); its departed row still stands in the denominator until its exit matures.
     pub fn finality_weight_of_at(&self, id: &[u8; 32], h: u64) -> u128 {
-        if self.slashed.contains(id) {
+        // ⭐⭐ FIN-ROSTER-CARRIED piece 3: one roster an epoch — every level of epoch e is weighed at the epoch's first level, so a
+        // seat change takes effect at the next epoch and a level is judged once the fold stands at start(e) − D
+        let h = epoch_start(h);
+        if self.slashed.contains(id) || self.finality_jailed_at(id, h) {
             return 0;
         }
         self.weight_of_at_including_slashed(id, h)
+    }
+
+    /// ⭐⭐ SOLSTICE FIN-JAIL (docs/LIVE-FOLD-WEDGE-DEEP-AUDIT-20261125.md "FIN-JAIL, made deterministic") — note that `id`'s vote for
+    /// level `vote_h` was FOLDED at the fold step whose blue score is `step_blue`. It counts toward participation in its epoch k =
+    /// vote_h / E only when folded at or below `start(k + 2) − D` (E = [`FINALITY_JAIL_EPOCH_LEVELS`], D the seat activation delay):
+    /// a judge of any level of epoch k + 2 has its fold at ≥ start(k + 2) − D (`Node::vote_judgeable`), so every node judging it has
+    /// folded exactly these votes — one function of the chain, never of a fold's position. Monotone (the highest epoch). O(1).
+    pub fn note_carried_vote(&mut self, id: [u8; 32], vote_h: u64, step_blue: u64) {
+        let k = vote_h / FINALITY_JAIL_EPOCH_LEVELS;
+        let bound = (k + 2).saturating_mul(FINALITY_JAIL_EPOCH_LEVELS).saturating_sub(crate::params::FINALITY_SEAT_ACTIVATION_DELAY);
+        if step_blue <= bound && self.holds_id(&id) {
+            let e = self.last_voted_epoch.entry(id).or_insert(k);
+            *e = (*e).max(k);
+        }
+    }
+
+    /// ⭐⭐ FIN-JAIL — is `id` out of the finality roster at level `h`? Yes iff `h`'s epoch e ≥ 2, the seat was active before epoch
+    /// e − 2 began (a new seat is never jailed for an epoch it did not hold), and no vote of it for epoch e − 2 or later was folded in
+    /// time ([`Self::note_carried_vote`]). It re-enters by voting: two epochs after its next carried vote. So a dark seat holds
+    /// finality for at most two epochs and never longer (BORROWED: Cosmos downtime jailing — the chain's own missed-vote record;
+    /// Ethereum's inactivity leak — the stalled quorum's denominator shrinks to the participating weight). Never ALL the roster: when
+    /// every seat would be out, none is (no quorum exists either way, and a zero denominator must never finalize).
+    /// AI RESISTANT (b): code on chain-carried votes, the same on every node; a dark seat gains nothing and loses its weight's say.
+    /// SCALE: one map read a seat; constant in height. NAMED ASSUMPTION: a partition lasting two epochs lets each side jail the other;
+    /// on heal the heavier chain's final floor stands and the lighter side's finality heights re-read (the cash layer waited on neither).
+    pub fn finality_jailed_at(&self, id: &[u8; 32], h: u64) -> bool {
+        self.jailed_raw(id, h) && !self.roster_all_jailed(h)
+    }
+
+    /// Would every seat holding weight at `h` be out? Then none is. One pass over the set (O(seats)); `false` before epoch 2.
+    fn roster_all_jailed(&self, h: u64) -> bool {
+        if h / FINALITY_JAIL_EPOCH_LEVELS < 2 {
+            return false;
+        }
+        self.every_vid().iter().all(|v| self.weight_of_at_including_slashed(v, h) == 0 || self.jailed_raw(v, h))
+    }
+
+    fn holds_id(&self, id: &[u8; 32]) -> bool {
+        self.bonds.contains_key(id)
+            || self.finality_bonds.contains_key(id)
+            || self.departed_bond.contains_key(id)
+            || self.departed_finality.contains_key(id)
+    }
+
+    fn jailed_raw(&self, id: &[u8; 32], h: u64) -> bool {
+        let e = h / FINALITY_JAIL_EPOCH_LEVELS;
+        if e < 2 {
+            return false;
+        }
+        let need = e - 2;
+        let since = self.finality_active_from.get(id).copied().unwrap_or(0).max(self.bond_active_from.get(id).copied().unwrap_or(0));
+        if since >= need * FINALITY_JAIL_EPOCH_LEVELS {
+            return false;
+        }
+        self.last_voted_epoch.get(id).map_or(true, |k| *k < need)
+    }
+
+    /// ⭐⭐ FIN-ROSTER-CARRIED, piece 1 (docs/LIVE-FOLD-WEDGE-DEEP-AUDIT-20261125.md FIN-NEVER-STALLS) — THE ROSTER of finality epoch
+    /// `epoch`: every id with finality weight at the epoch's first level (seat kinds, departed rows, the jail applied), sorted by id,
+    /// with that weight. What the epoch's quorum is counted over; piece 2 has the previous epoch's last certificate sign its digest so
+    /// a node judges a level from the certificate chain, never from its fold. SCALE: O(seats), constant in height.
+    #[must_use]
+    pub fn roster_at(&self, epoch: u64) -> Vec<([u8; 32], u128)> {
+        let h = epoch.saturating_mul(FINALITY_JAIL_EPOCH_LEVELS);
+        self.every_vid().into_iter().map(|id| (id, self.finality_weight_of_at(&id, h))).filter(|(_, w)| *w > 0).collect()
+    }
+
+    /// ⭐⭐ FIN-COMMITTEE (design §9.25 / §9.25a) — THE LOCK COMMITTEE of tag shard `shard` in an epoch: the `c` members of `roster`
+    /// (that epoch's, [`Self::roster_at`]) with the lowest `blake3(seed ‖ shard ‖ id) / weight` — weighted rendezvous sampling without
+    /// replacement (BORROWED: HRW; Efraimidis–Spirakis), so a seat is drawn in proportion to its weight, each shard's committee is
+    /// independent, and every node holding the same roster and seed names the same members in the same order. `seed` is the epoch's
+    /// public randomness (the selected-chain block at epoch_start − D). Fewer than `c` seats: all of them. SCALE: O(roster · log) a
+    /// committee; its size is the constant `c` whatever the bonded set (more committees as shards grow, never a bigger one).
+    /// AI RESISTANT: (c) a threshold of keys over a fixed committee; the draw is (b) public arithmetic on chain values.
+    #[must_use]
+    pub fn lock_committee(roster: &[([u8; 32], u128)], seed: &[u8; 32], shard: u32, c: usize) -> Vec<([u8; 32], u128)> {
+        let mut keyed: Vec<(u128, [u8; 32], u128)> = roster
+            .iter()
+            .filter(|(_, w)| *w > 0)
+            .map(|(id, w)| {
+                let mut h = blake3::Hasher::new_derive_key("MUSD/fin-committee/v1");
+                h.update(seed);
+                h.update(&shard.to_le_bytes());
+                h.update(id);
+                let d = h.finalize();
+                let x = u128::from_le_bytes(d.as_bytes()[..16].try_into().unwrap_or([0u8; 16]));
+                (x / *w, *id, *w)
+            })
+            .collect();
+        keyed.sort();
+        keyed.into_iter().take(c).map(|(_, id, w)| (id, w)).collect()
+    }
+
+    /// The digest a certificate signs for a roster: `blake3-derive("MUSD/fin-roster/v1", epoch ‖ (id ‖ weight)…)`. PQ: blake3.
+    #[must_use]
+    pub fn roster_digest(epoch: u64, roster: &[([u8; 32], u128)]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("MUSD/fin-roster/v1");
+        h.update(&epoch.to_le_bytes());
+        for (id, w) in roster {
+            h.update(id);
+            h.update(&w.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// FIN-JAIL — the participation rows for the snapshot and the DSYNC bundle, sorted.
+    #[must_use]
+    pub fn voted_epochs(&self) -> Vec<([u8; 32], u64)> {
+        let mut v: Vec<([u8; 32], u64)> = self.last_voted_epoch.iter().map(|(k, e)| (*k, *e)).collect();
+        v.sort();
+        v
+    }
+
+    /// FIN-JAIL — the inverse of [`Self::voted_epochs`], kept only for ids the set still holds.
+    pub fn import_voted_epochs(&mut self, rows: Vec<([u8; 32], u64)>) {
+        self.last_voted_epoch = rows.into_iter().filter(|(id, _)| self.holds_id(id)).collect();
     }
 
     fn weight_of_at_including_slashed(&self, id: &[u8; 32], h: u64) -> u128 {
@@ -430,7 +633,13 @@ impl ValidatorSet {
     /// ⭐ G2b — the finality denominator for a vote at height `h`: every seat and departed row active at `h`, slashed
     /// included. O(seats + departed rows) per vote — bounded by the set, never by history.
     pub fn total_finality_weight_at(&self, h: u64) -> u128 {
-        self.every_vid().iter().fold(0u128, |a, id| a.saturating_add(self.weight_of_at_including_slashed(id, h)))
+        let h = epoch_start(h); // FIN-ROSTER-CARRIED piece 3: the epoch's one roster
+        // FIN-JAIL: a jailed seat leaves the denominator too (a slashed one stays: its exit matures as before); one roster pass
+        let all_out = self.roster_all_jailed(h);
+        self.every_vid()
+            .iter()
+            .filter(|id| all_out || self.slashed.contains(*id) || !self.jailed_raw(id, h))
+            .fold(0u128, |a, id| a.saturating_add(self.weight_of_at_including_slashed(id, h)))
     }
 
     /// ⭐ G2b — the activation heights and departed rows, deterministically sorted, for the snapshot and the DSYNC bundle
@@ -860,6 +1069,34 @@ impl ValidatorSet {
         self.custody_vaults().into_iter().find(|v| v.binary_search(id).is_ok())
     }
 
+    /// ⭐ A-F224 — THE MEMBERS OF VAULT INDEX `index`, sorted by id: a seated vault's (`custody_vaults()`, position = index),
+    /// or the FOUNDER-FREE TWIN of seated vault `k` (`custody_vaults::twin_parent`): `k`'s members without its heavy member
+    /// (`custody_vaults::heavy_member`), or all of `k`'s members while none is heavy — so a twin that is not live signs with
+    /// exactly its parent's quorum and folds back into it. `None` for an index that names no vault, and for the twin of an
+    /// empty vault. A pure function of the bonded set, as the seated cut is: every node that holds the validator set holds
+    /// the twins. CACHE-ONLY: nothing stored.
+    /// cons: one seated cut and one pass over at most `VAULT_MAX` bonds per call.
+    pub fn custody_vault_at(&self, index: u32) -> Option<Vec<[u8; 32]>> {
+        let Some(parent) = crate::custody_vaults::twin_parent(index) else {
+            return self.custody_vaults().into_iter().nth(usize::try_from(index).ok()?);
+        };
+        let members = self.custody_vaults().into_iter().nth(usize::try_from(parent).ok()?)?;
+        if members.is_empty() {
+            return None;
+        }
+        let bonds: Vec<u128> = members.iter().map(|m| self.bond_of(m)).collect();
+        Some(crate::custody_vaults::twin_members(&members, &bonds).map_or(members, |(twin, _)| twin))
+    }
+
+    /// ⭐ A-F224 — is the twin at index `index` LIVE: does its seated parent hold a member past a third of its bond? `false` for
+    /// a seated index and an index that names no twin.
+    pub fn custody_twin_live(&self, index: u32) -> bool {
+        let Some(parent) = crate::custody_vaults::twin_parent(index) else { return false };
+        let Some(members) = usize::try_from(parent).ok().and_then(|p| self.custody_vaults().into_iter().nth(p)) else { return false };
+        let bonds: Vec<u128> = members.iter().map(|m| self.bond_of(m)).collect();
+        crate::custody_vaults::heavy_member(&bonds).is_some()
+    }
+
     /// The index of the vault `id` sits in — `None` when `id` holds no custody seat.
     pub fn custody_vault_index_of(&self, id: &[u8; 32]) -> Option<u32> {
         if !self.is_bonded_custodian(id) {
@@ -1146,6 +1383,7 @@ impl ValidatorSet {
         self.custody.remove(id); // a departed/slashed validator leaves the reserve key-aggregate immediately
         // §BR-3 17.3: the delegated WORD stays (its notes still exist); the weight leaves the tally with `bonds` above
         self.kem_eks.remove(id); // …and is sealed to no more
+        self.vote_keys.remove(id); // RL1: its lock vote key votes no more
         let custody_from = self.bond_active_from.remove(id).unwrap_or(0);
         self.custody_seat.remove(id); // SAFE AT SCALE: its custody seat is free for the next bond (its own vault alone changes)
         let finality_from = self.finality_active_from.remove(id).unwrap_or(0);
@@ -1240,6 +1478,7 @@ impl ValidatorSet {
             finality: self.finality_bonds.get(id).copied(),
             custody: self.custody.get(id).map(|c| (c.secp33.clone(), c.ed32)),
             kem_ek: self.kem_eks.get(id).cloned(),
+            vote_key: self.vote_keys.get(id).cloned(),
             slashed: self.slashed.contains(id),
             bond_active_from: self.bond_active_from.get(id).copied(),
             finality_active_from: self.finality_active_from.get(id).copied(),
@@ -1248,11 +1487,20 @@ impl ValidatorSet {
             custody_seat: self.custody_seat.get(id).copied(),
             delegated: self.delegated.get(id).copied(),
             own_yield: self.own_yield.get(id).copied(),
+            last_voted_epoch: self.last_voted_epoch.get(id).copied(),
         }
     }
 
     /// ⭐ DB-274 P2 (§8.7) — put ONE validator back exactly as [`Self::vid_state`] read it; `total_bond` follows.
     pub fn set_vid_state(&mut self, id: [u8; 32], s: VidState) {
+        match s.last_voted_epoch {
+            Some(e) => {
+                self.last_voted_epoch.insert(id, e);
+            }
+            None => {
+                self.last_voted_epoch.remove(&id);
+            }
+        }
         if let Some(old) = self.bonds.remove(&id) {
             self.total_bond = self.total_bond.saturating_sub(old);
         }
@@ -1281,6 +1529,14 @@ impl ValidatorSet {
             }
             None => {
                 self.kem_eks.remove(&id);
+            }
+        }
+        match s.vote_key {
+            Some(k) => {
+                self.vote_keys.insert(id, k);
+            }
+            None => {
+                self.vote_keys.remove(&id);
             }
         }
         if s.slashed {
@@ -1357,8 +1613,8 @@ impl ValidatorSet {
     /// Every validator id this set holds anything for (bonded, custody, KEM key or slashed), sorted.
     /// ⭐ A-F114 — the slashed ids that hold NOTHING else: no seat, no bond or finality weight, no custody point or key,
     /// no departed row, no delegated word and no accrual. For such an id the slashed mark only bars the SAME key from
-    /// bonding again, which a fresh key does anyway; the bond it forfeited stays burned. Read by
-    /// `Node::prune_settled_slashed` (from the network upgrade) so the set holds only slashed ids still referenced
+    /// bonding again, which a fresh key does anyway; the bond it forfeited stays burned. Read by the bond step at the fold
+    /// (`Node::bond_step_at_fold`, node/value.rs, under `params::canon_live()`) so the set holds only slashed ids still referenced
     /// somewhere: bounded by the seats and rows the set itself holds, never by every slashing ever.
     #[must_use]
     pub fn settled_slashed(&self) -> Vec<[u8; 32]> {
@@ -1371,6 +1627,7 @@ impl ValidatorSet {
                     && s.finality.is_none()
                     && s.custody.is_none()
                     && s.kem_ek.is_none()
+                    && s.vote_key.is_none()
                     && s.departed_bond.is_none()
                     && s.departed_finality.is_none()
                     && s.custody_seat.is_none()
@@ -1397,6 +1654,7 @@ impl ValidatorSet {
             .chain(self.finality_bonds.keys())
             .chain(self.custody.keys())
             .chain(self.kem_eks.keys())
+            .chain(self.vote_keys.keys())
             .chain(self.slashed.iter())
             .chain(self.departed_bond.keys()) // G2b: a departed row is part of the view a fold step can move
             .chain(self.departed_finality.keys())
@@ -1545,11 +1803,27 @@ pub enum VoteRecord {
 /// the tally's footprint is `FINALITY_VOTE_RETENTION × validators` rows, never the chain's history.
 pub const FINALITY_VOTE_RETENTION: u64 = 4096;
 
+/// ⭐⭐ FIN-JAIL — the participation epoch, in blue-score levels. STRUCTURE, not a time: a vote for a level is cast once the level is
+/// `MERGEABLE_DEPTH` deep (`finality_vote_targets_for`), carried by a block, and folded within the activation delay D; a vote for an
+/// epoch's last level must fold before `start(k + 2) − D` to count ([`ValidatorSet::note_carried_vote`]). Derived: four carry paths
+/// (merge depth + D) — an honest vote for any level of epoch k has three spare carry paths before its bound.
+/// ⭐⭐ FIN-COMMITTEE — a lock committee's fixed size C (design §9.25): a lock needs ≥ 2/3 of its weight; SAFE AT SCALE, more
+/// committees as shards grow, never a bigger one.
+pub const FIN_COMMITTEE_C: usize = 64;
+
+/// ⭐⭐ FIN-ROSTER-CARRIED piece 3 — the first level of the finality epoch holding level `h`.
+#[must_use]
+pub const fn epoch_start(h: u64) -> u64 {
+    (h / FINALITY_JAIL_EPOCH_LEVELS) * FINALITY_JAIL_EPOCH_LEVELS
+}
+
+pub const FINALITY_JAIL_EPOCH_LEVELS: u64 = 4 * (crate::dag::MERGEABLE_DEPTH + crate::params::FINALITY_SEAT_ACTIVATION_DELAY);
+
 /// `MONEROUSD_FINALITY_TRACE=1` prints every finality vote cast and received (a diagnosis lane the
 /// real-node harness turns on; off by default — a vote a second per validator would be console noise).
 pub fn finality_trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MONEROUSD_FINALITY_TRACE").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| crate::penv::var("MONEROUSD_FINALITY_TRACE").map(|v| v == "1").unwrap_or(false))
 }
 
 /// Accumulates bonded-weight votes per block and advances the finalized height on ≥2/3. Enforces
@@ -2016,7 +2290,7 @@ pub fn parse_vote_key_file(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, bool)> {
 /// ⭐⭐ BOND-REDESIGN (lane speed5-b4, 2026-11-29; AGENTS.md §2 RELIABLE "no user action restarts a process") — THE IDENTITY
 /// GENERATION. A provision installs the new identity's files and moves this counter; every worker that signs with the identity
 /// (the voter, the payment-lock signer, the vote-key delegation, the seat re-sign) is owned by the one voter thread, which
-/// re-reads the key file when the counter moved and re-attaches them all (`LiveIdentity`). The key FILE stays the
+/// re-reads the key file when the counter moved and re-attaches them all (`lock_vote::attach_identity`). The key FILE stays the
 /// one source of truth; each worker's copy is a cache rebuilt from it. Before, a provision asked the process to EXIT and waited
 /// for its supervisor (launchd KeepAlive, the wallet's watchdog) to boot it onto the new key: a user's bond restarted the node,
 /// and the restart's own resume then had to work (MEASURED 2026-11-28, six bridge-proof reds of the custody bond, one at the
@@ -2030,30 +2304,6 @@ static IDENTITY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 #[must_use]
 pub fn identity_generation() -> u64 {
     IDENTITY_GEN.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// ⭐⭐ BOND-REDESIGN — this node's identity as its key file holds it, read at an identity generation: the voter thread (the one
-/// owner of every worker that signs with the identity) re-reads it when [`identity_generation`] moved (a provision installed a
-/// seed-derived identity), so the switch is live within one voter tick, with no exit. The key FILE is the one source of truth.
-pub struct LiveIdentity {
-    pub gen: u64,
-    pub pk: Vec<u8>,
-    pub sk: Vec<u8>,
-}
-
-impl LiveIdentity {
-    #[must_use]
-    pub fn current() -> Self {
-        let gen = identity_generation();
-        let (pk, sk) = load_or_create_node_vote_key();
-        Self { gen, pk, sk }
-    }
-
-    /// Has a provision installed another identity since this one was read?
-    #[must_use]
-    pub fn moved(&self) -> bool {
-        identity_generation() != self.gen
-    }
 }
 
 /// Was this node's identity provisioned from an operator's seed (not self-drawn)? Read from the key file itself, the one
@@ -2806,5 +3056,94 @@ mod tests {
             VoteRecord::Finalized
         );
         assert_eq!(fin2.finalized_height(), 9);
+    }
+
+    /// ⭐⭐ FIN-JAIL PIN — A DARK SEAT LEAVES THE ROSTER, A LIVE ONE KEEPS IT, AND THE ROSTER IS NEVER EMPTIED: seats A (weight 1) and B
+    /// (weight 2, over a third alone) from 0; A's votes are folded in time each epoch, B's never. Before epoch 2 nobody is out; from
+    /// epoch 2 B is out of the numerator and the denominator, so A alone holds a quorum; a vote folded too late counts nothing; a seat
+    /// that activated inside the window is never out; B's vote folded in time brings it back two epochs later; and when every seat
+    /// is dark none is out (no zero denominator).
+    #[test]
+    fn fin_jail_a_dark_seat_leaves_the_roster_and_a_live_one_keeps_it() {
+        let e = FINALITY_JAIL_EPOCH_LEVELS;
+        let d = crate::params::FINALITY_SEAT_ACTIVATION_DELAY;
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let mut set = ValidatorSet::new();
+        set.admit_finality(a, 1).expect("seat a");
+        set.admit_finality(b, 2).expect("seat b");
+        let in_time = |k: u64| (k + 2) * e - d; // the latest fold step at which a vote for epoch k still counts
+        for k in 0..4 {
+            set.note_carried_vote(a, k * e + 5, in_time(k));
+        }
+        let h1 = e + 3;
+        assert_eq!(set.total_finality_weight_at(h1), 3, "CALIBRATION: before epoch 2 the whole roster counts");
+        assert!(!crate::quorum_math::two_thirds_met(set.finality_weight_of_at(&a, h1), set.total_finality_weight_at(h1)), "CALIBRATION: A alone is no quorum while B counts");
+        let h = 2 * e + 3;
+        assert_eq!(set.finality_weight_of_at(&b, h), 0, "⛔ FIN-JAIL: a seat dark for a whole epoch kept its weight");
+        assert_eq!(set.total_finality_weight_at(h), 1, "⛔ FIN-JAIL: a dark seat stayed in the denominator");
+        assert!(crate::quorum_math::two_thirds_met(set.finality_weight_of_at(&a, h), set.total_finality_weight_at(h)), "⛔ FIN-JAIL: the live seat cannot finalize alone");
+        let mut late = set.clone();
+        late.note_carried_vote(b, 5, in_time(0) + 1);
+        assert_eq!(late.finality_weight_of_at(&b, h), 0, "⛔ FIN-JAIL: a vote folded past its bound counted");
+        set.admit_finality_active_from(c, 4, 2 * e).expect("seat c");
+        assert_eq!(set.finality_weight_of_at(&c, h), 4, "⛔ FIN-JAIL: a seat newer than the window was jailed");
+        set.note_carried_vote(b, 3 * e + 1, in_time(3));
+        assert_eq!(set.finality_weight_of_at(&b, 5 * e + 1), 2, "⛔ FIN-JAIL: a seat that voted again did not come back");
+        let mut dark = ValidatorSet::new();
+        dark.admit_finality(a, 1).expect("seat a");
+        dark.admit_finality(b, 2).expect("seat b");
+        assert_eq!(dark.total_finality_weight_at(h), 3, "⛔ FIN-JAIL: an all-dark roster was emptied");
+    }
+
+    /// ⭐⭐ FIN-ROSTER-CARRIED PIN (piece 1) — THE ROSTER IS THE JAILED VIEW AND ITS DIGEST BINDS IT: at epoch 2 the dark seat is not in
+    /// the roster and the live one is, with its weight; the digest moves with the epoch, a weight and a member.
+    #[test]
+    fn fin_roster_the_roster_is_the_jailed_view_and_its_digest_binds_it() {
+        let e = FINALITY_JAIL_EPOCH_LEVELS;
+        let d = crate::params::FINALITY_SEAT_ACTIVATION_DELAY;
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut set = ValidatorSet::new();
+        set.admit_finality(a, 1).expect("seat a");
+        set.admit_finality(b, 2).expect("seat b");
+        set.note_carried_vote(a, 5, 2 * e - d);
+        assert_eq!(set.roster_at(1), vec![(a, 1), (b, 2)], "CALIBRATION: before epoch 2 the whole roster");
+        assert_eq!(set.roster_at(2), vec![(a, 1)], "⛔ FIN-ROSTER: the roster is not the jailed view");
+        let r = set.roster_at(2);
+        let dg = ValidatorSet::roster_digest(2, &r);
+        assert_ne!(dg, ValidatorSet::roster_digest(3, &r), "⛔ the digest does not bind the epoch");
+        assert_ne!(dg, ValidatorSet::roster_digest(2, &[(a, 2)]), "⛔ the digest does not bind a weight");
+        assert_ne!(dg, ValidatorSet::roster_digest(2, &[(a, 1), (b, 2)]), "⛔ the digest does not bind a member");
+    }
+
+    /// ⭐⭐ FIN-COMMITTEE PIN — THE DRAW IS ONE FUNCTION OF THE ROSTER AND THE SEED, FIXED IN SIZE, AND WEIGHTED: 200 seats draw a
+    /// committee of exactly 64 distinct members, the same on a second call and in any input order; another shard or seed draws
+    /// another committee; a seat of 10x the weight is drawn far more often over many seeds; fewer seats than C draws them all.
+    #[test]
+    fn fin_committee_the_draw_is_one_function_fixed_in_size_and_weighted() {
+        let roster: Vec<([u8; 32], u128)> = (0..200u32).map(|i| {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            (id, if i == 7 { 10 } else { 1 })
+        }).collect();
+        let seed = [5u8; 32];
+        let c = ValidatorSet::lock_committee(&roster, &seed, 3, 64);
+        assert_eq!(c.len(), 64, "⛔ the committee is not its fixed size");
+        let ids: std::collections::BTreeSet<[u8; 32]> = c.iter().map(|(i, _)| *i).collect();
+        assert_eq!(ids.len(), 64, "⛔ a member was drawn twice");
+        let mut rev = roster.clone();
+        rev.reverse();
+        assert_eq!(ValidatorSet::lock_committee(&rev, &seed, 3, 64), c, "⛔ the draw depends on the input order");
+        assert_ne!(ValidatorSet::lock_committee(&roster, &seed, 4, 64), c, "⛔ two shards drew one committee");
+        assert_ne!(ValidatorSet::lock_committee(&roster, &[6u8; 32], 3, 64), c, "⛔ two seeds drew one committee");
+        let heavy = roster[7].0;
+        let light = roster[8].0;
+        let (mut nh, mut nl) = (0, 0);
+        for s in 0..200u8 {
+            let k = ValidatorSet::lock_committee(&roster, &[s; 32], 0, 16);
+            nh += usize::from(k.iter().any(|(i, _)| *i == heavy));
+            nl += usize::from(k.iter().any(|(i, _)| *i == light));
+        }
+        assert!(nh > 3 * nl.max(1), "⛔ a 10x seat was not drawn far more often ({nh} vs {nl} of 200)");
+        assert_eq!(ValidatorSet::lock_committee(&roster[..5], &seed, 0, 64).len(), 5, "⛔ a small roster did not draw every seat");
     }
 }

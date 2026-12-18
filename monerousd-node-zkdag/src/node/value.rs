@@ -723,12 +723,12 @@ impl Node {
     }
 
     /// §RF-3 — the member ring commit history, oldest first: what a checkpoint and a bundle carry.
-    pub(crate) fn member_ring_commits(&self) -> Vec<(u64, crate::hash::Hash32)> {
+    pub fn member_ring_commits(&self) -> Vec<(u64, crate::hash::Hash32)> {
         self.member_ring_commits.iter().copied().collect()
     }
 
     /// §RF-3 — whether `commit` is the member ring commit of a canonical fold step this node holds.
-    pub(crate) fn member_ring_commit_is_canonical(&self, commit: &crate::hash::Hash32) -> bool {
+    pub fn member_ring_commit_is_canonical(&self, commit: &crate::hash::Hash32) -> bool {
         self.member_ring_commits.iter().any(|(_, c)| c == commit)
     }
 
@@ -799,10 +799,39 @@ impl Node {
         b: &crate::block::BlockId,
         anchor_refused: &[crate::note_transition::SpendTuple],
         losers: &[[u8; 32]],
+        // the outputs the fold revoked (`decide_at_fold`'s `revoke`: every output of every LOSING item, by item)
+        revoked: &[[u8; 32]],
     ) -> u64 {
         let Some(body) = self.unfolded_blocks.iter().find(|x| x.id() == *b) else {
             return 0;
         };
+        // ⭐ SOLSTICE (ledger retirement, reader 3): under the switch a spend is a tree-form payment the block's ONE root proves,
+        // its fee a public of its spend gate; it paid once when it WON the fold. A payment lost exactly when its outputs were
+        // revoked (`revoke` holds every output of every losing item — by ITEM, never by tag: A-F22, a winner's tag can be a
+        // loser's too), and its outputs are its own. No ledger row and no record is read (the §BR-14 rogue-producer defence is
+        // the root's proof of every statement: a row no payment proves states nothing here).
+        if crate::canon_chain::canon_live() {
+            let mut sts = Vec::new();
+            for raw in &body.tx_bodies {
+                let Some(tx) = crate::chain_object::decode_exact::<crate::mempool::PqTx>(raw) else { continue };
+                if crate::spend_evidence::is_tree_form(&tx) {
+                    if let Some((_, st)) = crate::spend_evidence::tree_evidence_of(&tx) {
+                        sts.push(st);
+                    }
+                }
+            }
+            if sts.is_empty() || !crate::node::solstice_root_proves(body, &sts) {
+                return 0;
+            }
+            let gone: std::collections::HashSet<&[u8; 32]> = revoked.iter().collect();
+            let _ = (anchor_refused, losers);
+            // ⭐ SC5 (c′): shard 0's winners only — a shard j ≥ 1 payment's fee is credited where its span proof is adopted
+            return sts
+                .iter()
+                .filter(|st| !gone.contains(&crate::spend_frontier::leaf_to_cm_bytes(st.c0)))
+                .filter(|st| self.tag_shard(&crate::spend_frontier::leaf_to_cm_bytes(st.nf)) == 0)
+                .count() as u64;
+        }
         let Some(nt) = body.note_transition.as_ref() else {
             return 0;
         };
@@ -824,7 +853,7 @@ impl Node {
                 .iter()
                 .flat_map(|r| r.chunks(crate::cover::PQ_NOTE_BYTES).filter_map(|n| <[u8; 32]>::try_from(n.get(..32)?).ok()).collect::<Vec<_>>())
                 .collect();
-            match crate::member_transition::ledger_rows_as_spends(nt) {
+            match crate::member_transition::block_ledger_rows(body) { // ⭐ V3 WIDTH D5: every ledger's rows
                 Some(rows) => rows
                     .into_iter()
                     .filter(|r| {
@@ -866,15 +895,32 @@ impl Node {
         let Some(nt) = body.note_transition.as_ref() else {
             return nothing;
         };
-        let covered = crate::member_transition::spends_proven_on_block_with(
-            nt,
-            body.member_transition.as_ref(),
-            &body.header.output_notes_root,
-            &body.oli_tags,
-            Some(crate::member_transition::LedgerDoor::of_block(body)),
-            self.template_double(),
-            self.ledger_double(),
-        );
+        // ⭐ V3 WIDTH D5 (p3): a wide block's ledgers by the one dispatch (no member tuples under the switch: no anchor is published)
+        let custody = self.custody_by_position(body);
+        let covered = if crate::canon_chain::canon_live() && !body.solstice_ledgers.is_empty() {
+            crate::node::Node::block_ledgers_admit(
+                &body.header.output_notes_root,
+                nt,
+                &body.solstice_ledgers,
+                body.member_transition.as_ref(),
+                crate::node::ledger_door_of(body),
+                &body.oli_tags,
+                self.template_double(),
+                self.ledger_double(),
+                &custody, // ⭐ SC8 R4 + g3: the parts this node holds, by carried position
+            )
+            .map(|a| (a, Vec::new()))
+        } else {
+            crate::member_transition::spends_proven_on_block_with(
+                nt,
+                body.member_transition.as_ref(),
+                &body.header.output_notes_root,
+                &body.oli_tags,
+                Some(crate::node::ledger_door_of(body)),
+                self.template_double(),
+                self.ledger_double(),
+            )
+        };
         // §RF-3: a ledger block publishes no anchor — its member proof stands under the header's ring commit, which must
         // be a commit THIS chain's ring held (Zcash Sapling's anchor set). Not canonical in a complete history: every
         // row that STATES A SPEND is refused — told from a cover row by the record's own cover cells (§18, below); an
@@ -921,7 +967,7 @@ impl Node {
             let keeps = |cell: &[u8; 32], covers: &std::collections::HashSet<[u8; 32]>| {
                 covers.contains(cell) || objects.contains(cell)
             };
-            return match crate::member_transition::ledger_rows_as_spends(nt) {
+            return match crate::member_transition::block_ledger_rows(body) { // ⭐ V3 WIDTH D5: every ledger's rows
                 Some(rows) => AnchorVerdict::Decided(
                     rows.into_iter()
                         .filter(|r| {
@@ -972,6 +1018,13 @@ impl Node {
         ordinal: u64,
     ) -> AnchorVerdict {
         if body.tx_bodies.is_empty() {
+            return AnchorVerdict::Decided(Vec::new());
+        }
+        // ⭐ SOLSTICE (ledger retirement; NO CHAIN HALTS): under the switch every spend carries NO member leg and names the zero
+        // anchor sentinel this judge skips (`spend_evidence::spend_evidence_of`: "a member leg beside the wrapper is not a send
+        // of this form"; its membership is the absence wrapper the block root proves), so there is no anchor to judge — and
+        // waiting on the DA record (below) to tell rows apart would stall the fold on a payload for nothing (the M12 class).
+        if crate::canon_chain::canon_live() {
             return AnchorVerdict::Decided(Vec::new());
         }
         let Some((addr, reals)) = self.record_addr_for_block(b).and_then(|a| self.da_record_reals(a).map(|r| (a, r))) else {
@@ -1070,10 +1123,20 @@ impl Node {
         let touched = std::mem::take(&mut self.objects_vids_before);
         let Some(blue) = self.relay.dag().get(b).map(|n| n.blue_score) else {
             // a block the DAG no longer holds cannot name its position: the bond class moves nothing
+            // ⛔ A-F194 (lane o1, 2026-12-01): said, as the held-body branch below is. DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase.
+            eprintln!("[bond-apply] ⛔ a folded block the DAG no longer holds: its bond lane (seats, unbonds, evidence) was not read");
             return self.journal_objects_vids_alone(b, seq, ordinal, touched);
         };
         // A-F60: the step's place on the chain's own clock — what every time-meaning window here is judged against
         let tick = self.chain_tick_at(b);
+        // ⛔ A-F194 (lane o1, 2026-12-01): a fold step whose block is not among the held unfolded blocks applies NO bond lane, and
+        // said nothing. MEASURED why (seat, run 26, a25044885): both founding nodes published a seat, both seats' one-shot rights
+        // read spent, and each node applied ONE seat with no refusal line from the apply arm — so one seat's lane never reached it.
+        // Whether this branch is where it went is NOT CONFIRMED; this line decides it on the next run. DIGITAL-CASH-PRIVACY-
+        // REVIEWED: a fixed phrase and the step's public blue score; no id, key or amount.
+        if !self.unfolded_blocks.iter().any(|x| x.id() == *b) {
+            eprintln!("[bond-apply] ⛔ the folded block at blue {blue} is not held unfolded here: its bond lane (seats, unbonds, evidence) was not read");
+        }
         let body = self
             .unfolded_blocks
             .iter()
@@ -1389,7 +1452,7 @@ impl Node {
     /// carries none.
     /// CACHE-ONLY: a read of this node's own gathering slot to PUBLISH; the chain's copy is the object's.
     /// cons: none — the read the publish already made, at one site.
-    pub(crate) fn mint_legs_for_block(&self, slot_key: &[u8; 32]) -> Vec<([u8; 32], Vec<u8>)> {
+    pub fn mint_legs_for_block(&self, slot_key: &[u8; 32]) -> Vec<([u8; 32], Vec<u8>)> {
         self.peg_attest_pending
             .get(slot_key) // CHAIN-CARRIES-REVIEWED: read to PUBLISH the envelopes into the object
             .map(|s| s.proposal.sealed.clone())
@@ -1417,6 +1480,9 @@ impl Node {
         // ⭐ DB-273 §19 L1 — the credited note's OLI clue, so a seed-only restore finds it on any node. The object
         // carries it and `recipient` COMMITS to it (`peg::peg_in_recipient`), so the quorum signed the owner.
         owner_clue: &[u8],
+        // ⭐⭐ MINT-CLAIM (A-F216): the mint's slot tag (the requester's device-slot claim, or a random canonical digest); the
+        // object carries it as an own one-time tag and `recipient` commits to it (v3)
+        slot_tag: [u8; 32],
         // The proposal instance the quorum signed over (`peg_in_confidential_msg` v2); rides the object.
         proposal_nonce: [u8; 32],
         // ⭐ §BR-4 B4-2: a debt unit's half — the mint publishes as a `Class::UnitOpen` wrapping this peg-in
@@ -1428,7 +1494,8 @@ impl Node {
         // same way (`peg_in_tx::decode` refuses the object too, on every node).
         if owner_clue.is_empty()
             || owner_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX
-            || crate::peg::peg_in_recipient(&deposit_id, owner_clue) != recipient
+            || !crate::peg::mint_slot_tag_is_canonical(&slot_tag)
+            || crate::peg::peg_in_recipient(&deposit_id, owner_clue, &slot_tag) != recipient
         {
             return crate::peg::PegOutcome::BadRequest;
         }
@@ -1547,6 +1614,7 @@ impl Node {
                 new_minted_commit,
                 delta_commit,
                 proposal_nonce,
+                slot_tag,
             };
             let mut carried_notes = note_payload.to_vec();
             let blob = match unit {
@@ -1605,7 +1673,7 @@ impl Node {
                 }
                 stamp = stamp.wrapping_add(1);
             };
-            let mut tx = crate::mempool::PqTx {
+            let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
                 clock_ms: 0,
                 id,
                 blob: blob.clone(),
@@ -1628,6 +1696,7 @@ impl Node {
                 spend_or_decoy: Vec::new(),
                 member_carrier: Vec::new(),
                 member_tuple: Vec::new(),
+                pair_notes: Vec::new(),
             };
             if !self.lay_object_lane(&mut tx) {
                 return crate::peg::PegOutcome::BadRequest;
@@ -1675,6 +1744,8 @@ impl Node {
         change_note: &[u8],
         // ⭐ DB-273 §19 L1 — the change note's OLI clue (empty when there is no change note).
         owner_clue: &[u8],
+        // ⭐ PERFECT-CHAIN B4: the epoch the burn STATES (its carrier binds the note's tag for it)
+        tag_epoch: u64,
     ) -> crate::peg::PegOutcome {
         // The checks below mutate nothing; the framed PegOut object goes through `ingest_tx` — that IS
         // the publication — and `apply_peg_out_attested` is the block-driven apply half.
@@ -1708,6 +1779,7 @@ impl Node {
             &self.validators,
             verifier,
             attestors,
+            tag_epoch,
         );
         if let crate::peg::PegOutcome::ConfidentialPublished = outcome {
             // ⭐⭐⭐ §CS-b — THE SECOND PEG-OUT DOOR, AND IT NEEDED THE SAME FIX AS THE FIRST.
@@ -1730,6 +1802,7 @@ impl Node {
                 leaf_commit,
                 change_owner,
                 change_cm,
+                tag_epoch: tag_epoch,
             };
             // ⭐ DB-273 §19.3 L2: the change note's clue rides the OBJECT, under the quorum's v4 statement (`change_owner`),
             // and every node stages its OLI record from the object (`chain_object::object_owner_clue_records`) — so the
@@ -1769,7 +1842,7 @@ impl Node {
             // ⭐ A BURN IS A SPEND: it carries the same lane evidence every spend carries (Z1).
             let (nullifier_witnesses, nullifier_absence) =
                 self.spend_lane_evidence(&padded.iter().map(|h| *h.as_bytes()).collect::<Vec<_>>());
-            let tx = crate::mempool::PqTx {
+            let tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
                 clock_ms: 0,
                 id,
                 blob: blob.clone(),
@@ -1790,6 +1863,7 @@ impl Node {
                 spend_or_decoy: Vec::new(),
                 member_carrier: Vec::new(),
                 member_tuple: Vec::new(),
+                pair_notes: Vec::new(),
             };
             if let Err(e) = self.pool_wallet_publication(tx) {
                 eprintln!("[peg-out] ⛔ the peg-out object was REFUSED at this node's own pool door: {e:?}");
@@ -2288,7 +2362,7 @@ impl Node {
 
     /// LIQUIDATION §10 — this custodian's opening of PSM `asset_id`'s pool words, or `None` when it does not open the
     /// chain's CURRENT words (stale after a jump or a restart; it may not build against them).
-    pub(crate) fn pool_opening_now(&self, asset_id: u32) -> Option<PoolOpening> {
+    pub fn pool_opening_now(&self, asset_id: u32) -> Option<PoolOpening> {
         let words = self.peg.pool_words(asset_id);
         let o = match self.pool_openings.get(&asset_id) {
             Some(o) => *o,
@@ -2388,6 +2462,7 @@ impl Node {
                 relay_after_ms: 0,
                 seen_ids: req.sealed.iter().map(|(id, _)| *id).take(crate::peg_attest::PEG_SEEN_IDS_MAX).collect(),
                 own_secret: None,
+                own_vault: None,
             },
         );
         true
@@ -2396,23 +2471,63 @@ impl Node {
     /// ⭐ A-F78 — THE ONE ANSWER to "which custodians is this request sealed to now": a bridge deposit (native or a coin ledger)
     /// to the members of the vault its reserve address belongs to (none when the address is no vault's: nothing to seal), any
     /// other request to every bonded custodian. The request doors and the re-seal (`peg_requests_due_for_broadcast`) read it.
+    /// `issued`: the vault the deposit's address was cut under, as the request named it (`request_vault`).
     #[must_use]
-    pub fn request_seal_set(&self, kind: u8, asset_id: u32, s: &crate::peg_attest::RequestSecret) -> Vec<([u8; 32], Vec<u8>)> {
+    pub fn request_seal_set(&self, kind: u8, asset_id: u32, s: &crate::peg_attest::RequestSecret, issued: Option<u32>) -> Vec<([u8; 32], Vec<u8>)> {
         use crate::peg_attest::{PEG_REQUEST_IN, PEG_REQUEST_WRAPPED};
         let vaulted = kind == PEG_REQUEST_IN || (kind == PEG_REQUEST_WRAPPED && crate::peg::PegLedger::is_coin_ledger(asset_id));
         if !vaulted {
             return self.validators.bonded_custodian_eks();
         }
-        self.vault_of_reserve_address(&s.address, &s.d_blind, s.sweep.as_ref().map(|a| &a.depositor_x))
+        self.request_vault(&s.address, &s.d_blind, s.sweep.as_ref().map(|a| &a.depositor_x), issued)
             .map(|v| self.custodian_eks_of_vault(v))
             .unwrap_or_default()
     }
 
+    /// ⛔ A-F353 — THE VAULT A DEPOSIT'S REQUEST IS SEALED TO, the one answer both request doors and the re-seal read: the vault whose
+    /// keys this node re-derives the address under ([`Self::vault_of_reserve_address`]); or, where this node cannot judge the address
+    /// ([`Self::judges_kind_in`]: a Zcash address of a vault whose view seed it does not hold), the vault the address was ISSUED under
+    /// (`issued`: the vault the custodians who cut it named, kept by the wallet with the deposit and sent with every request), or, for a
+    /// request that names none, the vault the blind routes the kind to now ([`Self::deposit_vault_for_kind`]). Those members each
+    /// re-derive the address before they attest (DB-123 stays theirs: `reserve_address_is_ours`), so a request naming any other vault
+    /// gathers nothing. A vault the chain does not seat is refused.
+    /// Before, a ZEC buy on a node outside the vault was refused at its own door (`RESERVE_ADDRESS_NOT_OURS`); then (7c844fc02) it went
+    /// to the vault the blind routes to NOW, so a change of the vault count or a twin's turn between issuance and mint sealed a paid
+    /// purchase to members who cannot derive its address (Codex REVIEW 875b77e0f4f47144). A node that judges the issued vault still
+    /// refuses an address that vault does not derive.
+    /// CACHE-ONLY: a pure re-derivation from the chain's key records and this node's own seeds; it decides only who is ASKED.
+    #[must_use]
+    pub fn request_vault(&self, address: &str, d_blind: &crate::spend_frontier::Digest4, depositor_x: Option<&[u8; 32]>, issued: Option<u32>) -> Option<u32> {
+        self.vault_of_reserve_address(address, d_blind, depositor_x).or_else(|| {
+            let kind = crate::bridge_assets::by_address(address).address_kind;
+            let vault = issued.unwrap_or_else(|| self.deposit_vault_for_kind(&crate::spend_frontier::digest_to_lane_bytes(d_blind), kind));
+            (self.custody_vault_members(vault).is_some() && !self.judges_kind_in(vault, kind)).then_some(vault)
+        })
+    }
+
+    /// ⛔ A-F353 — CAN THIS NODE JUDGE a deposit address of `kind` in vault `vault` (`reserve_address_is_vaults` answers, rather than
+    /// failing for want of a key)? Every kind but Zcash derives from the chain's public key records, on any node. A Zcash address
+    /// needs the vault's view seed (`frost_lane::view_seed`) for one of its mintable key rows, which only that vault's members hold.
+    /// Keyed by the coin table's kind, so a new kind does not compile until it answers here.
+    /// CACHE-ONLY: a read of the chain's key rows and this node's own seeds.
+    #[must_use]
+    pub fn judges_kind_in(&self, vault: u32, kind: crate::bridge_assets::AddressKind) -> bool {
+        use crate::bridge_assets::AddressKind;
+        match kind {
+            AddressKind::NativeRest | AddressKind::Monero | AddressKind::Ethereum | AddressKind::Solana => true,
+            AddressKind::Zcash => self.vault_keys_mintable(vault).is_some_and(|keys| {
+                keys.iter().any(|k| crate::frost_lane::view_seed(vault, k.since_tick, crate::peg::COIN_ZEC_ASSET_ID).is_some())
+            }),
+        }
+    }
+
     /// ⭐ A-F78 — keep this node's OWN wallet's secret beside its own request (`PegRequestSlot::own_secret`), so the re-gossip
     /// tick can seal the same request to a custodian that joined since. Called by the request doors right after they publish.
-    pub fn peg_request_own_secret(&mut self, key: &[u8; 32], secret: crate::peg_attest::RequestSecret) {
+    /// ⛔ A-F353: with the vault the door sealed it to (`own_vault`), so the re-seal asks that vault's members however the routing moves.
+    pub fn peg_request_own_secret(&mut self, key: &[u8; 32], secret: crate::peg_attest::RequestSecret, vault: Option<u32>) {
         if let Some(s) = self.peg_requests.get_mut(key).filter(|s| s.own) {
             s.own_secret = Some(secret);
+            s.own_vault = vault;
         }
     }
 
@@ -2426,6 +2541,47 @@ impl Node {
     #[must_use]
     pub fn peg_request_slot(&self, key: &[u8; 32]) -> Option<&crate::peg_attest::PegRequestSlot> {
         self.peg_requests.get(key)
+    }
+
+    /// ⭐ A-F244 — THE ONE MAP from a request slot to the deposit id its proposal, attestations, publish and settlement are
+    /// keyed by: the slot's own id, except a reclaim's (public id `reclaim_request_id(D, s)`), which acts under its deposit `D`
+    /// once this node holds its secret (its own wallet's, or its custodian envelope's). A node holding no secret only relays
+    /// the request and keys nothing else by it.
+    #[must_use]
+    pub fn request_lane_id(s: &crate::peg_attest::PegRequestSlot) -> [u8; 32] {
+        if s.kind != crate::peg_attest::PEG_REQUEST_IN {
+            return s.id;
+        }
+        s.secret
+            .as_ref()
+            .or(s.own_secret.as_ref())
+            .filter(|sec| sec.refund.is_some())
+            .and_then(|sec| crate::peg_attest::request_deposit_id(&s.id, &crate::peg::deposit_id_for_reserve_address(&sec.address), sec))
+            .unwrap_or(s.id)
+    }
+
+    /// ⭐ A-F244 — is the slot a RECLAIM of deposit `did`: a peg-in request travelling under another id that maps to `did` by its
+    /// sealed way back (`request_lane_id`)? Only the depositor's seed secret makes that map, so a slot that answers yes is the
+    /// depositor's own ask. A settled (`done`) slot is no longer one.
+    #[must_use]
+    pub fn slot_reclaims(s: &crate::peg_attest::PegRequestSlot, did: &[u8; 32]) -> bool {
+        !s.done && s.kind == crate::peg_attest::PEG_REQUEST_IN && s.id != *did && Self::request_lane_id(s) == *did
+    }
+
+    /// ⭐ A-F244 — does this node hold the depositor's reclaim of deposit `did`? Read by the custodian before it proposes or signs
+    /// that deposit's MINT: the person's ask for the deposit back wins every race it can (the chain applies one of the two).
+    /// CACHE-ONLY: the request slots are this node's relay cache; it decides only what this custodian proposes or signs, never
+    /// what the chain applies (`PegLedger`'s set allows one apply per deposit). SCALE: O(PEG_ATTEST_PENDING_MAX) slots, two
+    /// hashes each.
+    #[must_use]
+    pub fn reclaim_held_for(&self, did: &[u8; 32]) -> bool {
+        self.peg_requests.values().any(|s| Self::slot_reclaims(s, did))
+    }
+
+    /// The deposit id the request at `key` acts under (`request_lane_id`); `key` itself when no slot is held.
+    #[must_use]
+    pub fn request_lane_key(&self, key: &[u8; 32]) -> [u8; 32] {
+        self.peg_requests.get(key).map_or(*key, Self::request_lane_id)
     }
 
     /// Has the CHAIN settled this request (applied from a block on this node)? Chain state, never a slot.
@@ -2445,10 +2601,11 @@ impl Node {
     /// The requester's own requests due for re-gossip (every PEG_REQUEST_REBROADCAST_MS until the chain
     /// settles them); settled slots are forgotten here. Returns the wires to queue.
     pub fn peg_requests_due_for_broadcast(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        // ⭐ A-F244: a reclaim's slot sits under its own id `R`; it is settled when its deposit `D` applied (`request_lane_id`)
         let settled: Vec<[u8; 32]> = self
             .peg_requests
             .iter()
-            .filter(|(_, s)| self.peg_request_settled(s.kind, s.asset_id, &s.id))
+            .filter(|(_, s)| self.peg_request_settled(s.kind, s.asset_id, &Self::request_lane_id(s)))
             .map(|(k, _)| *k)
             .collect();
         for k in settled {
@@ -2468,7 +2625,7 @@ impl Node {
             .filter(|(_, s)| s.own && !s.done)
             .filter_map(|(k, s)| {
                 let (held, secret) = (s.request.as_ref()?, s.own_secret.as_ref()?);
-                let set = self.request_seal_set(held.kind, held.asset_id, secret);
+                let set = self.request_seal_set(held.kind, held.asset_id, secret, s.own_vault);
                 let ids: Vec<[u8; 32]> = set.iter().map(|(id, _)| *id).collect();
                 if ids.is_empty() || crate::peg_attest::covers(Some(held), &ids) {
                     return None;
@@ -2556,12 +2713,8 @@ impl Node {
                 }
                 // DB-80b: the request's note opens to the committed delta in the named asset
                 if let Some(cm) = crate::spend_frontier::note_cm_of(&req.note_payload) {
-                    if !usdm_decider::whir_rec_block::verify_asset_mint_validity_committed_bytes(
-                        &req.carrier,
-                        cm,
-                        usdm_decider::whir_rec_block::wrapped_asset_tag_u32(req.asset_id),
-                        req.delta_commit,
-                    ) {
+                    // ⭐⭐ NW1-KIND-a: the one verify (a coin's mint lays an order leaf, `peg::mint_kind_of`)
+                    if !crate::peg::verify_wrapped_mint(&req.carrier, cm, req.asset_id, req.delta_commit) {
                         return Err("MINT_CARRIER");
                     }
                 }
@@ -2599,11 +2752,19 @@ impl Node {
                 let Some(binder) = crate::spend_frontier::cm_bytes_to_root(&req.id) else {
                     return Err("NULLIFIER");
                 };
-                let Some(Some(lc)) = self.check_bond_membership(
-                    Some((&req.membership_carrier, &req.membership_tip, req.leaf_commit, binder)),
-                    crate::respend::MemberDoor::Admit,
-                ) else {
-                    return Err("MEMBERSHIP");
+                // ⛔ NAMES-CANON-PEG (2026-11-27): under the constant chain intake signs nothing and the burned note's wrapper may
+                // still be on its way, so the request is taken in and its leg is VERIFIED by the doors that execute it
+                // (`execute_stake` → `Node::canon_leg_holds`); before the switch, the member leg as ever
+                let lc = if crate::params::canon_live() {
+                    req.leaf_commit
+                } else {
+                    let Some(Some(lc)) = self.check_bond_membership(
+                        Some((&req.membership_carrier, &req.membership_tip, req.leaf_commit, binder)),
+                        crate::respend::MemberDoor::Admit,
+                    ) else {
+                        return Err("MEMBERSHIP");
+                    };
+                    lc
                 };
                 let Some(stmt) = crate::stake_tx::statement(&h) else {
                     return Err("STAKE_FIELDS");
@@ -2644,18 +2805,26 @@ impl Node {
         let Some(binder) = crate::spend_frontier::cm_bytes_to_root(&req.id) else {
             return Err("NULLIFIER");
         };
-        let Some(Some(lc)) = self.check_bond_membership(Some((
-            &req.membership_carrier,
-            &req.membership_tip,
-            req.leaf_commit,
-            binder,
-        )), crate::respend::MemberDoor::Admit) else {
-            return Err("MEMBERSHIP");
+        // ⛔ NAMES-CANON-PEG (2026-11-27): under the constant chain intake signs nothing; the cash-out's proposal and attestation
+        // VERIFY the burned note's leg by its held wrapper before any custodian signs (`Node::canon_leg_holds`)
+        let lc = if crate::params::canon_live() {
+            let _ = binder;
+            req.leaf_commit
+        } else {
+            let Some(Some(lc)) = self.check_bond_membership(Some((
+                &req.membership_carrier,
+                &req.membership_tip,
+                req.leaf_commit,
+                binder,
+            )), crate::respend::MemberDoor::Admit) else {
+                return Err("MEMBERSHIP");
+            };
+            lc
         };
         let Some(nf_limbs) = crate::spend_frontier::cm_bytes_to_root(&req.id) else {
             return Err("NULLIFIER");
         };
-        if !crate::peg_out_tx::burn_carrier_verifies(req.asset_id, &req.carrier, req.out0_cm, req.out1_cm, nf_limbs, lc, crate::peg::peg_out_burn_commit(burn_amount, leg_blind)) {
+        if !crate::peg_out_tx::burn_carrier_verifies(req.asset_id, &req.carrier, req.out0_cm, req.out1_cm, nf_limbs, lc, crate::peg::peg_out_burn_commit(burn_amount, leg_blind), req.tag_epoch) {
             return Err("BURN_CARRIER");
         }
         Ok(())
@@ -2724,10 +2893,13 @@ impl Node {
             .collect();
         let mut due = Vec::new();
         for key in keys {
+            // ⭐ A-F244: `id` and `lane` are what the proposal, its attestations and its publish are keyed by — the slot's own id
+            // and key, or a reclaim's deposit `D` (`request_lane_id`)
             let (kind, asset_id, id) = match self.peg_requests.get(&key) {
-                Some(s) => (s.kind, s.asset_id, s.id),
+                Some(s) => (s.kind, s.asset_id, Self::request_lane_id(s)),
                 None => continue,
             };
+            let lane = if kind == PEG_REQUEST_IN { id } else { key };
             if self.peg_request_settled(kind, asset_id, &id) {
                 if let Some(s) = self.peg_requests.get_mut(&key) {
                     s.done = true;
@@ -2768,7 +2940,7 @@ impl Node {
                     .map(|s| s.attestations.iter().map(|a| pubkey_id(&a.pubkey)).collect()),
                 _ => self
                     .peg_attest_pending
-                    .get(&key) // CHAIN-CARRIES-REVIEWED: same — the lane's own authored mint slot
+                    .get(&lane) // CHAIN-CARRIES-REVIEWED: same — the lane's own authored mint slot
                     .filter(|s| s.authored)
                     .map(|s| s.attestations.iter().map(|a| pubkey_id(&a.pubkey)).collect()),
             };
@@ -2786,7 +2958,7 @@ impl Node {
             let alone = kind == PEG_REQUEST_IN
                 && self
                     .peg_attest_pending
-                    .get(&key) // CHAIN-CARRIES-REVIEWED: the lane's own authored slot, read to count signers only
+                    .get(&lane) // CHAIN-CARRIES-REVIEWED: the lane's own authored slot, read to count signers only
                     .is_some_and(|s| !s.proposal.sealed.is_empty() && s.proposal.sealed.iter().all(|(id, _)| own.binary_search(id).is_ok()));
             if !crate::peg::PegLedger::signer_ids_suffice(&self.validators, self.vault_here(), alone, kind == PEG_REQUEST_OUT, &ids) {
                 continue;
@@ -2898,7 +3070,7 @@ impl Node {
     /// `(Refused, None)` for a missing bind or a malformed endpoint.
     /// §19 — the ASSET-SPEND door's membership verdict: the member leg (carrier + tuple) judged by the one shared
     /// dispatcher (`bond_membership_verdict`, which reads the tuple's width); the one-step bind never reaches it.
-    pub(crate) fn asset_member_leg_verdict(
+    pub fn asset_member_leg_verdict(
         &self,
         carrier: &[u8],
         tuple: &[u8],
@@ -2921,7 +3093,7 @@ impl Node {
     /// MEASURED: the sat-bond door's tuple branch with the node's own leg → the satoshi/auto-bond pins of this landing.
     /// MUST-STAY-GREEN: `db223_*`, `member_witness` pins (the book is unchanged); the asset door's leg branch.
     /// cons: one 256-leaf book build + the stream replay per auto-bond (bonds are rare: one per validator per epoch).
-    pub(crate) fn own_member_leg(
+    pub fn own_member_leg(
         &self,
         cm: &[u8; 32],
         binder: crate::spend_frontier::Digest4,
@@ -3048,7 +3220,7 @@ impl Node {
 
     /// DB-449: does this node's anchor ring hold the anchor `tx`'s member tuple names? (`false` for a tuple that does not
     /// decode.) The cheap test before a spend that waited for its anchor is judged again, whole.
-    pub(crate) fn member_anchor_held(&self, tx: &PqTx) -> bool {
+    pub fn member_anchor_held(&self, tx: &PqTx) -> bool {
         crate::member_transition::read_tuple(&tx.member_tuple)
             .is_some_and(|t| self.spine_recent_roots.iter().any(|(_, r)| *r == t.anchor))
     }
@@ -3056,7 +3228,68 @@ impl Node {
     /// The member-path gate's three outcomes (DB-449): the anchor check runs before the carrier's verify, so an anchor this
     /// node does not hold is told apart from a carrier that fails — the block door's `AnchorVerdict::Wait` / `Decided` split
     /// at the tx door.
+    /// ⭐⭐ SOLSTICE SC11 — the wrapper verdict of a payment HELD ONLY IN TREE FORM under a verified bundle root (`adopt_bundle`
+    /// under the switch, `admit_tree_member`): every check of [`Self::member_carrier_verdict`] but the wrapper's proof, which the
+    /// root verified in circuit — no member leg, one wrapper (its proof bytes stripped), its end held, and the window door
+    /// without the proof (`canon_absence_window_refusal`: the epoch join, the end, strict landing, the window root and the
+    /// window's tags), exactly as the block door judges a root-proven spend. AI RESISTANT: (a) — the root and the window.
+    pub fn tree_member_verdict(&self, tx: &PqTx) -> MemberGate {
+        if !crate::canon_chain::canon_live() || !crate::spend_evidence::is_tree_form(tx) || !tx.member_carrier.is_empty() || !tx.member_tuple.is_empty() {
+            return MemberGate::Refuse;
+        }
+        let Some(t) = Self::spend_tuple_of(tx) else { return MemberGate::Refuse };
+        // ⭐⭐ SAT-PRIV step 4: the payment's two legs (`canon_payment_legs`: one end, one window root, `P(lc_a, lc_b) == lc`)
+        let Some(legs) = crate::canon_chain::canon_payment_legs(tx) else { return MemberGate::Refuse };
+        let w = &legs[0].2;
+        if self.canon_recent.ordinal_of_end(&w.end).is_none() {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: the ring's public record-index span only; the end itself is never printed.
+            eprintln!(
+                "[admit] a tree member's chain end is not a record end this node's window holds (the window holds records {}..{}): it waits for a re-read",
+                self.canon_recent.oldest().unwrap_or(0),
+                self.canon_recent.next_index()
+            );
+            return MemberGate::AnchorNotHeld;
+        }
+        // each leg's tag by the window door without the proof (the root verified both wrappers in the leaf)
+        for (tag, _lc, wl) in &legs {
+            if let Some(why) = self.canon_absence_window_refusal(tag, t.tag_epoch, wl) {
+                eprintln!("[admit] ⛔ REFUSE a tree member: {why}");
+                return MemberGate::Refuse;
+            }
+        }
+        MemberGate::Pass
+    }
+
+    /// ⛔⛔ A-F283 (lane speed5-tests, 2026-12-09) — does THIS NODE'S STATE refuse the pooled payment `id` (`tx`, or the full carriers
+    /// it holds for it) at the gate its block's ledger lays it by? The same deciders the lay reads (`node.rs` `lay_note_transition`:
+    /// [`Self::tree_member_verdict`] for a tree-form payment, else [`Self::member_carrier_gather`]), read WITHOUT the proof verifies
+    /// the gather leaves owed: a decided refusal, or a leg whose window the node refuses. An end the window does not hold yet
+    /// (`AnchorNotHeld`) is not a refusal: a re-read can make it hold. MEASURED why (netsim ui-live-pos-charge 45aef3870): a tap's
+    /// spend accepted at the pool door later stated a newest record end the node's ring no longer held; the selection kept it
+    /// (it never asked the window), the lay refused it, the padded part fell one short and the whole template was dropped
+    /// (UNTIED-DROP) with the spend kept pooled — about 150 templates in a row, 2 blocks where 53 had been laid. cons: the
+    /// window reads of one gather per pooled real spend a template (the lay makes the same reads for what it keeps).
+    pub(crate) fn pooled_window_refused(&self, id: &Hash32, tx: &PqTx) -> bool {
+        let carriers = self.agg_held.get(id).map_or(tx, |h| &h.full);
+        if crate::spend_evidence::is_tree_form(carriers) {
+            return self.tree_member_verdict(carriers) == MemberGate::Refuse;
+        }
+        match self.member_carrier_gather(carriers) {
+            MemberGather::Decided(g) => g == MemberGate::Refuse,
+            MemberGather::Legs(gathers) => gathers.iter().any(|g| matches!(g, crate::canon_chain::AbsenceGather::Refused(_))),
+            MemberGather::PathOwed => false,
+        }
+    }
+
     pub(super) fn member_carrier_verdict(&self, tx: &PqTx) -> MemberGate {
+        self.member_carrier_gather(tx).gate(tx)
+    }
+
+    /// ⭐ A-F213F — the READ half of [`Self::member_carrier_verdict`]: every check that reads this node's state (the window's end,
+    /// the bridge's end, each leg's window and carrier lookups, the spine ring's anchor), with the proof verifies left OWED in the
+    /// returned [`MemberGather`], whose `gate` runs them with no node state. One source of truth: the verdict IS this gather and
+    /// that gate, so the send door's two phases and the one-call form answer the same.
+    pub(crate) fn member_carrier_gather(&self, tx: &PqTx) -> MemberGather {
         // ⭐ A-F114 (B′) — UNDER THE CONSTANT CHAIN THE WRAPPER IS THE MEMBERSHIP. Its created bit proves the input's leaf an
         // output of a record of THIS chain, and it binds the spend's own `(nf, lc)` (`canon_chain::canon_spend_input`), so
         // a member leg would prove the same thing twice: it is refused (one encoding), and the spend's one wrapper decides.
@@ -3064,45 +3297,69 @@ impl Node {
         // §9.6: (2) the wrapper by `canon_absence_refusal` (`absence_u::verify_spend` at the admitted shape); (3) none
         // created; (4) the window and the carrier refuse a spent input; (6) parity with the member door: the same input,
         // the same "is it in this chain" question, against a value this node holds; (8) (a) a proof every node checks.
+        let refuse = MemberGather::Decided(MemberGate::Refuse);
         if crate::canon_chain::canon_live() {
             if !tx.member_carrier.is_empty() || !tx.member_tuple.is_empty() {
                 eprintln!("[admit] ⛔ REFUSE: a member leg under the constant chain (the spend's wrapper is its membership)");
-                return MemberGate::Refuse;
+                return refuse;
             }
-            let Some((nf, lc)) = crate::canon_chain::canon_spend_input(tx) else {
-                eprintln!("[admit] ⛔ REFUSE: a spend whose input does not decode");
-                return MemberGate::Refuse;
+            // ⭐⭐ SAT-PRIV step 4: a payment's TWO legs, each by its own wrapper (`canon_payment_legs`)
+            let legs = match crate::canon_chain::canon_payment_legs_why(tx) {
+                Ok(l) => l,
+                Err(why) => {
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed reason string (`canon_payment_legs_why`)
+                    eprintln!("[admit] ⛔ REFUSE: a spend without its two legs' wrappers (one end, one root, lc = P(lc_a, lc_b)): {why}");
+                    return refuse;
+                }
             };
-            let ws = tx.nullifier_absence.first().map(crate::nf_sparse::canon_wrappers).unwrap_or_default();
-            let [w] = ws.as_slice() else {
-                eprintln!("[admit] ⛔ REFUSE: a spend without exactly one absence wrapper");
-                return MemberGate::Refuse;
-            };
+            let w = &legs[0].2;
+            // ⭐ SH5-CARRY (A-F169): a payment's wrapper is verified IN CIRCUIT inside its block's aggregate, where a bridge proof
+            // cannot be checked — a pre-Solstice note crosses only by an object's carry (`canon_chain` `carry_refusal`)
+            if w.end != [0u64; 8] && self.pre_solstice_end.is_some_and(|e| e == w.end) {
+                eprintln!("[admit] ⛔ REFUSE: a payment that names the bridge's end: a pre-Solstice note is carried by an object, never paid directly");
+                return refuse;
+            }
             if self.canon_recent.ordinal_of_end(&w.end).is_none() {
-                return MemberGate::AnchorNotHeld;
+                // ⛔ BOND-DOOR-REASONS (2026-11-29): the one silent return of this door. MEASURED (bridge proof on b41f7064): 31 custody
+                // bonds in 15 minutes were refused here with no line while the wallet's carrier held records this node had re-folded.
+                // DIGITAL-CASH-PRIVACY-REVIEWED: the ring's public record-index span only; the end itself is never printed.
+                eprintln!(
+                    "[admit] a spend's chain end is not a record end this node's window holds (the window holds records {}..{}): it waits for the wallet's re-read",
+                    self.canon_recent.oldest().unwrap_or(0),
+                    self.canon_recent.next_index()
+                );
+                return MemberGather::Decided(MemberGate::AnchorNotHeld);
             }
-            if let Some(why) = self.canon_absence_refusal(&nf, &lc, w) {
-                eprintln!("[admit] ⛔ REFUSE: {why}");
-                return MemberGate::Refuse;
+            // ⭐ B4: the epoch the send's carrier is verified at (`stated_epoch`, the pool door's `verify_note_spend_bytes`); ⭐⭐ SAT-PRIV:
+            // each leg's wrapper at its own tag and cross-bind. Gathered in the legs' order and no further than the first leg the
+            // window refuses, as the one-call loop stopped there; each leg's verify is left owed to the gate.
+            let mut gathers = Vec::with_capacity(legs.len());
+            for (tag, leg_lc, wl) in &legs {
+                let g = self.canon_absence_gather(tag, leg_lc, crate::canon_chain::stated_epoch(tx), wl);
+                let refused = matches!(g, crate::canon_chain::AbsenceGather::Refused(_));
+                gathers.push(g);
+                if refused {
+                    break;
+                }
             }
-            return MemberGate::Pass;
+            return MemberGather::Legs(gathers);
         }
         // ⭐ DB-223 phase C (Q7): there is no legacy door left to leave a spend to — an absent carrier proves nothing.
         if tx.member_carrier.is_empty() || tx.member_tuple.is_empty() {
             eprintln!("[admit] ⛔ REFUSE: a spend with no member-path carrier proves no input");
-            return MemberGate::Refuse;
+            return refuse;
         }
         let Some(t) = crate::member_transition::read_tuple(&tx.member_tuple) else {
             eprintln!("[admit] ⛔ REFUSE: a member-path carrier whose tuple does not decode");
-            return MemberGate::Refuse;
+            return refuse;
         };
         let Some(spend) = Self::spend_tuple_of(tx) else {
             eprintln!("[admit] ⛔ REFUSE: a member-path carrier on a transaction that states no spend");
-            return MemberGate::Refuse;
+            return refuse;
         };
         if !crate::member_transition::cross_binds(&t, &spend) {
             eprintln!("[admit] ⛔ REFUSE: a member-path carrier speaks for another spend (binder, leaf or outputs differ)");
-            return MemberGate::Refuse;
+            return refuse;
         }
         if !self.spine_recent_roots.iter().any(|(_, r)| *r == t.anchor) {
             // DIGITAL-CASH-PRIVACY-REVIEWED: the ring's fold-step SPAN (two public spine positions) and nothing of the
@@ -3115,13 +3372,9 @@ impl Node {
                 self.spine_recent_roots.back().map_or(0, |(o, _)| *o),
                 self.spine_recent_roots.len()
             );
-            return MemberGate::AnchorNotHeld;
+            return MemberGather::Decided(MemberGate::AnchorNotHeld);
         }
-        if !usdm_decider::member_path_gate::verify_member_path_carrier(&tx.member_carrier, &t) {
-            eprintln!("[admit] ⛔ REFUSE: a member-path carrier that does not verify");
-            return MemberGate::Refuse;
-        }
-        MemberGate::Pass
+        MemberGather::PathOwed
     }
 
     /// ⭐⭐ DB-335 — THE ONE DOOR A CHAIN OBJECT THIS NODE BUILT ENTERS ITS POOL BY. The full admission rule runs (the
@@ -3130,7 +3383,7 @@ impl Node {
     /// directly and queued nothing, so the object travelled only inside a block its own node authored — or never, on a
     /// node whose pool height is frozen (the faucet-drip loss, MEASURED 2026-09-23). Census:
     /// `every_node_level_publication_enters_the_pool_through_the_marking_door`.
-    pub(crate) fn pool_own_publication(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
+    pub fn pool_own_publication(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
         let id = self.ingest_tx(tx)?;
         self.own_publications.entry(id).or_insert(None);
         Ok(id)
@@ -3140,7 +3393,7 @@ impl Node {
     /// that wallet's node if this node announces it, so the runtime sends it by push instead (`NodeRuntime::send_own_tx`), and
     /// this node's own templates keep it out until the network echoes it. A validator's duty stays on `pool_own_publication`:
     /// its keys are public by design.
-    pub(crate) fn pool_wallet_publication(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
+    pub fn pool_wallet_publication(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
         let id = self.pool_own_publication(tx)?;
         let pool = &self.mempool;
         self.wallet_publications.retain(|t| pool.contains(t));
@@ -3150,7 +3403,7 @@ impl Node {
     }
 
     /// Whether a pooled own publication was built for a wallet.
-    pub(crate) fn is_wallet_publication(&self, id: &Hash32) -> bool {
+    pub fn is_wallet_publication(&self, id: &Hash32) -> bool {
         self.wallet_publications.contains(id)
     }
 
@@ -3203,7 +3456,7 @@ impl Node {
 
     /// The two-output, one-nullifier, UNFRAMED shape both USDm carrier classes share.
     pub(super) fn usdm_two_output_shape(tx: &PqTx) -> bool {
-        tx.output_notes.len() == 2 * crate::cover::PQ_NOTE_BYTES
+        tx.output_units().is_some_and(|u| u.len() == 2)
             && !tx.nullifiers.is_empty()
             && !tx.blob.is_empty()
             && crate::chain_object::unframe(&tx.blob).is_none()
@@ -3214,7 +3467,7 @@ impl Node {
     /// verify — so no bond weight is admitted and no bond change is receivable, fail-closed on the bonds, never on the
     /// block. Read by the graft's note door and by `apply_bond_set` through the ONE parser (`bond_set_entries`).
     #[must_use]
-    pub(crate) fn bond_admissions_of(
+    pub fn bond_admissions_of(
         bond_set: &[u8],
         output_notes_root: &Hash32,
     ) -> Option<crate::note_transition::Admissible> {
@@ -3224,7 +3477,7 @@ impl Node {
     /// [`Self::bond_admissions_of`] on a door that is ARMED (`bound`, test builds only) or not for the bound template
     /// double — every node-side reader passes [`Node::template_double`].
     #[must_use]
-    pub(crate) fn bond_admissions_on_door(
+    pub fn bond_admissions_on_door(
         bond_set: &[u8],
         output_notes_root: &Hash32,
         bound: bool,
@@ -3289,7 +3542,7 @@ impl Node {
     /// reports it: a malformed tail can prove nothing and no stride is guessed.
     ///
     /// O1-FOOTPRINT-REVIEWED: bounded by one block's bond set; the vector is consumed by the caller.
-    pub(crate) fn bond_set_entries(bond_set: &[u8]) -> (Vec<Option<PqTx>>, bool) {
+    pub fn bond_set_entries(bond_set: &[u8]) -> (Vec<Option<PqTx>>, bool) {
         let mut out = Vec::new();
         let mut off = 0usize;
         while off + 4 <= bond_set.len() {
@@ -3316,8 +3569,8 @@ impl Node {
     pub fn reserve_addresses(&self, swap_nonce: &[u8], depositor_x: Option<&[u8; 32]>) -> (Option<String>, Option<String>) {
         let btc = depositor_x.and_then(|d| {
             // SAFE AT SCALE: the deposit's vault is a function of its own nonce (`deposit_vault_for`) — the whole set on a
-            // one-vault chain
-            let vault = self.deposit_vault_for(swap_nonce);
+            // one-vault chain; a twin's only once it can take Bitcoin (`deposit_vault_for_kind`)
+            let vault = self.deposit_vault_for_kind(swap_nonce, crate::bridge_assets::AddressKind::NativeRest);
             // stage three: once the chain records the vault's key, its CURRENT key's leaf is the one address served
             // (rebuilt from the record's own inputs); the live seats' leaf only before any key is recorded
             let leaf = match self.peg.vault_key_current(vault) {
@@ -3383,7 +3636,7 @@ impl Node {
     /// BORROWED: THORChain routes an inbound to a vault by rule; here the rule reads no balance (balances are hidden).
     /// cons: the spread is even by count, not by headroom — a vault already at its authority still receives its share,
     /// and those deposits are signed by the whole set.
-    pub fn deposit_vault_for(&self, swap_nonce: &[u8]) -> u32 {
+    fn deposit_vault_for_seated(&self, swap_nonce: &[u8]) -> u32 {
         let vaults = self.validators.custody_vaults();
         if vaults.len() <= 1 {
             return 0;
@@ -3405,6 +3658,81 @@ impl Node {
         u32::try_from(pool[(u64::from_le_bytes(w) % pool.len() as u64) as usize]).unwrap_or(0)
     }
 
+    /// ⭐ A-F224 — THE VAULT A DEPOSIT GOES TO, TWINS INCLUDED: the seated vault [`Self::deposit_vault_for_seated`] names, or
+    /// — while that vault's founder-free twin is LIVE (a member past a third of its bond) — the twin, for the share of
+    /// deposits its cover is of its parent's (`custody_vaults::cover` of each member set; bonds are public, balances are
+    /// not, so the rule reads no balance: a leak-free "fill by cover"). What lands past a vault's bound is moved by the
+    /// rebalance (`node::rebalance_lane`), as any vault's. A function of the deposit's own nonce and the chain-derived
+    /// bonded set: every custodian re-derives the same vault from its sealed leg.
+    /// cons: a second keyed hash of the nonce per deposit while a twin is live; none otherwise.
+    pub fn deposit_vault_for(&self, swap_nonce: &[u8]) -> u32 {
+        let seated = self.deposit_vault_for_seated(swap_nonce);
+        let Some(twin) = crate::custody_vaults::twin_index(seated) else { return seated };
+        if !self.validators.custody_twin_live(twin) {
+            return seated;
+        }
+        // ⭐ ONE BOND AT LAUNCH, ORIGIN DARK (user 2026-12-06): while the parent's heavy member is BENCHED — idle past
+        // `validator_activity::BENCH_WINDOWS` complete hourly windows on the chain's own activity record — every deposit goes to
+        // the twin, so no new deposit waits on a seat that is gone. Selection only (`ActivityLedger::selected`'s own rule: which
+        // vault is drawn to take a deposit), never a safety tally; it reads no balance.
+        let parent = self.validators.custody_vault_at(seated).unwrap_or_default();
+        let bonds: Vec<u128> = parent.iter().map(|m| self.validators.bond_of(m)).collect();
+        // KNOWN idle only: a seat with no word yet (seated after the last hourly tick) is not benched
+        let activity = &self.peg.epoch_keys().activity;
+        let benched = |id: &[u8; 32]| activity.idle(id, activity.now).is_some_and(|i| i > crate::validator_activity::BENCH_WINDOWS);
+        if crate::custody_vaults::heavy_member(&bonds).and_then(|i| parent.get(i)).is_some_and(benched) {
+            return twin;
+        }
+        let cover_of = |v: u32| {
+            let members = self.validators.custody_vault_at(v).unwrap_or_default();
+            self.validators.custody_vault_cover(&members)
+        };
+        let (t, p) = (cover_of(twin), cover_of(seated));
+        if t == 0 || p == 0 {
+            return seated;
+        }
+        let mut h = blake3::Hasher::new_derive_key("MonerousD deposit twin v1");
+        h.update(swap_nonce);
+        let mut w = [0u8; 16];
+        w.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        // a draw uniform on [0, p): the twin's share is t / p (t <= p: the twin's cheapest signers are a subset's)
+        if u128::from_le_bytes(w) % p < t.min(p) { twin } else { seated }
+    }
+
+    /// ⭐ A-F224 — THE VAULT A DEPOSIT OF ONE COIN GOES TO: [`Self::deposit_vault_for`], except that a twin is named only for a
+    /// coin whose key it holds on chain NOW ([`Self::twin_takes_coin`]); otherwise its seated parent. Every deposit-address door
+    /// (the node's own, the wallet's routes) and the attester's check (`vault_of_reserve_address`) route through here, so an
+    /// address is never handed out under a key the twin does not yet have.
+    /// cons: one more read of the twin's key row per deposit routed to a twin; none otherwise.
+    pub fn deposit_vault_for_kind(&self, swap_nonce: &[u8], kind: crate::bridge_assets::AddressKind) -> u32 {
+        let v = self.deposit_vault_for(swap_nonce);
+        match crate::custody_vaults::twin_parent(v) {
+            Some(parent) if !self.twin_takes_coin(v, kind) => parent,
+            _ => v,
+        }
+    }
+
+    /// ⭐ A-F224 — can twin `twin` take a deposit of this coin kind now? Monero: never (one wallet-rpc keeps one wallet open, so a
+    /// twin holds no Monero key — its deposits stay with the parent, whose wallet its members already hold; open feature
+    /// `bridge:xmr-twin-custody`).
+    /// Bitcoin: its current key row, or — before any row — a leaf its live members form. Ether: its current key row's vault
+    /// contract. SOL and ZEC: the coin key its current row's members recorded. A pure read of the chain's key record.
+    #[must_use]
+    pub fn twin_takes_coin(&self, twin: u32, kind: crate::bridge_assets::AddressKind) -> bool {
+        use crate::bridge_assets::AddressKind;
+        let row = self.peg.vault_key_current(twin);
+        match kind {
+            AddressKind::Monero => false,
+            AddressKind::NativeRest => {
+                row.is_some()
+                    || (self.vault_keys_mintable(twin).is_none() && crate::btc_tx::custody_leaf(&self.custody_members_of_vault(twin)).is_some())
+            }
+            AddressKind::Ethereum => row.is_some_and(|r| crate::eth_vault::key_vault(twin, &r.btc.members).is_some()),
+            AddressKind::Solana => row.is_some_and(|r| self.peg.vault_coin_key(twin, r.since_tick, crate::peg::COIN_SOL_ASSET_ID).is_some()),
+            AddressKind::Zcash => row.is_some_and(|r| self.peg.vault_coin_key(twin, r.since_tick, crate::peg::COIN_ZEC_ASSET_ID).is_some()),
+        }
+    }
+
     /// The custody leaf of THIS custodian's vault (DB-121) — `None` when it has no seated member with a custody point.
     pub fn custody_leaf_current(&self) -> Option<crate::btc_tx::CustodyLeaf> {
         crate::bridge::custody_leaf_from_bonded_custody(&self.custody_weighted_of_vault(self.vault_here()))
@@ -3414,6 +3742,11 @@ impl Node {
     /// `ValidatorSet::bonded_custody_weighted` — the very list the leaf was always built from, read the very same way —
     /// so no deposit address or leaf of a chain of sixteen custodians or fewer moves by a byte.
     fn custody_weighted_of_vault(&self, vault: u32) -> Vec<(crate::validator::BridgeCustody, u128)> {
+        // ⭐ A-F224: a founder-free twin's custody points are its own members' (`ValidatorSet::custody_vault_at`), on a
+        // one-vault chain too — its leaf, its deposit addresses and its k-of-n are the twin's, never its parent's
+        if crate::custody_vaults::twin_parent(vault).is_some() {
+            return self.validators.custody_vault_at(vault).map(|m| self.validators.custody_weighted_of(&m)).unwrap_or_default();
+        }
         let vaults = self.validators.custody_vaults();
         if vaults.len() <= 1 {
             return if vault == 0 { self.validators.bonded_custody_weighted() } else { Vec::new() };
@@ -3465,7 +3798,137 @@ impl Node {
         match crate::bridge_assets::by_address(address).address_kind {
             crate::bridge_assets::AddressKind::Monero => self.xmr_reserve_address_is_ours(address, d_blind),
             crate::bridge_assets::AddressKind::NativeRest => depositor_x.is_some_and(|d| self.deposit_leaf_for(address, d_blind, d).is_some()),
+            crate::bridge_assets::AddressKind::Ethereum => self.eth_reserve_address_is_vaults_own(self.vault_here(), address, d_blind),
+            crate::bridge_assets::AddressKind::Solana => self.sol_reserve_address_is_vaults_own(self.vault_here(), address, d_blind),
+            crate::bridge_assets::AddressKind::Zcash => self.zec_reserve_address_is_vaults_own(self.vault_here(), address, d_blind),
         }
+    }
+
+    /// ⭐ B4-ROW — DB-123 FOR SOL: is `address` the one-time deposit account, under this blind's tag, of the FROST key the chain recorded
+    /// for a mintable key row of vault `vault` (`PegLedger::vault_coin_key`, re-randomized by `frost_sol::deposit_account`)? A row whose
+    /// members have not recorded a key holds no SOL account at all.
+    /// CACHE-ONLY: a pure re-derivation; it decides only whether THIS custodian attests.
+    pub fn sol_reserve_address_is_vaults_own(&self, vault: u32, address: &str, d_blind: &crate::spend_frontier::Digest4) -> bool {
+        let Some(want) = crate::sol::parse_address(address.trim()) else { return false };
+        let tag = crate::eth_vault::deposit_tag(&crate::spend_frontier::digest_to_lane_bytes(d_blind));
+        self.vault_keys_mintable(vault).is_some_and(|keys| {
+            keys.iter().any(|k| {
+                self.peg
+                    .vault_coin_key(vault, k.since_tick, crate::peg::COIN_SOL_ASSET_ID)
+                    .and_then(|g| crate::frost_sol::VerifyingKey::deserialize(&g).ok())
+                    .and_then(|g| crate::frost_sol::deposit_account(&g, &tag))
+                    == Some(want)
+            })
+        })
+    }
+
+    /// ⭐ B5-WALLET — the ZEC deposit address for a mint blind, as THIS node can derive it: the diversified Orchard address of the
+    /// current Zcash key of the blind's deposit vault (`deposit_vault_for`) under the blind's tag, when this node holds that row's view
+    /// seed (a vault member); `None` otherwise (the wallet then asks the custodians themselves). ⛔ A-F353: with the vault it was cut
+    /// under, which the wallet keeps with the deposit and names in every request (`Node::request_vault`).
+    #[must_use]
+    pub fn zec_deposit_address_for(&self, d_blind: &crate::spend_frontier::Digest4) -> Option<(String, u32)> {
+        let nonce = crate::spend_frontier::digest_to_lane_bytes(d_blind);
+        let vault = self.deposit_vault_for_kind(&nonce, crate::bridge_assets::AddressKind::Zcash);
+        let row = self.peg().vault_key_current(vault)?;
+        let coin = crate::peg::COIN_ZEC_ASSET_ID;
+        let ak = self.peg().vault_coin_key(vault, row.since_tick, coin)?;
+        let seed = crate::frost_lane::view_seed(vault, row.since_tick, coin)?;
+        crate::zec_watch::vault_address(&ak, &seed, row.since_tick, &crate::eth_vault::deposit_tag(&nonce)).map(|a| (a, vault))
+    }
+
+    /// ONE DECIDER for a deposit address (Codex REVIEW of 0e4cb43a3): the address of the coin kind `kind` under this mint blind, as
+    /// every custodian re-derives it (`reserve_address_is_ours`, its twin), with the vault a native address was cut under; or why there
+    /// is none. Keyed by the coin table's kind, so a new kind does not compile until it has an address here.
+    /// ⛔ A-F352: ISSUING AN ADDRESS COMMITS THIS NODE TO WATCH IT, for every kind (D15's rule; Bitcoin and Monero had it through
+    /// `reserve_addresses`, ether, Solana and Zcash only through the status read, which no longer registers a caller's string).
+    pub fn deposit_address_of(
+        &self,
+        kind: crate::bridge_assets::AddressKind,
+        d_blind: &crate::spend_frontier::Digest4,
+        depositor_x: Option<&[u8; 32]>,
+    ) -> Result<(String, Option<u32>), &'static str> {
+        let got = self.derive_deposit_address(kind, d_blind, depositor_x);
+        if let Ok((address, _)) = &got {
+            let _ = kind.watch(address);
+        }
+        got
+    }
+
+    fn derive_deposit_address(
+        &self,
+        kind: crate::bridge_assets::AddressKind,
+        d_blind: &crate::spend_frontier::Digest4,
+        depositor_x: Option<&[u8; 32]>,
+    ) -> Result<(String, Option<u32>), &'static str> {
+        use crate::bridge_assets::AddressKind;
+        let nonce = crate::spend_frontier::digest_to_lane_bytes(d_blind);
+        let tag = crate::eth_vault::deposit_tag(&nonce);
+        let vault = self.deposit_vault_for_kind(&nonce, kind);
+        match kind {
+            AddressKind::NativeRest => self.reserve_addresses(&nonce, depositor_x).0.map(|a| (a, Some(vault))).ok_or("no_custody_key"),
+            AddressKind::Monero => self.reserve_addresses(&nonce, depositor_x).1.map(|a| (a, None)).ok_or("xmr_custody_not_ready"),
+            AddressKind::Ethereum => self
+                .peg()
+                .vault_key_current(vault)
+                .and_then(|row| crate::eth_vault::key_vault(vault, &row.btc.members))
+                .map(|(_, v)| (crate::eth_vault::address_text(&crate::eth_vault::deposit_address(&v, &tag)), None))
+                .ok_or("no_vault_key"),
+            AddressKind::Solana => self
+                .peg()
+                .vault_key_current(vault)
+                .and_then(|row| self.peg().vault_coin_key(vault, row.since_tick, crate::peg::COIN_SOL_ASSET_ID))
+                .and_then(|g| crate::frost_sol::VerifyingKey::deserialize(&g).ok())
+                .and_then(|g| crate::frost_sol::deposit_account(&g, &tag))
+                .map(|a| (crate::sol::address(&a), None))
+                .ok_or("no_vault_key"),
+            // only a vault member can derive it; any other node answers `ask_custodians` (the wallet asks them, three agreeing)
+            AddressKind::Zcash => self.zec_deposit_address_for(d_blind).map(|(a, v)| (a, Some(v))).ok_or("ask_custodians"),
+        }
+    }
+
+    /// ⭐ B5-LANE — DB-123 FOR ZEC: is `address` the diversified Orchard deposit address, under this blind's tag, of the Zcash vault
+    /// key the chain recorded for a mintable key row of vault `vault` (`PegLedger::vault_coin_key`) and the members' view seed this
+    /// custodian holds (`frost_lane::view_seed`)? Derived by this custodian's own Zcash view (`zec_watch::vault_address`); a node
+    /// that holds no seed for the row (not a member) or no view attests nothing.
+    /// CACHE-ONLY: a pure re-derivation; it decides only whether THIS custodian attests.
+    pub fn zec_reserve_address_is_vaults_own(&self, vault: u32, address: &str, d_blind: &crate::spend_frontier::Digest4) -> bool {
+        let want = address.trim();
+        if crate::zec_watch::key_of(want).is_none() {
+            return false;
+        }
+        let tag = crate::eth_vault::deposit_tag(&crate::spend_frontier::digest_to_lane_bytes(d_blind));
+        self.vault_keys_mintable(vault).is_some_and(|keys| {
+            keys.iter().any(|k| {
+                let coin = crate::peg::COIN_ZEC_ASSET_ID;
+                let (Some(ak), Some(seed)) = (self.peg.vault_coin_key(vault, k.since_tick, coin), crate::frost_lane::view_seed(vault, k.since_tick, coin)) else {
+                    return false;
+                };
+                crate::zec_watch::vault_address(&ak, &seed, k.since_tick, &tag).as_deref() == Some(want)
+            })
+        })
+    }
+
+    /// ⭐ B3-OWN — DB-123 FOR ETHER: is `address` the one-time deposit address of a key of vault `vault` a deposit may be minted to
+    /// NOW (`vault_keys_mintable`: the current key, or a replaced one inside its window), for this blind? The address is the CREATE2
+    /// forwarder of the vault contract each key row derives (`eth_vault::key_vault`, E2) under the tag of the sealed nonce
+    /// (`eth_vault::deposit_tag`), so every custodian re-derives it from the chain and the leg, and refuses any other address: a
+    /// depositor cannot mint against ether at an address the custody set does not control. A vault whose keys the chain has not
+    /// recorded holds no ether address at all.
+    /// ⛔ A-F350 — THE ADDRESS IS ONE TEXT, the derived forwarder's EIP-55 spelling (`eth_vault::address_text`, what every build
+    /// served as the deposit address), compared as text as the Bitcoin and Zcash doors compare theirs. The deposit's replay id is a
+    /// hash of this text (`peg::deposit_id_for_reserve_address`) while the watch reads one balance for every spelling
+    /// (`eth_watch::key_of`): judged as parsed bytes, the all-lower and all-upper spellings of a minted deposit's address carried
+    /// fresh ids past the replay set and minted the same ether twice more.
+    /// CACHE-ONLY: a pure re-derivation; it decides only whether THIS custodian attests.
+    pub fn eth_reserve_address_is_vaults_own(&self, vault: u32, address: &str, d_blind: &crate::spend_frontier::Digest4) -> bool {
+        let want = address.trim();
+        let tag = crate::eth_vault::deposit_tag(&crate::spend_frontier::digest_to_lane_bytes(d_blind));
+        self.vault_keys_mintable(vault).is_some_and(|keys| {
+            keys.iter()
+                .filter_map(|k| crate::eth_vault::key_vault(vault, &k.btc.members))
+                .any(|(_, v)| crate::eth_vault::address_text(&crate::eth_vault::deposit_address(&v, &tag)) == want)
+        })
     }
 
     /// ⭐ SAFE AT SCALE — is `address` a deposit address of vault `vault`, for this blind? [`Self::reserve_address_is_ours`]
@@ -3486,6 +3949,9 @@ impl Node {
             // the one Monero door, for any vault: the chain's key record when it has one, the announced wallet before
             crate::bridge_assets::AddressKind::Monero => self.xmr_reserve_address_is_vaults_own(vault, address, d_blind),
             crate::bridge_assets::AddressKind::NativeRest => depositor_x.is_some_and(|d| self.deposit_leaf_in(vault, address, d_blind, d).is_some()),
+            crate::bridge_assets::AddressKind::Ethereum => self.eth_reserve_address_is_vaults_own(vault, address, d_blind),
+            crate::bridge_assets::AddressKind::Solana => self.sol_reserve_address_is_vaults_own(vault, address, d_blind),
+            crate::bridge_assets::AddressKind::Zcash => self.zec_reserve_address_is_vaults_own(vault, address, d_blind),
         }
     }
 
@@ -3498,6 +3964,26 @@ impl Node {
         depositor_x: &[u8; 32],
     ) -> Option<crate::btc_tx::CustodyLeaf> {
         self.deposit_leaf_in(self.vault_here(), address, d_blind, depositor_x)
+    }
+
+    /// ⛔ A-F236 (lane eco, 2026-12-06) — THE LEAF A WALLET'S DEPOSIT ADDRESS STANDS UNDER, found as the address was CUT: under
+    /// whichever vault's keys hold it ([`Self::vault_of_reserve_address`]: the deposit's ROUTED vault first, the one rule
+    /// [`Self::reserve_addresses`] cuts by, then every vault and live twin). This is what `/btc_deposit_leaf` serves. Before, the
+    /// route asked [`Self::deposit_leaf_for`], which reads only the answering node's OWN vault (`vault_here`), so a deposit cut
+    /// under a founder-free twin (A-F224) got "not our deposit" from every node outside the twin, and its mint never landed.
+    /// MEASURED on lap 5b (founder-dark, cov5): "the node knows no custody leaf for this deposit" every 15 s after the twin buy.
+    /// CACHE-ONLY: a public re-derivation from the chain's key records and live seats, plus the asker's own blind. The asking
+    /// wallet checks the leaf against its own address (`verified_deposit_leaf`). Whether a custodian SIGNS stays
+    /// `reserve_address_is_vaults`' decision, and nothing here changes it.
+    /// Scale: one derivation per vault and twin, bounded by `VAULT_INDEX_MAX`, and nothing is stored.
+    pub fn deposit_leaf_routed(
+        &self,
+        address: &str,
+        d_blind: &crate::spend_frontier::Digest4,
+        depositor_x: &[u8; 32],
+    ) -> Option<crate::btc_tx::CustodyLeaf> {
+        let vault = self.vault_of_reserve_address(address, d_blind, Some(depositor_x))?;
+        self.deposit_leaf_in(vault, address, d_blind, depositor_x)
     }
 
     /// ⭐ SAFE AT SCALE — [`Self::deposit_leaf_for`] under the leaf of vault `vault`: this custodian's own vault (its live
@@ -3526,9 +4012,10 @@ impl Node {
             });
         }
         let current = self.custody_members_of_vault(vault);
-        // the ring holds THIS custodian's own vault's recent memberships; another vault is judged by its live set alone
-        let ring: &[Vec<([u8; 32], u128)>] = if vault == self.vault_here() { self.custody_leaf_ring.as_slices().0 } else { &[] };
-        let ring_tail: &[Vec<([u8; 32], u128)>] = if vault == self.vault_here() { self.custody_leaf_ring.as_slices().1 } else { &[] };
+        // the ring holds THIS custodian's SEATED vault's recent memberships (`remember_custody_leaf`, at graft); another vault —
+        // a twin it acts for included (A-F224) — is judged by its live set alone
+        let ring: &[Vec<([u8; 32], u128)>] = if vault == self.seated_vault() { self.custody_leaf_ring.as_slices().0 } else { &[] };
+        let ring_tail: &[Vec<([u8; 32], u128)>] = if vault == self.seated_vault() { self.custody_leaf_ring.as_slices().1 } else { &[] };
         let candidates = std::iter::once(&current).chain(ring.iter()).chain(ring_tail.iter());
         for members in candidates {
             if members.is_empty() {
@@ -3565,7 +4052,7 @@ impl Node {
     /// `max(horizon, 21 days of blocks at the target)`, one number standing for two clocks: on a mesh running slower
     /// than its target the "21 days" was longer, on a faster one shorter. The two halves are now two gates, each on its
     /// own clock: this one (blocks) and [`Self::unbond_ticks`] (the chain's time). A release waits for both.
-    pub(crate) fn unbond_horizon_blue(&self) -> u64 {
+    pub fn unbond_horizon_blue(&self) -> u64 {
         (self.params().merge_depth_cap as u64).saturating_add(self.params().record_fold_depth)
     }
 
@@ -3574,7 +4061,7 @@ impl Node {
     /// never as a count of blocks at an assumed pace. Every time-meaning custody window derives from it (the address
     /// window, the rotation period, a delegation's maturity). The governed parameter keeps its persisted name
     /// `unbonding_blocks`; its unit is ticks, and `params::UNBONDING_BLOCKS_DEFAULT` is `blocks_for_ms(21 days)`.
-    pub(crate) fn unbond_ticks(&self) -> u64 {
+    pub fn unbond_ticks(&self) -> u64 {
         self.params().unbonding_blocks
     }
 
@@ -3635,7 +4122,7 @@ impl Node {
 
     /// ⭐ DB-259 — the chain's maturity anchors, sorted by validator id: what a certified bundle carries.
     /// O1-FOOTPRINT-REVIEWED: bounded by the validator set (`bond_height`'s own declared bound).
-    pub(crate) fn bond_heights_census(&self) -> Vec<([u8; 32], u64)> {
+    pub fn bond_heights_census(&self) -> Vec<([u8; 32], u64)> {
         let mut v: Vec<([u8; 32], u64)> = self.bond_height.iter().map(|(k, h)| (*k, *h)).collect();
         v.sort();
         v
@@ -3643,7 +4130,7 @@ impl Node {
 
     /// ⭐ DB-259 — the chain's locked collateral notes, sorted by validator id: what a certified bundle carries.
     /// O1-FOOTPRINT-REVIEWED: bounded by the validator set (`bond_locked`'s own declared bound).
-    pub(crate) fn bond_locked_census(&self) -> Vec<([u8; 32], Vec<u8>)> {
+    pub fn bond_locked_census(&self) -> Vec<([u8; 32], Vec<u8>)> {
         let mut v: Vec<([u8; 32], Vec<u8>)> = self.bond_locked.iter().map(|(k, n)| (*k, n.clone())).collect();
         v.sort();
         v
@@ -3652,7 +4139,7 @@ impl Node {
     /// ⭐ DB-274 P2 (§8.7) — the chain's unbonding collateral in validator-id order (the map is a `BTreeMap`): what the
     /// checkpoint and the certified bundle carry, and what the cold-peer verdict compares. ONE spelling for all of them.
     /// O1-FOOTPRINT-REVIEWED: bounded by the bonded set (`unbonding`'s own declared bound).
-    pub(crate) fn unbonding_census(&self) -> Vec<([u8; 32], Unbonding)> {
+    pub fn unbonding_census(&self) -> Vec<([u8; 32], Unbonding)> {
         self.unbonding.iter().map(|(k, u)| (*k, u.clone())).collect()
     }
 
@@ -3672,6 +4159,45 @@ impl Node {
     /// it). Returns the door's outcome and whether the vote is FRESH here: `Counted` means pooled (it is counted when a
     /// block carries it and this node folds that block); a duplicate (already tallied, or already in flight) is `Counted`
     /// but not fresh, so the gossip door never re-floods it.
+    /// ⭐⭐ FIN-ROSTER-CARRIED piece 2b — the roster attestation THIS seat owes now, if any: `(epoch, digest)` of the next roster as
+    /// this node's own fold derived it, once the fold stands at ≥ start(epoch) − D (FIN-JAIL's participation bound for the epoch's
+    /// roster: the digest is final when signed), and not yet attested by this process. A signer signs only what its own fold
+    /// derived (AI RESISTANT). `None` for an id with no finality weight. O(roster).
+    pub fn roster_attest_due(&self, vid: &[u8; 32]) -> Option<(u64, [u8; 32])> {
+        let e = crate::validator::FINALITY_JAIL_EPOCH_LEVELS;
+        let next = self.fold_cursor_blue().saturating_add(crate::params::FINALITY_SEAT_ACTIVATION_DELAY) / e;
+        if next == 0 || self.roster_attested >= next {
+            return None;
+        }
+        let cur = next.saturating_sub(1).saturating_mul(e);
+        if self.validators.finality_weight_of_at(vid, cur) == 0 {
+            return None;
+        }
+        let roster = self.validators.roster_at(next);
+        (!roster.is_empty()).then(|| (next, crate::validator::ValidatorSet::roster_digest(next, &roster)))
+    }
+
+    /// ⭐⭐ FIN-ROSTER-CARRIED piece 2b — pool THIS seat's signed roster attestation (`Class::RosterAttest`, the bond lane) and mark the
+    /// epoch attested (VOLATILE: a restart re-signs the same digest, which the tally counts once).
+    pub fn publish_roster_attest(&mut self, a: &crate::roster_attest_tx::RosterAttest) -> AssetSpendOutcome {
+        let Some(blob) = crate::roster_attest_tx::wire(a) else {
+            return AssetSpendOutcome::Refused("not one canonical, nonzero roster attestation");
+        };
+        let out = self.publish_valueless_asset_object(blob, "roster-attest");
+        if matches!(out, AssetSpendOutcome::Published) {
+            self.roster_attested = self.roster_attested.max(a.epoch);
+        }
+        out
+    }
+
+    /// ⭐ RL5 — pool THIS seat's signed vote-key delegation (`Class::VoteKey`, the bond lane); the fold registers it (RL1).
+    pub fn publish_vote_key(&mut self, d: &crate::vote_key_tx::VoteKeyDelegation) -> AssetSpendOutcome {
+        let Some(blob) = crate::vote_key_tx::wire(d) else {
+            return AssetSpendOutcome::Refused("not one canonical vote key delegation");
+        };
+        self.publish_valueless_asset_object(blob, "vote-key")
+    }
+
     pub(super) fn pool_finality_vote(&mut self, cert: VoteCert, voter: [u8; 32]) -> (FinalityVoteOutcome, bool) {
         // against the chain: a vote the fold already tallied is a duplicate; a different block at that height is an
         // equivocation (the evidence is queued, the vote is not pooled)

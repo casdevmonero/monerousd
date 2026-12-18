@@ -59,7 +59,10 @@ pub fn build_mint_carrier_committed(value: u64, reward_opening: Digest4, d_blind
     usdm_decider::whir_rec_block::prove_mint_validity_committed_bytes(value, &reward_opening, &d_blind)
 }
 
-/// A fresh mint-delta blind: eight field lanes from the OS CSPRNG (each below the KoalaBear modulus).
+/// A fresh mint-delta blind: eight 31-bit lanes from the OS CSPRNG. CORRECTED (lane o1, 2026-12-02, read against the code): a lane
+/// is NOT always below the KoalaBear modulus — `(r >> 33) & 0x7fff_ffff` reaches 2³¹−1 while p = 2³¹−2²⁴+1, so about 0.8 % of
+/// lanes sit at or above p and every field use reduces them mod p (a blinding factor keeps ~248 bits either way). A value that
+/// must be a canonical digest drawn uniformly (the mint's slot tag) is drawn by rejection instead (`random_mint_slot_tag`).
 pub fn fresh_mint_blind() -> Digest4 {
     use rand::RngCore;
     let mut rng = rand::rngs::OsRng;
@@ -221,6 +224,11 @@ pub fn note_cm_asset_bytes(value: u64, asset: [u64; 3], opening: Digest4) -> [u8
     ))
 }
 
+/// ⭐⭐ NW1-KIND — [`note_cm_asset_bytes`] at a note kind (0 is the same bytes; `ORDER_KIND` is a bridge coin's order leaf).
+pub fn note_cm_asset_kind_bytes(value: u64, asset: [u64; 3], kind: u64, opening: Digest4) -> [u8; 32] {
+    usdmd_node::spend_frontier::leaf_to_cm_bytes(usdm_decider::whir_rec_block::asset_note_cm_kind(value, asset, kind, opening))
+}
+
 /// The canonical 32-byte form of a 4-limb commitment or nullifier — the SAME encoding
 /// `note_cm_bytes` writes and the node's `spend_frontier::leaf_to_cm_bytes` reads.
 ///
@@ -361,9 +369,12 @@ pub fn build_spend_validity_carrier(
 /// `clue_records` is exactly the list the tx carries as `note_clues`. `None` when that list is not canonical
 /// (records strictly ascending by cm, every cm one of these outputs): the node would refuse it by name, so the
 /// wallet refuses to prove over it.
-pub fn spend_filing_d(outputs: &[[u8; 32]], clue_records: &[u8]) -> Option<Digest4> {
-    let records = usdmd_node::oli::canonical_clue_records(outputs, clue_records)?;
-    let bytes = usdmd_node::oli::filing_d_bytes_from_clues(outputs, &records)?;
+/// ⭐ A-F277: `notes` are the two sealed outputs IN FULL, exactly the unit bytes the tx carries (`output_notes`, then
+/// `pair_notes`), so each filed output's record binds its body's hash and a relay that moves one body byte states another D.
+pub fn spend_filing_d(notes: &[&[u8]], clue_records: &[u8]) -> Option<Digest4> {
+    let outputs: Vec<[u8; 32]> = notes.iter().map(|n| <[u8; 32]>::try_from(n.get(..32)?).ok()).collect::<Option<_>>()?;
+    let records = usdmd_node::oli::canonical_clue_records(&outputs, clue_records)?;
+    let bytes = usdmd_node::oli::filing_d_bytes_from_clues(notes, &records)?;
     Some(usdmd_node::oli::filing_d_digest(&bytes))
 }
 
@@ -470,10 +481,14 @@ pub fn note_spend_selfverifies(
     leaf_commit: Digest4,
     filing_d: Digest4,
     tag1: Digest4,
+    // ⭐⭐ SOLSTICE SC9-FEE-COMMIT: the fee commitment the send submits (`fee_cm_hex`), the one its carrier's gate J welds
+    fee_cm: Digest4,
     clock_h: u64,
+    // ⭐ PERFECT-CHAIN B4: `nullifier` is the published TAG `τ_e(nf)` and this the epoch `e` it is for
+    epoch: u64,
 ) -> bool {
     usdm_decider::whir_rec_block::verify_note_spend_bytes(
-        carrier, out0_cm, out1_cm, nullifier, leaf_commit, filing_d, tag1, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, clock_h,
+        carrier, out0_cm, out1_cm, nullifier, leaf_commit, filing_d, tag1, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, fee_cm, clock_h, epoch,
     )
 }
 
@@ -523,15 +538,30 @@ pub fn validity_carrier_selfverifies(
     filing_d: Digest4,
     // DB-329 §7f: the claim tag the tx publishes as row 1 of its tag list ([`ordinary_claim_tag`] for a plain send).
     tag1: Digest4,
+    // ⭐⭐ SOLSTICE SC9-FEE-COMMIT: the fee commitment the send submits
+    fee_cm: Digest4,
+    // ⭐ PERFECT-CHAIN B4: `nullifier` is the published TAG and this the epoch it is for
+    epoch: u64,
 ) -> bool {
-    verify_spend_validity_carrier_bytes(carrier, out0_cm, out1_cm, nullifier, leaf_commit, filing_d, tag1, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC)
+    verify_spend_validity_carrier_bytes(carrier, out0_cm, out1_cm, nullifier, leaf_commit, filing_d, tag1, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, fee_cm, epoch)
 }
 
 /// DB-329 §7f — the claim tag an ORDINARY send publishes (row 1 of its tag list): the claim of `(lc_blind, 0)`, the
 /// decider's one spelling. Distinct per send because `lc_blind` is fresh per send, so it links nothing.
 #[must_use]
-pub fn ordinary_claim_tag(lc_blind: Digest4) -> Digest4 {
-    usdm_decider::whir_rec_block::ordinary_claim_tag(lc_blind)
+pub fn ordinary_claim_tag_of_seed(lc_blind: Digest4, spent_seed: &Digest4) -> Digest4 {
+    // ⭐ U1g': under the SPENT note's seed key word (gate H), so the payment's tags share one shard at every width
+    usdm_decider::whir_rec_block::ordinary_claim_tag_of_seed(lc_blind, spent_seed)
+}
+
+/// ⭐⭐ SAT-PRIV step 2 (lane o1, 2026-12-02) — THE t1 AN ORDINARY USDm PAYMENT PUBLISHES at `epoch`: its DUMMY leg B's epoch tag
+/// under the spent note's key word (leg A pays F; the gate's `payment_t1`, `whir_rec_block::dummy_leg_parts` + `epoch_tag_keyed`).
+/// The ONE spelling the send (`spend_one_note_to_leg`) and its pins read: before, three pins still verified against the pre-SAT-PRIV
+/// ordinary claim tag ([`ordinary_claim_tag_of_seed`]) and went red only on 441b80a6a (wtest48 / oldw49).
+#[must_use]
+pub fn ordinary_payment_t1(lc_blind: Digest4, spent_seed: &Digest4, epoch: u64) -> Digest4 {
+    let (nf_b, _, _) = usdm_decider::whir_rec_block::dummy_leg_parts(&lc_blind, usdm_decider::whir_rec_block::seed_key_word(spent_seed));
+    usdm_decider::whir_rec_block::epoch_tag_keyed(&nf_b, epoch, spent_seed)
 }
 
 /// DB-329 §7e — the domain of the seed's device-slot key (distinct from every other `P(nk, ·)` the wallet spells).
@@ -548,7 +578,16 @@ pub fn slot_key(nk: &Digest4) -> Digest4 {
 /// DB-329 §7e — the self-claim tag `N_d` of slot `d` under `slot_key` (the decider's one spelling).
 #[must_use]
 pub fn self_claim_tag(slot_key: Digest4, d: u64) -> Digest4 {
-    usdm_decider::slot_ledger::slot_claim_native(slot_key, d)
+    // ⭐ U1g': the claim hash under its OWN key word — a function of (slot_key, d) alone; the claim must spend a note whose seed
+    // carries `self_claim_key_word(slot_key, d)` (gate H refuses any other), so every install's claim of `d` lays this one tag
+    usdm_decider::whir_rec_block::device_claim_tag(slot_key, d)
+}
+
+/// ⭐ U1g' — the 24-bit key word the note a claim of slot `d` spends must carry in its seed (gate H's law); the wallet lays it
+/// directly (`pq::seal_note_full_asset_with_key_word`), one encapsulation.
+#[must_use]
+pub fn self_claim_key_word(slot_key: Digest4, d: u64) -> u64 {
+    usdm_decider::whir_rec_block::device_claim_key_word(slot_key, d)
 }
 
 /// One input note for a fully-private multi-input consolidation spend (its confidential value, spend key, copath).
@@ -626,6 +665,8 @@ pub fn build_bond_validity_carrier(
     bond_opening: Digest4,
     change_opening: Digest4,
     lc_blind: Digest4,
+    // ⭐ PERFECT-CHAIN B4: the epoch the spend states (its public value is the input's tag for it)
+    epoch: u64,
 ) -> Option<(Vec<u8>, [Digest4; 2], Digest4, Digest4)> {
     let need = bond.checked_add(fee)?;
     if value_in < need {
@@ -644,7 +685,7 @@ pub fn build_bond_validity_carrier(
         out1_value: change,
         out1_opening: change_opening,
     };
-    prove_bond_validity_carrier_with_commit_bytes(&w, bond)
+    prove_bond_validity_carrier_with_commit_bytes(&w, bond, epoch)
 }
 
 /// Build a BOND-class carrier that takes its membership from the ACCUMULATOR, not from a Merkle root.
@@ -667,6 +708,8 @@ pub fn build_bond_validity_carrier_cross_bound(
     bond_opening: Digest4,
     change_opening: Digest4,
     lc_blind: Digest4,
+    // ⭐ PERFECT-CHAIN B4: the epoch the spend states (its public value is the input's tag for it)
+    epoch: u64,
 ) -> Option<(Vec<u8>, [Digest4; 2], Digest4, Digest4)> {
     let need = bond.checked_add(fee)?;
     if value_in < need {
@@ -685,7 +728,7 @@ pub fn build_bond_validity_carrier_cross_bound(
         out1_value: change,
         out1_opening: change_opening,
     };
-    usdm_decider::prove_bond_validity_carrier_with_commit_bytes(&w, bond)
+    usdm_decider::prove_bond_validity_carrier_with_commit_bytes(&w, bond, epoch)
 }
 
 /// ⭐ B15 — a COMMITTED peg-out burn: the same spend as [`build_bond_validity_carrier_cross_bound`], its burned amount bound
@@ -702,6 +745,8 @@ pub fn build_burn_carrier_committed(
     change_opening: Digest4,
     lc_blind: Digest4,
     b_blind: Digest4,
+    // ⭐ PERFECT-CHAIN B4: the epoch the burn states (its public value is the input's tag for it)
+    epoch: u64,
 ) -> Option<(Vec<u8>, [Digest4; 2], Digest4, Digest4, Digest4)> {
     let need = burn.checked_add(fee)?;
     if value_in < need {
@@ -720,7 +765,7 @@ pub fn build_burn_carrier_committed(
         out1_value: change,
         out1_opening: change_opening,
     };
-    usdm_decider::whir_rec_block::prove_burn_validity_committed_bytes(&w, &b_blind)
+    usdm_decider::whir_rec_block::prove_burn_validity_committed_bytes(&w, &b_blind, epoch)
 }
 
 /// Wallet-side self-check of a CROSS-BOUND bond carrier — the same verify the node runs, including the
@@ -733,8 +778,10 @@ pub fn bond_carrier_cross_bound_selfverifies(
     nullifier: Digest4,
     bond: u64,
     leaf_commit: Digest4,
+    // ⭐ PERFECT-CHAIN B4: `nullifier` is the published TAG and this the epoch it is for
+    epoch: u64,
 ) -> bool {
-    usdm_decider::verify_bond_validity_carrier_with_commit_bytes(carrier, out0_cm, out1_cm, nullifier, bond, leaf_commit, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC)
+    usdm_decider::verify_bond_validity_carrier_with_commit_bytes(carrier, out0_cm, out1_cm, nullifier, bond, leaf_commit, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, epoch)
 }
 
 /// Wallet-side self-check of a bond carrier against the two output commitments, the nullifier, the public `bond`
@@ -746,8 +793,10 @@ pub fn bond_carrier_selfverifies(
     nullifier: Digest4,
     bond: u64,
     leaf_commit: Digest4,
+    // ⭐ PERFECT-CHAIN B4: `nullifier` is the published TAG and this the epoch it is for
+    epoch: u64,
 ) -> bool {
-    verify_bond_validity_carrier_with_commit_bytes(carrier, out0_cm, out1_cm, nullifier, bond, leaf_commit, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC)
+    verify_bond_validity_carrier_with_commit_bytes(carrier, out0_cm, out1_cm, nullifier, bond, leaf_commit, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, epoch)
 }
 
 #[cfg(test)]
@@ -797,21 +846,28 @@ mod tests {
         };
         let (hi, lo) = if fronts[0] > fronts[1] { (fronts[0], fronts[1]) } else { (fronts[1], fronts[0]) };
         let unordered = [rec(&hi, b"clue-for-the-higher-cm"), rec(&lo, b"clue-for-the-lower-cm")].concat();
-        assert!(spend_filing_d(&fronts, &unordered).is_none(), "⛔ a list out of ascending order is not canonical");
+        // The two sealed notes in full, as the tx carries them: each front, then a body (A-F277: D binds it).
+        let notes: Vec<Vec<u8>> = fronts
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let mut n = vec![0x40 + i as u8; usdmd_node::cover::PQ_NOTE_BYTES];
+                n[..32].copy_from_slice(f);
+                n
+            })
+            .collect();
+        let note_refs: Vec<&[u8]> = notes.iter().map(Vec::as_slice).collect();
+        assert!(spend_filing_d(&note_refs, &unordered).is_none(), "⛔ a list out of ascending order is not canonical");
         let clues = canonical_clue_bytes(&unordered).expect("the same records reorder into the one encoding");
-        let d = spend_filing_d(&fronts, &clues).expect("a canonical list names a filing");
+        let d = spend_filing_d(&note_refs, &clues).expect("a canonical list names a filing");
         let (carrier, cms, nf, lc) =
             build_spend_validity_carrier_cross_bound(1000, owner, send, 100, recip_o, change_o, usdmd_node::spend_frontier::TEST_LC_BLIND, d)
                 .expect("funded spend proves under its filing");
         assert_eq!([cm_limbs_to_bytes(cms[0]), cm_limbs_to_bytes(cms[1])], fronts, "the fronts the wallet sealed are the proven outputs");
         // The NODE's side: the tx it would pool, and its own recompute of D.
-        let mut output_notes = Vec::new();
-        for f in &fronts {
-            let mut n = vec![0u8; usdmd_node::cover::PQ_NOTE_BYTES];
-            n[..32].copy_from_slice(f);
-            output_notes.extend_from_slice(&n);
-        }
-        let tx = |note_clues: Vec<u8>| usdmd_node::mempool::PqTx {
+        let output_notes: Vec<u8> = notes.concat();
+        let tx_with = |note_clues: Vec<u8>, output_notes: Vec<u8>| usdmd_node::mempool::PqTx {
+            fee_cm: [0u8; 32], // the filing-digest pin reads D only
             clock_ms: 0,
             id: usdmd_node::hash::Hash32::hash(b"db351-wallet-pin"),
             weight: 1,
@@ -832,12 +888,15 @@ mod tests {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
+        let tx = |note_clues: Vec<u8>| tx_with(note_clues, output_notes.clone());
         let node_d = usdmd_node::node::Node::tx_filing_d(&tx(clues.clone())).expect("the pool door states D");
         assert_eq!(node_d, d, "⛔ the wallet and the node disagree about D — every honest send would be refused");
-        let tag1 = ordinary_claim_tag(usdmd_node::spend_frontier::TEST_LC_BLIND);
+        // SAT-PRIV step 2: an ordinary payment publishes its dummy leg's tag (`ordinary_payment_t1`), not the pre-SAT-PRIV claim tag
+        let tag1 = ordinary_payment_t1(usdmd_node::spend_frontier::TEST_LC_BLIND, &owner.seed, 0);
         let node_verifies = |dd: Digest4| {
-            usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, dd, tag1, 100)
+            usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, lc, dd, tag1, 100, usdm_decider::whir_rec_block::fee_commitment(100, &usdmd_node::spend_frontier::TEST_LC_BLIND), 0)
         };
         assert!(node_verifies(node_d), "CALIBRATION: the node accepts the honest send under its own recompute");
         // The relay's moves.
@@ -848,6 +907,17 @@ mod tests {
             .expect("a rewritten list is still well-formed");
         let rewritten_d = usdmd_node::node::Node::tx_filing_d(&tx(rewritten)).expect("canonical");
         assert!(!node_verifies(rewritten_d), "⛔⛔ a send whose clue was rewritten in flight verified");
+        // ⭐ A-F277 — forged-proof's lie: ONE ciphertext byte of each output note moved in flight, the clue list untouched.
+        for (i, at) in [(0usize, 32 + 500), (1, 32 + 1_000)] {
+            let mut moved = output_notes.clone();
+            moved[i * usdmd_node::cover::PQ_NOTE_BYTES + at] ^= 1;
+            let moved_d = usdmd_node::node::Node::tx_filing_d(&tx_with(clues.clone(), moved)).expect("still canonical");
+            assert_ne!(moved_d, d, "⛔ A-F277: a body byte of output {i} moved and the pool door's D did not");
+            assert!(
+                !node_verifies(moved_d),
+                "⛔⛔ A-F277: a send whose output {i} body was moved in flight verified — its payee could never open the note"
+            );
+        }
         assert!(
             usdmd_node::node::Node::tx_filing_d(&tx(unordered)).is_none(),
             "⛔ the node refuses a list in any other order by name (NON_CANONICAL_CLUES), never files a reordering"
@@ -879,14 +949,14 @@ mod tests {
             build_spend_validity_carrier(900 + usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, owner, 600, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, usdm_decider::poseidon2_compress::lanes_of(&[1, 1, 1, 1]), usdm_decider::poseidon2_compress::lanes_of(&[2, 2, 2, 2]), blind, TD)
                 .expect("funded full spend must build a carrier");
         assert!(
-            validity_carrier_selfverifies(&carrier, cms[0], cms[1], nf, leaf_commit, TD, ordinary_claim_tag(blind)),
+            validity_carrier_selfverifies(&carrier, cms[0], cms[1], nf, leaf_commit, TD, ordinary_payment_t1(blind, &owner.seed, 0),usdm_decider::whir_rec_block::fee_commitment(usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, &blind), 0),
             "the wallet's full PqSpendAir carrier MUST self-verify via the shared usdm-decider entry"
         );
         // DB-329 §7f: the claim tag is a statement — the same carrier under another send's claim tag does not verify.
         assert!(
             !validity_carrier_selfverifies(
                 &carrier, cms[0], cms[1], nf, leaf_commit, TD,
-                ordinary_claim_tag(usdm_decider::poseidon2_compress::lanes_of(&[0x363, 9, 9, 9])),
+                ordinary_payment_t1(usdm_decider::poseidon2_compress::lanes_of(&[0x363, 9, 9, 9]), &owner.seed, 0),usdm_decider::whir_rec_block::fee_commitment(usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, &blind), 0,
             ),
             "⛔ a carrier self-verified under a claim tag it never proved"
         );
@@ -967,16 +1037,16 @@ mod tests {
         .expect("funded cross-bound spend must build");
 
         // The NODE's verify entry — the same function `rpc_http` calls — accepts it under its commitment.
-        let t1 = ordinary_claim_tag(usdmd_node::spend_frontier::TEST_LC_BLIND);
+        let t1 = ordinary_payment_t1(usdmd_node::spend_frontier::TEST_LC_BLIND, &owner.seed, 0); // SAT-PRIV step 2: the dummy leg's tag
         assert!(
-            usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, TD, t1, 100),
+            usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, TD, t1, 100, usdm_decider::whir_rec_block::fee_commitment(100, &usdmd_node::spend_frontier::TEST_LC_BLIND), 0),
             "the node MUST accept the wallet's cross-bound carrier under the commitment the wallet sends"
         );
 
         // Dropping the commitment on the wire must NOT let it through unbound — otherwise the weld is
         // optional in practice and a spender simply omits the field.
         assert!(
-            !usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, usdmd_node::spend_frontier::empty_leaf(), TD, t1, 100),
+            !usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, usdmd_node::spend_frontier::empty_leaf(), TD, t1, 100, usdm_decider::whir_rec_block::fee_commitment(100, &usdmd_node::spend_frontier::TEST_LC_BLIND), 0),
             "a cross-bound carrier must NOT verify under the zero (absent-bind) commitment"
         );
 
@@ -988,7 +1058,7 @@ mod tests {
             c
         };
         assert!(
-            !usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, other, TD, t1, 100),
+            !usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, other, TD, t1, 100, usdm_decider::whir_rec_block::fee_commitment(100, &usdmd_node::spend_frontier::TEST_LC_BLIND), 0),
             "a spend must not verify under a commitment to a note it is not spending"
         );
     }
@@ -1003,6 +1073,8 @@ mod tests {
         let owner = test_owner(l(&[7, 8, 9, 10]));
         let other = test_owner(l(&[11, 12, 13, 14]));
         let key = slot_key(&owner.nk);
+        // ⭐ V3 piece 1b: the claim spends a note sealed in the claim's own bucket (the seed changes, the slot key does not)
+        let owner = usdm_decider::whir_rec_block::owner_with_key_word(owner, self_claim_key_word(key, 3)); // ⭐ U1g': laid, not stepped
         assert_eq!(key, slot_key(&owner.nk), "one seed, one slot key on every install");
         assert_ne!(key, slot_key(&other.nk), "two seeds never share a slot key");
         let lc = usdmd_node::spend_frontier::TEST_LC_BLIND;
@@ -1011,10 +1083,10 @@ mod tests {
             build_spend_validity_carrier_self_claiming(1000, owner, 600, 100, l(&[1, 1, 1, 1]), l(&[2, 2, 2, 2]), lc, TD, key, d)
                 .expect("funded self-claiming spend must build");
         assert_eq!(tag1, self_claim_tag(key, d), "row-read tag1 == the wallet's N_d spelling");
-        assert_ne!(tag1, ordinary_claim_tag(lc), "a claim tag is never the ordinary tag");
-        let v = |t| usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, TD, t, 100);
+        assert_ne!(tag1, ordinary_payment_t1(lc, &owner.seed, 0), "a claim tag is never the ordinary tag");
+        let v = |t| usdm_decider::verify_spend_validity_carrier_bytes(&carrier, cms[0], cms[1], nf, commit, TD, t, 100, usdm_decider::whir_rec_block::fee_commitment(100, &lc), 0);
         assert!(v(tag1), "the node MUST accept a self-claiming carrier under its N_d");
-        assert!(!v(ordinary_claim_tag(lc)), "a self-claim must NOT verify as an ordinary send");
+        assert!(!v(ordinary_payment_t1(lc, &owner.seed, 0)), "a self-claim must NOT verify as an ordinary send");
         assert!(!v(self_claim_tag(key, d + 1)), "a claim of slot d must NOT verify as a claim of slot d+1");
         assert!(!v(self_claim_tag(slot_key(&other.nk), d)), "a claim must NOT verify under another seed's N_d");
         assert!(
@@ -1042,12 +1114,12 @@ mod tests {
         let change_o = usdm_decider::poseidon2_compress::lanes_of(&usdm_decider::poseidon2_compress::lanes_of(&[51, 52, 53, 54]));
         // Build the burn carrier EXACTLY as wallet_sell_usdm does (the protocol fee, §BR-14; out0 welds the burn amount).
         let (carrier, cms, nf, leaf_commit) = build_bond_validity_carrier(
-            note_amt, owner, atomic, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, burn_out_o, change_o, usdmd_node::spend_frontier::TEST_LC_BLIND,
+            note_amt, owner, atomic, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, burn_out_o, change_o, usdmd_node::spend_frontier::TEST_LC_BLIND, 0,
         )
         .expect("a funded burn must build a carrier");
         // (a) self-verifies with the atomic weld the node runs.
         assert!(
-            bond_carrier_selfverifies(&carrier, cms[0], cms[1], nf, atomic, leaf_commit),
+            bond_carrier_selfverifies(&carrier, cms[0], cms[1], nf, atomic, leaf_commit, 0),
             "the burn carrier MUST self-verify with out0_value == atomic (the SAME bond weld the node runs)"
         );
         // (b) cm-consistency: the node recomputes cm0/cm1 from the sealed payloads' first 32 bytes; both MUST equal
@@ -1064,7 +1136,7 @@ mod tests {
         );
         // (c) ADVERSARIAL: claiming a bigger release than the burn (wrong weld) is REJECTED fail-closed.
         assert!(
-            !bond_carrier_selfverifies(&carrier, cms[0], cms[1], nf, atomic + 1, leaf_commit),
+            !bond_carrier_selfverifies(&carrier, cms[0], cms[1], nf, atomic + 1, leaf_commit, 0),
             "a burn welded to `atomic` MUST NOT verify against a larger claimed release (no over-redeem)"
         );
     }
@@ -1157,9 +1229,9 @@ mod tests {
         let (value_in, bond, fee) = (1_000u64 + usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, 300u64, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC); // §BR-14: the bond pays the protocol fee
         let blind = usdmd_node::spend_frontier::TEST_LC_BLIND;
         let (c, cms, nf, lc) =
-            build_bond_validity_carrier_cross_bound(value_in, owner, bond, fee, bond_o, change_o, blind)
+            build_bond_validity_carrier_cross_bound(value_in, owner, bond, fee, bond_o, change_o, blind, 0)
                 .expect("a funded bond builds a welded carrier");
-        let v = |o0, o1, nf, w, lc| bond_carrier_cross_bound_selfverifies(&c, o0, o1, nf, w, lc);
+        let v = |o0, o1, nf, w, lc| bond_carrier_cross_bound_selfverifies(&c, o0, o1, nf, w, lc, 0);
         assert!(v(cms[0], cms[1], nf, bond, lc), "the honest welded carrier verifies");
         assert!(!v(cms[0], cms[1], nf, bond + 1, lc), "TAMPER: a weight the locked note does not hold");
         assert!(!v(cms[0], cms[1], nf, bond - 1, lc), "TAMPER: a weight below the locked value");
@@ -1167,7 +1239,7 @@ mod tests {
         assert!(!v(cms[0], cms[1], l(&[7, 7, 7, 7]), bond, lc), "TAMPER: a nullifier of another note");
         assert!(!v(cms[0], cms[1], nf, bond, l(&[8, 8, 8, 8])), "TAMPER: a cross-bind naming another note");
         assert!(
-            build_bond_validity_carrier_cross_bound(value_in, owner, value_in + 1, fee, bond_o, change_o, blind).is_none(),
+            build_bond_validity_carrier_cross_bound(value_in, owner, value_in + 1, fee, bond_o, change_o, blind, 0).is_none(),
             "an unfunded bond never builds"
         );
         // The wallet spells NO carrier depth and pads NO filler path any more: the class of 2026-09-18 (this file said 64
@@ -1208,7 +1280,7 @@ mod tests {
             out0_opening: lanes_of(&[5, 5, 5, 5]),
             out0_staked: true,
             out1_opening: lanes_of(&[6, 6, 6, 6]),
-            reward_blind: lanes_of(&[7, 7, 7, 7]),
+            reward_blind: lanes_of(&[7, 7, 7, 7]), tag_epoch: 0,
         };
         let (_carrier, o) = wr::prove_stake_carrier_bytes(&w, e0, 500).expect("a claim of a staked note proves");
         let recorded = usdmd_node::spend_frontier::leaf_to_cm_bytes(o.nullifier);

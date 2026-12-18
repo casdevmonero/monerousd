@@ -63,6 +63,12 @@ impl PouwHasher {
         if self.bound {
             return Hash32(bound_pow::digest(&buf));
         }
+        // the real kernel under an armed simulator is a hasher built before the arm: the same tripwire as a real WHIR prove
+        #[cfg(test)]
+        if usdm_decider::sim_double::armed() {
+            // SIM-TRIPWIRE-REVIEWED: test builds only (`cfg(test)`); a release binary has no such line.
+            panic!("[REAL-WORK] a real PoUW kernel hash ran in the simulator: this hasher was built before the doubles were armed");
+        }
         #[cfg(test)]
         if !sim_memo::bypassed() {
             return Hash32(sim_memo::get_or_compute(buf, |b| self.inner.hash(b)));
@@ -183,8 +189,13 @@ pub mod bound_pow {
         ARMED.with(|a| a.set(on));
     }
 
+    /// ⭐ ONE ARM FOR EVERY DOUBLE (lane speed5-tests, 2026-12-11; user that day: "the point is for the entire ecosystem test to be on
+    /// simulated clock so its instant"): a hasher is bound when this thread armed it OR the prover doubles are armed here (the
+    /// simulator process's `USDM_SIM_DOUBLE=1` arm, `NetSim::with_params`). MEASURED why: only `with_band_double` armed this, so every
+    /// other quick proof ground the real memory-hard kernel (~30-50 ms a hash, every try of every block) while its WHIR provers were
+    /// doubled, and the real-work tripwire, which watches WHIR only, never saw it.
     pub fn armed_on_this_thread() -> bool {
-        ARMED.with(std::cell::Cell::get)
+        ARMED.with(std::cell::Cell::get) || usdm_decider::sim_double::armed()
     }
 
     /// The double's digest of the bytes the kernel would hash (`epoch seed ‖ preimage`).

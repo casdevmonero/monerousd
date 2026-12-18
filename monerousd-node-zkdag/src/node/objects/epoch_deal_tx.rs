@@ -11,13 +11,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// ⭐ THE FOLD-SIDE DOOR: the signature, then the ledger's rule, then the sum — and this custodian captures its own share.
+/// ⭐⭐ A-F227: a re-deal (`Class::EpochKeyRedeal`) has the same bytes and goes through its own rule
+/// (`Node::epoch_key_redeal_refusal`). It grows the round's roster, never the key's sum, and a custodian it reaches
+/// captures its new share.
 pub fn apply_chain_epoch_key_deal(node: &mut crate::node::Node, blob: &[u8]) -> DealApply {
-    let Some((crate::chain_object::Class::EpochKeyDeal, payload)) = crate::chain_object::unframe(blob) else {
-        return DealApply::NotDeal;
+    let (redeal, payload) = match crate::chain_object::unframe(blob) {
+        Some((crate::chain_object::Class::EpochKeyDeal, p)) => (false, p),
+        Some((crate::chain_object::Class::EpochKeyRedeal, p)) => (true, p),
+        _ => return DealApply::NotDeal,
     };
     let Some(t) = EpochKeyDealTx::decode(payload) else {
         return DealApply::Refused("the payload is not an epoch-key deal");
     };
+    if redeal {
+        if let Some(why) = node.epoch_key_redeal_refusal(&t) {
+            return DealApply::Refused(why);
+        }
+        node.apply_epoch_key_redeal(&t);
+        return DealApply::Applied;
+    }
     if let Some(why) = node.epoch_key_deal_refusal(&t) {
         return DealApply::Refused(why);
     }

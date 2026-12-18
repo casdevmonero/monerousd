@@ -44,8 +44,10 @@ use usdm_decider::hiding_decider::Fa4;
 /// How many fold steps a batch gathers orders (2 s at the 500 ms target): buyers hand their order slots to the custody set,
 /// which publishes the batch's [`SLOTS`] at the close (spec §18.12); a slot that misses a batch rides the next one.
 pub const BATCH_STEPS: u64 = 4;
-/// ⭐ §18.14 — THE PAIRS: SAT/BTC (0) and SAT/XMR (1), one book, one price and one batch each, SAT the hub.
-pub const PAIRS: u8 = 2;
+/// ⭐ §18.14 — THE PAIRS: SAT/BTC (0), SAT/XMR (1) and, from the Solstice upgrade, SAT/ETH (2, B3-POOL: it opens EMPTY, with no
+/// launch donation, and providers fill it from Earn), one book, one price and one batch each, SAT the hub. The launch's own pools
+/// are `defi_launch::LAUNCH_PAIRS`; every pair at or past it opens empty under the custody roster (`defi_launch::genesis_books`).
+pub const PAIRS: u8 = 5;
 
 /// The asset a pair's Y side is: its coin ledger's note.
 #[must_use]
@@ -53,6 +55,16 @@ pub fn pair_y_tag(pair: u8) -> [u64; 3] {
     // the table decides (audit BRIDGE-ETH-WIRING E5): the pool's coin is the row that names this pair, never "pair 0 or the other one";
     // a pair no row names has no coin side (u32::MAX, a tag no note carries) and so trades nothing
     usdm_decider::whir_rec_block::wrapped_asset_tag_u32(crate::bridge_assets::by_pair(pair).map_or(u32::MAX, |c| c.coin_ledger))
+}
+/// ⭐⭐ NW1-KIND-c (lane eco, 2026-12-06; docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md "NW1 REFUTED AND REDECIDED") — THE
+/// KIND OF THE NOTE A CLAIM MINTS, the one rule the claim's verify (`DefiClaimTx::self_valid`), a real claim's prover (the wallet)
+/// and a cover claim's (`defi_custody`) read: a claim paying the pair's COIN (`pays_y`: a buy's fill, or a coin order's refund)
+/// lays that coin's ORDER LEAF, as the coin's deposit does (`peg::mint_kind_of`), so a bridge coin never becomes a note a payment
+/// can move; a claim paying SAT lays a plain note. A cover claim draws `pays_y` like a real one and so mints at the same rule:
+/// the kind is a lane of the hidden commitment, and nothing public says which a claim paid.
+#[must_use]
+pub fn claim_mint_kind(pays_y: bool) -> u64 {
+    if pays_y { usdm_decider::whir_rec_block::ORDER_KIND } else { 0 }
 }
 /// How long after it opens a batch may still be settled, on the CHAIN CLOCK (median-time-past of the carrying block,
 /// `Node::chain_time_ms_at`); past it, anyone expires it (every order refunds). It was 120 fold steps, "60 s at the
@@ -63,6 +75,15 @@ pub fn pair_y_tag(pair: u8) -> [u64; 3] {
 /// before anyone may expire it at any block rate. cons: a batch whose custody set is offline refunds 45 min after it
 /// opened, and its pair's next batch opens then.
 pub const EXPIRE_MS: u64 = 45 * 60_000;
+/// ⛔ A-F243 — how many fold steps past its close a LAUNCH batch that no slots reached waits before it may expire
+/// ([`DefiBook::batch_expired`]): four times the fallback publisher's window (`defi_lane::SLOTS_FALLBACK_STEPS` = 6, asserted
+/// below it there), so the turn publisher and the fallback both had their chance and an off-thread slot build in flight is not
+/// cut short. The batch holds no order, so this wait costs a person nothing; it bounds how long a launch's first batch can hold
+/// its pool when no slots come, once, at launch.
+/// SAFE-FALLBACK: the unstamped-batch expiry is a no-halt rule that goes through the same expiry door (DefiExpireTx::verdict: the
+/// open batch, past its window, its carried refund leaves equal to the batch's orders, here none); it admits only a batch that
+/// provably holds no order, is not slotted and has no parts, so it moves no value and refuses everything the stamped rule refuses.
+pub const LAUNCH_UNSLOTTED_STEPS: u64 = 24;
 
 #[cfg(test)]
 thread_local! {
@@ -273,6 +294,109 @@ pub struct DefiBook {
     /// O1-FOOTPRINT-REVIEWED: at most one slot per roster member (`MAX_ROSTER`), cleared at every raise.
     #[serde(default)]
     pub epoch_pending: Vec<Option<HeldEpochPart>>,
+    /// ⭐ A-F306 ZERO-LINES (lane speed5-tests, 2026-12-10) — every line of this pair (pool, fee state, closed window) is the
+    /// public zero: true from an empty pair's opening ([`empty_book`]) until a settlement that moved a line folds
+    /// ([`moves_lines`]); a handover re-shares the same zeros and keeps it. Such a pair has no clearing tick, so its batches
+    /// expire (A-F300) and it never closes a window by itself: the EarnEpoch never waits on it and closes and raises it with the
+    /// rest ([`closed_for_raise`], [`apply_earn_epoch`]) — its fees and weight are 0, so no commitment moves and its index rises
+    /// by 0 — and every batch of it stays a deposit batch until a deposit funds it. MEASURED why (netsim ui-live-coin-swaps
+    /// 36fc549c7): the empty ETH, SOL and ZEC pairs never settled, so never closed a window, so [`epoch_due`] never held, no income
+    /// ever posted and no batch of ANY pair was ever a deposit batch — no Earn deposit could ever count.
+    /// CHAIN-OBJECT: a function of the folded settlements. A wrong `true` costs liveness only (an EarnEpoch whose close
+    /// commitments disagree is refused by its own audit), never value: the raise reads only the pair's committed closed lines.
+    /// The last field: the testnet's v76 books are read in [`DefiBookV76`]'s shape, without it.
+    #[serde(default)]
+    pub zero_lines: bool,
+}
+
+/// SH5c — [`DefiBook`] as the release before Solstice 1.0 wrote it (no `zero_lines`), inside `peg::PegLedgerV76`,
+/// `peg::PegBrWordsV76` and `peg::PegUndoV76`. Only read, at the Solstice handoff (`legacy_v76`); postcard is positional,
+/// so this shape is frozen field for field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DefiBookV76 {
+    pub pair: u8,
+    pub roster: Vec<[u8; 32]>,
+    pub eks: Vec<Vec<u8>>,
+    pub t: u32,
+    pub pool_commits: Vec<[u64; 4]>,
+    pub fee_commits: Vec<[u64; 4]>,
+    pub batch: u64,
+    pub opened_at: u64,
+    pub opened_ms: u64,
+    pub orders: Vec<BookOrder>,
+    pub slotted: bool,
+    pub slot_parts: u8,
+    pub last_tick: i64,
+    pub last_expired: bool,
+    pub pending: Vec<Option<HeldPart>>,
+    pub handover: Option<crate::defi_handover::Handover>,
+    pub last_sells: bool,
+    pub prices: PriceHistory,
+    pub income_index: u64,
+    pub close_commits: Vec<[u64; 4]>,
+    pub batch_index: u64,
+    pub merge_dg: Option<u64>,
+    pub close_out: bool,
+    pub deposits: bool,
+    pub sample: bool,
+    pub closed: u64,
+    pub raised: u64,
+    pub deposited: u64,
+    pub close_window: u64,
+    pub sampling: bool,
+    pub w_open: u128,
+    pub w_closed: u128,
+    pub pending_dg: Option<u64>,
+    pub epoch_pending: Vec<Option<HeldEpochPart>>,
+}
+
+impl From<DefiBookV76> for DefiBook {
+    /// A v76 book gains `zero_lines` from its own commitments: an open book whose pool, fee and close commitments are exactly
+    /// the public zeros [`empty_book`] opens with (a book a provider, a settlement or a handover moved never is).
+    fn from(o: DefiBookV76) -> Self {
+        let n = o.roster.len();
+        let zero_lines = n > 0
+            && o.pool_commits == empty_pool_commits(o.pair, n)
+            && o.fee_commits == launch_fee_commits(o.pair, n)
+            && o.close_commits == launch_close_commits(o.pair, n);
+        DefiBook {
+            pair: o.pair,
+            roster: o.roster,
+            eks: o.eks,
+            t: o.t,
+            pool_commits: o.pool_commits,
+            fee_commits: o.fee_commits,
+            batch: o.batch,
+            opened_at: o.opened_at,
+            opened_ms: o.opened_ms,
+            orders: o.orders,
+            slotted: o.slotted,
+            slot_parts: o.slot_parts,
+            last_tick: o.last_tick,
+            last_expired: o.last_expired,
+            pending: o.pending,
+            handover: o.handover,
+            last_sells: o.last_sells,
+            prices: o.prices,
+            income_index: o.income_index,
+            close_commits: o.close_commits,
+            batch_index: o.batch_index,
+            merge_dg: o.merge_dg,
+            close_out: o.close_out,
+            deposits: o.deposits,
+            sample: o.sample,
+            closed: o.closed,
+            raised: o.raised,
+            deposited: o.deposited,
+            close_window: o.close_window,
+            sampling: o.sampling,
+            w_open: o.w_open,
+            w_closed: o.w_closed,
+            pending_dg: o.pending_dg,
+            epoch_pending: o.epoch_pending,
+            zero_lines,
+        }
+    }
 }
 
 /// A custodian's verified part of an EarnEpoch, held until the closing chunk: the header it verified under and what it
@@ -361,6 +485,27 @@ pub fn u4(v: &[Fa4; 4]) -> [u64; 4] {
 }
 
 impl DefiBook {
+    /// ⭐ A-F299 (lane speed5-tests, 2026-12-10) — WHAT A CUSTODY RUN OF THE OPEN BATCH IS COMPUTED OVER: a digest of every field
+    /// the settlement's audit reads (`DefiSettleTx::chunk_verdict`: the roster, threshold and keys, the pool, fee and close
+    /// commitments, the batch, its slotted orders and their share commitments, the last tick and floor bit, the income index and
+    /// the batch's opening snapshot). Left out: the held settlement parts (`pending`, which the run's own chunks fill), the price
+    /// history, and where and when the batch opened (`opened_at`, `opened_ms`: a re-fold moves them without changing the audit).
+    /// Two books with one digest are audited alike; a re-fold that changes any audited field changes the digest, and a run over
+    /// the old one would be refused at every node's door. A function of the book alone: every node computes the same digest.
+    /// AI RESISTANT: (b) — a liveness key only; the door's audit decides every settlement.
+    #[must_use]
+    pub fn run_inputs(&self) -> [u8; 32] {
+        let audited = DefiBook { pending: Vec::new(), prices: PriceHistory::default(), opened_at: 0, opened_ms: 0, ..self.clone() };
+        let mut h = blake3::Hasher::new_derive_key("USDMD-DEFI-RUN-INPUTS-v1");
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a digest of the public book every node folds; kept by this custodian, never sent
+        match postcard::to_allocvec(&audited) {
+            Ok(bytes) => h.update(&bytes),
+            // a book that cannot encode is keyed by its batch alone (the rule before A-F299)
+            Err(_) => h.update(&self.batch.to_le_bytes()),
+        };
+        *h.finalize().as_bytes()
+    }
+
     /// Whether the book is live (a roster holds the pool).
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -376,10 +521,32 @@ impl DefiBook {
         ordinal >= self.opened_at.saturating_add(BATCH_STEPS)
     }
     /// The batch may be expired at fold `ordinal`, chain time `chain_ms`: closed, and [`EXPIRE_MS`] of chain time since it
-    /// opened (never before its open is stamped).
+    /// opened.
+    ///
+    /// ⛔ A-F243 (lane eco, 2026-12-07; docs/POOL-BUY-STALL-DEEP-AUDIT-20261207.md §3) — A LAUNCH BATCH NO SLOTS REACHED NEVER HOLDS
+    /// THE POOL. A batch that opened at launch carries no open stamp (`defi_launch::DefiLaunch::book`: `opened_ms: 0`) until its
+    /// first slots fold (`node/objects/defi_batch.rs`, the slots arm), and this read refused it while the stamp was 0, so a launch
+    /// batch whose slots never applied could never expire: no refund, no next batch, the pool held for good (MEASURED: lap12_b,
+    /// no book moved in 31 min). Such a batch holds no order — orders reach the book only inside slots, and slots stamp it — so
+    /// it expires once closed for [`LAUNCH_UNSLOTTED_STEPS`] more fold steps (past both slot publishers' windows). Its expiry
+    /// refunds nothing and opens the next batch, which the fold stamps; every stamped batch keeps the chain-time window. A batch
+    /// with a stamp of 0 that is slotted, has parts or holds an order is never expired by this rule (a state the fold does not
+    /// make). SAFE-FALLBACK: a no-halt rule through the same expiry door (`DefiExpireTx::verdict` checks the open batch and that the
+    /// carried refund leaves equal the batch's orders, here none); it admits only an orderless, unslotted batch, so it moves no
+    /// value. CHAIN-OBJECT: a pure function of the book and the carrying block's fold step and clock, the same on every node; the
+    /// expiry door and the lanes' publish decision both read it (one rule site).
     #[must_use]
     pub fn batch_expired(&self, ordinal: u64, chain_ms: u64) -> bool {
-        self.batch_closed(ordinal) && self.opened_ms != 0 && chain_ms >= self.opened_ms.saturating_add(expire_ms())
+        if !self.batch_closed(ordinal) {
+            return false;
+        }
+        if self.opened_ms == 0 {
+            return self.orders.is_empty()
+                && !self.slotted
+                && self.slot_parts == 0
+                && ordinal >= self.opened_at.saturating_add(BATCH_STEPS).saturating_add(LAUNCH_UNSLOTTED_STEPS);
+        }
+        chain_ms >= self.opened_ms.saturating_add(expire_ms())
     }
     /// The next batch opens at fold `ordinal`, chain time `chain_ms` (the carrying block's own stamp: every node the same), and
     /// ⭐ Earn step 3 takes its SNAPSHOT ([`DefiBook::batch_index`] and the fee-state kind): it merges a raise that folded since
@@ -409,8 +576,14 @@ impl DefiBook {
         // no deposit, so one opening first would spend the hour's deposit window on a batch where no deposit can count
         self.deposits = self.raised > self.deposited && !crate::defi_earn::is_earn_batch(self.batch);
         let window = chain_ms / crate::defi_earn::EARN_WINDOW_MS;
-        // the first window starts at the first opening the chain clock stamps (the launch's batch 0 knows no time yet)
-        if self.close_window == 0 {
+        // the first window starts at the first opening the chain clock stamps (the launch's batch 0 knows no time yet): batch 1,
+        // the first `next_batch` of every book (`empty_book` and the launch start at batch 0). ⛔ A-F312 (lane speed5-tests,
+        // 2026-12-10): stamped THERE only, never again by `close_window == 0` alone — a chain whose first window IS window 0 (the
+        // netsim's clock starts at 0) re-stamped every opening, so its first opening in hour 1 stamped 1 instead of closing, and
+        // the first raise and deposit batch slipped a whole hour (MEASURED netsim ui-live-coin-swaps Earn 6240865f3: a deposit
+        // queued at 3,540 s still waited at 4,610 s, no EarnEpoch run). On a chain past its first hour the stamp is never 0, so
+        // the values this rule gives are the ones the old rule gave there.
+        if self.batch <= 1 && self.close_window == 0 {
             self.close_window = window;
         }
         self.close_out = !self.deposits && self.closed == self.raised && self.deposited == self.raised && window > self.close_window;
@@ -436,9 +609,15 @@ impl DefiBook {
 /// (2) the share proof (`order_share_circuit`: the spend of a USDm note of exactly the amount — or, hidden, a cover of amount 0
 /// — the amount and limit commitments, the shares) and the member leg of the spent leaf (`Node::member_leg_object_verdict`,
 /// binder = the nullifier, cross-bind = `leaf_commit`); (3) value: the spent note's USDm leaves circulation into the pool's Y;
-/// nothing is minted; (4) replay: the nullifier, refused by the spent set (a cover's lives in its own domain); (5) bounded:
-/// one proof of the roster's size, one leg; (6) parity with the spend door: the same member leg, the same nullifier rule
-/// `P(nk, cm)`, the same spent set — the base fee is paid by the payment that made the exact-amount note.
+/// nothing is minted; ⭐⭐ NW1-SPLIT: a note holding more than the order deals lays the rest back as its CHANGE — the share proof
+/// binds `L = a + change`, the change at the spender's own `(ask, nk)` and the spent note's tag and kind (a coin's leaf comes
+/// back a leaf), a cover's and a withdrawal's change 0 — so nothing is created and no leaf leaves its owner; (4) replay: the
+/// nullifier, refused by the spent set (a cover's lives in its own domain); (5) bounded: one proof of the roster's size, one
+/// leg, one change note of the one width; (6) parity with the spend door: the same member leg, the same nullifier rule
+/// `P(nk, cm)`, the same spent set — the base fee is paid by the payment that made the note (a leaf's by its deposit or claim).
+/// (7) scale: one change note and clue per slot, a constant whatever the roster, the users or the height; (8) AI resistance:
+/// (a) a proof every node checks — a lying prover that lays change elsewhere, of more value or another kind is refused
+/// (`nw1_split_an_order_lays_its_change_at_its_own_owner_and_kind`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DefiOrderTx {
     /// ⭐ §18.14 — the pair its note's two possible assets are; the side stays hidden
@@ -468,6 +647,18 @@ pub struct DefiOrderTx {
     /// order carries it (a trade's proof binds it to nothing; a deposit's names it as its entry, a withdrawal's as its
     /// "now"), so it says nothing about the kind; the slots refuse an order made for a batch that opened at another.
     pub index: u64,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the order's spend STATES: `nullifier` is its note's epoch tag for it (the share proof
+    /// binds it, `br15_audit::order_share_io`), and its leg's wrapper must state the same epoch (`TagRole::Leg`).
+    pub tag_epoch: u64,
+    /// ⭐⭐ NW1-SPLIT (lane eco, 2026-12-07) — THE ORDER'S CHANGE NOTE, its commitment first: the share proof's last public
+    /// (`OrderDealing::change_cm`: the spent note's value beyond what is dealt, at the SAME owner, tag and kind — a coin's order
+    /// leaf comes back a leaf, nobody else's). Sealed to its owner's own key when the order keeps change; a cover's noise
+    /// (`cover::cover_note`, the commitment to 0 laid over it) when it keeps none — the same width either way, so a slot never
+    /// says which. Laid beside the batch's claim notes ([`DefiSlotsTx::notes`]); bound, with its clue, into the proof's
+    /// binding ([`sealed_binding`]), so no relay swaps the record its owner finds it by.
+    pub change_note: Vec<u8>,
+    /// the change note's owner clue: [`crate::peg_in_tx::OWNER_CLUE_MAX`] wide, uniform (noise when the order keeps no change)
+    pub change_clue: Vec<u8>,
 }
 
 /// A claim leaf as a carried note payload: its commitment bytes, the rest of the note slot zero (no ciphertext — the owner
@@ -479,17 +670,20 @@ pub fn leaf_note_payload(leaf: &[u64; 8]) -> Vec<u8> {
     v
 }
 
-/// ⭐ The bytes an order's share proof is bound to: its epoch and epoch ciphertext, and every sealed share
-/// (`OrderDealing::binding`) — a rogue relay or publisher that swaps any of them breaks the order's proof. No batch: a slot
-/// is placed in whichever batch's slots take it (its nullifier refuses a second placement).
+/// ⭐ The bytes an order's share proof is bound to: its epoch and epoch ciphertext, every sealed share
+/// (`OrderDealing::binding`) and (⭐⭐ NW1-SPLIT) its change note and clue — a rogue relay or publisher that swaps any of them
+/// breaks the order's proof (a swapped change record would land the owner's change where no scan of theirs finds it). No
+/// batch: a slot is placed in whichever batch's slots take it (its nullifier refuses a second placement).
 #[must_use]
-pub fn sealed_binding(epoch: u64, epoch_ct: &[u8], sealed: &[Vec<u8>]) -> [u64; 8] {
-    let mut h = blake3::Hasher::new_derive_key("USDMD-BR15-ORDER-SEALED-BIND-v3");
+pub fn sealed_binding(epoch: u64, epoch_ct: &[u8], sealed: &[Vec<u8>], change_note: &[u8], change_clue: &[u8]) -> [u64; 8] {
+    let mut h = blake3::Hasher::new_derive_key("USDMD-BR15-ORDER-SEALED-BIND-v4");
     h.update(&epoch.to_le_bytes());
     h.update(blake3::hash(epoch_ct).as_bytes());
     for s in sealed {
         h.update(blake3::hash(s).as_bytes());
     }
+    h.update(blake3::hash(change_note).as_bytes());
+    h.update(blake3::hash(change_clue).as_bytes());
     let b = h.finalize();
     core::array::from_fn(|i| u64::from(u32::from_le_bytes(b.as_bytes()[4 * i..4 * i + 4].try_into().unwrap_or([0; 4]))) & ((1 << 30) - 1))
 }
@@ -513,25 +707,44 @@ impl DefiOrderTx {
             && self.share_proof.len() <= MAX_PROOF_BYTES
             && self.member_carrier.len() <= MAX_PROOF_BYTES
             && self.member_tuple.len() <= 256
+            && self.change_note.len() == crate::cover::PQ_NOTE_BYTES
+            && self.change_clue.len() == crate::peg_in_tx::OWNER_CLUE_MAX
     }
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let t: Self = crate::chain_object::decode_exact(bytes)?;
         t.shaped().then_some(t)
     }
+    /// ⭐⭐ NW1-SPLIT — the change note's commitment (its first 32 bytes) as the proof's lanes: DECODED from the canonical digest
+    /// form every producer writes (`leaf_to_cm_bytes`: `noise_change`, the wallet's sealed change), `None` for bytes no digest has.
+    /// ⛔ ORDER-SELF-VALID (lane eco, 2026-12-08): this read `cm_bytes_to_leaf`, a HASH of the bytes (kill list §AO), so the lanes
+    /// the verify stated were never the commitment the proof stated and EVERY honest order failed its own check. MEASURED: lap 19c
+    /// `ui-live-native-swaps` (fd21) refused its own swap 509 times; the pin
+    /// `order_self_valid_an_order_built_as_the_wallet_builds_it_passes_its_own_check` failed 50 of 50 cases, the prover's circuit
+    /// verifying with the prover's io and failing only on io positions 63..70 (these lanes).
+    #[must_use]
+    pub fn change_cm(&self) -> Option<[u64; 8]> {
+        let cm = <[u8; 32]>::try_from(self.change_note.get(..32)?).ok()?;
+        crate::spend_frontier::cm_bytes_to_root(&cm)
+    }
     /// The stateless half: the share proof (the spend of its note — or, hidden, a cover — the amount and limit commitments,
-    /// the shares) against the carried commitments; its circuit is formed from the roster size and threshold, never taken
-    /// from the publisher.
+    /// the shares, ⭐⭐ NW1-SPLIT the change it lays back) against the carried commitments; its circuit is formed from the
+    /// roster size and threshold, never taken from the publisher.
     #[must_use]
     pub fn self_valid(&self, t: u32) -> Option<&'static str> {
+        let Some(change_cm) = self.change_cm() else {
+            return Some("the order carries no change note");
+        };
         let io = ba::order_share_io(
             &self.amount_commit,
             &self.limit_commit,
             &self.share_commits.iter().map(f4).collect::<Vec<_>>(),
-            &sealed_binding(self.epoch, &self.epoch_ct, &self.sealed),
+            &sealed_binding(self.epoch, &self.epoch_ct, &self.sealed, &self.change_note, &self.change_clue),
             &self.nullifier,
             &self.leaf_commit,
             self.index,
+            self.tag_epoch,
+            &change_cm,
         );
         if self.pair >= PAIRS || self.index >> ba::INDEX_BITS != 0 {
             return Some("the order names no pair");
@@ -633,10 +846,11 @@ impl DefiSlotsTx {
     pub fn nullifiers(&self) -> Vec<[u8; 32]> {
         self.orders.iter().map(|o| o.nullifier).chain(self.claims.iter().map(|c| c.nullifier)).map(crate::spend_frontier::leaf_to_cm_bytes).collect()
     }
-    /// The notes the slots carry: each claim's minted note.
+    /// The notes the slots carry: each claim's minted note, then (⭐⭐ NW1-SPLIT) each order's change note, in slot order —
+    /// every slot lays exactly one, real or cover, so the count is the constant 2 × [`PART_SLOTS`].
     #[must_use]
     pub fn notes(&self) -> Vec<Vec<u8>> {
-        self.claims.iter().map(|c| c.note.clone()).collect()
+        self.claims.iter().map(|c| c.note.clone()).chain(self.orders.iter().map(|o| o.change_note.clone())).collect()
     }
     /// ⭐ THE STATELESS HALF against `book`: the batch is the open one, its slots not yet applied and the batch closed for
     /// intake; no nullifier twice; every order's proof against the roster's shape; every claim's relation and mint. (Each
@@ -1263,7 +1477,7 @@ impl DefiEarnEpochTx {
                 return Err("a pool is frozen for a custody handover");
             }
             // CHAIN-OBJECT: this object's own `raise` against each book's counters, which only folded objects move
-            if b.raised != self.raise || b.closed != self.raise.saturating_add(1) {
+            if !closed_for_raise(b, self.raise) {
                 return Err("an EarnEpoch raises the window every pair has closed and not yet raised");
             }
         }
@@ -1330,7 +1544,63 @@ impl DefiEarnEpochTx {
 pub fn epoch_due(books: &[DefiBook]) -> Option<u64> {
     let first = books.first()?;
     let raise = first.raised;
-    (books.len() == usize::from(PAIRS) && books.iter().all(|b| b.is_open() && b.raised == raise && b.closed == raise.saturating_add(1) && !b.frozen())).then_some(raise)
+    (books.len() == usize::from(PAIRS) && books.iter().all(|b| b.is_open() && closed_for_raise(b, raise) && !b.frozen())).then_some(raise)
+}
+
+/// ⭐ A-F312 — what the next EarnEpoch raise waits on, read by the same rule as [`epoch_due`] (`None` when it is due): the
+/// first pair, in order, that holds it. Fixed text (a pair number and a public counter's name), said once per cause by the
+/// EarnEpoch lane, so a raise that never comes names its pair. MEASURED why (netsim ui-live-coin-swaps Earn 362719af7): the
+/// lane returned silently at every tick, and 152 deposit retries waited on a raise no line explained.
+#[must_use]
+pub fn epoch_wait_reason(books: &[DefiBook]) -> Option<&'static str> {
+    // per pair: [its open batch closes the window and has not settled, it opened inside the window it was stamped in, it waits
+    // on its deposit batch, its counters hold the close]: the open batch's snapshot (`open_snapshot`) names which input holds it
+    const NOT_CLOSED: [[&str; 4]; 5] = [
+        ["pair 0 has not closed its income window for this raise: its closing batch has not settled", "pair 0 has not closed its income window for this raise: its open batch opened inside the stamped window", "pair 0 has not closed its income window for this raise: it waits on its deposit batch", "pair 0 has not closed its income window for this raise: its closed, raised and deposited counters are out of step"],
+        ["pair 1 has not closed its income window for this raise: its closing batch has not settled", "pair 1 has not closed its income window for this raise: its open batch opened inside the stamped window", "pair 1 has not closed its income window for this raise: it waits on its deposit batch", "pair 1 has not closed its income window for this raise: its closed, raised and deposited counters are out of step"],
+        ["pair 2 has not closed its income window for this raise: its closing batch has not settled", "pair 2 has not closed its income window for this raise: its open batch opened inside the stamped window", "pair 2 has not closed its income window for this raise: it waits on its deposit batch", "pair 2 has not closed its income window for this raise: its closed, raised and deposited counters are out of step"],
+        ["pair 3 has not closed its income window for this raise: its closing batch has not settled", "pair 3 has not closed its income window for this raise: its open batch opened inside the stamped window", "pair 3 has not closed its income window for this raise: it waits on its deposit batch", "pair 3 has not closed its income window for this raise: its closed, raised and deposited counters are out of step"],
+        ["pair 4 has not closed its income window for this raise: its closing batch has not settled", "pair 4 has not closed its income window for this raise: its open batch opened inside the stamped window", "pair 4 has not closed its income window for this raise: it waits on its deposit batch", "pair 4 has not closed its income window for this raise: its closed, raised and deposited counters are out of step"],
+    ];
+    let held_by = |b: &DefiBook| -> usize {
+        if b.close_out {
+            0
+        } else if b.raised > b.deposited {
+            2
+        } else if b.closed == b.raised {
+            1
+        } else {
+            3
+        }
+    };
+    let Some(first) = books.first() else { return Some("the chain holds no pair book") };
+    if books.len() != usize::from(PAIRS) {
+        return Some("the chain holds fewer pair books than the protocol's pairs");
+    }
+    for (i, b) in books.iter().enumerate() {
+        if !b.is_open() {
+            return Some("a pair's book is not open");
+        }
+        if b.frozen() {
+            return Some("a pair is frozen for a custody handover");
+        }
+        if !closed_for_raise(b, first.raised) {
+            return Some(NOT_CLOSED.get(i).and_then(|r| r.get(held_by(b))).copied().unwrap_or("a later pair has not closed its income window for this raise"));
+        }
+    }
+    None
+}
+
+/// ⭐ EARN STEP 3 + A-F306 ZERO-LINES — THE ONE RULE for whether pair `b` is ready for raise `raise` (what [`epoch_due`] and
+/// `DefiEarnEpochTx::verdict` both read): it has closed the window past that raise, or every line of it is the public zero
+/// (`zero_lines`), which has no window to close — its fees and its weight are 0, so the EarnEpoch closes and raises it with the
+/// rest ([`apply_earn_epoch`]) and never waits on it. MEASURED why (netsim ui-live-coin-swaps 36fc549c7, a7c2c25aa): the empty
+/// ETH, SOL and ZEC pools never settle (no clearing tick, A-F300), so they never closed a window; the income never posted and no
+/// Earn deposit could count. Closing them at their batches' expiry instead made every hour's income wait a whole 45-minute expiry
+/// on an idle pool. CHAIN-OBJECT: the book's own counters and its `zero_lines`, which only folded objects move.
+#[must_use]
+pub fn closed_for_raise(b: &DefiBook, raise: u64) -> bool {
+    b.raised == raise && (b.closed == raise.saturating_add(1) || (b.zero_lines && b.closed == raise))
 }
 
 /// ⭐ EARN STEP 3 — the raise a pair's index takes at rate `dg` over its closed window's public weight: `⌊dg·W_c / 2^K⌋`.
@@ -1362,6 +1632,10 @@ pub fn apply_earn_epoch(books: &mut [DefiBook], t: &DefiEarnEpochTx, closing: bo
         return;
     }
     for b in books.iter_mut() {
+        // ⭐ A-F306 ZERO-LINES: a pair of zero lines that closed no window is closed here, with the raise (`closed_for_raise`)
+        if b.closed == b.raised {
+            b.closed = b.closed.saturating_add(1);
+        }
         b.income_index = b.income_index.saturating_add(index_raise(t.dg, b.w_closed)).min((1u64 << ba::INDEX_BITS) - 1);
         b.raised = b.raised.saturating_add(1);
         b.pending_dg = Some(t.dg);
@@ -1400,6 +1674,9 @@ pub struct DefiClaimTx {
     /// the minted note (its commitment first), as every credited note rides
     pub note: Vec<u8>,
     pub owner_clue: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
 }
 
 impl DefiClaimTx {
@@ -1433,6 +1710,11 @@ impl DefiClaimTx {
     pub fn asset(&self) -> [u64; 3] {
         if self.pays_y { pair_y_tag(self.pair) } else { crate::satoshi::asset_tag() }
     }
+    /// ⭐⭐ NW1-KIND-c — the kind of the note this claim mints ([`claim_mint_kind`]).
+    #[must_use]
+    pub fn mint_kind(&self) -> u64 {
+        claim_mint_kind(self.pays_y)
+    }
     /// The note's commitment.
     #[must_use]
     pub fn note_cm(&self) -> Option<crate::spend_frontier::Digest4> {
@@ -1441,13 +1723,13 @@ impl DefiClaimTx {
     /// The stateless half: the claim relation (its circuit's shape is fixed) and the committed mint of the note.
     #[must_use]
     pub fn self_valid(&self) -> Option<&'static str> {
-        let io = ba::claim_io(&self.nullifier, &self.leaf_commit, &self.out_commit, self.pays_y);
+        let io = ba::claim_io(&self.nullifier, &self.leaf_commit, &self.out_commit, self.pays_y, self.tag_epoch);
         let Some(r1cs) = ba::claim_r1cs() else { return Some("the claim circuit cannot form") };
         if !usdm_decider::spartan_ccs::verify_committed(&r1cs, &io, &self.claim_proof) {
             return Some("the claim relation does not verify (an over-claim, or a leaf no settlement inserted)");
         }
         let Some(cm) = self.note_cm() else { return Some("the claim carries no note") };
-        if !usdm_decider::whir_rec_block::verify_asset_mint_validity_committed_bytes(&self.mint_carrier, cm, self.asset(), self.out_commit) {
+        if !usdm_decider::whir_rec_block::verify_asset_mint_validity_committed_bytes(&self.mint_carrier, cm, self.asset(), self.mint_kind(), self.out_commit) {
             return Some("the minted note does not open to the claimed amount");
         }
         None
@@ -1502,13 +1784,33 @@ pub fn apply_settlement(book: &mut DefiBook, t: &DefiSettleTx, ordinal: u64, blo
         book.sampling = true;
     }
     if book.close_out {
-        book.closed = book.closed.saturating_add(1);
-        book.close_window = block_ts / crate::defi_earn::EARN_WINDOW_MS;
-        book.sampling = false;
-        book.w_closed = book.w_open;
-        book.w_open = 0;
+        close_the_window(book, block_ts);
+    }
+    if moves_lines(t) {
+        book.zero_lines = false;
     }
     book.next_batch(ordinal, block_ts);
+}
+
+/// ⭐ A-F306 ZERO-LINES — whether a folded settlement may have moved a line of its pair: every settlement but one at the tick
+/// range's EDGE with its sells off — the custody run's one-side-empty branch (`defi_custody::run_party`, E1c), which turns the
+/// sells and deposits off and refunds them whole, so over a pair of zero lines it fills and books nothing. CHAIN-OBJECT: the
+/// settlement object's own public tick and sells bit.
+#[must_use]
+pub fn moves_lines(t: &DefiSettleTx) -> bool {
+    let edge = t.tick <= -crate::defi_clear::TICK_RANGE || t.tick >= crate::defi_clear::TICK_RANGE - 1;
+    t.sells || !edge
+}
+
+/// ⭐ EARN STEP 3 — THE WINDOW CLOSE a settlement makes (a `close_out` batch's): the window's weight freezes
+/// for its raise, sampling stops, and the close is stamped with the carrying block's window. CHAIN-OBJECT: the folded object's
+/// block stamp and the book's own counters.
+fn close_the_window(book: &mut DefiBook, block_ts: u64) {
+    book.closed = book.closed.saturating_add(1);
+    book.close_window = block_ts / crate::defi_earn::EARN_WINDOW_MS;
+    book.sampling = false;
+    book.w_closed = book.w_open;
+    book.w_open = 0;
 }
 
 /// The book after an expiry: the next batch (the pool unchanged). A handover the frozen batch did not complete is dropped
@@ -1554,6 +1856,37 @@ pub fn launch_fee_commits(pair: u8, n: usize) -> Vec<[u64; 4]> {
     (0..n).map(|i| fee_commit(&[[0; 4]; ba::FEE_LINES], &ba::launch_fee_salt(pair, i))).collect()
 }
 
+/// ⭐ B3-POOL — an EMPTY pair's pool commitments: every custodian's share is the public zero under its public salt
+/// (`defi_custody::CustodianState::empty_pool`).
+#[must_use]
+pub fn empty_pool_commits(pair: u8, n: usize) -> Vec<[u64; 4]> {
+    (0..n).map(|i| crate::defi_custody::CustodianState::empty_pool(pair, i).commit()).collect()
+}
+
+/// ⭐ B3-POOL — THE BOOK AN EMPTY PAIR OPENS, beside `beside` (a pair already open): the same custody roster, keys and threshold,
+/// the same Earn window counters (an Earn epoch spans every pair's book under one roster, `EarnEpoch::verdict` and [`epoch_due`]), the
+/// public zeros for its pool, fee and close lines, and its first price window at `last_tick`. Open from the step it is installed, so
+/// no Earn raise ever waits on it.
+#[must_use]
+pub fn empty_book(pair: u8, beside: &DefiBook, last_tick: i64) -> DefiBook {
+    let n = beside.roster.len();
+    DefiBook {
+        pair,
+        roster: beside.roster.clone(),
+        eks: beside.eks.clone(),
+        t: beside.t,
+        pool_commits: empty_pool_commits(pair, n),
+        fee_commits: launch_fee_commits(pair, n),
+        close_commits: launch_close_commits(pair, n),
+        raised: beside.raised,
+        closed: beside.closed,
+        last_tick,
+        sampling: true,
+        zero_lines: true,
+        ..DefiBook::default()
+    }
+}
+
 /// ⭐ Earn step 3 — the launch's close commitments (public zeros, `br15_audit::launch_close_salt`).
 #[must_use]
 pub fn launch_close_commits(pair: u8, n: usize) -> Vec<[u64; 4]> {
@@ -1581,7 +1914,7 @@ pub enum DefiApply {
 /// stamp ground exactly as `price_mark_tx::as_pq_tx` grinds it (a bare blob with `pow_stamp 0` is refused at the door).
 #[must_use]
 pub fn as_pq_tx(blob: Vec<u8>, stamp_bits: u32) -> crate::mempool::PqTx {
-    let mut tx = crate::mempool::PqTx {
+    let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         id: crate::mempool::PqTx::content_id(&blob),
         weight: blob.len() as u32,
@@ -1602,6 +1935,7 @@ pub fn as_pq_tx(blob: Vec<u8>, stamp_bits: u32) -> crate::mempool::PqTx {
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     // Bounded BY CONSTRUCTION: 2^stamp_bits expected tries.
     let mut s = 0u64;
@@ -1615,22 +1949,45 @@ pub fn as_pq_tx(blob: Vec<u8>, stamp_bits: u32) -> crate::mempool::PqTx {
     tx
 }
 
-/// ⭐ WHERE AN ORDER'S FILL IS (a wallet learning its batch's outcome): its refund leaf, or its batch's leaf at a tick and a
-/// lowest filling bucket, among the note commitments this node's held records name — `Some(None)` refunded,
-/// `Some(Some((t, j_min)))` settled (the claim then pays the fill, or the amount back if the order's bucket is below `j_min`),
-/// `None` not (yet) held. `tick` narrows the search to the batch's known tick; without it, every tick of the range.
-/// O1-INFINITY-REVIEWED: the tick range and the bucket count are protocol constants, the held records the node's bounded window.
+/// ⭐ A-F304 — the ticks of the pair's last [`PRICE_POINTS`] closed batches, newest first, one each (the book's public price ring
+/// at a point every batch: the tick each batch settled at, or the tick an expiry kept). What [`find_fill_x`] tries before the
+/// whole range. Constant size; nothing a batch does not already publish.
 #[must_use]
-pub fn find_fill(held: &std::collections::HashSet<[u8; 32]>, amount_commit: &[u64; 8], limit_commit: &[u64; 8], tick: Option<i64>) -> Option<Option<(i64, u64, bool)>> {
-    find_fill_x(held, amount_commit, limit_commit, tick).map(|x| x.0)
+pub fn recent_batch_ticks(book: &DefiBook) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::with_capacity(PRICE_POINTS);
+    for &(_, t) in book.prices.levels.first().map(Vec::as_slice).unwrap_or(&[]).iter().rev() {
+        let t = i64::from(t);
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
-/// ⭐ EARN — [`find_fill`] with the leaf's own lanes: `(outcome, earn, dep)` — an Earn leaf is `Some((tick, ORDER_BUCKETS,
+/// ⭐ WHERE AN ORDER'S FILL IS (a wallet learning its batch's outcome; a read of the leaves this node holds, nothing decided here):
+/// its refund leaf, or its batch's leaf at a tick and a lowest filling bucket. The outcome `Some(None)` is a refund; with
+/// `Some(Some((t, j_min, _)))` the claim pays the fill, or the amount back if the order's bucket is below `j_min`; the whole
+/// answer is `None` while the leaf is not (yet) held. `tick` narrows the search to the batch's known tick. (lane speed5-tests,
+/// 2026-12-10: the outcome-only wrapper `find_fill` had no caller and was removed; this is the one search.)
+/// ⭐ EARN — the leaf's own lanes: `(outcome, earn, dep)` — an Earn leaf is `Some((tick, ORDER_BUCKETS,
 /// true))` with `earn`; a deposit batch's leaf whose sells counted has `dep`. No leaf names an income index (the order
 /// carries its own), so a wallet finds its leaf from what it placed, however long it was away.
 /// O1-INFINITY-REVIEWED: the bounded tick range, the bucket count and the two lanes are protocol constants.
+/// ⭐ A-F304 (lane speed5-tests, 2026-12-10) — WITHOUT A HINT, THE RECENT BATCHES' TICKS FIRST. A wallet sends a hint only while
+/// the book is one batch past its order; later, the whole range was hashed (2 x 45,000 ticks x every bucket and lane). MEASURED
+/// netsim `ui-live-coin-swaps` 0e2679660: `/defi_fill` answered in 413 s, twice, and the swap's claim was never built in the
+/// run. `recent` ([`recent_batch_ticks`]: the last 120 batches' ticks) is tried, newest first, before the whole range, which
+/// stays only for an order older than the ring (a wallet away that long still finds its fill: its money never expires).
+/// BORROWED: a hint from the chain's own public record before a brute search (Bitcoin wallets' birthday height).
+/// AI RESISTANT (b): a hint only orders the search; the answer is a leaf the node holds, never the hint itself.
 #[must_use]
-pub fn find_fill_x(held: &std::collections::HashSet<[u8; 32]>, amount_commit: &[u64; 8], limit_commit: &[u64; 8], tick: Option<i64>) -> Option<(Option<(i64, u64, bool)>, bool, bool)> {
+pub fn find_fill_x(
+    held: &std::collections::HashSet<[u8; 32]>,
+    amount_commit: &[u64; 8],
+    limit_commit: &[u64; 8],
+    tick: Option<i64>,
+    recent: &[i64],
+) -> Option<(Option<(i64, u64, bool)>, bool, bool)> {
     let has = |leaf: [u64; 8]| held.contains(&crate::spend_frontier::leaf_to_cm_bytes(leaf));
     if has(refund_leaf(amount_commit, limit_commit)) {
         return Some((None, false, false));
@@ -1645,7 +2002,173 @@ pub fn find_fill_x(held: &std::collections::HashSet<[u8; 32]>, amount_commit: &[
     };
     match tick {
         Some(t) => at(t),
-        None => (-crate::defi_clear::TICK_RANGE..crate::defi_clear::TICK_RANGE - 1).find_map(at),
+        None => recent.iter().copied().find_map(at).or_else(|| (-crate::defi_clear::TICK_RANGE..crate::defi_clear::TICK_RANGE - 1).find_map(at)),
+    }
+}
+
+#[cfg(test)]
+mod af304_tests {
+    use super::*;
+
+    /// ⛔ A-F304 (MEASURED netsim `ui-live-coin-swaps` 0e2679660, 2026-12-10: `/defi_fill` 413 s, twice; the swap's claim never
+    /// built): a wallet asking more than one batch late (no hint) is answered from the book's recent batch ticks, at once, with the
+    /// same answer the whole range gives; an order older than the ring is still found by the whole range; a leaf the node does
+    /// not hold is NOT_YET. RED on the code before: the whole range was hashed first (here a tick near its top end, ~seconds).
+    /// TWO-PARTY-REVIEWED: the wallet's question (`outcome_x_of`: its commits, no hint) against the node's held notes and its
+    /// book's public ring, through the one function `/defi_fill` calls; the route itself is the netsim coin-swaps proof.
+    #[test]
+    fn af304_a_late_wallets_fill_is_found_from_the_recent_batch_ticks_at_once_and_an_old_one_by_the_whole_range() {
+        let (ac, lc) = ([11u64; 8], [22u64; 8]);
+        // 500 ticks into the range: the whole scan reaches it in seconds (the red; MEASURED ~7.6 ms a tick, so the whole range is
+        // ~11 min), the recent ticks at once
+        let t = -crate::defi_clear::TICK_RANGE + 500;
+        let mut book = DefiBook::default();
+        for (i, tick) in [t - 50, t, t + 7].into_iter().enumerate() {
+            book.prices.record(1_000 + i as u32, i32::try_from(tick).unwrap_or(0));
+        }
+        let recent = recent_batch_ticks(&book);
+        assert_eq!(recent, vec![t + 7, t, t - 50], "the ring's ticks, newest first, one each");
+        let mut held = std::collections::HashSet::new();
+        held.insert(crate::spend_frontier::leaf_to_cm_bytes(claim_leaf_at_x(&ac, &lc, t, 3, true, false)));
+        let start = std::time::Instant::now();
+        let got = find_fill_x(&held, &ac, &lc, None, &recent);
+        let took = start.elapsed();
+        assert_eq!(got, Some((Some((t, 3, true)), false, false)), "the fill is found at its batch's tick");
+        assert!(took < std::time::Duration::from_millis(500), "⛔ A-F304: a late wallet's fill took {took:?} (the whole tick range was hashed first)");
+        // an order older than the ring: the whole range still finds it
+        assert_eq!(find_fill_x(&held, &ac, &lc, None, &[t - 50]), got, "an order the ring no longer names is found by the whole range");
+        // a hint answers only its tick; a leaf not held is NOT_YET
+        assert_eq!(find_fill_x(&held, &ac, &lc, Some(t), &[]), got);
+        assert_eq!(find_fill_x(&std::collections::HashSet::new(), &ac, &lc, Some(t), &recent), None);
+    }
+}
+
+#[cfg(test)]
+mod af306_zero_lines_tests {
+    use super::*;
+
+    /// ⛔ A-F306 ZERO-LINES (MEASURED netsim `ui-live-coin-swaps` 36fc549c7 and a7c2c25aa, 2026-12-10: a SAT deposit queued "for
+    /// the pool's next deposit batch" and no position ever came) — THE EARNEPOCH NEVER WAITS ON AN EMPTY PAIR: a pair whose every
+    /// line is the public zero has no window to close (its fees and weight are 0), so the hour's income comes due once the pairs
+    /// with liquidity close, and the raise closes and raises the empty ones with them. RED on the code before: an empty pair has no
+    /// clearing tick (A-F300), so it never settled and never closed a window — `epoch_due` never held, no income posted, and no
+    /// batch of any pair was ever a deposit batch. CONTROLS: a FUNDED pair that has not closed still holds the epoch; the raise
+    /// moves an empty pair's index by 0; every batch of an empty pair stays a deposit batch, so a deposit can fund it at any batch;
+    /// an edge-tick settlement with its sells off (E1c: everything refunded whole) keeps the zeros, any other settlement ends them.
+    /// TWO-PARTY-REVIEWED: the lane's question (`epoch_due`) and every node's door (`DefiEarnEpochTx::verdict`) read the one rule
+    /// (`closed_for_raise`); the zeros the empty book opens with (`empty_book`) against the moves a settlement makes (`moves_lines`).
+    #[test]
+    fn af306_the_earn_epoch_never_waits_on_an_empty_pair_and_raises_it_with_the_rest() {
+        let w = crate::defi_earn::EARN_WINDOW_MS;
+        let t0 = 1_000 * w;
+        let mut b0 = DefiBook { roster: vec![[7u8; 32]], eks: vec![vec![1u8; 4]], t: 0, ..DefiBook::default() };
+        b0.pool_commits = vec![[1u64; 4]];
+        b0.fee_commits = launch_fee_commits(0, 1);
+        b0.close_commits = launch_close_commits(0, 1);
+        b0.open_snapshot(t0);
+        let mut books: Vec<DefiBook> = (0..PAIRS).map(|p| if p == 0 { b0.clone() } else { empty_book(p, &b0, 0) }).collect();
+        assert!(books.iter().skip(1).all(|b| b.zero_lines && b.is_open()), "an empty pair opens with every line the public zero");
+        assert!(!books[0].zero_lines, "a launch pool's lines are not zeros");
+        assert_eq!(epoch_due(&books), None, "PRECONDITION: no pair with liquidity has closed the window yet");
+        assert_eq!(epoch_wait_reason(&books), Some("pair 0 has not closed its income window for this raise: its open batch opened inside the stamped window"), "A-F312: the wait names its pair and the input holding it");
+        books[0].closed = 1; // pair 0 closes its window by its settlement (the settlement path, pinned by the custody tests)
+        assert_eq!(epoch_due(&books), Some(0), "⛔ A-F306: the EarnEpoch waited on the empty pairs, which never close a window");
+        assert_eq!(epoch_wait_reason(&books), None, "A-F312: a due raise names no wait (one rule with epoch_due)");
+        let raise = DefiEarnEpochTx { raise: 0, dg: 5, phase1: vec![], first: 0, parts: vec![] };
+        assert_eq!(
+            raise.verdict(&books).err(),
+            Some("the EarnEpoch names a phase-1 digest per custodian of the roster"),
+            "⛔ A-F306: every node's door refused the raise for an empty pair's counters (it must reach its next check)"
+        );
+        apply_earn_epoch(&mut books, &raise, true);
+        assert!(books.iter().all(|b| (b.raised, b.closed) == (1, 1)), "the raise closes the empty pairs with it: raised ≤ closed ≤ raised + 1");
+        assert!(books.iter().skip(1).all(|b| b.income_index == 0), "an empty pair's window weighs nothing, so its index does not move");
+        // every batch of an empty pair stays a deposit batch (a deposit can fund it at any batch), and it never closes by itself
+        let e = &mut books[1];
+        e.next_batch(3, t0 + 2 * w);
+        if crate::defi_earn::is_earn_batch(e.batch) {
+            e.next_batch(4, t0 + 2 * w);
+        }
+        assert!(e.deposits && !e.close_out, "an empty pair's batch is a deposit batch and closes no window");
+        apply_expiry(e, 6, t0 + 2 * w + EXPIRE_MS);
+        assert!(e.deposits && e.closed == 1 && e.deposited == 0, "an empty pair's expiry moves no Earn counter (one path: the raise)");
+        // the next hour: pair 0 closes again, the empty pairs still need nothing
+        books[0].closed = 2;
+        assert_eq!(epoch_due(&books), Some(1), "the next hour's raise does not wait on the empty pairs either");
+        // CONTROL: a FUNDED pair that has not closed still holds the epoch
+        let mut funded = books.clone();
+        funded[2].zero_lines = false;
+        assert_eq!(epoch_due(&funded), None, "a pair with liquidity holds the raise until it closes its window");
+        assert_eq!(epoch_wait_reason(&funded), Some("pair 2 has not closed its income window for this raise: it waits on its deposit batch"), "A-F312: the funded pair is named, raised past its deposits");
+        assert!(!closed_for_raise(&funded[2], 1) && closed_for_raise(&books[2], 1), "one rule decides both");
+        // CONTROL: which settlements keep the zeros
+        let s = |tick: i64, sells: bool| DefiSettleTx { pair: 1, batch: 0, tick, sells, j_min: 0, excluded: vec![], phase1: vec![], first: 0, parts: vec![], leaves: vec![] };
+        assert!(!moves_lines(&s(crate::defi_clear::TICK_RANGE - 1, false)), "an edge tick with the sells off (E1c) refunds all: zeros kept");
+        assert!(!moves_lines(&s(-crate::defi_clear::TICK_RANGE, false)), "the lower edge too");
+        assert!(moves_lines(&s(0, false)), "an interior tick fills: the zeros end");
+        assert!(moves_lines(&s(crate::defi_clear::TICK_RANGE - 1, true)), "sells on: the zeros end");
+    }
+
+    /// ⛔ A-F312: a book whose first stamped window is window 0 (a chain clock that starts at 0) closes that window at its first
+    /// opening in window 1, exactly as a book stamped in any other window closes it one window later; CONTROL: openings inside the
+    /// stamped window close nothing, and a book stamped in a later window behaves the same.
+    /// TWO-PARTY-REVIEWED: `close_out` is the book's own snapshot that every node's fold reads (`apply_settlement` →
+    /// `close_the_window`); the two-node proof is the netsim quick proof ui-live-coin-swaps (the Earn deposit batch).
+    #[test]
+    fn af312_the_first_window_closes_one_window_after_its_stamp_even_when_it_is_window_0() {
+        let w = crate::defi_earn::EARN_WINDOW_MS;
+        for t0 in [0, 1_000 * w] {
+            let mut b = empty_book(0, &DefiBook { roster: vec![[7u8; 32]], ..DefiBook::default() }, 0);
+            b.zero_lines = false;
+            let opened = |b: &mut DefiBook, at: u64| {
+                b.next_batch(b.batch + 1, at);
+                if crate::defi_earn::is_earn_batch(b.batch) {
+                    b.next_batch(b.batch + 1, at);
+                }
+                b.close_out
+            };
+            assert!(!opened(&mut b, t0 + 60_000), "CONTROL: the first opening stamps the window and closes nothing");
+            for k in 2..6 {
+                assert!(!opened(&mut b, t0 + k * 60_000), "CONTROL: an opening inside the stamped window closes nothing (t0 {t0})");
+            }
+            assert!(opened(&mut b, t0 + w + 60_000), "⛔ A-F312: the first opening one window after the stamp did not close it (t0 {t0})");
+        }
+    }
+}
+
+#[cfg(test)]
+mod af243_tests {
+    use super::*;
+
+    /// ⛔ A-F243 (lane eco, 2026-12-07) — A LAUNCH BATCH NO SLOTS REACHED EXPIRES, THROUGH THE DOOR, AND REFUNDS NOTHING. RED on the
+    /// code before: `batch_expired` refused every batch whose open stamp was 0, and only applied slots stamp a launch batch, so a
+    /// launch pool whose first slots never came held for good (lap12_b, cov8 4d15285ae: no book moved in 31 min).
+    /// CONTROLS: the unstamped rule admits only an orderless, unslotted batch with no parts; a stamped batch keeps its whole
+    /// chain-time window; the door still refuses an expiry for another batch or one that names refund leaves the batch lacks.
+    #[test]
+    fn af243_a_launch_batch_no_slots_reached_expires_and_refunds_nothing() {
+        let launch = DefiBook { roster: vec![[7u8; 32]], eks: vec![vec![1u8; 4]], opened_at: 0, opened_ms: 0, ..DefiBook::default() };
+        let due = BATCH_STEPS + LAUNCH_UNSLOTTED_STEPS;
+        let any_ms = 1_800_000_000_000; // a chain clock far past any window: the unstamped rule reads fold steps alone
+        assert!(!launch.batch_expired(due - 1, any_ms), "one fold step before its bound the launch batch still waits for its slots");
+        assert!(launch.batch_expired(due, 0), "⛔ A-F243: a launch batch no slots reached could never expire, so it held its pool for good");
+        let expiry = DefiExpireTx { pair: launch.pair, batch: launch.batch, leaves: Vec::new() };
+        assert_eq!(expiry.verdict(&launch, due, 0), Ok(Vec::new()), "the expiry door takes it, and it refunds nothing");
+        // the door's own refusals stand
+        let other = DefiExpireTx { batch: launch.batch + 1, ..expiry.clone() };
+        assert!(other.verdict(&launch, due, 0).is_err(), "an expiry for another batch is refused");
+        let invented = DefiExpireTx { leaves: vec![[9u64; 8]], ..expiry.clone() };
+        assert!(invented.verdict(&launch, due, 0).is_err(), "an expiry carrying a refund leaf the batch does not hold is refused");
+        // the unstamped rule admits only an orderless, unslotted batch with no parts
+        assert!(!DefiBook { slotted: true, ..launch.clone() }.batch_expired(due, any_ms), "a slotted batch is never expired by the unstamped rule");
+        assert!(!DefiBook { slot_parts: 1, ..launch.clone() }.batch_expired(due, any_ms), "a batch holding a slots part is never expired by it");
+        let order = BookOrder { amount_commit: [1u64; 8], limit_commit: [2u64; 8], share_commits: vec![[3u64; 4]] };
+        assert!(!DefiBook { orders: vec![order], ..launch.clone() }.batch_expired(due, any_ms), "a batch holding an order is never expired by it");
+        // a stamped batch keeps the chain-time window, whatever its fold step
+        let stamped = DefiBook { opened_ms: 1_000, ..launch.clone() };
+        assert!(!stamped.batch_expired(due + 1_000, 1_000 + EXPIRE_MS - 1), "a stamped batch waits its whole chain-time window");
+        assert!(stamped.batch_expired(BATCH_STEPS, 1_000 + EXPIRE_MS), "and expires at its end once closed");
+        assert!(!stamped.batch_expired(BATCH_STEPS - 1, 1_000 + EXPIRE_MS), "never before it closes");
     }
 }
 

@@ -198,7 +198,7 @@ impl DirEntryTx {
             return None;
         }
         let f = &t.fee;
-        if f.carrier.is_empty() || f.membership_carrier.is_empty() || f.membership_tip.is_empty() {
+        if !f.carriers_present() {
             return None;
         }
         if f.change_clue.is_empty() || f.change_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX {
@@ -260,7 +260,7 @@ impl DirEntryTx {
             nf,
             price,
             lc,
-            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC,
+            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, f.tag_epoch
         )
     }
 
@@ -405,7 +405,7 @@ mod dir_entry_tx_tests {
             membership_carrier: vec![1],
             membership_tip: vec![1],
             change_note: vec![0u8; 64],
-            change_clue: vec![1],
+            change_clue: vec![1], tag_epoch: 0,
         };
         let good = DirEntryTx { entry: entry(crate::directory::KIND_NAME, "alice", 0), fee, art: Vec::new() };
         // CALIBRATION: the well-formed object decodes, so each refusal below is its tamper's and not the fixture's

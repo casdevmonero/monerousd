@@ -82,6 +82,10 @@ pub const SEALED_SEEN_MAX: usize = SEALED_HELD_BYTES_MAX / SEALED_MIN_BYTES;
 /// An ask unanswered this long is over (the bulk lane's own header guard has fired long before): the id is asked of its
 /// next announcer.
 pub const SEALED_ASK_REARM_MS: u64 = 30_000;
+/// The door a lost pull is said under, once per process (`refusal_said`).
+pub const SEALED_UNDELIVERED: &str = "a sealed lane body was not delivered";
+/// Its cause, fixed text: no id, lane byte or peer.
+pub const SEALED_UNDELIVERED_WHY: &str = "every node that announced a lane body failed to deliver it (no answer within the re-arm, or not found): it is wanted again only when its sender announces it again";
 
 /// The id of a body on `lane`: its domain-separated hash. The lane is inside the hash, so an id cannot be replayed onto
 /// another lane.
@@ -300,6 +304,11 @@ impl SealedBodies {
         if w.announcers.is_empty() {
             self.wants.remove(pos);
             self.forget(id);
+            // SUBMIT-LAG (lane eco, 2026-12-07, NOT CONFIRMED): a DeFi order's `Submit` leaves its holder's node ONCE (the lane
+            // re-sends only a run's engine messages), as an inventory pulled here; a pull every announcer failed loses that
+            // order until its wallet sends it again. MEASURED: on fd13 a re-sent order had not reached the publisher's intake
+            // 2.5 min after its wrapper (a cell) did, and nothing said where it was. Fixed text: no id, lane byte or peer.
+            crate::refusal_said::once(SEALED_UNDELIVERED, SEALED_UNDELIVERED_WHY);
         }
     }
 
@@ -499,10 +508,41 @@ mod tests {
         assert_eq!(pull(&a, &mut g, &asks_g[0].0), Answer::Refused, "⛔ a body was accepted under another lane's inventory");
     }
 
+    /// SUBMIT-LAG — an announcer that fails (no answer within the re-arm, `notfound`, or wrong bytes) moves the ask to the next
+    /// announcer; with none left the want leaves the book, says so once (a lost DeFi order is never silent), and is wanted again
+    /// at its sender's next announcement (the lane's re-send).
+    #[test]
+    fn speed_sealed_a_body_every_announcer_failed_moves_on_then_is_forgotten_and_wanted_again() {
+        // TWO-PARTY-REVIEWED: one node's pull book; the two announcers are the links it heard; the pull between two buffers is
+        // `speed_sealed_a_body_is_announced_pulled_once_checked_and_relayed_and_every_wrong_answer_is_refused`.
+        let mut b = SealedBodies::new();
+        let mut id = [0u8; 32];
+        id[0] = 0x5A;
+        assert!(b.on_inv(&inv(SEALED_LANE_DEFI, &id, SEALED_MIN_BYTES), Some(1)), "a new body is wanted");
+        assert!(!b.on_inv(&inv(SEALED_LANE_DEFI, &id, SEALED_MIN_BYTES), Some(2)), "a second announcer joins the same want");
+        assert_eq!(b.next_asks(10), vec![(ask(&id), Some(1))], "the first announcer is asked first");
+        b.announcer_failed(&id);
+        assert_eq!(b.wanted(), 1, "⛔ a want with an announcer left was dropped");
+        assert_eq!(b.next_asks(11), vec![(ask(&id), Some(2))], "⛔ the next ask did not move to the next announcer");
+        b.announcer_failed(&id);
+        assert_eq!(b.wanted(), 0, "with no announcer left the want leaves the book");
+        assert!(
+            !crate::refusal_said::once(SEALED_UNDELIVERED, SEALED_UNDELIVERED_WHY),
+            "⛔ a lane body every announcer failed to deliver was forgotten without a word"
+        );
+        assert!(
+            b.on_inv(&inv(SEALED_LANE_DEFI, &id, SEALED_MIN_BYTES), Some(3)),
+            "⛔ a body every announcer failed is never wanted again: its sender's next announcement is not heard"
+        );
+        b.announcer_failed(&[0xEE; 32]); // an id never wanted: nothing to do
+        assert_eq!(b.wanted(), 1);
+    }
+
     /// The bounds hold: the relay buffer never passes its byte bound (the oldest body leaves first, and is then
     /// answered `notfound`), a body leaves at its hold time, at most one ask per bulk lane is outstanding, a waiting
     /// list past its bound drops its oldest (which is wanted again when re-announced), an unanswered ask moves on at
     /// the re-arm, and the seen ring stays inside its bound under a flood of distinct ids.
+    /// TWO-PARTY-REVIEWED: bounds of one node's own buffers; the pull between two buffers is the test above it.
     #[test]
     fn speed_sealed_every_store_stays_inside_its_bound() {
         let mut a = SealedBodies::new();
@@ -535,6 +575,11 @@ mod tests {
         assert_eq!(b.next_asks(102).len(), 1, "an ask the lane refused is sent again");
         b.sweep(102 + SEALED_ASK_REARM_MS);
         assert_eq!(b.wanted(), 3, "the unanswered asks' ids are forgotten; the waiting ones remain");
+        // SUBMIT-LAG: a pull every announcer failed is said (once per process), so a lost order is never silent
+        assert!(
+            !crate::refusal_said::once(SEALED_UNDELIVERED, SEALED_UNDELIVERED_WHY),
+            "⛔ a lane body every announcer failed to deliver was forgotten without a word"
+        );
         assert_eq!(b.next_asks(200_000).len(), 3);
 
         // the waiting list and the seen ring under a flood of distinct ids

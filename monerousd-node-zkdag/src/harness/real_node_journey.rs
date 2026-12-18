@@ -234,7 +234,7 @@ pub fn binary_predates_landed_sources(bin: &std::path::Path, trees: &[&str]) -> 
 /// reintroduced inside the instrument that exists to catch it.
 pub const MAX_JOURNEY_NODES: usize = 8;
 /// DB-102: how long one wallet-harness child may run before the harness kills it and reports a death.
-pub const WALLET_RUN_DEADLINE_SECS: u64 = 300;
+pub const WALLET_RUN_DEADLINE_SECS: u64 = 600;
 /// DB-102: how many burst provers run at once (a real spend proves for ~7 s and holds its own witness
 /// memory; sixteen at once exhausted a 16 GB machine).
 pub const BURST_PROVERS_AT_ONCE: usize = 4;
@@ -584,7 +584,10 @@ impl RealMesh {
                 bin.display()
             ));
         }
-        if let Some(why) = binary_predates_landed_sources(&bin, &["monerousd-node-zkdag/src", "monerousd-node-zkdag/vendor/Plonky3/usdm-decider/src"]) {
+        if let Some(why) = binary_predates_landed_sources(
+            &bin,
+            &["monerousd-node-zkdag/src", "monerousd-node-zkdag/vendor/Plonky3/usdm-decider/src", "monerousd-node-zkdag/vendor/Plonky3/usdm-agg/src"],
+        ) {
             return Err(why);
         }
         // A port base derived from the PID keeps concurrent test binaries off each other's sockets
@@ -858,6 +861,33 @@ impl Drop for RealMesh {
 pub mod wallet {
     use super::*;
 
+    /// WRAP-DOUBLE for the journey's wallet (lane speed5-tests, 2026-12-09): the wallet process proves its spend wrappers with the
+    /// simulator's double exactly when the simulated nodes it talks to verify with it — this test thread's arm
+    /// (`NetSim::with_band_double` / `with_agg_double`). Against real nodes nothing is armed and the wallet proves for real.
+    /// MEASURED (`seat`, 49606a25f): the unarmed wallet proved each send for real, 53–88 s a send, so the pair test ran 193 s.
+    fn sim_double_env() -> &'static str {
+        if usdm_agg::tree_ssa::sim_double_armed() { "1" } else { "0" }
+    }
+
+    #[cfg(test)]
+    mod arm_carried {
+        use super::*;
+
+        /// A wallet handle made on an armed simulation thread starts its wallet processes armed from ANY thread: the spawned
+        /// thread itself holds no arm (the old reading, `sim_double_env()` there, says "0"), and the handle still says "1".
+        #[test]
+        fn a_handle_made_on_an_armed_thread_starts_its_wallets_armed_from_a_spawned_thread() {
+            usdm_agg::tree_ssa::arm_sim_double(true);
+            let w = RealWallet::reopened(PathBuf::from("/nonexistent-arm-carried"), "http://127.0.0.1:1", "addr".into());
+            usdm_agg::tree_ssa::arm_sim_double(false);
+            let h = w.clone_handle();
+            let seen = std::thread::spawn(move || (h.sim_double, sim_double_env())).join().expect("the reader thread runs");
+            assert_eq!(seen, ("1", "0"), "the handle carries its maker's arm; the bare spawned thread holds none");
+            let unarmed = RealWallet::reopened(PathBuf::from("/nonexistent-arm-carried"), "http://127.0.0.1:1", "addr".into());
+            assert_eq!(unarmed.sim_double, "0", "a handle made off the simulation starts its wallets with the real prover");
+        }
+    }
+
     /// ⭐⭐⭐ A REAL MONEROUSD WALLET PROCESS, DRIVEN AS A USER DRIVES IT.
     ///
     /// `wallet-harness` is the wallet tree's OWN driver: one real wallet per process, its note store
@@ -880,6 +910,11 @@ pub mod wallet {
         node_url: String,
         /// The wallet's own receive address, as the wallet itself reported it.
         pub address: String,
+        /// `USDM_SIM_DOUBLE` for every process this wallet starts: the prover-double arm of the thread that MADE the handle,
+        /// carried with it. MEASURED (netsim ui-live-pos-charge 829287a2f): `pay_meshing` ran the payer on a spawned thread,
+        /// which holds no arm (the arm is per thread), so the payer's wallet was told "0" and proved its spend wrapper for real
+        /// (`[send-phases] … evidence fetch 46069 ms`); the test ran past its wall.
+        sim_double: &'static str,
     }
 
     impl RealWallet {
@@ -938,6 +973,7 @@ pub mod wallet {
                     "monerousd-wallet-v2/src-tauri/src",
                     "monerousd-node-zkdag/src",
                     "monerousd-node-zkdag/vendor/Plonky3/usdm-decider/src",
+                    "monerousd-node-zkdag/vendor/Plonky3/usdm-agg/src",
                 ],
             ) {
                 return Err(why);
@@ -950,6 +986,7 @@ pub mod wallet {
                 .env("MONEROUSD_NODE_URL", node_url)
                 .env("MONEROUSD_WALLET_DATA", &dir)
                 .env("MONEROUSD_NET", "testnet")
+                .env("USDM_SIM_DOUBLE", sim_double_env())
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|e| format!("wallet spawn: {e}"))?;
@@ -961,7 +998,7 @@ pub mod wallet {
                 .ok_or_else(|| format!("the wallet did not report an address on create: {txt}"))?;
             let seed_file = dir.join("seed.txt");
             std::fs::write(&seed_file, &seed).map_err(|e| format!("seed file: {e}"))?;
-            Ok(RealWallet { dir, seed_file, node_url: node_url.to_string(), address })
+            Ok(RealWallet { dir, seed_file, node_url: node_url.to_string(), address, sim_double: sim_double_env() })
         }
 
         /// Run a batch of the harness's OWN commands (`balance`, `bond`, `send`, `refresh`, `mybond`, …)
@@ -981,7 +1018,7 @@ pub mod wallet {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).map_err(|e| format!("restore dir: {e}"))?;
             // the SAME seed file — nothing else of the original wallet is reachable from `dir`
-            Ok(RealWallet { dir, seed_file: self.seed_file.clone(), node_url: node_url.to_string(), address: self.address.clone() })
+            Ok(RealWallet { dir, seed_file: self.seed_file.clone(), node_url: node_url.to_string(), address: self.address.clone(), sim_double: self.sim_double })
         }
 
         /// DB-98a made every poll a real detection pass, so sixteen sequential polls became minutes;
@@ -994,6 +1031,7 @@ pub mod wallet {
                 seed_file: self.seed_file.clone(),
                 node_url: self.node_url.clone(),
                 address: self.address.clone(),
+                sim_double: self.sim_double,
             }
         }
 
@@ -1009,16 +1047,11 @@ pub mod wallet {
         /// (`netsim::journey_tests::sim_journey_real_leg_*`) reopen W1 and W2 this way after the park.
         pub fn reopened(dir: PathBuf, node_url: &str, address: String) -> RealWallet {
             let seed_file = dir.join("seed.txt");
-            RealWallet { dir, seed_file, node_url: node_url.to_string(), address }
+            RealWallet { dir, seed_file, node_url: node_url.to_string(), address, sim_double: sim_double_env() }
         }
 
         pub fn spawn_balance(&self) -> std::thread::JoinHandle<u64> {
-            let w = RealWallet {
-                dir: self.dir.clone(),
-                seed_file: self.seed_file.clone(),
-                node_url: self.node_url.clone(),
-                address: self.address.clone(),
-            };
+            let w = self.clone_handle();
             std::thread::spawn(move || {
                 let r = w.run(&["refresh", "balance"]).unwrap_or_default();
                 r.iter()
@@ -1029,27 +1062,19 @@ pub mod wallet {
             })
         }
 
-        /// PERF TIER (P2/P3/P5): one `refresh` + `balance` as [`Self::spawn_balance`] runs it, read whole — (spendable atomic,
-        /// pending atomic, confirming atomic) from the wallet's own balance reply, and the command's wall seconds.
-        pub fn spawn_balance_parts(&self) -> std::thread::JoinHandle<((u64, u64, u64), f64)> {
+        /// Read all four figures together. No activity, errors and degraded scans are distinct.
+        pub fn spawn_balance_parts(&self) -> std::thread::JoinHandle<(Result<BalanceObservation, &'static str>, f64)> {
             let w = self.clone_handle();
             std::thread::spawn(move || {
                 let t0 = std::time::Instant::now();
-                let r = w.run(&["refresh", "balance"]).unwrap_or_default();
-                let secs = t0.elapsed().as_secs_f64();
-                let line = r.iter().filter(|l| l.contains("\"op\":\"balance\"")).last().cloned().unwrap_or_default();
-                let part = |k: &str| json_u64(&line, k).unwrap_or(0);
-                ((part("atomic"), part("pending_atomic"), part("confirming_atomic")), secs)
+                let result = w.run(&["refresh", "balance"]).map_err(|e| balance_process_error(&e))
+                    .and_then(balance_observation);
+                (result, t0.elapsed().as_secs_f64())
             })
         }
 
         pub fn spawn_send(&self, to: &str, amount: &str) -> std::thread::JoinHandle<(bool, f64)> {
-            let w = RealWallet {
-                dir: self.dir.clone(),
-                seed_file: self.seed_file.clone(),
-                node_url: self.node_url.clone(),
-                address: self.address.clone(),
-            };
+            let w = self.clone_handle();
             let (to, amount) = (to.to_string(), amount.to_string());
             std::thread::spawn(move || {
                 let (sent, secs, last) = w.send_in_session(&to, &amount, 360);
@@ -1085,54 +1110,19 @@ pub mod wallet {
         /// process on a retryable refusal. A new attempt is written only after the previous reply was read, so one
         /// payment can never be submitted twice. Returns (paid, seconds since the first attempt, the last reply).
         pub fn pay_in_session(&self, cmd: &str, op: &str, secs: u64) -> (bool, f64, String) {
-            use std::io::{BufRead, BufReader, Write};
-            let seed = match std::fs::read_to_string(&self.seed_file) {
-                Ok(s) => s,
-                Err(e) => return (false, 0.0, format!("seed file: {e}")),
+            let (session, elapsed, last) = self.payment_session(cmd, op, secs);
+            (session.is_some(), elapsed, last)
+        }
+
+        /// Keep the submitting wallet available to observe settlement. An accepted
+        /// command can still need its original wallet during a record fold.
+        /// The caller owns the session until the observation ends. On refusal
+        /// or timeout the process is reaped before returning.
+        pub(crate) fn payment_session(&self, cmd: &str, op: &str, secs: u64) -> (Option<Session>, f64, String) {
+            let mut session = match self.session(secs) {
+                Ok(session) => session,
+                Err(error) => return (None, 0.0, error),
             };
-            let mut child = match Command::new(Self::binary())
-                .env("HARNESS_SEED", seed.trim())
-                .env("MONEROUSD_NODE_URL", &self.node_url)
-                .env("MONEROUSD_WALLET_DATA", &self.dir)
-                .env("MONEROUSD_NET", "testnet")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                // The wallet's OWN reasons (`[member-book] … not spendable yet`, `[asset-send] …`) reach the run's log, never
-                // /dev/null: MEASURED sim-20261006-215209 T2 "never held its created SIMT within 832 s" with no wallet line
-                // anywhere to say why. Inherited — no file is written; the run's own log is the one record.
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => return (false, 0.0, format!("wallet spawn: {e}")),
-            };
-            let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (false, 0.0, "the wallet's stdio was not piped".to_string());
-            };
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
-            let deadline = Instant::now() + Duration::from_secs(secs);
-            // The reply to one command: the next line naming its op, or None at the deadline / on exit.
-            let reply = |op: &str| -> Option<String> {
-                let tag = format!("\"op\":\"{op}\"");
-                loop {
-                    let left = deadline.checked_duration_since(Instant::now())?;
-                    match rx.recv_timeout(left) {
-                        Ok(line) if line.contains(&tag) => return Some(line),
-                        Ok(_) => continue,
-                        Err(_) => return None,
-                    }
-                }
-            };
-            let mut say = |cmd: &str| -> bool { writeln!(stdin, "{cmd}").and_then(|_| stdin.flush()).is_ok() };
             let retryable = |r: &str| {
                 // the carrier has not reached the tip yet (nf_carrier's two "retry in a moment" states)
                 r.contains("spend authority is still being built")
@@ -1178,10 +1168,9 @@ pub mod wallet {
             let (mut sent, mut last) = (false, String::new());
             // `balance` before `send`, as in the app: the balance summary calls `nf_carrier::watch` for every
             // owned note, so the follower starts before the first send (wallet lane's ruling, 2026-09-26).
-            if say("detect") && reply("detect").is_some() && say("balance") && reply("balance").is_some() {
+            if session.ask("detect", "detect").is_some() && session.ask("balance", "balance").is_some() {
                 let mut said = String::new();
-                while say(cmd) {
-                    let Some(r) = reply(op) else { break };
+                while let Some(r) = session.ask(cmd, op) {
                     last = r;
                     // Each NEW refusal reaches the run's log as it happens, not only at the loop's end: MEASURED
                     // sim-20261006-234445 T1.7 — 13 retried sends after node 0's restart, the sim budget ended the call
@@ -1197,20 +1186,17 @@ pub mod wallet {
                         sent = true;
                         break;
                     }
-                    if !retryable(&last) || !say("hold 3000") || reply("hold").is_none() {
+                    if !retryable(&last) || session.ask("hold 3000", "hold").is_none() {
                         break;
                     }
                     // The shipped UI refreshes its balance between a user's attempts; a re-press that never re-reads the
                     // chain waits on a remainder the chain already carried (c10-journey.log, 270 re-presses over 832 s).
-                    if !say("balance") || reply("balance").is_none() {
+                    if session.ask("balance", "balance").is_none() {
                         break;
                     }
                 }
             }
-            let _ = say("quit");
-            let _ = child.kill();
-            let _ = child.wait();
-            (sent, t0.elapsed().as_secs_f64(), last)
+            (sent.then_some(session), t0.elapsed().as_secs_f64(), last)
         }
 
         /// A LIVE wallet-harness process over stdio — the shape [`Self::send_in_session`] drives, exposed so a
@@ -1225,6 +1211,7 @@ pub mod wallet {
                 .env("MONEROUSD_NODE_URL", &self.node_url)
                 .env("MONEROUSD_WALLET_DATA", &self.dir)
                 .env("MONEROUSD_NET", "testnet")
+                .env("USDM_SIM_DOUBLE", self.sim_double)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 // The wallet's OWN reasons (`[member-book] … not spendable yet`, `[asset-send] …`) reach the run's log, never
@@ -1247,6 +1234,12 @@ pub mod wallet {
         }
 
         pub fn run(&self, cmds: &[&str]) -> Result<Vec<String>, String> {
+            self.run_with_publisher(cmds, None)
+        }
+
+        /// Use a fresh peer as the weekly fee recipient in the simulated
+        /// network only. Never set the publisher on the parent process.
+        pub fn run_with_publisher(&self, cmds: &[&str], publisher: Option<&str>) -> Result<Vec<String>, String> {
             let cfg_path = self.dir.join("cmd.json");
             let out_path = self.dir.join("out.jsonl");
             let _ = std::fs::remove_file(&out_path);
@@ -1273,7 +1266,15 @@ pub mod wallet {
             // never waited on past the deadline, never read as a chain verdict.
             // O1-FOOTPRINT-REVIEWED: by construction — one child's piped stderr, a `_for_test` harness buffer
             // that lives for one wallet command; the wallet log it feeds is capped at 4 MiB below.
-            let mut child = Command::new(Self::binary())
+            let mut command = Command::new(Self::binary());
+            command.env_remove("USDM_SIM_PUBLISHER_WEEK");
+            if let Some(to) = publisher {
+                if self.sim_double != "1" || to.is_empty() || to == self.address {
+                    return Err("publisher trial requires a different simulated wallet".into());
+                }
+                command.env("MONEROUSD_PUBLISHER_ADDRESS", to).env("USDM_SIM_PUBLISHER_WEEK", "1");
+            }
+            let mut child = command.env("USDM_SIM_DOUBLE", self.sim_double)
                 .arg(&cfg_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1311,6 +1312,9 @@ pub mod wallet {
                 }
             };
             let st = std::process::Output { status, stdout: Vec::new(), stderr: drain.join().unwrap_or_default() };
+            if self.sim_double == "1" {
+                report_slow_refresh(&st.stderr);
+            }
             // ⛔ A WALLET THAT DIES IS NOT A CHAIN REFUSAL (measured 2026-08-09 and again 2026-09-17: the
             // first wallet money-path run read a harness death during `send` as "the send was refused").
             // The death is reported AS a death, with the process's own last words (its piped stderr).
@@ -1360,6 +1364,146 @@ pub mod wallet {
         }
     }
 
+    // Observations are local to a single refresh. Never report the raw wallet reply on failure.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct BalanceObservation {
+        pub atomic: u64,
+        pub pending: u64,
+        pub confirming: u64,
+        pub final_atomic: u64,
+    }
+
+    fn refresh_timings(line: &str) -> Option<[u64; 7]> {
+        if let Some(row) = line.strip_prefix("[sim-span-us] ") {
+            let mut nums = row.split(' ');
+            let mut parsed = [0; 7];
+            for value in &mut parsed[2..] {
+                *value = nums.next()?.parse().ok()?;
+            }
+            return nums.next().is_none().then_some(parsed);
+        }
+        let row = line.strip_prefix("[sim-record] slow absorption ")?.strip_suffix(" ms")?;
+        let (wall, cpu) = row.split_once(" ms, thread CPU ")?;
+        Some([wall.parse().ok()?, cpu.parse().ok()?, 0, 0, 0, 0, 0])
+    }
+
+    fn report_slow_refresh(stderr: &[u8]) {
+        // Reopened wallet commands capture their own stderr. Forward only
+        // summed timers for slow operations, never any line supplied by a child.
+        let mut totals = [0u64; 7];
+        for row in String::from_utf8_lossy(stderr).lines().filter_map(refresh_timings) {
+            for (t, value) in totals.iter_mut().zip(row) {
+                *t = t.saturating_add(value);
+            }
+        }
+        let [wall, cpu, scan, reshape, prepare, prove, merge] = totals;
+        if wall > 0 || totals[2..].iter().any(|&x| x > 0) {
+            eprintln!("[sim-refresh] slow record ms {wall} thread ms {cpu} slow spans us scan {scan} reshape {reshape} prepare {prepare} prove {prove} merge {merge}");
+        }
+    }
+
+    #[test]
+    fn refresh_reports_only_exact_numeric_timings() {
+        assert_eq!(refresh_timings("[sim-span-us] 10 2 3 4 5"), Some([0,0,10,2,3,4,5]));
+        assert_eq!(refresh_timings("[sim-record] slow absorption 201 ms, thread CPU 44 ms"), Some([201,44,0,0,0,0,0]));
+        for line in ["[sim-span-us] 1 2", "[sim-span-us] 1 2 3 4 5 extra", "other", "[sim-record] slow absorption x ms, thread CPU 0 ms"] {
+            assert_eq!(refresh_timings(line), None);
+        }
+    }
+
+    // RealWallet::run embeds paths, commands and child stderr in its
+    // errors. Report only a fixed process category to the balance poller.
+    fn balance_process_error(error: &str) -> &'static str {
+        for (prefix, category) in [
+            ("wallet cfg:", "wallet configuration unavailable"),
+            ("wallet run:", "wallet child did not start"),
+            ("wallet wait:", "wallet child wait failed"),
+            ("the wallet HUNG past ", "wallet child deadline exceeded"),
+            ("the wallet DIED (", "wallet child exited unsuccessfully"),
+            ("the wallet produced no replies (", "wallet returned no replies"),
+        ] {
+            if error.starts_with(prefix) {
+                return category;
+            }
+        }
+        "wallet process or response unavailable"
+    }
+
+    #[test]
+    fn balance_poll_preserves_the_process_failure_without_the_child_output() {
+        assert_eq!(balance_process_error("the wallet HUNG past 300s running private"), "wallet child deadline exceeded");
+        assert_eq!(balance_process_error("the wallet DIED (exit) private"), "wallet child exited unsuccessfully");
+        assert_eq!(balance_process_error("the wallet produced no replies (exit) private"), "wallet returned no replies");
+        assert_eq!(balance_process_error("private"), "wallet process or response unavailable");
+    }
+
+    pub(crate) fn balance_observation(lines: Vec<String>) -> Result<BalanceObservation, &'static str> {
+        let mut refreshed = false;
+        let mut seen = None;
+        for line in lines {
+            let reply: serde_json::Value = serde_json::from_str(&line).map_err(|_| "malformed wallet response")?;
+            if reply["ok"] != true {
+                return Err("wallet command refused");
+            }
+            match reply["op"].as_str() {
+                Some("restore") if !refreshed => continue,
+                Some("refresh") if !refreshed => refreshed = true,
+                Some("balance") if refreshed && seen.is_none() => {
+                    let value = &reply["result"];
+                    if value["verdict"] != "verified" || value["balance_verified"] != true {
+                        return Err("wallet balance unverified");
+                    }
+                    let amount = |key: &str| value[key].as_u64().ok_or("missing or invalid balance component");
+                    // The wallet reports outgoing change separately. A
+                    // matching total during recovery must not mask a send
+                    // waiting to fold. Check incoming confirmations first.
+                    let pending = amount("pending_atomic")?;
+                    let confirming = amount("confirming_atomic")?;
+                    let atomic = amount("atomic")?;
+                    let final_atomic = amount("final_atomic")?;
+                    if atomic.checked_sub(amount("settling_atomic")?) != Some(final_atomic) || confirming > pending {
+                        return Err("inconsistent balance components");
+                    }
+                    let row = BalanceObservation {
+                        atomic, confirming, final_atomic,
+                        pending: pending.checked_add(amount("pending_change_atomic")?).ok_or("invalid pending balance")?,
+                    };
+                    seen = Some(row);
+                }
+                _ => return Err("unexpected wallet response sequence"),
+            }
+        }
+        seen.ok_or("missing wallet balance")
+    }
+
+    #[test]
+    fn a_missing_or_unverified_wallet_read_is_never_a_zero() {
+        let refresh = serde_json::json!({"ok":true,"op":"refresh"}).to_string();
+        let mut balance = serde_json::json!({"ok":true,"op":"balance","result":{
+            "verdict":"verified","balance_verified":true,"atomic":0,"final_atomic":0,"pending_atomic":0,"confirming_atomic":0,
+            "settling_atomic":0,"pending_change_atomic":0
+        }});
+        let read = |v: &serde_json::Value| balance_observation(vec![refresh.clone(), v.to_string()]);
+        assert_eq!(read(&balance).map(|b| b.atomic), Ok(0));
+        let mut waiting = balance.clone();
+        waiting["result"]["pending_change_atomic"] = 1.into();
+        assert_eq!(read(&waiting).map(|b| b.pending), Ok(1));
+        waiting["result"]["confirming_atomic"] = 1.into();
+        assert!(read(&waiting).is_err());
+        for field in ["settling_atomic", "pending_change_atomic"] {
+            let mut incomplete = balance.clone();
+            incomplete["result"][field] = serde_json::Value::Null;
+            assert!(read(&incomplete).is_err());
+        }
+        assert!(balance_observation(vec![refresh.clone()]).is_err());
+        balance["result"]["final_atomic"] = serde_json::json!(1);
+        assert!(read(&balance).is_err());
+        balance["result"]["atomic"] = serde_json::json!(1);
+        balance["result"]["balance_verified"] = serde_json::json!(false);
+        assert!(read(&balance).is_err());
+    }
+
+    // End balance observation
     /// A live wallet process opened by [`RealWallet::session`].
     pub struct Session {
         child: Child,
@@ -1624,7 +1768,7 @@ mod tests {
             &MakerHalfWitness {
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[41, 42, 43, 44])),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[51, 52, 53, 54]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
             &t,
         )
@@ -1707,7 +1851,7 @@ mod tests {
                 value_in: t.pay_b + 40_000,
                 change_opening: usdm_decider::poseidon2_compress::lanes_of(&[71, 72, 73, 74]),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[81, 82, 83, 84]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
             &t,
             crate::params::ORDER_FILL_FEE_BPS_DEFAULT,
@@ -2226,7 +2370,7 @@ mod seat_journeys {
             out1_value: amt - PROTOCOL_FEE_ATOMIC - price,
             out1_opening: usdm_decider::poseidon2_compress::lanes_of(&[0xfee, u64::from(seed), 1, 1]),
         };
-        let (carrier, cms, nf, lc) = usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price)
+        let (carrier, cms, nf, lc) = usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price, 0)
             .expect("the creation fee's burn proves over the dripped note");
         // The one-step member leg from process `node`'s OWN served record (the fill journey's `bind`).
         let leaf = note_leaf_of(&cm);
@@ -2275,7 +2419,7 @@ mod seat_journeys {
             membership_carrier: proof,
             membership_tip: tip,
             change_note,
-            change_clue: journey_owner_clue(0x7f00 + u64::from(seed)),
+            change_clue: journey_owner_clue(0x7f00 + u64::from(seed)), tag_epoch: 0,
         };
         let f = &c.fee;
         format!(
@@ -4766,7 +4910,7 @@ mod seat_journeys {
                 out0_opening: usdm_decider::poseidon2_compress::lanes_of_const(&[31, 41, 59, 26]),
                 out1_value: AMOUNT - out0,
                 out1_opening: usdm_decider::poseidon2_compress::lanes_of_const(&[27, 18, 28, 18]),
-                asset: c.asset_tag(),
+                asset: c.asset_tag(), epoch: 0,
             };
             assert_eq!(
                 asset_spend_input_leaf(&w).expect("the input opens"),
@@ -4793,7 +4937,7 @@ mod seat_journeys {
                 tip_acc,
                 // DB-273 §19.6 L3: one owner clue per output, sent keyed to the outputs as `note_clues_hex`.
                 owner_clues: vec![journey_owner_clue(0x5a1), journey_owner_clue(0x5a2)],
-                slot_tag: None,
+                slot_tag: None, tag_epoch: 0,
             };
             let outs = t.output_commitments().expect("canonical output fronts");
             let d = |x: Digest4| hexs(&leaf_to_cm_bytes(x));
@@ -5146,13 +5290,13 @@ mod seat_journeys {
             asset_b: c.asset_tag(),
             expires_at_height: crate::order_book::snap_expiry(1_000_000),
         };
-        let mw = MakerHalfWitness { owner: maker_owner, payout_opening: lanes_of(&[7_111, 7_112, 7_113, 7_114]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+        let mw = MakerHalfWitness { owner: maker_owner, payout_opening: lanes_of(&[7_111, 7_112, 7_113, 7_114]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
         let tw = TakerHalfWitness {
             value_in: PAY_IN,
             owner: taker_owner,
             change_opening: lanes_of(&[8_111, 8_112, 8_113, 8_114]),
             payout_opening: lanes_of(&[8_121, 8_122, 8_123, 8_124]),
-            lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+            lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
         };
         assert_eq!(leaf_to_cm_bytes(asset_note_cm(t.lot, t.asset_a, mw.owner.opening())), lot_cm, "PRECONDITION: the maker half spends exactly the dripped lot");
         assert_eq!(leaf_to_cm_bytes(asset_note_cm(tw.value_in, t.asset_b, tw.owner.opening())), taker_in, "PRECONDITION: the taker half spends exactly the minted note");
@@ -5542,7 +5686,7 @@ mod seat_journeys {
         let note_sk = note_sk_owner.opening(); // DB-395: the note's opening, under its owner
         let wtag = usdm_decider::whir_rec_block::wrapped_asset_tag_u32(ASSET);
         let (mint_carrier, wcm, _wdc) =
-            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(MINTED, wtag, &note_sk, &d_blind)
+            usdm_decider::whir_rec_block::prove_asset_mint_validity_committed_bytes(MINTED, wtag, crate::peg::mint_kind_of(ASSET), &note_sk, &d_blind)
                 .expect("an authorized amount proves its own commitment in its own asset");
         let wcm_bytes = leaf_to_cm_bytes(wcm);
         let delta = crate::peg::PegLedger::mint_delta_commit(MINTED as u128, d_blind);
@@ -5647,7 +5791,7 @@ mod seat_journeys {
                 out0_opening: usdm_decider::poseidon2_compress::lanes_of_const(&[31, 41, 59, 26]),
                 out1_value: MINTED - out0,
                 out1_opening: usdm_decider::poseidon2_compress::lanes_of_const(&[27, 18, 28, 18]),
-                asset: wtag,
+                asset: wtag, epoch: 0,
             };
             assert_eq!(
                 asset_spend_input_leaf(&w).expect("the input opens"),
@@ -5674,7 +5818,7 @@ mod seat_journeys {
                 tip_acc,
                 // DB-273 §19.6 L3: one owner clue per output, sent keyed to the outputs as `note_clues_hex`.
                 owner_clues: vec![journey_owner_clue(0x5a1), journey_owner_clue(0x5a2)],
-                slot_tag: None,
+                slot_tag: None, tag_epoch: 0,
             };
             let outs = t.output_commitments().expect("canonical output fronts");
             let d = |x: Digest4| hexs(&leaf_to_cm_bytes(x));

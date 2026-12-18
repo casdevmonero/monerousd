@@ -75,6 +75,9 @@ pub struct WrappedMintHeader {
     /// the transition carrier opens and the asset-mint-validity carrier binds the note to. The amount itself
     /// never rides the object; the asset (the door's decision) does.
     pub delta_commit: crate::spend_frontier::Digest4,
+    /// ⭐⭐ MINT-CLAIM (A-F216, FORMAT): the mint's slot tag, as `peg_in_tx::PegInHeader::slot_tag` — committed by `recipient`
+    /// (`peg::peg_in_recipient` v3), an own `OneTime` tag of the object, canonical or not an object.
+    pub slot_tag: [u8; 32],
 }
 
 /// The EXACT payload type this class's bytes deserialize to.
@@ -152,7 +155,10 @@ pub fn decode(
     if owner_clue.is_empty() || owner_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX {
         return None;
     }
-    if crate::peg::peg_in_recipient(&header.deposit_id, &owner_clue) != header.recipient {
+    if !crate::peg::mint_slot_tag_is_canonical(&header.slot_tag) {
+        return None; // MINT-CLAIM: a slot tag no claim could be
+    }
+    if crate::peg::peg_in_recipient(&header.deposit_id, &owner_clue, &header.slot_tag) != header.recipient {
         return None;
     }
     if carrier.is_empty() || carrier.len() > crate::peg::MAX_REVALUATION_CARRIER_BYTES {
@@ -196,7 +202,7 @@ pub fn as_pq_tx(
     // copy of the clue would add 642 B to every gossip hop and be ignored. No per-wallet (bucket, ek) target is written.
     let note_clues = Vec::new();
     let account_targets = Vec::new();
-    let mut tx = crate::mempool::PqTx {
+    let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         id: crate::mempool::PqTx::content_id(&blob),
         weight: blob.len() as u32,
@@ -217,6 +223,7 @@ pub fn as_pq_tx(
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     // Grind the anti-spam stamp exactly as a real submit does — `bridge_credit_tx` records the measured
     // trap this avoids ("the bare blob with pow_stamp 0 was refused at the door and at the floor").
@@ -253,14 +260,19 @@ mod tests {
         vec![0xC7u8; crate::peg_in_tx::OWNER_CLUE_MAX]
     }
 
+    fn slot() -> [u8; 32] {
+        crate::spend_frontier::leaf_to_cm_bytes(usdm_decider::poseidon2_compress::lanes_of(&[0x51, 0x07, 2, 2]))
+    }
+
     fn header() -> WrappedMintHeader {
         WrappedMintHeader {
             asset_id: 11,
             deposit_id: [1u8; 32],
-            recipient: crate::peg::peg_in_recipient(&[1u8; 32], &clue()),
+            recipient: crate::peg::peg_in_recipient(&[1u8; 32], &clue(), &slot()),
             new_reserve_commit: usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4]),
             new_minted_commit: usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]),
             delta_commit: usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]),
+            slot_tag: slot(),
         }
     }
 

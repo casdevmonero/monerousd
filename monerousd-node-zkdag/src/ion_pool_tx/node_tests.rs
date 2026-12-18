@@ -145,22 +145,22 @@ fn asset_witness(note_owner: wr::NoteOwner, tag: [u64; 3], value_in: u64, amount
         // MEASURED 2026-11-13, a second removal of the same shares made the very note the first one had (the door refused it,
         // rightly, as a note already on the chain: `[admit] ⛔ REFUSE … a replay of an applied transaction`)
         out1_opening: lanes_of(&[0x10C, value_in, amount, 1, u64::from(bind[0]) | u64::from(bind[1]) << 8 | u64::from(bind[2]) << 16]),
-        asset: tag,
+        asset: tag, epoch: 0,
     }
 }
 
 fn usdm_leg(a: &Node, w: &wr::SpendValidityWitness, amount: u64, who: u64) -> CreationFee {
-    let (carrier, outs, nf, lc) = wr::prove_bond_validity_carrier_with_commit_bytes(w, amount).expect("the USDm burn proves");
+    let (carrier, outs, nf, lc) = wr::prove_bond_validity_carrier_with_commit_bytes(w, amount, 0).expect("the USDm burn proves");
     let leaf = wr::spend_input_leaf(w).expect("the witness states its leaf");
     let (membership_carrier, membership_tip) = one_step_membership_for_test(a, &b32(leaf), leaf, nf, w.lc_blind).expect("A holds the USDm note");
-    CreationFee { nullifier: b32(nf), leaf_commit: b32(lc), carrier, membership_carrier, membership_tip, change_note: note_of(b32(outs[1])), change_clue: clue(1_000 + who) }
+    CreationFee { nullifier: b32(nf), leaf_commit: b32(lc), carrier, membership_carrier, membership_tip, change_note: note_of(b32(outs[1])), change_clue: clue(1_000 + who), tag_epoch: 0, }
 }
 
 fn asset_leg(a: &Node, w: &wr::AssetSpendValidityWitness, amount: u64, who: u64) -> CreationFee {
     let (carrier, outs, nf, lc) = wr::prove_asset_bond_validity_carrier_bytes(w, amount).expect("the asset burn proves");
     let leaf = wr::asset_spend_input_leaf(w).expect("the witness states its leaf");
     let (membership_carrier, membership_tip) = one_step_membership_for_test(a, &b32(leaf), leaf, nf, w.lc_blind).expect("A holds the asset note");
-    CreationFee { nullifier: b32(nf), leaf_commit: b32(lc), carrier, membership_carrier, membership_tip, change_note: note_of(b32(outs[1])), change_clue: clue(2_000 + who) }
+    CreationFee { nullifier: b32(nf), leaf_commit: b32(lc), carrier, membership_carrier, membership_tip, change_note: note_of(b32(outs[1])), change_clue: clue(2_000 + who), tag_epoch: 0, }
 }
 
 /// A's node forms and pools every settlement it can, a block carries them, and both nodes fold it.
@@ -592,7 +592,7 @@ fn ion_rogue_false_pool_objects_carried_by_a_rogue_producer_move_nothing_on_the_
     // FORGE (order): a 5,000 USDm note that never existed, burned by an honest proof, under the real buy's membership
     let forged = core(ION_BUY, 0, 5_000 * U, 0, 1, 9, 1);
     let forged_w = usdm_witness(91, 5_000 * U, &ion_order_bind(&tok(), &forged), 0);
-    let (carrier, outs, nf, lc) = wr::prove_bond_validity_carrier_with_commit_bytes(&forged_w, 5_000 * U).expect("the burn of an invented note proves");
+    let (carrier, outs, nf, lc) = wr::prove_bond_validity_carrier_with_commit_bytes(&forged_w, 5_000 * U, 0).expect("the burn of an invented note proves");
     let forged_tx = IonOrderTx {
         token: tok(),
         core: forged,
@@ -603,7 +603,7 @@ fn ion_rogue_false_pool_objects_carried_by_a_rogue_producer_move_nothing_on_the_
             membership_carrier: buy_tx.legs[0].membership_carrier.clone(),
             membership_tip: buy_tx.legs[0].membership_tip.clone(),
             change_note: note_of(b32(outs[1])),
-            change_clue: clue(1_091),
+            change_clue: clue(1_091), tag_epoch: 0,
         }],
         creator: None,
     };
@@ -794,10 +794,12 @@ fn a_lock_is_held_on_both_nodes_until_its_monday_and_then_its_liquidity_leaves()
     let (share_front, share_owner) = payout(1, 1, IonAsset::Share, shares);
     ts = crate::node::tests::produce_past_the_fold(&mut a, &mut [&mut b], ts + 20, 20);
     let _ = (a.fold_canonical_records(), b.fold_canonical_records());
-    assert_eq!(lock_week_of(a.chain_time_ms() / 1_000), 0, "CALIBRATION: these pins' chain clock stands in lock week 0");
+    // the lock names the NEXT unit (minute) of the chain clock, wherever these pins' clock stands
+    let u0 = lock_unit_of(a.chain_time_ms() / 1_000);
+    assert_eq!(lock_unit_of(b.chain_time_ms() / 1_000), u0, "CALIBRATION: both nodes' chain clock stand in one lock unit");
 
-    // ── THE LOCK: every share until week 1
-    let lock = IonOrderCore { lock_until: 1, ..core(ION_LOCK, 0, 0, shares, 0, 1, 2) };
+    // ── THE LOCK: every share until the next unit
+    let lock = IonOrderCore { lock_until: u0 + 1, ..core(ION_LOCK, 0, 0, shares, 0, 1, 2) };
     let lw = asset_witness(share_owner, ion_tag(&tok(), IonAsset::Share), shares, shares, &ion_order_bind(&tok(), &lock), 0);
     assert_eq!(b32(wr::asset_spend_input_leaf(&lw).expect("leaf")), share_front, "CALIBRATION: the lock spends the share note the pool paid");
     let lock_fee = usdm_witness(13, ION_FEE_UNIT, &ion_order_bind(&tok(), &lock), 1);
@@ -806,16 +808,16 @@ fn a_lock_is_held_on_both_nodes_until_its_monday_and_then_its_liquidity_leaves()
     assert!(matches!(a.publish_ion_order(&lock_tx), AssetSpendOutcome::Published), "A's door takes the lock");
     step(&mut a, &mut b, &mut ts, b"lk-lock");
     assert_eq!(settle_round(&mut a, &mut b, &mut ts, b"lk-settle-lock"), 1, "the lock's settlement");
-    let (locked_front, locked_owner) = payout(1, 2, IonAsset::Locked(1), shares);
-    let locked_tag = crate::directory::asset_tag_bytes(&locked_share_asset_id(&cid, 1));
+    let (locked_front, locked_owner) = payout(1, 2, IonAsset::Locked(u0 + 1), shares);
+    let locked_tag = crate::directory::asset_tag_bytes(&locked_share_asset_id(&cid, u0 + 1));
     let before = a.ion_cache().row(&tok()).expect("the row").clone();
     for (who, n) in [("A", &a), ("B", &b)] {
         assert!(n.holds_record_with_cm(&locked_front), "⛔ {who} does not hold the provider's LOCKED share note");
         let row = n.ion_cache().row(&tok()).expect("the row");
-        assert_eq!(row.locks, vec![(1, u128::from(shares))], "⛔ {who}'s row does not list the lock by its date");
-        let (fixed, of) = row.unremovable_now(0);
+        assert_eq!(row.locks, vec![(u0 + 1, u128::from(shares))], "⛔ {who}'s row does not list the lock by its unit");
+        let (fixed, of) = row.unremovable_now(u0);
         assert!(fixed * 2 > of, "⛔ {who} does not read the pool as locked");
-        assert_eq!(n.ion_cache().share_of_tag(&locked_tag), Some((tok(), 1)), "⛔ {who} cannot name the locked share note's tag");
+        assert_eq!(n.ion_cache().share_of_tag(&locked_tag), Some((tok(), u0 + 1)), "⛔ {who} cannot name the locked share note's tag");
     }
     assert_eq!(a.peg().contract_state_root(), b.peg().contract_state_root(), "⛔ two roots after the lock");
     ts = crate::node::tests::produce_past_the_fold(&mut a, &mut [&mut b], ts + 20, 20);
@@ -839,23 +841,23 @@ fn a_lock_is_held_on_both_nodes_until_its_monday_and_then_its_liquidity_leaves()
     ts = crate::node::tests::produce_past_the_fold(&mut a, &mut [&mut b], ts + 20, 20);
     let _ = (a.fold_canonical_records(), b.fold_canonical_records());
 
-    // ── THE MONDAY: the chain clock moves into week 1 on both nodes. The clock is the selected chain's median-time-past
-    // (`Node::chain_time_ms`, BIP113), so a few blocks stamped in week 1 do not move it: blocks are laid in week 1 until
-    // the median has crossed on both nodes (MEASURED 2026-11-12 on main 083cef36: one fold-wait's worth of week-1 blocks
-    // left both clocks at 8 s).
-    ts = lock_week_start_secs(1) * 1_000 + 60_000;
+    // ── THE UNLOCK MINUTE: the chain clock moves into unit u0 + 1 on both nodes. The clock is the selected chain's
+    // median-time-past (`Node::chain_time_ms`, BIP113), so a few blocks stamped past the minute do not move it: blocks are laid
+    // past it until the median has crossed on both nodes (MEASURED 2026-11-12 on main 083cef36, with the week unit: one
+    // fold-wait's worth of later blocks left both clocks at 8 s).
+    ts = lock_unit_start_secs(u0 + 1) * 1_000 + 60_000;
     for _ in 0..8 {
         ts = crate::node::tests::produce_past_the_fold(&mut a, &mut [&mut b], ts, 600);
         let _ = (a.fold_canonical_records(), b.fold_canonical_records());
-        if lock_week_of(a.chain_time_ms() / 1_000) >= 1 && lock_week_of(b.chain_time_ms() / 1_000) >= 1 {
+        if lock_unit_of(a.chain_time_ms() / 1_000) >= u0 + 1 && lock_unit_of(b.chain_time_ms() / 1_000) >= u0 + 1 {
             break;
         }
     }
-    assert!(lock_week_of(a.chain_time_ms() / 1_000) >= 1 && lock_week_of(b.chain_time_ms() / 1_000) >= 1, "CALIBRATION: both nodes' chain clock reached week 1 ({} / {} s)", a.chain_time_ms() / 1_000, b.chain_time_ms() / 1_000);
+    assert!(lock_unit_of(a.chain_time_ms() / 1_000) >= u0 + 1 && lock_unit_of(b.chain_time_ms() / 1_000) >= u0 + 1, "CALIBRATION: both nodes' chain clock reached unit {} ({} / {} s)", u0 + 1, a.chain_time_ms() / 1_000, b.chain_time_ms() / 1_000);
 
     // ── THE REMOVAL AGAIN, spending the handed-back note: it pays both assets now
-    let late = IonOrderCore { lock_from: 1, ..core(ION_REMOVE, 0, 0, shares, 0, 1, 4) };
-    let lw2 = asset_witness(back_owner, ion_tag(&tok(), IonAsset::Locked(1)), shares, shares, &ion_order_bind(&tok(), &late), 0);
+    let late = IonOrderCore { lock_from: u0 + 1, ..core(ION_REMOVE, 0, 0, shares, 0, 1, 4) };
+    let lw2 = asset_witness(back_owner, ion_tag(&tok(), IonAsset::Locked(u0 + 1)), shares, shares, &ion_order_bind(&tok(), &late), 0);
     assert_eq!(b32(wr::asset_spend_input_leaf(&lw2).expect("leaf")), back_front, "CALIBRATION: the removal spends the handed-back note");
     let late_fee = usdm_witness(15, ION_FEE_UNIT, &ion_order_bind(&tok(), &late), 1);
     let late_tx = IonOrderTx { token: tok(), core: late, legs: vec![asset_leg(&a, &lw2, shares, 1), usdm_leg(&a, &late_fee, ION_FEE_UNIT, 1)], creator: None };

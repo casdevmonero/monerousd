@@ -396,6 +396,18 @@ impl BlockRelay {
         now_ts: u64,
         max_cascade: usize,
     ) -> RelayOutcome {
+        self.receive_bounded_body(std::borrow::Cow::Owned(block), now_ts, max_cascade)
+    }
+
+    /// A caller retaining the body for the fold lends it for this call.
+    /// Only a new orphan must outlive that borrow. The same validation,
+    /// deduplication and cascade budget apply to owned and borrowed inputs.
+    pub fn receive_bounded_body(
+        &mut self,
+        block: std::borrow::Cow<'_, Block>,
+        now_ts: u64,
+        max_cascade: usize,
+    ) -> RelayOutcome {
         self.grafted.clear();
         self.cascade_bound = max_cascade;
         let id = block.id();
@@ -425,7 +437,7 @@ impl BlockRelay {
     }
 
     /// Try to graft one block: contextual-validate, then add (cascading), buffer (early), or reject.
-    fn attempt(&mut self, block: Block) -> RelayOutcome {
+    fn attempt(&mut self, block: std::borrow::Cow<'_, Block>) -> RelayOutcome {
         let id = block.id();
         match validate_contextual(&self.dag, &block.header) {
             Ok(()) => {
@@ -467,7 +479,7 @@ impl BlockRelay {
                     block.cover_key, // §20.2
                     block.wide_objects.clone(), // §22b, last
                 );
-                match self.dag.add_block(block) {
+                match self.dag.add_block_body(block) {
                     Ok(added) => {
                         self.grafted.push((
                             added, carried.0, carried.1, carried.2, carried.3, carried.4,
@@ -504,7 +516,7 @@ impl BlockRelay {
                 }
             }
             Err(ConsensusError::UnknownParent(p)) => {
-                self.buffer(p, block);
+                self.buffer(p, block.into_owned());
                 RelayOutcome::Buffered {
                     block: id,
                     missing: p,
@@ -613,8 +625,7 @@ impl BlockRelay {
                             b.cover_key, // §20.2
                             b.wide_objects.clone(), // §22b, last
                 );
-                        let body = b.clone();
-                        let added = match self.dag.add_block(b) {
+                        let added = match self.dag.add_block_body(std::borrow::Cow::Borrowed(&b)) {
                             Ok(added) => Some(added),
                             Err(DagError::BelowSettledBase(r)) => {
                                 // DB-282: a released descendant that is history here strands its own waiters for
@@ -639,7 +650,7 @@ impl BlockRelay {
                         };
                         if let Some(added) = added {
                             if self.cascaded_bodies.len() < ORPHAN_CAP {
-                                self.cascaded_bodies.push(body);
+                                self.cascaded_bodies.push(b);
                             }
                             // REPORT THE CASCADE. A buffered descendant grafts here, inside the drain, and
                             // `RelayOutcome::Added` names only the block that triggered it. A caller that
@@ -1154,13 +1165,16 @@ mod tests {
                 .iter()
                 .max_by(|a, b| dag.order_key(a).cmp(&dag.order_key(b)))
                 .unwrap();
-            crate::miner::adaptive_work(dag, Some(sp))
+            crate::miner::adaptive_work_at(dag, Some(sp), ts)
         };
         Block {
             cover_key: None,
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: carrier(),
             header: BlockHeader {
             note_commitments_root: crate::hash::Hash32::hash(&carrier()),
@@ -1174,6 +1188,23 @@ mod tests {
                 transitions_root: crate::block::empty_transitions_root(),
                 cover_seed_commit: crate::hash::Hash32::ZERO,
                 member_ring_commit: crate::hash::Hash32::ZERO,
+                solstice_root: crate::hash::Hash32::ZERO,
+                solstice_pay: 0,
+                solstice_objects: crate::hash::Hash32::ZERO,
+                solstice_ledger_bind: 0,
+                pair_notes_root: crate::hash::Hash32::ZERO,
+                solstice_part_ios: Vec::new(),
+                solstice_part_ledger_ios: Vec::new(),
+                solstice_parts_root: Hash32::ZERO,
+                solstice_sidecars_root: Hash32::ZERO,
+                solstice_parts: 0,
+                solstice_ledger_tree_io: Hash32::ZERO,
+                solstice_part_da_roots: Vec::new(),
+                solstice_part_bodies: Vec::new(),
+                solstice_spacing_ms: 0,
+                solstice_part_sidecars: Vec::new(),
+                solstice_part_counts: Vec::new(),
+                solstice_held: 0,
                 account_targets_root: crate::block::da_sidecar_root_of(&[]),
                 bond_set_root: crate::block::da_sidecar_root_of(&[]),
                 dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -1209,10 +1240,38 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
 
     const NOW: u64 = 100_000_000;
+
+    #[test]
+    fn borrowed_body_survives_parking_and_a_single_cascade() {
+        use std::borrow::Cow;
+        let mut dag = Dag::new();
+        let g = valid(&dag, vec![], 0, 0);
+        dag.add_block(g.clone()).unwrap();
+        let parent = valid(&dag, vec![g.id()], 1000, 1);
+        dag.add_block(parent.clone()).unwrap();
+        let child = valid(&dag, vec![parent.id()], 2000, 2);
+        let mut relay = BlockRelay::new(g).unwrap();
+        assert_eq!(
+            relay.receive_bounded_body(Cow::Borrowed(&child), NOW, 1),
+            RelayOutcome::Buffered { block: child.id(), missing: parent.id() }
+        );
+        assert_eq!(relay.receive_bounded_body(Cow::Borrowed(&child), NOW, 1), RelayOutcome::AlreadyBuffered(child.id()));
+        assert_eq!(relay.receive_bounded_body(Cow::Borrowed(&parent), NOW, 1), RelayOutcome::Added(parent.id()));
+        assert_eq!(relay.take_cascaded_bodies(), vec![child.clone()]);
+        assert_eq!(relay.receive_bounded_body(Cow::Borrowed(&child), NOW, 1), RelayOutcome::Duplicate(child.id()));
+        assert!(relay.take_cascaded_bodies().is_empty());
+        assert_eq!(relay.dag().get(&child.id()).unwrap().tx_ids, child.tx_ids);
+    }
 
     #[test]
     fn reverse_order_gossip_all_grafts() {
@@ -1298,6 +1357,14 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
             note_commitments: carrier(),
             header: BlockHeader {
             note_commitments_root: crate::hash::Hash32::hash(&carrier()),
@@ -1311,6 +1378,23 @@ mod tests {
                 transitions_root: crate::block::empty_transitions_root(),
                 cover_seed_commit: crate::hash::Hash32::ZERO,
                 member_ring_commit: crate::hash::Hash32::ZERO,
+                solstice_root: crate::hash::Hash32::ZERO,
+                solstice_pay: 0,
+                solstice_objects: crate::hash::Hash32::ZERO,
+                solstice_ledger_bind: 0,
+                pair_notes_root: crate::hash::Hash32::ZERO,
+                solstice_part_ios: Vec::new(),
+                solstice_part_ledger_ios: Vec::new(),
+                solstice_parts_root: Hash32::ZERO,
+                solstice_sidecars_root: Hash32::ZERO,
+                solstice_parts: 0,
+                solstice_ledger_tree_io: Hash32::ZERO,
+                solstice_part_da_roots: Vec::new(),
+                solstice_part_bodies: Vec::new(),
+                solstice_spacing_ms: 0,
+                solstice_part_sidecars: Vec::new(),
+                solstice_part_counts: Vec::new(),
+                solstice_held: 0,
                 account_targets_root: crate::block::da_sidecar_root_of(&[]),
                 bond_set_root: crate::block::da_sidecar_root_of(&[]),
                 dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -1346,6 +1430,7 @@ mod tests {
             nullifier_proof: crate::block::NfBlockProof::default(),
             cover_transition: None,
             member_transition: None,
+            solstice_ledgers: Vec::new(),
         };
         match relay.receive(orphan.clone(), NOW) {
             RelayOutcome::Buffered { .. } => {}

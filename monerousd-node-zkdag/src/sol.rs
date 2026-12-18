@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 
 /// One lamport is 10⁻⁹ SOL.
 pub const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+/// The most accounts one `getMultipleAccounts` reads (Solana's own limit, A-F319).
+pub const ONE_CALL_ACCOUNTS_MAX: usize = 100;
 /// The System Program's id: 32 zero bytes (Base58 "11111111111111111111111111111111").
 const SYSTEM_PROGRAM: [u8; 32] = [0; 32];
 
@@ -78,31 +80,42 @@ pub fn transfer_message(from: &[u8; 32], to: &[u8; 32], lamports: u64, recent_bl
 }
 
 /// ⭐ B4-SIGN — the legacy message of System Program transfers from `from` (the one signer and fee payer) to each `(to, lamports)`, at
-/// `recent_blockhash`: the accounts are `from`, each distinct recipient in first-seen order (writable), then the System Program
-/// (read-only); one `Transfer` instruction per payout, in the order given. What a threshold signature is made over, so every
-/// custodian rebuilds the same bytes from the same payouts and blockhash.
+/// `recent_blockhash`: the accounts are `from`, each distinct recipient in first-seen order (writable), each reference (read-only),
+/// then the System Program (read-only); one `Transfer` instruction per payout, in the order given. What a threshold signature is
+/// made over, so every custodian rebuilds the same bytes from the same payouts, references and blockhash.
+/// ⭐ A-F319 v13 — `refs` is empty (a sweep) or one REFERENCE KEY for each transfer, the `node_files::payout_tag` of its leg, added
+/// to that `Transfer` as a third, read-only, non-signer account, the reference-key pattern of Solana Pay: the System Program reads
+/// only its first two accounts, and every Solana source indexes the transaction under the reference, so the source's history of that
+/// one key names the payment (`SolRpc::signatures_for`). Twelve transfers with twelve references and their recipients fill about
+/// 1150 of the 1232 bytes Solana takes (`sol_payout::PAYOUTS_MAX`).
 #[must_use]
-pub fn transfers_message(from: &[u8; 32], payouts: &[([u8; 32], u64)], recent_blockhash: &[u8; 32]) -> Vec<u8> {
+pub fn transfers_message(from: &[u8; 32], payouts: &[([u8; 32], u64)], refs: &[[u8; 32]], recent_blockhash: &[u8; 32]) -> Vec<u8> {
     let mut keys: Vec<[u8; 32]> = vec![*from];
     for (to, _) in payouts {
         if !keys.contains(to) {
             keys.push(*to);
         }
     }
+    let refs = if refs.len() == payouts.len() { refs } else { &[] };
+    keys.extend_from_slice(refs);
     keys.push(SYSTEM_PROGRAM);
     let program = keys.len() - 1;
-    let mut m = vec![1u8, 0, 1]; // 1 signer (from), 0 read-only signers, 1 read-only non-signer (the System Program)
+    // 1 signer (from), 0 read-only signers, then the read-only non-signers: each reference and the System Program
+    let mut m = vec![1u8, 0, u8::try_from(refs.len() + 1).unwrap_or(u8::MAX)];
     compact_u16(keys.len(), &mut m);
     for k in &keys {
         m.extend_from_slice(k);
     }
     m.extend_from_slice(recent_blockhash);
     compact_u16(payouts.len(), &mut m);
-    for (to, lamports) in payouts {
+    for (i, (to, lamports)) in payouts.iter().enumerate() {
         m.push(program as u8);
-        compact_u16(2, &mut m);
+        compact_u16(if refs.is_empty() { 2 } else { 3 }, &mut m);
         m.push(0);
         m.push(keys.iter().position(|k| k == to).unwrap_or(0) as u8);
+        if let Some(r) = refs.get(i) {
+            m.push(keys.iter().rposition(|k| k == r).unwrap_or(0) as u8);
+        }
         let mut data = Vec::with_capacity(12);
         data.extend_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
         data.extend_from_slice(&lamports.to_le_bytes());
@@ -112,8 +125,92 @@ pub fn transfers_message(from: &[u8; 32], payouts: &[([u8; 32], u64)], recent_bl
     m
 }
 
+/// ⭐ A-F339 v4 — A PAYOUT THAT NAMES A REPLACED ROW: the payouts of [`transfers_message`], each with its reference key, then one
+/// more `Transfer`, of nothing, from `from` to `named` (the replaced row's vault account), carrying `notes` (the payer's find key,
+/// then the named row's sealed archive) as read-only accounts the System Program does not read. Accounts: `from`, each distinct
+/// recipient and then `named` (writable), each reference and note (read-only), the System Program. One signature and one fee, the
+/// payouts' own; a transfer of nothing to an empty account leaves it empty, which Solana's rent rule allows. The notice costs one
+/// recipient, three notes and an instruction (148 bytes), so a payout that names a row pays one leg fewer (`sol_payout::PAYOUTS_MAX`).
+/// CACHE-ONLY: the bytes a vault's threshold signature is made over; it moves no chain state.
+#[must_use]
+pub fn payouts_naming_message(from: &[u8; 32], payouts: &[([u8; 32], u64)], refs: &[[u8; 32]], named: &[u8; 32], notes: &[[u8; 32]; 3], recent_blockhash: &[u8; 32]) -> Vec<u8> {
+    let mut keys: Vec<[u8; 32]> = vec![*from];
+    for to in payouts.iter().map(|(to, _)| to).chain(std::iter::once(named)) {
+        if !keys.contains(to) {
+            keys.push(*to);
+        }
+    }
+    let refs = if refs.len() == payouts.len() { refs } else { &[] };
+    keys.extend_from_slice(refs);
+    keys.extend_from_slice(notes);
+    keys.push(SYSTEM_PROGRAM);
+    let index = |k: &[u8; 32], last: bool| u8::try_from(if last { keys.iter().rposition(|x| x == k) } else { keys.iter().position(|x| x == k) }.unwrap_or(0)).unwrap_or(u8::MAX);
+    let program = u8::try_from(keys.len() - 1).unwrap_or(u8::MAX);
+    // 1 signer (from), 0 read-only signers, then the read-only non-signers: each reference, each note and the System Program
+    let mut m = vec![1u8, 0, u8::try_from(refs.len() + notes.len() + 1).unwrap_or(u8::MAX)];
+    compact_u16(keys.len(), &mut m);
+    for k in &keys {
+        m.extend_from_slice(k);
+    }
+    m.extend_from_slice(recent_blockhash);
+    compact_u16(payouts.len() + 1, &mut m);
+    let mut transfer = |accounts: Vec<u8>, lamports: u64| {
+        m.push(program);
+        compact_u16(accounts.len(), &mut m);
+        m.extend_from_slice(&accounts);
+        compact_u16(12, &mut m);
+        m.extend_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
+        m.extend_from_slice(&lamports.to_le_bytes());
+    };
+    for (i, (to, lamports)) in payouts.iter().enumerate() {
+        let mut accounts = vec![0, index(to, false)];
+        accounts.extend(refs.get(i).map(|r| index(r, true)));
+        transfer(accounts, *lamports);
+    }
+    let mut accounts = vec![0, index(named, false)];
+    accounts.extend(notes.iter().map(|n| index(n, true)));
+    transfer(accounts, 0);
+    m
+}
+
+/// ⭐ A-F339 v2 — the legacy message of ONE System Program transfer of `lamports` from `from` (the one signer and fee payer) to `to`,
+/// at `recent_blockhash`, carrying `notes` as further read-only, non-signer accounts of that transfer (the System Program reads only
+/// its first two): accounts `from`, `to`, each note, then the System Program. A replaced row's hand-over carries its row archive this
+/// way (`sol_payout::handover_notes`), so the history of the receiving row's find key names it on every Solana source.
+#[must_use]
+pub fn noted_transfer_message(from: &[u8; 32], to: &[u8; 32], lamports: u64, notes: &[[u8; 32]], recent_blockhash: &[u8; 32]) -> Vec<u8> {
+    let mut m = vec![1u8, 0, u8::try_from(notes.len() + 1).unwrap_or(u8::MAX)];
+    compact_u16(notes.len() + 3, &mut m);
+    m.extend_from_slice(from);
+    m.extend_from_slice(to);
+    for n in notes {
+        m.extend_from_slice(n);
+    }
+    m.extend_from_slice(&SYSTEM_PROGRAM);
+    m.extend_from_slice(recent_blockhash);
+    compact_u16(1, &mut m);
+    m.push(u8::try_from(notes.len() + 2).unwrap_or(u8::MAX)); // the System Program, last
+    compact_u16(notes.len() + 2, &mut m);
+    for i in 0..notes.len() + 2 {
+        m.push(u8::try_from(i).unwrap_or(u8::MAX));
+    }
+    let mut data = Vec::with_capacity(12);
+    data.extend_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
+    data.extend_from_slice(&lamports.to_le_bytes());
+    compact_u16(data.len(), &mut m);
+    m.extend_from_slice(&data);
+    m
+}
+
 /// The wire transaction of `message` with its one signature (a threshold signature, made elsewhere).
 #[must_use]
+/// A-F319: a transaction's id on Solana: its first signature, Base58, computed from the exact bytes this node signs (never the
+/// text a source's `sendTransaction` answers).
+#[must_use]
+pub fn signature_id(signature: &[u8; 64]) -> String {
+    bs58::encode(signature).into_string()
+}
+
 pub fn signed_with(signature: &[u8; 64], message: &[u8]) -> Vec<u8> {
     let mut tx = Vec::with_capacity(1 + 64 + message.len());
     compact_u16(1, &mut tx);
@@ -132,6 +229,29 @@ pub fn sign_transaction(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
     tx.extend_from_slice(&sig.to_bytes());
     tx.extend_from_slice(message);
     tx
+}
+
+/// ⭐ A-F335 — a finalized transaction as `SolRpc::transaction_move` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolMove {
+    pub slot: u64,
+    pub ok: bool,
+    pub fee: u64,
+    pub signers: u64,
+    /// every account key the message names, the fee payer first (Base58)
+    pub keys: Vec<String>,
+    /// ⭐ A-F359 — what the transaction's second account (the first one it pays) gained, by Solana's own record of its balances
+    /// (`meta.preBalances`, `meta.postBalances`); `None` when the answer carries no such record. A rebalance part's arrival reads it.
+    pub received: Option<u64>,
+    /// Total lamports spent by the first account, including the network fee.
+    /// A missing balance or an increase cannot establish a payer debit.
+    pub debited: Option<u64>,
+}
+
+/// The System Program's address (Base58): the program every transfer the vault signs runs.
+#[must_use]
+pub fn system_program() -> String {
+    address(&SYSTEM_PROGRAM)
 }
 
 /// A Solana RPC on this machine or a .onion.
@@ -155,7 +275,7 @@ impl SolRpc {
     }
 
     pub fn from_env() -> Option<SolRpc> {
-        let url = std::env::var("MONEROUSD_SOL_RPC_URL").ok().filter(|u| !u.trim().is_empty())?;
+        let url = crate::penv::var("MONEROUSD_SOL_RPC_URL").ok().filter(|u| !u.trim().is_empty())?;
         let url = url.trim().trim_end_matches('/').to_string();
         if !crate::xmr_rpc::private_url_ok(&url) {
             eprintln!("[sol-rpc] ⛔ MONEROUSD_SOL_RPC_URL names a clearnet host: a Solana source is this machine (127.0.0.1) or a .onion");
@@ -206,15 +326,112 @@ impl SolRpc {
         self.call("isBlockhashValid", json!([address(blockhash), { "commitment": "finalized" }]))?["value"].as_bool().ok_or_else(|| "isBlockhashValid: no value".to_string())
     }
 
-    /// ⭐ F5 for Solana: `Some(true)` when the transaction with signature `sig` (Base58) is FINALIZED with no error, `Some(false)` when
-    /// it finalized with an error, `None` while it is not final (or unknown).
-    pub fn signature_finalized(&self, sig: &str) -> Result<Option<bool>, String> {
+    /// ⭐ A-F359 — [`Self::blockhash_valid`] with the slot the source answered at (`context.slot`): a transaction under a blockhash
+    /// past at that slot landed below it, if at all, so a history asked no lower than it (`signatures_for`'s `min_slot`) holds it.
+    /// An answer without either is incomplete (Err).
+    pub fn blockhash_valid_at(&self, blockhash: &[u8; 32]) -> Result<(bool, u64), String> {
+        let v = self.call("isBlockhashValid", json!([address(blockhash), { "commitment": "finalized" }]))?;
+        Ok((v["value"].as_bool().ok_or("isBlockhashValid: no value")?, v["context"]["slot"].as_u64().ok_or("isBlockhashValid: no context slot")?))
+    }
+
+    /// ⭐ F5 for Solana: `Some((true, slot))` when the transaction with signature `sig` (Base58) is FINALIZED with no error in
+    /// `slot`, `Some((false, slot))` when it finalized with an error, `None` while it is not final (or unknown). THE ONE STRICT
+    /// READER: a finalized status carries `err` (null on success) and its `slot`; an answer without either is incomplete (Err),
+    /// never a success.
+    pub fn signature_finalized(&self, sig: &str) -> Result<Option<(bool, u64)>, String> {
         let v = self.call("getSignatureStatuses", json!([[sig], { "searchTransactionHistory": true }]))?;
         let st = &v["value"][0];
         if st.is_null() || st["confirmationStatus"].as_str() != Some("finalized") {
             return Ok(None);
         }
-        Ok(Some(st["err"].is_null()))
+        let ok = st.get("err").ok_or("getSignatureStatuses: a finalized status has no err field")?.is_null();
+        let slot = st["slot"].as_u64().ok_or("getSignatureStatuses: a finalized status has no slot")?;
+        Ok(Some((ok, slot)))
+    }
+
+    /// ⭐ A-F319 v13 — ONE PAGE OF `addr`'s FINALIZED HISTORY, newest first, older than the signature `before` (`None`: from the
+    /// newest): at most `limit` `(signature, succeeded, slot)`, read at a finalized slot no lower than `min_slot` (⭐ A-F334: a
+    /// history at least as new as the balance it accounts for; `minContextSlot`). An entry without its signature, `err` field or
+    /// slot is an incomplete answer (Err).
+    pub fn signatures_for(&self, addr: &str, before: Option<&str>, limit: usize, min_slot: Option<u64>) -> Result<Vec<(String, bool, u64)>, String> {
+        let mut opts = json!({ "commitment": "finalized", "limit": limit });
+        if let Some(b) = before {
+            opts["before"] = json!(b);
+        }
+        if let Some(m) = min_slot {
+            opts["minContextSlot"] = json!(m);
+        }
+        let v = self.call("getSignaturesForAddress", json!([addr, opts]))?;
+        v.as_array()
+            .ok_or("getSignaturesForAddress: no list")?
+            .iter()
+            .map(|e| {
+                let sig = e["signature"].as_str().ok_or("getSignaturesForAddress: an entry has no signature")?;
+                let ok = e.get("err").ok_or("getSignaturesForAddress: an entry has no err field")?.is_null();
+                let slot = e["slot"].as_u64().ok_or("getSignaturesForAddress: an entry has no slot")?;
+                Ok((sig.to_string(), ok, slot))
+            })
+            .collect()
+    }
+
+    /// ⭐ A-F319 v13 — THE ONE ACCOUNT THAT SIGNED AND PAID FOR the finalized transaction `sig` (Base58), or `Some("")` when it names
+    /// more than one signer (no vault payout does); `None` while it is not final here. Read from the transaction's own message,
+    /// whose first account is its fee payer and whose signature Solana verified under it.
+    pub fn fee_payer(&self, sig: &str) -> Result<Option<String>, String> {
+        let v = self.call("getTransaction", json!([sig, { "commitment": "finalized", "encoding": "json", "maxSupportedTransactionVersion": 0 }]))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let msg = &v["transaction"]["message"];
+        let signers = msg["header"]["numRequiredSignatures"].as_u64().ok_or("getTransaction: no signer count")?;
+        let payer = msg["accountKeys"][0].as_str().ok_or("getTransaction: no fee payer")?;
+        Ok(Some(if signers == 1 { payer.to_string() } else { String::new() }))
+    }
+
+    /// ⭐ A-F335 — WHAT THE FINALIZED TRANSACTION `sig` (Base58) MOVED, as its own message and Solana's record of it show: the slot it
+    /// landed in, whether it succeeded (a failed one still pays its fee), the fee it paid, how many signers it names, and every
+    /// account key it touches (the first is its fee payer). `None` while it is not final here; an answer missing any of these is
+    /// incomplete (Err), never a move.
+    pub fn transaction_move(&self, sig: &str) -> Result<Option<SolMove>, String> {
+        let v = self.call("getTransaction", json!([sig, { "commitment": "finalized", "encoding": "json", "maxSupportedTransactionVersion": 0 }]))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let meta = &v["meta"];
+        let msg = &v["transaction"]["message"];
+        let keys: Option<Vec<String>> = msg["accountKeys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect());
+        // ⭐ A-F359: the second account's gain, from the balances Solana recorded before and after the transaction
+        let received = meta["postBalances"][1].as_u64().zip(meta["preBalances"][1].as_u64()).map(|(post, pre)| post.saturating_sub(pre));
+        if sig.is_empty() || v["transaction"]["signatures"][0].as_str() != Some(sig) {
+            return Err("getTransaction: missing or unrelated transaction".into());
+        }
+        let debited = meta["preBalances"][0].as_u64().zip(meta["postBalances"][0].as_u64())
+            .and_then(|(pre, post)| pre.checked_sub(post));
+        Ok(Some(SolMove {
+            received,
+            debited,
+            slot: v["slot"].as_u64().ok_or("getTransaction: no slot")?,
+            ok: meta.get("err").ok_or("getTransaction: no err field")?.is_null(),
+            fee: meta["fee"].as_u64().ok_or("getTransaction: no fee")?,
+            signers: msg["header"]["numRequiredSignatures"].as_u64().ok_or("getTransaction: no signer count")?,
+            keys: keys.filter(|k| !k.is_empty() && Some(k.len()) == msg["accountKeys"].as_array().map(Vec::len)).ok_or("getTransaction: no account keys")?,
+        }))
+    }
+
+    /// ⭐ A-F319 — THE LAMPORTS OF EVERY ACCOUNT IN `addrs` (at most [`ONE_CALL_ACCOUNTS_MAX`], Solana's own limit for the call) at
+    /// ONE finalized slot no lower than `min_slot`: one `getMultipleAccounts` answers at a single context slot, and `minContextSlot`
+    /// keeps a chain of readings in slot order. `(that slot, lamports by position)`; an account that does not exist holds 0. An
+    /// answer that is not whole (no slot, a count that does not match, an account with no lamports, a slot below `min_slot`) is Err.
+    pub fn balances_from_slot(&self, addrs: &[String], min_slot: u64) -> Result<(u64, Vec<u64>), String> {
+        if addrs.len() > ONE_CALL_ACCOUNTS_MAX {
+            return Err("getMultipleAccounts: more accounts than one call reads".to_string());
+        }
+        let opts = json!({ "commitment": "finalized", "minContextSlot": min_slot, "encoding": "base64", "dataSlice": { "offset": 0, "length": 0 } });
+        let v = self.call("getMultipleAccounts", json!([addrs, opts]))?;
+        let slot = v["context"]["slot"].as_u64().filter(|s| *s >= min_slot).ok_or("getMultipleAccounts: no context slot at or above the one asked")?;
+        let vals = v["value"].as_array().filter(|a| a.len() == addrs.len()).ok_or("getMultipleAccounts: the answer does not match the accounts asked")?;
+        let lamports: Option<Vec<u64>> = vals.iter().map(|a| if a.is_null() { Some(0) } else { a["lamports"].as_u64() }).collect();
+        Ok((slot, lamports.ok_or("getMultipleAccounts: an account has no lamports")?))
     }
 
     pub fn rent_exempt_min(&self) -> Result<u64, String> {

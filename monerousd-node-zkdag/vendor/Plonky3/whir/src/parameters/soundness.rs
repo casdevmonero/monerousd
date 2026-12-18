@@ -70,6 +70,23 @@ pub enum SecurityAssumption {
     /// default, and a regime that is new is scored exactly. Last in the enum: every earlier variant keeps its
     /// discriminant, which the domain separator binds.
     JohnsonBoundWide,
+
+    /// ⭐⭐ SOLSTICE SOUND-DKT26 (MonerousD lane speed5-b4, 2026-11-24) — THE JOHNSON REGIME SCORED BY THE DAO–KOMINERS–THALER COUNT
+    /// (ePrint 2026/2056), at [`Self::JohnsonBound`]'s own slack `eta = sqrt(rho)/20` (so its queries are JohnsonBound's).
+    ///
+    /// READ in session from the Lean source it is proven in (ArkLib, Verified-zkEVM/ArkLib, `ReedSolomon/MutualCorrelatedAgreement/
+    /// Johnson/Curves.lean` `exists_johnson_curve_exactPowerAgreement`, and `HiddenDerivative/Parameters/Johnson/FiniteBounds.lean`):
+    /// over ANY field and ANY evaluation domain of `n` points, for message degree `< D + 1` (`1 ≤ D ≤ n − 2`), `eta > 0` and agreement
+    /// `A ≥ (sqrt(D/n) + eta) n`, one exceptional set of at most `ℓ · E₁` challenges controls every candidate of a degree-`ℓ`
+    /// power-batched curve (exact power agreement: mutual correlated agreement), where
+    /// `E₁ = (2μ − 1) h + θ (h + μ + 4 D μ h) + (n − D − 1) μ` with `ρ₋ = D/n`, `m = max(⌈sqrt(ρ₋)/(2 eta)⌉, 3)`, `t = m + ½`,
+    /// `μ = ⌈t / sqrt(ρ₋)⌉ − 1`, `h = ⌈t² / (3 ρ₋)⌉` (the height `h + 1` of `johnsonSuccExceptionCount`) and `θ = (n − D)/(A − D)`.
+    /// `johnsonExceptionCount_lt_comparisonEstimate` proves the line count strictly below \[BCSS25\] Theorem 1.5's.
+    /// MEASURED why (the merge sweeps, `measured-logs/v8l2_leaf_params-20261124.log`): under [`Self::JohnsonBound`] a rate-1/16 leaf
+    /// asks a 26-bit fold grind the in-circuit verifier cannot check; the fold grinds pay exactly this error.
+    /// AI RESISTANCE: (a) a proven theorem, machine-checked in Lean. Last in the enum: every earlier variant keeps its discriminant,
+    /// which the domain separator binds.
+    JohnsonBoundDKT26,
 }
 
 /// `m` of \[BCSS25\] Theorem 1.5 under [`SecurityAssumption::JohnsonBoundWide`]: `eta = sqrt(rho) / (2 m)`.
@@ -99,6 +116,8 @@ impl SecurityAssumption {
             Self::CapacityBound => -(log_inv_rate as f64 + LOG2_10 + 1.),
             // Set as sqrt(rho)/14
             Self::JohnsonBoundWide => -(0.5 * log_inv_rate as f64 + LOG2_JOHNSON_WIDE_2M),
+            // JohnsonBound's slack: same queries, the sharper count only
+            Self::JohnsonBoundDKT26 => -(0.5 * log_inv_rate as f64 + LOG2_10 + 1.),
         }
     }
 
@@ -111,7 +130,7 @@ impl SecurityAssumption {
 
             // By the JB, RS codes are (1 - sqrt(rho) - eta, (2*eta*sqrt(rho))^-1)-list decodable (for every eta > 0: the
             // wide regime reads the same bound at its own eta).
-            Self::JohnsonBound | Self::JohnsonBoundWide => {
+            Self::JohnsonBound | Self::JohnsonBoundWide | Self::JohnsonBoundDKT26 => {
                 let log_eta = self.log_eta(log_inv_rate);
                 let log_inv_sqrt_rate: f64 = log_inv_rate as f64 / 2.;
                 log_inv_sqrt_rate - (1. + log_eta)
@@ -232,6 +251,10 @@ impl SecurityAssumption {
                 let a = (2. * libm::pow(m, 5.) + 3. * m * gamma * rho) / (3. * libm::pow(rho, 1.5)) * n + m / libm::sqrt(rho);
                 libm::log2(a)
             }
+
+            // ⭐ SOUND-DKT26 — ArkLib's `johnsonSuccExceptionCount` with every term, exactly as the Lean definition states it
+            // (natural subtraction where Lean has it). The batching factor (num_functions − 1 = the curve degree ℓ) is applied below.
+            Self::JohnsonBoundDKT26 => libm::log2(dkt26_curve_count_per_degree(log_degree, log_inv_rate, libm::pow(2., self.log_eta(log_inv_rate)))),
         };
 
         // Error is (num_functions - 1) * error/|F|;
@@ -250,7 +273,7 @@ impl SecurityAssumption {
 
         let delta = match self {
             Self::UniqueDecoding => 0.5 * (1. - rate),
-            Self::JohnsonBound | Self::JohnsonBoundWide => 1. - libm::sqrt(rate) - libm::pow(2., self.log_eta(log_inv_rate)),
+            Self::JohnsonBound | Self::JohnsonBoundWide | Self::JohnsonBoundDKT26 => 1. - libm::sqrt(rate) - libm::pow(2., self.log_eta(log_inv_rate)),
             Self::CapacityBound => 1. - rate - libm::pow(2., self.log_eta(log_inv_rate)),
         };
 
@@ -429,6 +452,27 @@ impl SecurityAssumption {
     }
 }
 
+/// ⭐ SOUND-DKT26 — ArkLib's `johnsonSuccExceptionCount n D A eta` (FiniteBounds.lean), the per-degree exception count of a
+/// power-batched curve, for the code of dimension `2^log_degree` (`D = 2^log_degree − 1`) on `n = 2^(log_degree + log_inv_rate)`
+/// points at the agreement the queries are sized at, `A = ⌈(sqrt(rate) + eta) n⌉` (which is at least `(sqrt(D/n) + eta) n`, the
+/// theorem's hypothesis, since `D/n < rate`).
+#[must_use]
+pub fn dkt26_curve_count_per_degree(log_degree: usize, log_inv_rate: usize, eta: f64) -> f64 {
+    let n = libm::pow(2., (log_degree + log_inv_rate) as f64);
+    let d = (libm::pow(2., log_degree as f64) - 1.).max(1.);
+    let rho = d / n;
+    let srho = libm::sqrt(rho);
+    let m = libm::ceil(srho / (2. * eta)).max(3.);
+    let t = m + 0.5;
+    let mu = libm::ceil(t / srho) - 1.;
+    let h = libm::ceil(t * t / (3. * rho)) - 1. + 1.; // johnsonH + 1
+    let rate = libm::pow(2., -(log_inv_rate as f64));
+    let a = libm::ceil((libm::sqrt(rate) + eta) * n);
+    let theta = (n - d) / (a - d);
+    let nat_sub = |x: f64, y: f64| (x - y).max(0.);
+    nat_sub(2. * mu, 1.) * h + theta * (h + mu + 4. * d * mu * h) + nat_sub(n - d, 1.) * mu
+}
+
 impl Display for SecurityAssumption {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -436,6 +480,7 @@ impl Display for SecurityAssumption {
             Self::CapacityBound => "CapacityBound",
             Self::UniqueDecoding => "UniqueDecoding",
             Self::JohnsonBoundWide => "JohnsonBoundWide",
+            Self::JohnsonBoundDKT26 => "JohnsonBoundDKT26",
         })
     }
 }
@@ -449,6 +494,7 @@ impl FromStr for SecurityAssumption {
             "CapacityBound" => Ok(Self::CapacityBound),
             "UniqueDecoding" => Ok(Self::UniqueDecoding),
             "JohnsonBoundWide" => Ok(Self::JohnsonBoundWide),
+            "JohnsonBoundDKT26" => Ok(Self::JohnsonBoundDKT26),
             _ => Err(format!("Invalid soundness specification: {s}")),
         }
     }
@@ -963,6 +1009,38 @@ mod tests {
     /// (4) Its list is smaller than the `m = 10` regime's at every rate (7/rho against 10/rho), so the out-of-domain
     ///     and combination terms can only improve.
     /// (5) The earlier regimes are untouched: discriminants 0, 1, 2 and the `m = 10` constant to the bit.
+    /// ⭐ SOUND-DKT26 — at every production shape the DKT26 curve count is strictly below \[BCSS25\] Theorem 1.5's count with EVERY
+    /// term at the same slack (ArkLib `johnsonExceptionCount_lt_comparisonEstimate` states it for the line count; the curve count at
+    /// `h + 1` is checked here against the same estimate), positive, and the regime's error is that many bits SMALLER than
+    /// `JohnsonBound`'s; its queries (`log_1_delta`, `list_size_bits`) are `JohnsonBound`'s exactly.
+    #[test]
+    fn sound_dkt26_the_count_is_below_theorem_1_5_at_every_production_shape() {
+        let dkt = SecurityAssumption::JohnsonBoundDKT26;
+        let jb = SecurityAssumption::JohnsonBound;
+        let mut least_gain = f64::MAX;
+        for log_inv_rate in 1..=4usize {
+            assert_eq!(dkt.log_1_delta(log_inv_rate), jb.log_1_delta(log_inv_rate), "⛔ DKT26 changed the queries");
+            for log_degree in 10..=24usize {
+                assert_eq!(dkt.list_size_bits(log_degree, log_inv_rate), jb.list_size_bits(log_degree, log_inv_rate));
+                let eta = libm::pow(2., dkt.log_eta(log_inv_rate));
+                let e1 = super::dkt26_curve_count_per_degree(log_degree, log_inv_rate, eta);
+                // Theorem 1.5 with every term at the same slack (m = max(ceil(sqrt(rho)/eta), 3) as ArkLib's comparison)
+                let n = libm::pow(2., (log_degree + log_inv_rate) as f64);
+                let d = libm::pow(2., log_degree as f64) - 1.;
+                let rho = d / n;
+                let tb = libm::ceil(libm::sqrt(rho) / eta).max(3.) + 0.5;
+                let gamma = 1. - (libm::sqrt(rho) + eta);
+                let bcss = (2. * libm::pow(tb, 5.) + 3. * tb * gamma * rho) / (3. * libm::pow(libm::sqrt(rho), 3.)) * n + tb / libm::sqrt(rho);
+                assert!(e1 > 0. && e1 < bcss, "⛔ DKT26 count {e1} not below Theorem 1.5's {bcss} at 2^{log_degree}, rate 1/2^{log_inv_rate}");
+                let gain = jb.prox_gaps_error(log_degree, log_inv_rate, 124, 2) - dkt.prox_gaps_error(log_degree, log_inv_rate, 124, 2);
+                assert!(gain < 0., "⛔ DKT26's error is not smaller than JohnsonBound's");
+                least_gain = least_gain.min(-gain);
+            }
+        }
+        std::eprintln!("[dkt26] the error is at least {least_gain:.2} bits smaller than JohnsonBound's at every production shape");
+        assert!(least_gain > 1., "⛔ DKT26 gains under a bit");
+    }
+
     #[test]
     fn speed_r10_the_wide_johnson_regime_is_theorem_1_5_at_m_7_with_every_term() {
         let wide = SecurityAssumption::JohnsonBoundWide;

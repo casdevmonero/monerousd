@@ -16,8 +16,14 @@ publish = false
 [lib]
 name = "usdm_agg"
 
+[features]
+# ⛔ SIMULATOR ONLY (2026-11-29): the bound tree double (`tree_ssa::arm_sim_double`). Only the node crate's TEST builds enable it (its
+# dev-dependency; resolver 2 keeps dev features out of every release binary). It proves nothing; honest simulated meshes only.
+sim-double = ["usdm-decider/sim-double"]
+
 [dependencies]
 usdm-decider = { path = "../usdm-decider" }
+blake3 = { workspace = true } # the simulator double's marker (tree_ssa::double_mark); already in the workspace
 p3-field = { workspace = true }
 p3-koala-bear = { workspace = true }
 p3-poseidon2 = { workspace = true }
@@ -25,6 +31,14 @@ p3-poseidon2-air = { workspace = true }
 p3-symmetric = { workspace = true }
 p3-challenger = { workspace = true } # piece C: the program's transcript is pinned against the real challenger
 rand = { workspace = true }
+p3-air = { workspace = true } # SOLSTICE V8-c: the batch verifier AIR on the uni-stark (batch_merkle_air)
+# ⭐ GKR-PAR (2026-11-29): the bus GKR prover's round sums and folds on DIRECT rayon (never the graph-wide `parallel` feature, §CA);
+# field addition is exact, so a parallel map with an in-order reduce is byte-identical to the serial loop (pin g3 in gkr.rs)
+rayon = { workspace = true }
+p3-uni-stark = { workspace = true } # SOLSTICE V8-c
+p3-fri = { workspace = true } # SOLSTICE V8-c: FRI over KoalaBear^8, 115 proven bits (design §9.6)
+p3-merkle-tree = { workspace = true } # SOLSTICE V8-c
+p3-matrix = { workspace = true } # SOLSTICE V8-c: the batch AIR's trace (also the pins' query matrices)
 
 p3-sumcheck = { workspace = true } # piece C: WhirVerifier::verify as a program reads the WHIR proof and configuration types
 p3-whir = { workspace = true } # piece C: WhirVerifier::verify as a program reads the WHIR proof and configuration types
@@ -34,6 +48,5 @@ p3-commit = { workspace = true } # the SSA door: the commitment type; the query 
 p3-multilinear-util = { workspace = true } # the SSA door: points and polynomials; the query pins
 
 [dev-dependencies]
-p3-matrix = { workspace = true } # piece C: the query is pinned against a real commitment and Poly::eval_ext
 p3-dft = { workspace = true } # piece C: the whole-verifier pin proves a real WHIR opening
 usdm-decider = { path = "../usdm-decider", features = ["test-support"] } # V2 (b): the ledger door pin proves real spend carriers (NoteOwner::from_test_key)

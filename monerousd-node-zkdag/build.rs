@@ -16,6 +16,9 @@
 
 use std::path::PathBuf;
 
+#[path = "src/build_inputs.rs"]
+mod build_inputs;
+
 fn main() {
     emit_build_stamp();
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -29,6 +32,7 @@ fn main() {
     // ── ONION MESH: the C `libp2p_ffi` mesh is OPT-IN via `libp2p-onion-ffi` and never linked on iOS (the phone's
     //    in-process node reaches peers through the wallet's embedded arti Tor). Desktop keeps the prebuilt mesh.
     if std::env::var("CARGO_FEATURE_LIBP2P_ONION_FFI").is_ok() && !is_ios {
+        println!("cargo:rerun-if-env-changed=LIBP2P_FFI_DIR");
         let prebuilt = std::env::var("LIBP2P_FFI_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -52,8 +56,6 @@ fn main() {
     //    device (couples to the WHIR prover; no C, no JIT → cross-compiles to iOS). The classical C++
     //    `librandomx.a` link was REMOVED (user 2026-07-14: "remove the classical pow fallback") — MonerousD's
     //    PoW is novel PQ-PoUW, never vestigial-Monero RandomX; no librandomx.a is ever linked, on any target.
-
-    println!("cargo:rerun-if-env-changed=LIBP2P_FFI_DIR");
 }
 
 /// ⛔⛔⛔ EVERY BUILD STAMPS ITS OWN BUILD TIME AND SOURCE FINGERPRINT.
@@ -64,8 +66,8 @@ fn main() {
 /// A user hits the same wall in a worse form: an app that looks current, behaves like an old one, and gives
 /// them no way to tell.
 ///
-/// The fingerprint is over the SOURCE, not the clock, so it changes iff the code changed. The timestamp says
-/// WHEN, the fingerprint says WHAT — together they make staleness visible instead of inferable.
+/// The fingerprint identifies the selected src tree at build-script execution.
+/// Features, toolchains, external dependencies and the binary need separate checks.
 fn emit_build_stamp() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
@@ -96,44 +98,22 @@ fn emit_build_stamp() {
         rem % 60
     );
 
-    // Source fingerprint: every .rs under src/, hashed by (path, len, mtime). Cheap, and it moves the instant
-    // any source moves — which is precisely the question "is this build current?" asks.
-    let mut acc: u64 = 0xcbf29ce484222325;
-    let mut stack = vec![std::path::PathBuf::from("src")];
-    let mut files = 0u64;
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort(); // deterministic: directory order is not stable across filesystems
-        for path in entries {
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|x| x.to_str()) != Some("rs") {
-                continue;
-            }
-            files += 1;
-            let mut feed = path.display().to_string();
-            if let Ok(m) = std::fs::metadata(&path) {
-                feed.push_str(&m.len().to_string());
-                if let Ok(t) = m.modified().and_then(|t| {
-                    t.duration_since(UNIX_EPOCH)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-                }) {
-                    feed.push_str(&t.as_secs().to_string());
-                }
-            }
-            for b in feed.as_bytes() {
-                acc ^= *b as u64;
-                acc = acc.wrapping_mul(0x100000001b3);
-            }
-        }
+    let root = std::path::Path::new("src");
+    // The ordinary wallet dependency omits the test harness. Keep every
+    // recursive Cargo watch in the same scope as the identity it invalidates.
+    let harness = std::env::var_os("CARGO_FEATURE_PINS_HARNESS").is_some();
+    if harness {
+        println!("cargo:rerun-if-changed=src");
     }
-    println!("cargo:rustc-env=MONEROUSD_SRC_FINGERPRINT={acc:016x}");
+    let (id, files) = build_inputs::tree_id(root, b"monerousd/node/src/v1\0", |path| {
+        if !harness {
+            if path == root.join("harness") {
+                return false;
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+        true
+    }).expect("read the node source tree for the build stamp");
+    println!("cargo:rustc-env=MONEROUSD_SRC_FINGERPRINT={id}");
     println!("cargo:rustc-env=MONEROUSD_SRC_FILES={files}");
-    // Re-run whenever any source changes, so the stamp can never go stale while the binary is rebuilt.
-    println!("cargo:rerun-if-changed=src");
 }

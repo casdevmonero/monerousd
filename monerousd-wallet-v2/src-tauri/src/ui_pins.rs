@@ -32,29 +32,66 @@ fn registered_commands() -> Vec<String> {
     let body = &src[start..];
     let open = body.find("generate_handler![").expect("its generate_handler!") + "generate_handler![".len();
     let close = open + body[open..].find(']').expect("the list closes");
-    body[open..close].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    // The handler contains comments and module-qualified Rust paths.
+    // The IPC name is the final path component.
+    body[open..close].lines().filter_map(|s| s.split("//").next())
+        .flat_map(|s| s.split(',')).map(str::trim).filter(|s| !s.is_empty())
+        .filter_map(|s| s.rsplit("::").next()).map(String::from).collect()
 }
 
-/// Every command name the shipped front end invokes by name (`walletCore('…')`, `_tauriInvoke('…')`, `invoke('…')`).
-fn invoked_by_the_ui() -> Vec<(String, String)> {
-    let mut out = Vec::new();
+/// The entries of the shipped front end's script folder `dist/<sub>`. FIXTURE-DEFECT (lane o1, 2026-12-02): `dist/lib` is not tracked
+/// (`git ls-files monerousd-wallet-v2/dist/lib` is empty; the main checkout's holds one backup file and no script), so in every
+/// worktree it is absent and three pins panicked "a shipped script dir: NotFound" (MEASURED red on 2d4d893a0 and 21ae1d3ed, oldw49 /
+/// wtest48) while asserting nothing about the UI. An absent `lib` holds no shipped script; every other folder (`pages`, tracked) must
+/// exist, and any other read error still fails.
+fn shipped_dir_entries(dist: &std::path::Path, sub: &str) -> Vec<std::fs::DirEntry> {
+    match std::fs::read_dir(dist.join(sub)) {
+        Ok(rd) => rd.map(|e| e.expect("read a shipped script directory entry")).collect(),
+        Err(e) if sub == "lib" && e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("a shipped script dir dist/{sub}: {e}"),
+    }
+}
+
+fn shipped_scripts() -> Vec<PathBuf> {
     let dist = wallet_root().join("dist");
-    let mut files = vec![dist.join("app.js")];
-    for sub in ["lib", "pages"] {
-        for e in std::fs::read_dir(dist.join(sub)).expect("a shipped script dir").flatten() {
+    let mut files = Vec::new();
+    for sub in ["", "lib", "pages"] {
+        for e in shipped_dir_entries(&dist, sub) {
             if e.path().extension().and_then(|x| x.to_str()) == Some("js") {
                 files.push(e.path());
             }
         }
     }
-    for f in files {
+    assert!(files.contains(&dist.join("app.js")));
+    files
+}
+
+/// Direct IPC names plus the value commands resolved through shared forms.
+fn invoked_by_the_ui() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for f in shipped_scripts() {
         let src = std::fs::read_to_string(&f).expect("a shipped script");
         let file = f.file_name().expect("a file name").to_string_lossy().into_owned();
+        out.extend(confirmation_sites(&src, &file).into_iter().map(|(cmd, site, _)| (cmd, site)));
         for call in ["walletCore(", "_tauriInvoke(", "invoke("] {
             for (i, _) in src.match_indices(call) {
                 let Some(q) = src[i + call.len()..].trim_start().strip_prefix('\'') else { continue };
                 let Some(end) = q.find('\'') else { continue };
                 let name = &q[..end];
+                // The two dynamic reads resolve from the same native cards
+                // as the reviewed sends. An unknown expression stays red.
+                if name == "wallet_" {
+                    let suffix = match q[end+1..].trim_start() {
+                        s if s.starts_with("+ k + '_swap_quote'") => "_swap_quote",
+                        s if s.starts_with("+ key + '_holding'") => "_holding",
+                        _ => panic!("unresolved dynamic wallet command in {file}"),
+                    };
+                    for prefix in VALUE_MOVING.iter().filter_map(|cmd| cmd.strip_suffix("_send"))
+                        .filter(|prefix| prefix.starts_with("wallet_")) {
+                        out.push((format!("{prefix}{suffix}"), file.clone()));
+                    }
+                    continue;
+                }
                 if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()) {
                     out.push((name.to_string(), file.clone()));
                 }
@@ -109,63 +146,159 @@ fn the_ui_harness_fails_when_the_core_answer_is_tampered() {
     assert_eq!(run.failed_steps(), vec!["the phrase shown has 24 words".to_string()], "{}", run.report);
 }
 
-/// Every call site of a value-moving command in the shipped scripts, with the text of its enclosing scope (the nearest
-/// `function` or `case '…'` arm above it) up to the call — what the page runs before the value moves.
-fn value_moving_call_sites() -> Vec<(String, String, String)> {
-    let dist = wallet_root().join("dist");
-    let mut files = vec![dist.join("app.js")];
-    for sub in ["lib", "pages"] {
-        for e in std::fs::read_dir(dist.join(sub)).expect("a shipped script dir").flatten() {
-            if e.path().extension().and_then(|x| x.to_str()) == Some("js") {
-                files.push(e.path());
+/// Inventory every direct press and the shipped parameterized send and swap
+/// routes. Keep the caller and helper separate. A name in a config alone
+/// cannot substitute for a dispatch, or for the user's confirmation.
+fn value_moving_call_sites() -> Vec<(String, String, bool)> {
+    let mut sites = Vec::new();
+    for file in shipped_scripts() {
+        let src = std::fs::read_to_string(&file).expect("a shipped script");
+        sites.extend(confirmation_sites(&src, &file.to_string_lossy()));
+    }
+    sites
+}
+
+fn js_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let marker = format!("function {name}(");
+    src.split_once(&marker).and_then(|(_, body)| body.split_once("\n}")).map(|(body, _)| body).unwrap_or("")
+}
+
+fn priced(scope: &str) -> bool {
+    scope.contains("usd:") || scope.contains("usdAtomic:")
+}
+
+fn direct_review(scope: &str) -> bool {
+    let Some((before, dialog)) = scope.rsplit_once("await confirmCost(") else { return false };
+    dialog.contains("warning") && (priced(dialog) || (dialog.contains("lines") && priced(before)))
+}
+
+fn confirmation_sites(src: &str, file: &str) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    let body = |name: &str| js_body(src, name);
+    let prefix = |i| {
+        let before = &src[..i];
+        let start = ["\nasync function ", "\nfunction ", "case '"].iter().filter_map(|m| before.rfind(m)).max();
+        start.map_or("", |at| &before[at..])
+    };
+    let mut add = |cmd: &str, i: usize, ok: bool| {
+        out.push((cmd.to_string(), format!("{file}:{}", 1 + src[..i].matches('\n').count()), ok));
+    };
+    let helper_review = |scope: &str, name: &str| {
+        let helper = body(name);
+        scope.contains(&format!("await {name}(")) && helper.contains("return confirmCost(")
+            && helper.contains("warning:") && priced(helper)
+    };
+    for cmd in VALUE_MOVING {
+        for quote in ['\'', '"', '\x60'] {
+            for (i, _) in src.match_indices(&format!("{quote}{cmd}{quote}")) {
+                let before = src[..i].trim_end();
+                let scope = prefix(i);
+                if ["walletCore(", "_tauriInvoke(", "invoke("].iter().any(|c| before.ends_with(c)) {
+                    let approved = match cmd {
+                        "dapp_provider_transfer" if scope.contains("lines:terms.lines") => {
+                            scope.contains("const terms = await cashReviewTerms(") && priced(body("cashReviewTerms"))
+                                && scope.rsplit_once("await confirmCost(").is_some_and(|(_, d)|
+                                    d.contains("lines:terms.lines") && d.contains("warning:"))
+                        }
+                        "wallet_cash_out" if scope.starts_with("\nasync function submitCashOut(") => {
+                            let callers: Vec<_> = src.match_indices("submitCashOut(")
+                                .filter(|(p, _)| !src[..*p].ends_with("function ")).collect();
+                            !callers.is_empty() && callers.iter().all(|(p, _)| helper_review(prefix(*p), "reviewCashOut"))
+                        }
+                        "wallet_set_bond_rewards" | "wallet_set_rewards_in_btc" | "wallet_set_remix"
+                            if before.ends_with("on => walletCore(") && scope.contains("wireWalletChoice(") => {
+                            let choice = body("wireWalletChoice");
+                            let args = src[i..].split_once("\n}").map_or("", |(args, _)| args);
+                            choice.split_once("await save(on)").is_some_and(|(review, _)| {
+                                review.contains("const terms = review(prior)") && review.contains("if (!await confirmCost(terms)) return")
+                                    && direct_review(review) && priced(args) && args.contains("warning:")
+                            })
+                        }
+                        "wallet_earn_deposit" => helper_review(scope, "earnConfirmSat"),
+                        "wallet_coin_earn" | "wallet_earn_deposit_coin" => helper_review(scope, "earnConfirmCoin"),
+                        "wallet_reclaim_deposit" => {
+                            let review = body("reclaimReview");
+                            scope.contains("const review = reclaimReview(") && scope.contains("const {title, lines, warning} = review")
+                                && scope.contains("await confirmCost({title, lines, warning,") && priced(review) && review.contains("warning:")
+                        }
+                        _ => direct_review(scope),
+                    };
+                    add(cmd, i, approved);
+                } else if before.ends_with("submitAsset(") {
+                    add(cmd, i, direct_review(scope) && scope.contains("await walletCore(cmd, {to, ...args,"));
+                } else if before.ends_with("walletCore(exit ?") || before.ends_with("walletCore(exit ? 'wallet_unstake' :") {
+                    add(cmd, i, direct_review(scope));
+                } else if before.ends_with("send:") && cmd.ends_with("_send") {
+                    let route = body("reviewedNativeSend");
+                    let bound = scope.contains("reviewedNativeSend({") || (scope.contains("coinHolding({")
+                        && body("coinHolding").contains("reviewedNativeSend(c, el, render)"));
+                    add(cmd, i, bound && route.split_once("walletCore(c.send,").is_some_and(|(s, _)|
+                        direct_review(s) && s.contains("if (!approved) return;")));
+                } else if before.ends_with("swap:") && cmd.ends_with("_swap") {
+                    add(cmd, i, scope.contains("coinSwapForm({") && body("coinSwapForm")
+                        .split_once("submitHoldingSwap(c.swap,").is_some_and(|(s, _)| direct_review(s))
+                        && body("submitHoldingSwap").contains("walletCore(command,"));
+                } else if before.ends_with("submitHoldingSwap(") {
+                    add(cmd, i, direct_review(scope) && body("submitHoldingSwap").contains("walletCore(command,"));
+                }
             }
         }
     }
-    let mut out = Vec::new();
-    for f in files {
-        let src = std::fs::read_to_string(&f).expect("a shipped script");
-        let file = f.file_name().expect("a file name").to_string_lossy().into_owned();
-        for cmd in VALUE_MOVING {
-            let quoted = format!("'{cmd}'");
-            for (i, _) in src.match_indices(&quoted) {
-                let before = &src[..i];
-                let is_call = ["walletCore(", "_tauriInvoke(", "invoke("].iter().any(|c| before.trim_end().ends_with(c));
-                if !is_call {
-                    continue;
-                }
-                let scope = ["\nasync function ", "\nfunction ", "case '"]
-                    .iter()
-                    .filter_map(|m| before.rfind(m))
-                    .max()
-                    .expect("a call site sits inside a function or a case arm");
-                out.push((cmd.to_string(), file.clone(), before[scope..].to_string()));
-            }
-        }
+    // The Buy SAT route builds the command from a registry key, so it
+    // needs its own review even when all fixed holding cards are covered.
+    for (i, _) in src.match_indices("submitHoldingSwap('wallet_' + k + '_swap',") {
+        let approved = direct_review(prefix(i)) && body("submitHoldingSwap").contains("walletCore(command,");
+        assert!(approved, "{file} Buy SAT from a holding needs its own cost and warning");
     }
     out
 }
 
-/// ⭐ A2 + A3 STATIC CENSUS (ADOPTABLE, user 2026-10-24: "every cost is shown in dollars before the user acts … no action
-/// can lose funds without a plain-language warning first"): every call site of a value-moving command in the shipped UI
-/// awaits the ONE shared confirmation (`confirmCost({ … usd …, warning … })`) in its own scope before the call. A site
-/// with no confirmation is a button that moves value on press with no dollar cost and no warning shown. The census's
-/// universe is every value-moving command the UI can call; the driven census (A2/A3 rows) proves the dialog the helper
-/// draws shows the dollars.
 #[test]
 fn every_value_moving_call_in_the_shipped_ui_awaits_a_dollar_confirmation_with_a_warning() {
     let sites = value_moving_call_sites();
     let called: std::collections::BTreeSet<_> = sites.iter().map(|(c, _, _)| c.as_str()).collect();
-    assert_eq!(called.len(), VALUE_MOVING.len(), "the census found a call site of every value-moving command: {called:?}");
-    let bare: Vec<String> = sites
-        .iter()
-        .filter(|(_, _, scope)| {
-            let Some(at) = scope.rfind("await confirmCost(") else { return true };
-            let args = &scope[at..];
-            !(args.contains("usd") && args.contains("warning"))
-        })
-        .map(|(cmd, file, scope)| format!("{file}: {cmd} in `{}`", scope.trim_start().lines().next().expect("a scope has its first line").trim()))
-        .collect();
-    assert!(bare.is_empty(), "{} of {} value-moving call sites move value with no dollar confirmation + warning first: {bare:#?}", bare.len(), sites.len());
+    let missing: Vec<_> = VALUE_MOVING.iter().filter(|cmd| !called.contains(**cmd)).collect();
+    let bare: Vec<_> = sites.iter().filter(|(_, _, reviewed)| !*reviewed).collect();
+    assert!(bare.is_empty(), "missing price or warning before dispatch: {bare:?}");
+    assert_eq!(called.len(), VALUE_MOVING.len(), "missing commands: {missing:?}");
+}
+
+#[test]
+fn every_native_holding_send_and_swap_is_watched_by_the_driver() {
+    let registered = registered_commands();
+    let mut routes = 0;
+    for coin in registered.iter().filter_map(|c| c.strip_suffix("_holding")) {
+        for action in ["send", "swap"] {
+            let command = format!("{coin}_{action}");
+            if registered.contains(&command) {
+                assert!(VALUE_MOVING.contains(&command.as_str()), "unobserved wallet command {command}");
+                assert!(registered.contains(&format!("{command}_quote")), "missing quote for {command}");
+                routes += 1;
+            }
+        }
+    }
+    assert!(routes >= 10, "the five native holding send and swap pairs must remain covered");
+}
+
+#[test]
+fn a_shared_form_without_its_review_is_detected() {
+    let src = std::fs::read_to_string(wallet_root().join("dist/app.js")).expect("the shipped app");
+    for (name, action, command) in [
+        ("reviewedNativeSend", "await confirmCost(", "wallet_zec_send"),
+        ("reviewGovernance", "await confirmCost(", "wallet_propose"),
+        ("reviewGovernance", "await confirmCost(", "wallet_gov_vote"),
+        ("coinSwapForm", "await confirmCost(", "wallet_zec_swap"),
+        ("reviewCashOut", "return confirmCost(", "wallet_cash_out"),
+        ("earnConfirmCoin", "return confirmCost(", "wallet_coin_earn"),
+        ("wireWalletChoice", "await confirmCost(terms)", "wallet_set_rewards_in_btc"),
+        ("doSend", "await confirmCost(", "wallet_send_sat"),
+    ] {
+        let original = js_body(&src, name);
+        assert!(original.contains(action), "missing review in {name}");
+        let changed = src.replacen(original, &original.replace(action, "void("), 1);
+        assert!(confirmation_sites(&changed, "app.js").iter().any(|(cmd, _, ok)| cmd == command && !ok),
+            "lost the {command} review without detecting it");
+    }
 }
 
 /// ⭐ A2 + A3 DRIVEN CENSUS on the shipped UI: sell, SAT send, bond and unbond pressed as a user presses them. Every press
@@ -208,7 +341,7 @@ fn every_top_level_function_in_a_shipped_script_is_declared_once() {
     let dist = wallet_root().join("dist");
     let mut files = vec![dist.join("app.js")];
     for sub in ["lib", "pages"] {
-        for e in std::fs::read_dir(dist.join(sub)).expect("a shipped script dir").flatten() {
+        for e in shipped_dir_entries(&dist, sub) {
             if e.path().extension().and_then(|x| x.to_str()) == Some("js") {
                 files.push(e.path());
             }
@@ -240,10 +373,11 @@ fn every_top_level_function_in_a_shipped_script_is_declared_once() {
 fn the_shipped_restore_screen_refuses_a_mistyped_master_key_and_reopens_the_same_wallet_from_the_true_one() {
     let run = drive("restore_master_key", None);
     assert!(run.ok(), "⛔ the master-key restore flow failed at: {:?}", run.failed_steps());
-    let shown = run.report["address_shown"].as_str().expect("the page reported the restored address").to_string();
-    let held = crate::wallet_address().expect("the core holds an open wallet after the restore");
-    let core = held["address"].as_str().expect("the core names its address").to_string();
-    assert_eq!(shown, core, "⛔ the page showed an address the core does not hold");
+    assert_eq!(run.report["master_key_same"], serde_json::json!(true), "⛔ the restore opened another wallet: {}", run.report);
+    // RECV-MARK-DERIVED: with no node (this layer), the CORE hands out no receive address for a restored seed — it cannot
+    // know which were paid; the page's refusal above is the core's, not the page's own
+    let refused = crate::wallet_address().expect_err("⛔ the core handed out an address a restored seed cannot prove unpaid");
+    assert!(refused.contains("still being found"), "the refusal says why: {refused}");
     assert!(run.invoked.iter().any(|c| c == "wallet_restore"), "the restore reached the core through its own command");
 }
 
@@ -312,6 +446,7 @@ fn the_borrow_page_says_so_when_the_chain_cannot_price_bitcoin_and_opens_nothing
 /// wallet; Delegate with no amount is refused on screen; Delegate opens ONE confirmation naming $0.00, the 21-day unbonding
 /// and the slash risk, and Cancel sends nothing; confirming sends `wallet_delegate_sat`; Undelegate all opens its own
 /// confirmation naming the 21 days and confirming sends `wallet_undelegate_sat` (value-moving: recorded at the door).
+/// The disconnected test uses a synthetic 0.5 SAT holding after Delegate. It cannot demonstrate settlement.
 #[test]
 fn delegating_sat_passes_one_confirmation_naming_the_cost_the_unbonding_and_the_slash_risk() {
     let run = drive("delegate_sat", None);

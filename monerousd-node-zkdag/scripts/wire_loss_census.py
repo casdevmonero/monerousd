@@ -28,6 +28,11 @@ import sys
 
 # Input.field → why the receiver must NOT carry it. Shrink-only; an entry matching no drop is refused (stale).
 DECLARED_DROPS = {
+    # SH5c (2026-11-29): the release before Solstice never wrote the provers market's pool, and postcard is positional, so the frozen
+    # schema-76 ledger cannot carry the field (a frozen copy that did refused one real checkpoint at the upgrade rehearsal's handoff);
+    # the Solstice ledger starts it at 0 at the handoff — nothing accrued to provers before Solstice. Not a wire object: a one-time
+    # migration of this node's own state, which every node runs alike at H.
+    "PegLedgerV76.fee_pool_prover": "the pre-Solstice layout has no provers pool; the handoff starts it at 0 on every node alike",
 }
 
 CONV = re.compile(r"\bfn\s+(of|from|into_\w+|to_\w+|wire\w*|decode\w*|encode\w*)\s*(?:<[^>{]*>)?\s*\(")

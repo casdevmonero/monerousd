@@ -37,22 +37,27 @@ pub fn apply_chain_peg_in(
     let Some((h, peg_carrier, mint_carrier, backstop, attestors, note, sealed, _owner_clue)) = decode(payload) else {
         return PegInApply::NotPegIn;
     };
-    let outcome = node.apply_peg_in_attested(
-        h.deposit_id,
-        &peg_carrier,
-        h.new_reserve_commit,
-        h.new_minted_commit,
-        h.recipient,
-        h.proposal_nonce,
-        &backstop,
-        verifier,
-        &attestors,
-        h.delta_commit,
-        &mint_carrier,
-        &note,
-        &sealed,
-        None,
-    );
+    // ⭐ A-F224: the deposit's vault is its ride's (`peg::VaultRide`, the field the ledger door reads); a member of that vault's
+    // live twin opens the leg and advances its openings INSIDE the twin. The ledger moves the same on every node.
+    let vault = crate::peg::VaultRide::decode(&backstop).map_or(0, |r| r.vault);
+    let outcome = node.acting_as(vault, |node| {
+        node.apply_peg_in_attested(
+            h.deposit_id,
+            &peg_carrier,
+            h.new_reserve_commit,
+            h.new_minted_commit,
+            h.recipient,
+            h.proposal_nonce,
+            &backstop,
+            verifier,
+            &attestors,
+            h.delta_commit,
+            &mint_carrier,
+            &note,
+            &sealed,
+            None,
+        )
+    });
     if !matches!(outcome, crate::peg::PegOutcome::ConfidentialMinted) {
         // DIGITAL-CASH-PRIVACY-REVIEWED: a deposit-id prefix and an outcome name — public chain structure.
         // MEASURED run 70 (2026-09-18): the attesting custodian showed NO mint-apply line at all, so a

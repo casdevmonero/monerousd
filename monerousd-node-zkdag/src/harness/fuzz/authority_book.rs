@@ -854,7 +854,7 @@ mod comparisons {
             &MakerHalfWitness {
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[seed, seed + 1, seed + 2, seed + 3])),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[seed + 10, seed + 11, seed + 12, seed + 13]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
             &t,
         )

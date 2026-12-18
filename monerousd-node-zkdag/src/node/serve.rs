@@ -5,6 +5,9 @@
 #![allow(clippy::all)]
 use super::*;
 
+/// ⛔ SOLSTICE M4 — how many DAA windows down the selected chain the view's finality-free hash reference stands (a constant).
+pub const VIEW_DEEP_REF_WINDOWS: usize = 16;
+
 impl Node {
     /// The fold of the block roots this node SERVES — the value a spender folding `/membership_roots` lands
     /// on, and therefore the endpoint its carrier names.
@@ -36,12 +39,55 @@ impl Node {
         {
             let p = self.relay.dag().params();
             let full = p.daa_sample_len.max(p.mtp_sample_len as u64) as usize; // the length `daa_window_below` walks to
-            Self::view_quality_of(&self.daa_window_below(&tip), p.target_spacing_ms, full)
+            // the finality anchor's (timestamp, difficulty): the PRE-WINDOW reference the hash arm compares against
+            let reference = self
+                .finalized_block()
+                .and_then(|id| self.relay.dag().get(&id))
+                .map(|n| (n.header.timestamp, n.header.work));
+            let w = self.daa_window_below(&tip);
+            let by_anchor = Self::view_quality_ref(&w, p.target_spacing_ms, full, reference);
+            // ⛔ SOLSTICE M4 (2026-11-23) — A REFERENCE THAT NEEDS NO FINALITY: the block `VIEW_DEEP_REF_WINDOWS` DAA windows down
+            // this node's own selected chain. MEASURED (netsim eclipse on 5f4b4e58): the mesh never finalized (`finalized 0` on the
+            // honest origin), so the anchor reference was genesis and the 600 s eclipse still read TRUSTED; an eclipsed victim is
+            // exactly the node whose finality stalls. Walked here, bounded (16 windows), never stored.
+            // cons: an honest mesh that loses ~2/3 of its hash and keeps it lost for 16 windows reads "confirming" (node-local) until
+            // its own chain's deep reference catches up; an eclipse longer than 16 windows needs the anchor (finality) reference.
+            let dag = self.relay.dag();
+            let mut at = Some(tip);
+            for _ in 0..full.saturating_mul(VIEW_DEEP_REF_WINDOWS) {
+                match at.and_then(|id| dag.get(&id)).and_then(|n| n.selected_parent) {
+                    Some(par) => at = Some(par),
+                    None => break,
+                }
+            }
+            let deep = at.filter(|id| *id != tip).and_then(|id| dag.get(&id)).map(|n| (n.header.timestamp, n.header.work));
+            let by_depth = Self::view_quality_ref(&w, p.target_spacing_ms, full, deep);
+            ViewQuality { degraded: by_anchor.degraded || by_depth.degraded, ..by_anchor }
         }
     }
 
-    /// The verdict over one DAA window (newest first), the pure core of [`Self::view_quality`].
-    pub(crate) fn view_quality_of(w: &[crate::dag::DaaSample], target_spacing_ms: u64, full_len: usize) -> ViewQuality {
+    /// The verdict over one DAA window (newest first), the pure core of [`Self::view_quality`], with no pre-window reference.
+    pub fn view_quality_of(w: &[crate::dag::DaaSample], target_spacing_ms: u64, full_len: usize) -> ViewQuality {
+        Self::view_quality_ref(w, target_spacing_ms, full_len, None)
+    }
+
+    /// ⛔ SOLSTICE M4 / A-F108's open half (lane speed5-b4, 2026-11-23): THE HASH ARM ALSO READS AGAINST A PRE-WINDOW REFERENCE.
+    /// MEASURED (netsim eclipse, 19e070c8, the premise fixed so the eclipse forms): after 600 s eclipsed, the victim's 16-sample
+    /// window was entirely eclipse-era, its difficulty flat inside it, and the verdict read TRUSTED (rate 0.789, work 1.444, hash
+    /// 0.546 > the 0.443 floor) — the gap this arm's own comment named ("a longer-memory reference is owed"). The reference is the
+    /// difficulty at the node's FINALITY ANCHOR: an eclipsed victim cannot gather the honest voters' two thirds, so its anchor
+    /// stays where the honest chain left it, and a difficulty the DAA lowered to keep a minority's rate reads as the hash share it
+    /// is. Read only when the anchor is OLDER than the window's oldest sample (inside the window the window's own arm judges).
+    /// SCALE: one header read a verdict, a constant; no term in nodes or height. AI RESISTANT: (b) code and economics — evaded
+    /// only by bringing the honest mesh's hash, or by finalizing, which needs the honest voters.
+    /// cons: an honest mesh whose finality stalls while it loses ~2/3 of its hash reads "confirming" (node-local, 0 bytes on the
+    /// wire, never a halt) until finality moves again.
+    pub fn view_quality_ref(
+        w: &[crate::dag::DaaSample],
+        target_spacing_ms: u64,
+        full_len: usize,
+        reference: Option<(u64, u128)>,
+    ) -> ViewQuality {
         if w.len() < 2 {
             return ViewQuality { samples: w.len(), work_ratio_x1000: 0, rate_ratio_x1000: 0, degraded: true };
         }
@@ -74,6 +120,14 @@ impl Node {
         // eclipse needs a chain to eclipse, and the arms that ran before A-F108 still run there.
         let hash_x1000 = (rate_ratio_x1000 as u128).saturating_mul(1000) / (work_ratio_x1000 as u128).max(1);
         let hash_low = w.len() >= full_len && hash_x1000 <= Self::view_rate_floor_x1000(w.len());
+        let hash_low_ref = w.len() >= full_len
+            && reference.is_some_and(|(ts, work)| {
+                ts < oldest.0 && {
+                    let fall_x1000 = (work.saturating_mul(1000) / newest.1.max(1)).max(1);
+                    (rate_ratio_x1000 as u128).saturating_mul(1000) / fall_x1000 <= Self::view_rate_floor_x1000(w.len())
+                }
+            });
+        let hash_low = hash_low || hash_low_ref;
         let degraded = work_ratio_x1000 as u128 >= clamp * 1000
             || rate_ratio_x1000 as u128 <= Self::view_rate_floor_x1000(w.len())
             || hash_low;
@@ -88,7 +142,7 @@ impl Node {
     /// Core's `PartitionCheck` alarms on a Poisson tail, not on the mean. Inputs are protocol constants only.
     /// cons: an honest mesh with < ~2.8 of the 8 producers the target needs reads degraded at the production window
     /// (was ≤ 2) — node-local "confirming", 0 bytes on the wire, never a halt.
-    pub(crate) fn view_rate_floor_x1000(samples: usize) -> u128 {
+    pub fn view_rate_floor_x1000(samples: usize) -> u128 {
         const Z: u128 = 3;
         let class = 1000 / crate::miner::DAA_CLAMP;
         let sd_inv_x1000 = ((samples.max(2) as u128 - 1) * 1_000_000).isqrt();
@@ -131,11 +185,8 @@ impl Node {
     /// (daa_sample_len samples) and `ancestors` (depth x width) are fixed and the adopter's difficulty/MTP
     /// walk needs them. cons: the adopter reaches the live tip ceil(lag / BLOCK_BATCH_MAX) page round trips
     /// after the adopt instead of at the adopt (~12 s at lag 187; it was never, past the frame).
-    pub(crate) fn served_carry(&self) -> crate::sync::FoldCarry {
-        let mut carry = self.unfolded_carry();
-        carry.unfolded.clear();
-        carry.sidecars.clear();
-        carry
+    pub fn served_carry(&self) -> crate::sync::FoldCarry {
+        self.carry_for(super::fold::CarryTarget::Served)
     }
 
     pub fn served_block_count(&self) -> u64 {
@@ -181,7 +232,7 @@ impl Node {
     /// is that the three resolvers it used to silently compete with no longer exist.
     /// MUST-STAY-GREEN: the range/by-ordinal serve pins — a serve that stops finding a record's
     /// sidecars is the measured 2026-08-13 sixth-coordinate miss, and none of this touches it.
-    pub(crate) fn serve_addr_for_coord(&self, key: u64) -> RecAddr {
+    pub fn serve_addr_for_coord(&self, key: u64) -> RecAddr {
         let probe = RecAddr::local(key);
         // 1. Already an address holding sidecar data? Done.
         if self.da_tags_mem.contains_key(&key) {
@@ -302,7 +353,7 @@ impl Node {
     /// completes. Pin: `canonical_record_fold_tests::…::a_node_stopped_mid_batch_serves_only_bundles_an_adopter_can_take`.
     /// cons: none — one multiply and one compare per serve; the only bundles it withholds are ones every honest adopter
     /// refuses (a full frame + a prove saved per refused serve).
-    pub(crate) fn served_anchor_position(
+    pub fn served_anchor_position(
         &self,
         anchor: &crate::block::BlockId,
         frontier: &FrontierSnapshot,
@@ -313,13 +364,16 @@ impl Node {
         if Self::hostile_frontier_serve_for_test() {
             return Some(position);
         }
-        (frontier.height == position.saturating_mul(crate::cover::BLOCK_FIXED_NOTE_COUNT as u64)).then_some(position)
+        // ⛔ M22-FOLD-LEAF-LAW: under the switch the spine is retired, so the fold position is the anchor and no spine height binds it
+        (crate::canon_chain::canon_live()
+            || frontier.height == position.saturating_mul(crate::cover::BLOCK_FIXED_NOTE_COUNT as u64))
+        .then_some(position)
     }
 
     /// G11c: this node's fold stands MID-BATCH — its fold anchor holds a certified row, but the spine is not at it — so no
     /// bundle can bind here until the batch completes. The serve answers `Building` (its callers' Building arms serve the
     /// last installed bundle under DB-403's extendability check), never `Ready` with a cache that skipped that check.
-    pub(crate) fn serve_waits_mid_batch(&self, frontier: &FrontierSnapshot) -> bool {
+    pub fn serve_waits_mid_batch(&self, frontier: &FrontierSnapshot) -> bool {
         self.fold_anchor_block().map_or(false, |anchor| {
             self.certified_fold_base_position(&anchor).is_some()
                 && self.served_anchor_position(&anchor, frontier).is_none()

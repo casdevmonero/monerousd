@@ -1,0 +1,50 @@
+[package]
+name = "p3-poseidon1-air-v76"
+description = "An AIR implementation of the Poseidon1 cryptographic hash function for use in zero-knowledge proof systems."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+parallel = ["p3-maybe-rayon/parallel"]
+
+[dependencies]
+p3-air.workspace = true
+p3-field.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon.workspace = true
+p3-mds.workspace = true
+p3-poseidon1.workspace = true
+
+rand.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+p3-baby-bear = { path = "../baby-bear", package = "p3-baby-bear-v76" }
+p3-challenger = { path = "../challenger", package = "p3-challenger-v76" }
+p3-commit = { path = "../commit", package = "p3-commit-v76" }
+p3-dft = { path = "../dft", package = "p3-dft-v76" }
+p3-fri = { path = "../fri", package = "p3-fri-v76" }
+p3-keccak = { path = "../keccak", package = "p3-keccak-v76" }
+p3-merkle-tree = { path = "../merkle-tree", package = "p3-merkle-tree-v76" }
+p3-monty-31 = { path = "../monty-31", package = "p3-monty-31-v76" }
+p3-symmetric = { path = "../symmetric", package = "p3-symmetric-v76" }
+p3-uni-stark = { path = "../uni-stark", package = "p3-uni-stark-v76" }
+
+criterion = { version = "0.8", features = ["html_reports"] }
+tracing-forest = { workspace = true, features = ["ansi", "smallvec"] }
+tracing-subscriber = { workspace = true, features = ["std", "env-filter"] }
+
+[target.'cfg(target_family = "unix")'.dev-dependencies]
+tikv-jemallocator = "0.6"
+
+[[bench]]
+name = "poseidon1-air"
+harness = false
+
+[lints]
+workspace = true

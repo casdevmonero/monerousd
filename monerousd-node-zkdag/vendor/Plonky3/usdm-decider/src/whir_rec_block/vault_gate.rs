@@ -95,6 +95,15 @@ pub const CHAIN_HOUR_MS: u64 = 3_600_000;
 pub const HOUR_BITS: usize = 22;
 /// The kind lane of a vault whose time is hour 0; also the first hour count out of range.
 const VAULT_KIND_BASE: u64 = 1 << HOUR_BITS;
+/// ⭐⭐ NW1-KIND (docs/NATIVE-ASSETS-CEX-OBSOLETE-DEEP-AUDIT-20261128.md, last section) — THE KIND OF A BRIDGE COIN'S ORDER LEAF: a
+/// bridge coin exists on MonerousD only as a note of this kind, never as a payment. The payment row opens no note of it by the
+/// existing welds alone: the plain branch welds the kind lane to `v · itself` = 0; the clock branch states `kind − 2^22` as a
+/// [`HOUR_BITS`]-bit count, so it reaches only [2^22, 2^23); a lock branch needs its claim tag's first four lanes to equal a lock
+/// the leaf leaves [`NO_LOCK`], a 124-bit Poseidon2 preimage of zero. Only the order circuit (`br15_audit::order_share_circuit`,
+/// its hidden kind bit) and the coin burn open it. PROTECTS: (a) a weld every node's verifier checks. SCALE: a constant.
+/// PINNED: `vault_tests::nw1_kind_an_order_leaf_is_opened_by_no_branch_of_the_payment_row` (red when this constant is moved into
+/// the clock's range).
+pub const ORDER_KIND: u64 = 1 << (HOUR_BITS + 1);
 /// The lane of the claim block's left input that is 1 on a lock's claim and 0 on every other claim.
 const CLAIM_LOCK_LANE: usize = 2;
 /// A spend has two output notes.
@@ -197,13 +206,19 @@ pub fn delivery_claim_inputs(taker_spk: &Digest, secret: &VaultSecret, salt: &Li
     (lock_claim_left(taker_spk, true), key)
 }
 
-/// The claim tag a DELIVERY claim of `vault` publishes: the key plus the vault's opening in the lower lanes, the
-/// vault note's inner hash in the upper ones. What the seller's wallet states as its spend's claim tag.
+/// The claim tag a DELIVERY claim of `vault` publishes: ⭐ V3 piece 1b — lane 0 the vault's BUCKET (as every claim's, so a
+/// delivery looks like any payment and sits in its one shard), the key plus the vault's opening in lanes 1..=4, the vault
+/// note's inner hash in lanes 5..7 (93 bits: it only names the vault to its buyer). What the seller's wallet states as its
+/// spend's claim tag; [`published_claim_tag`] and gate H spell the same lanes.
 #[must_use]
 pub fn delivery_claim_tag(vault: &VaultNote, secret: &VaultSecret) -> Digest {
     use p3_field::PrimeField64;
     let (opening, inner) = (vault.opening(), vault.inner());
-    core::array::from_fn(|c| if c < LOCK_LANES { (Fa4::from_u64(secret[c]) + Fa4::from_u64(opening[c])).as_canonical_u64() } else { inner[c] })
+    core::array::from_fn(|c| match c {
+        0 => super::seed_key_word(&vault.seed), // ⭐ U1g': the vault note's seed key word (a delivery is no device claim)
+        c if c <= LOCK_LANES => (Fa4::from_u64(secret[c - 1]) + Fa4::from_u64(opening[c - 1])).as_canonical_u64(),
+        c => inner[c],
+    })
 }
 
 /// BUYER: the key a tag laid beside `vault`'s spent tag carries. `None` when the tag is not this vault's delivery
@@ -213,19 +228,23 @@ pub fn delivery_claim_tag(vault: &VaultNote, secret: &VaultSecret) -> Digest {
 pub fn delivered_secret(claim_tag: &Digest, vault: &VaultNote) -> Option<VaultSecret> {
     use p3_field::PrimeField64;
     let (opening, inner) = (vault.opening(), vault.inner());
-    if claim_tag[LOCK_LANES..] != inner[LOCK_LANES..] {
+    // ⭐ V3 piece 1b: lane 0 the vault's bucket, the key in lanes 1..=4, the vault's inner hash in lanes 5..
+    if claim_tag[LOCK_LANES + 1..] != inner[LOCK_LANES + 1..] || claim_tag[0] != super::seed_key_word(&vault.seed) {
         return None;
     }
-    Some(core::array::from_fn(|c| (Fa4::from_u64(claim_tag[c]) - Fa4::from_u64(opening[c])).as_canonical_u64()))
+    Some(core::array::from_fn(|c| (Fa4::from_u64(claim_tag[c + 1]) - Fa4::from_u64(opening[c])).as_canonical_u64()))
 }
 
-/// The claim a lock's taker lays to open it, as the two inputs of the claim compression and the tag they hash to
-/// (the taker's spend publishes that tag; its first four lanes are the lock). A wallet needs these for the taker's
-/// constant-width tag-set proof, which states the claim tag as a real row.
+/// The claim a lock's taker lays to open it, as the two inputs of the claim compression and the tag the spend PUBLISHES
+/// (the hash's lanes 1.., its first four lanes being the lock in circuit, under lane 0 = the vault's bucket — ⭐ V3 piece 1b,
+/// gate H: a lock claim sits in the vault note's bucket, deterministic per (taker, secret, vault)). A wallet needs these for
+/// the taker's constant-width tag-set proof, which states the claim tag as a real row (lanes 1.. from the pair).
 #[must_use]
-pub fn vault_lock_claim(taker_spk: &Digest, secret: &VaultSecret, opening: &Digest) -> (Digest, Digest, Digest) {
-    let (left, key) = (lock_claim_left(taker_spk, false), lock_claim_key(secret, opening));
-    (left, key, poseidon_pair(left, key))
+pub fn vault_lock_claim(taker_spk: &Digest, secret: &VaultSecret, vault: &VaultNote) -> (Digest, Digest, Digest) {
+    // ⭐ U1g': lane 0 is the vault note's SEED key word (gate H's law), the key over its opening as before
+    let opening = vault.opening();
+    let (left, key) = (lock_claim_left(taker_spk, false), lock_claim_key(secret, &opening));
+    (left, key, super::keyed_tag(&poseidon_pair(left, key), &vault.seed))
 }
 
 /// The lane of the claim's left input that holds a device-slot claim's slot number. On a lock's claim it is 0, or 1
@@ -375,13 +394,43 @@ pub struct NoteSpendExtras {
     pub vault: Option<VaultOpen>,
     /// The chain clock this spend is proven against, in chain hours. The verifier supplies the same value.
     pub clock_h: u64,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the spend states (its carrier's end opens it): its tag is the note's for it.
+    pub epoch: u64,
+    /// ⭐⭐ SAT-PRIV (lane o1, 2026-12-02; docs/SAT-PRIV-ONE-PAYMENT-SHAPE-DEEP-AUDIT-20261202.md) — the ASSET of leg A, private: the
+    /// input and both outputs open under it (the row's shared tag columns `SV_PTAG`), and the verifier never learns it.
+    /// [`super::USDM_ASSET_TAG`] for a USDm payment (the columns stay zero, so every row laid before this field is a USDm row).
+    pub asset: [u64; 3],
+    /// ⭐⭐ SAT-PRIV step 2 — leg B: `Some(stamp)` pays the fee from that FEE STAMP (the payer's own USDm note of exactly F; leg A then
+    /// pays nothing — a payment in SAT, a token or an NFT); `None` lays the DUMMY leg B (leg A pays F itself: a USDm payment).
+    pub stamp: Option<super::FeeStamp>,
 }
 
 impl NoteSpendExtras {
     /// An ordinary payment.
     #[must_use]
     pub fn plain(clock_h: u64) -> Self {
-        NoteSpendExtras { out_vaults: [None; SPEND_OUTPUTS], vault: None, clock_h }
+        NoteSpendExtras { out_vaults: [None; SPEND_OUTPUTS], vault: None, clock_h, epoch: 0, asset: super::USDM_ASSET_TAG, stamp: None }
+    }
+
+    /// ⭐⭐ SAT-PRIV — the same extras paying the fee from `stamp` (leg B), so leg A pays nothing.
+    #[must_use]
+    pub fn with_stamp(mut self, stamp: super::FeeStamp) -> Self {
+        self.stamp = Some(stamp);
+        self
+    }
+
+    /// ⭐⭐ SAT-PRIV — the same extras paying in `asset` (its tag), privately.
+    #[must_use]
+    pub fn in_asset(mut self, asset: [u64; 3]) -> Self {
+        self.asset = asset;
+        self
+    }
+
+    /// ⭐ B4 — the same extras stating epoch `e`.
+    #[must_use]
+    pub fn at_epoch(mut self, e: u64) -> Self {
+        self.epoch = e;
+        self
     }
 
     /// A payment whose first output opens the vault `note` (the buyer's side of a protected purchase).
@@ -428,7 +477,16 @@ impl NoteSpendExtras {
                     VaultBranch::Clock => spk_p == v.note.owner_spk && v.note.t_h <= self.clock_h,
                 }
         });
-        outs_ok && in_ok
+        // ⭐⭐ SAT-PRIV, the honest side of gate J: one leg pays — a stamp beside a leg A that pays nothing, on an ordinary payment (a
+        // vault spend publishes its claim, so its leg B is a dummy), in leg A's key word (one bucket a payment); and a leg in another
+        // asset is a plain note (vaults are USDm) paying its fee from a stamp
+        // (one KEY WORD a payment, as the gate's bucket law reads it — a minted stamp lays the word's canonical lane, never leg A's)
+        let stamp_ok = self.stamp.as_ref().is_none_or(|s| {
+            w.fee == 0 && self.vault.is_none() && super::seed_key_word(&s.seed) == super::seed_key_word(&w.owner.seed)
+        });
+        let asset_ok = self.asset == super::USDM_ASSET_TAG
+            || (self.vault.is_none() && self.out_vaults.iter().all(Option::is_none) && self.stamp.is_some());
+        outs_ok && in_ok && stamp_ok && asset_ok
     }
 
     pub(super) fn in_ext(&self) -> NoteExt {
@@ -462,7 +520,9 @@ pub fn clock_lanes(clock_h: u64) -> Digest {
 /// (no honest prover lays it; a ledger refuses to state it).
 #[must_use]
 pub fn clock_of_lanes(d: &Digest) -> Option<u64> {
-    (d[0] < VAULT_KIND_BASE && d[1..].iter().all(|l| *l == 0)).then_some(d[0])
+    // ⭐⭐ SC9-FEE-COMMIT: lanes 1..=FEE_CM_LANES carry the spend's fee commitment (`note_spend_public_bind`); the lanes past it
+    // stay zero
+    (d[0] < VAULT_KIND_BASE && d[1 + super::FEE_CM_LANES..].iter().all(|l| *l == 0)).then_some(d[0])
 }
 
 /// Width of one `row clock ≤ block clock` block of the block ledger.
@@ -573,19 +633,39 @@ impl LockLay {
 /// opening block.
 pub(super) fn published_claim_tag(row: &[Fa4], vault_base: usize, in_inner: usize) -> DigestF {
     let deliver = row[vault_base + VB_SEL] * row[SV_CLAIM_D];
+    // ⭐ V3 piece 1b: lane 0 is the spent note's bucket on EVERY claim (gate H's bucket law; one shard a payment, and a delivery
+    // looks like any payment); a delivery's key rides lanes 1..=4 and its vault hash lanes 5..
+    // ⭐ U1: the KEY WORD — the note's bucket on top, below it the note's refining bits, or the claim hash's on a device claim
+    // (d ≠ 0 off a lock: gate H's `dev`)
+    // ⭐ U1g': the spent note's SEED key word on every claim (gate H's law; a device claim's note carries the claim's word)
+    let _ = vault_base;
+    let s0 = u64::from(p3_field::PrimeField32::as_canonical_u32(&row[super::SV_OWNER + super::OWN_SEED]));
+    let bucket0 = Fa4::from_u64(super::key_word_of(s0));
     core::array::from_fn(|c| {
+        if c == 0 {
+            return bucket0;
+        }
         let out = row[SV_CLAIM_BLK + crate::pow_pq_air::PERM_OUT + c];
-        let said = if c < LOCK_LANES { row[SV_CLAIM_KEY + c] + row[SV_SK + c] } else { row[in_inner + crate::pow_pq_air::PERM_OUT + c] };
-        out + deliver * (said - out)
+        out + deliver * (delivery_lane(row, in_inner, c) - out)
     })
 }
 
-/// The gate's side of [`published_claim_tag`], lane `c`: what the public claim tag is welded to.
+/// A delivery claim's published lane `c ≥ 1` (⭐ V3 piece 1b): the key plus the vault's opening in lanes 1..=4, the vault
+/// note's inner hash in lanes 5.. (lane 0 is the bucket, gate H's). One spelling for the trace and the gate.
+fn delivery_lane<T: Copy + core::ops::Add<Output = T>>(row: &(impl core::ops::Index<usize, Output = T> + ?Sized), in_inner: usize, c: usize) -> T {
+    if c <= LOCK_LANES {
+        row[SV_CLAIM_KEY + c - 1] + row[SV_SK + c - 1]
+    } else {
+        row[in_inner + crate::pow_pq_air::PERM_OUT + c]
+    }
+}
+
+/// The gate's side of [`published_claim_tag`], lane `c ≥ 1`: what the public claim tag is welded to (lane 0 is gate H's
+/// bucket law, on every branch).
 pub(super) fn claim_tag_lane<Ea4: crate::gate_trace::GateAlg>(w: Option<&VaultWires<Ea4>>, local: &crate::air_zerocheck::Row<'_, Ea4>, in_inner: usize, c: usize) -> Ea4 {
     let out = local[SV_CLAIM_BLK + crate::pow_pq_air::PERM_OUT + c];
     let Some(w) = w else { return out };
-    let said = if c < LOCK_LANES { local[SV_CLAIM_KEY + c] + local[SV_SK + c] } else { local[in_inner + crate::pow_pq_air::PERM_OUT + c] };
-    out + w.lk1 * local[SV_CLAIM_D] * (said - out)
+    out + w.lk1 * local[SV_CLAIM_D] * (delivery_lane(local, in_inner, c) - out)
 }
 
 /// What a lock claim's key holds in its upper lanes, as a law per lane: the VAULT's opening lanes on an ordinary lock

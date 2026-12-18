@@ -98,7 +98,7 @@ fn dsol_a_deploy_with_a_short_fee_a_forged_signature_a_stale_path_or_a_bad_bound
         w.out0_value -= 1;
         w.out1_value += 1;
         let (carrier, cms, _nf, _lc) =
-            usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, w.out0_value).expect("the short burn proves");
+            usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, w.out0_value, 0).expect("the short burn proves");
         short.fee.carrier = carrier;
         short.fee.change_note[..32].copy_from_slice(&crate::spend_frontier::leaf_to_cm_bytes(cms[1]));
         short.sig = crate::pqauth::ml_dsa_sign(&short.signing_body(), &who.sk).expect("re-signed");
@@ -176,7 +176,7 @@ fn dsol_the_node_holds_one_root_after_many_deploys() {
         // … and the root itself is eight KoalaBear limbs whose varint widths follow their values (MEASURED 444 → 443 → 445
         // B with only the fee words zeroed), so it is zeroed too: what is left must be constant, or a row is hiding
         let mut w = a.peg().br_census();
-        w.words = [0u64; 25];
+        w.words = [0u64; 27];
         w.contract_state_root = usdm_decider::poseidon2_compress::zero_digest();
         sizes.push(postcard::to_allocvec(&w).map(|v| v.len()).unwrap_or(0));
     }

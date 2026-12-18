@@ -95,6 +95,7 @@ pub fn apply_chain_dex_object(node: &mut crate::node::Node, blob: &[u8]) -> DexA
             &f.notes[2],
             f.owner_clues.clone(),
             [maker_bind, taker_bind],
+            f.tag_epoch,
         ));
     }
     if class == crate::chain_object::Class::OrderPost {

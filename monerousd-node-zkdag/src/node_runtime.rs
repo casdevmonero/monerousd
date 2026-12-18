@@ -36,6 +36,7 @@ use crate::site::SiteGossip;
 use crate::sync::AdoptOutcome;
 use crate::transport::{CellChannel, CellTransport};
 use crate::validator::VoteCert;
+pub use usdm_node_core::node_runtime::*; // the items the core needs from this file live below it (node_runtime_base.rs)
 
 /// What one [`NodeRuntime::tick`] did — for the caller / loopback RPC / logs.
 /// Blocks a tx may sit pooled before the node re-broadcasts it. Short enough that a dropped gossip costs
@@ -101,36 +102,6 @@ pub static PRODUCE_LOCK_WAIT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub static PRODUCE_GRIND_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PRODUCE_CYCLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// ⭐ PERMANENT INGEST PHASE PROBES — CUMULATIVE ms per phase of `Node::ingest_block` + a completed-
-/// ingest counter, so ONE get_info read yields the per-phase average. MEASURED need 2026-08-23: one
-/// ingested Block held the rt lock 1,123-1,732ms and that hold is the cross-merge ceiling by
-/// arithmetic (0.72 blocks/s produced × ~1.3s hold ≈ the full lock), but nothing said WHERE inside
-/// ingest the time went — the same blindness the produce-side probes ended (graft 2,434→35ms once
-/// the stamp was seen). Phases: VERIFY (pow + settlement + nf-carrier + captures, pure per block),
-/// GRAFT (relay.receive consensus+DAG), APPLY (record/tags/unspent/bond/nf-advance loop), SAVE
-/// (autosave). Same class as the PRODUCE_* probes above: fixed-width counters of this node's OWN
-/// scheduler; never a note, amount, key, owner or peer datum; no term in height, blocks or notes.
-pub static ING_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static ING_VERIFY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Blocks verified off-lock (DB-70: the divisor of the average the `[preverify]` line reports).
-pub static ING_VERIFY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Sub-phases of ING_VERIFY_MS (same probe class): pow-bind verify / settlement-aggregate verify. MEASURED offline 2026-08-23: pow verify alone = 34.5ms, so ~515ms of
-/// the live 519-574ms verify phase was unattributed — these name it on real gossiped blocks.
-pub static ING_POW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static ING_SETTLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Gossiped Blocks that failed to postcard-decode on the pre-verifier worker (the old in-arm
-/// `block_decode_fails` counter, moved with the decode). Same rate-limited [gossip-decode] line.
-pub static ING_DECODE_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static ING_GRAFT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static ING_APPLY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// ⭐ ORPHAN-PARK-COST (lane livewedge, 2026-11-26, docs/UX-DEEP-AUDIT-20261126.md U16): the LAST preverified ingest's two
-/// stages no other stamp covers. Read by `[apply-slow]` only: (a) body rehydration + owed-span placement, (b) the relay's own
-/// receive (structural + contextual checks, buffering, the cascade). MEASURED why: parked blocks held the lock 376 times, up to
-/// 34.6 s, while the pre-receive span (≤ 143 ms) and the post-graft apply (≤ 941 ms) each log their own share.
-/// DIGITAL-CASH-PRIVACY-REVIEWED: two durations of this node's own scheduler; no note, amount, key or owner.
-pub static ING_STAGE_HYDRATE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static ING_STAGE_RECEIVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static ING_SAVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PRODUCE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PRODUCE_MINE_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Tick-loop half of the probe: how often the runtime tick completes, and how many blocks the
@@ -139,32 +110,21 @@ pub static PRODUCE_MINE_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub static TICK_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TICK_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TICK_PRODUCE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Stage counters for the INLINE produce path — `Node::produce` has exactly three silent None
-/// exits (template / mine / graft), and 122 consecutive silent Nones were just measured live with
-/// every other signal healthy. One counter per stage names the guilty exit in one RPC read.
-pub static INLINE_PRODUCE_ATTEMPTS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-pub static INLINE_TEMPLATE_NONE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-pub static INLINE_MINE_NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static INLINE_GRAFT_NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// begin_produce outcome counters — the OFF-LOCK path's half of the stage probe (measured live:
 /// the 50ms begin_produce poll claims every spacing slot, so the inline counters above stay 0 and
 /// the silent None lives here). jobs = templates handed to the miner; template_none = the ONLY
 /// silent refusal left uncounted anywhere.
 pub static BEGIN_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ⭐ GATE-SPEAKS (lane speed5-b4, 2026-11-28; AGENTS.md §2 UX "failures speak plainly"): the source line of the LAST gate in
+/// `begin_produce` that returned no job. MEASURED why: on the Solstice rig a lone origin attempted no block for 600 s and every
+/// producer counter read 0, with no log line naming which of the twelve gates held it. The produce loop prints it every 30 s
+/// while no block is begun. A process-wide diagnostic only: no decision reads it.
+pub static BEGIN_GATE_LINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BEGIN_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BEGIN_TEMPLATE_NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The final split of the 13.7s produce cycle (measured: grind 463ms, lock waits 0, cycle 13,665ms
 /// — so ~13.2s sits inside the two lock-held bodies). One duration each.
 pub static TEMPLATE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static GRAFT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Sub-split of the graft (measured 2,434ms total): relay receive (structural verify + DAG add,
-/// including the block clone), the unspent-tree receive fold, the DA record write, bond apply.
-pub static GRAFT_RELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static GRAFT_UNSPENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static GRAFT_RECORD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static GRAFT_BOND_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct ProduceJob {
     /// The selected txs' note blobs, resolved while the lock was held. Without this the off-lock mine lets a
@@ -179,6 +139,10 @@ pub struct ProduceJob {
     pub tmpl_tx_ids: Vec<Hash32>,
     /// The tick timestamp this template was built at (passed through to the graft).
     pub now_ms: u64,
+    /// The template did not consume a locally staged credit or justifier.
+    pub(crate) pool_only: bool,
+    /// Local winning hash timing. Never encoded into a block.
+    pub(crate) winner_ready_ms: u64,
     /// DB-105: the note transition still to be proved OFF the runtime lock (`complete_produce_job`).
     /// O1-FOOTPRINT-REVIEWED: by construction — at most cover::BLOCK_FIXED_SPEND_TX_COUNT spends per template.
     pub pending_transition: Option<crate::node::PendingNoteTransition>,
@@ -193,6 +157,9 @@ pub struct ProduceJob {
     /// ⭐ lane agg — the block's ROOT inputs (`Node::pending_tree_for`): its tree-form bodies' ids and each one's leaf
     /// inputs in carried order, resolved under the lock, proved off it (`complete_produce_job`: a leaf each, one merge).
     pub pending_tree: Option<crate::node::PendingTree>,
+    /// ⭐⭐ OBJ-ROOM (the live path's F1) — the template's tie-leaf lane inputs (`Node::pending_tie_lane`): laid by
+    /// `complete_produce_job` right after the ties, so a live tied block's lane carries one unit a tie leaf as the inline path's does.
+    pub tie_lane: Option<crate::node::TieLane>,
     // (DB-393 B4: no SAT reward rides the job — the template lays its object whole, with the note's public opening.)
     /// The per-boot cover key that pads the bond/dir sidecars to constant shape. Threaded from the node's
     /// `da_secret_value()` so the off-lock bond-lane extension can strip, re-extend and re-pad.
@@ -208,7 +175,100 @@ pub struct ProduceJob {
     pub ledger_double: bool,
 }
 
+// A-F110. Splitting a run of hashes across templates must not reset
+// the producer's duty. Only the last hash lacks a following pause inside
+// mine_paced. Charge from its finish so publishing and relay count as rest.
+// Bound a suspended host's elapsed sample to one slow-start interval.
+fn winner_ready_ms(finished_ms: u64, hash_ns: u128, duty: u64) -> u64 {
+    let rest = crate::pow::grind_rest_ns(hash_ns, duty).div_ceil(1_000_000);
+    finished_ms.saturating_add(rest.min(u128::from(GRIND_RAMP_MS)) as u64)
+}
+
+/// Two producers can extend competing lines across multiple deliveries even
+/// as difficulty changes. Give the other publisher one target interval to
+/// finish plus two relay rounds to exchange the result. Only a merge with
+/// both arms already past the fork can trigger this delay.
+/// As with TCP congestion backoff, the signal is observed contention.
+/// Use the existing local deadline, never move a later hash deadline earlier.
+/// No peer can renew it. It expires even if the node loses all its links.
+/// Only the next attempt is paced. No change to block order, work or finality,
+/// no retained branch data, and no deadline to restore after a restart.
+fn post_merge_ready_ms(
+    dag: &crate::dag::Dag, parents: &[Hash32], now: u64, ready: u64,
+) -> u64 {
+    if parents.len() < 2 {
+        return ready;
+    }
+    let Some(best) = dag.selected_parent_of(parents) else { return ready };
+    let previous = |id: &Hash32| dag.get(id)?.selected_parent.filter(|p| dag.get(p).is_some());
+    let Some(a) = previous(&best) else { return ready };
+    for other in parents.iter().filter(|id| **id != best) {
+        let Some(b) = previous(other) else { continue };
+        if a != b && !dag.selected_chain_through(&a, &b) && !dag.selected_chain_through(&b, &a) {
+            let gap = PRODUCTION_RELAY_FLOOR_MS + crate::dag::MESH_TARGET_SPACING_MS;
+            return ready.max(now.saturating_add(gap));
+        }
+    }
+    ready
+}
+
+#[test]
+fn merge_paces_only_competing_selected_predecessors_at_any_work() {
+    let mut dag = crate::dag::Dag::new();
+    let g = dag.add_block(tests::genesis()).unwrap();
+    let mut extend = |parent, index, work| {
+        let mut child = tests::genesis();
+        child.header.parents = vec![parent];
+        child.header.work = work;
+        child.header.nonce = index;
+        child.header.timestamp = index;
+        dag.add_block(child).unwrap()
+    };
+    let a = extend(g, 1, 1);
+    let b = extend(g, 2, 1);
+    let aa = extend(a, 3, 1);
+    let bb = extend(b, 4, 1);
+    let c = extend(a, 5, 1);
+    let heavy_a = extend(aa, 6, 20);
+    let heavy_b = extend(bb, 7, 21);
+    let ready = |parents: &[Hash32], at| post_merge_ready_ms(&dag, parents, 1_000, at);
+    let later = 1_000 + PRODUCTION_RELAY_FLOOR_MS + crate::dag::MESH_TARGET_SPACING_MS;
+    assert_eq!(ready(&[], 1_234), 1_234);
+    assert_eq!(ready(&[aa], 1_234), 1_234);
+    assert_eq!(ready(&[aa, c], 1_234), 1_234);
+    assert_eq!(ready(&[aa, b], 1_234), 1_234);
+    assert_eq!(ready(&[heavy_a, aa], 1_234), 1_234);
+    for pair in [[aa, bb], [heavy_a, heavy_b], [aa, heavy_b]] {
+        assert_eq!(ready(&pair, 1_234), later);
+        assert_eq!(ready(&[pair[1], pair[0]], 1_234), later);
+        assert_eq!(ready(&pair, later + 1), later + 1);
+        assert_eq!(post_merge_ready_ms(&dag, &pair, u64::MAX, 0), u64::MAX);
+    }
+}
+
+#[test]
+fn winner_duty_survives_template_boundaries() {
+    // A 52 ms hash at 124 per thousand needs 420 ms between starts.
+    let mut start = 436_900;
+    for i in 1..=6 {
+        let finish = start + 52;
+        let next = winner_ready_ms(finish, 52_000_000, 124);
+        assert_eq!(next, 436_900 + 420 * i);
+        assert!(next > start + 150);
+        start = next;
+    }
+    assert_eq!(winner_ready_ms(100, 52_000_000, 1_000), 100);
+    assert_eq!(winner_ready_ms(100, 0, 31), 100);
+    assert_eq!(winner_ready_ms(100, 1, 500), 101);
+    assert_eq!(winner_ready_ms(100, u128::MAX, 1), 100 + GRIND_RAMP_MS);
+    assert_eq!(winner_ready_ms(u64::MAX - 1, 52_000_000, 31), u64::MAX);
+}
+
 impl ProduceJob {
+    pub(crate) fn record_winning_hash(&mut self, finished_ms: u64, hash_ns: u128, duty: u64) {
+        self.winner_ready_ms = winner_ready_ms(finished_ms, hash_ns, duty);
+    }
+
     /// Does this job lay the block ledger as the bound double (test builds only; always `false` in a node binary)?
     #[must_use]
     pub fn ledger_double(&self) -> bool {
@@ -246,20 +306,65 @@ impl ProduceJob {
     }
 }
 
-/// DB-105 (run 102j, 2026-09-19): prove the job's note transition off the runtime lock. `Ok(job)` carries
-/// the laid transition (or none, when the template stated no spend); `Err(ids)` names the spends whose
-/// transition this node's own verifier refused — the caller evicts them under the lock
-/// (`NodeRuntime::evict_refused_spends`) and skips the slot, exactly what the inline path did. MEASURED
-/// before: one balance poll waited 84 s behind thirteen back-to-back 2.3 s proves.
-/// ⛔ A-F110 (lane af110, 2026-11-19) — THE GRIND IS THE PRODUCTION, the one grind of every producer (the daemon, `main.rs`; the
-/// wallet's in-process node, `serve.rs`). It grinds `job` at the node's duty (`NodeRuntime::grind_duty_milli`: its share, slow-started)
-/// until a digest meets the work; a new selected tip stops it, and the SAME proven job is rebound to the new tip (`rebind_parents`
-/// recomputes the work from the new selected parent) and ground again — the grind is memoryless, so the stop costs nothing and the
-/// prove is kept. `None` past the try cap (fail-closed: no block this attempt). The lock is held only to read the duty and the tip,
-/// and for the rebind; a tip check every 64 hashes never blocks on it. SCALE: a constant per hash.
-/// Wall-clock ms at which this process last mined a block of its own (0: never). Read by the transport's wedge ladder
-/// (`arti_transport`): a node that is still producing is not cured by restarting, whatever its peers are doing.
-pub static LAST_OWN_BLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One constant-size snapshot per grind, discarded at rebind or completion.
+/// The daemon and virtual producer use the same interruption and retry rules.
+pub(crate) struct GrindRound {
+    pub(crate) duty: u64,
+    tip: Option<Hash32>,
+    window: u128,
+    parent_ts: Option<u64>,
+    spacing: u64,
+    work: u128,
+}
+
+impl GrindRound {
+    const RELIEF_POLL: u64 = 64;
+
+    /// Called only after a failed hash. An already known tip change can
+    /// be acted on before a slow miner's next duty pause. Contention never
+    /// stops the miner. The work relief clock retains its old cadence.
+    pub(crate) fn interrupted(
+        &self, misses: u64, tip_changed: impl FnOnce(Option<Hash32>) -> bool, now: impl FnOnce() -> u64,
+    ) -> bool {
+        tip_changed(self.tip) || (misses % Self::RELIEF_POLL == 0 && self.relief_due(now()))
+    }
+
+    pub(crate) fn begin<T: crate::transport::CellTransport>(r: &NodeRuntime<T>, job: &ProduceJob, now: u64) -> Self {
+        let dag = r.node().dag();
+        let sp = dag.selected_parent_of(&job.block.header.parents);
+        Self {
+            duty: r.grind_duty_milli(now),
+            tip: r.node().selected_tip(),
+            window: crate::miner::adaptive_work(dag, sp),
+            parent_ts: sp.and_then(|p| dag.get(&p)).map(|n| n.header.timestamp),
+            spacing: dag.params().target_spacing_ms,
+            work: job.block.header.work,
+        }
+    }
+
+    fn relief_due(&self, now: u64) -> bool {
+        self.parent_ts.is_some_and(|pts| crate::miner::relieved_work(self.window, pts, now, self.spacing) < self.work)
+    }
+
+    pub(crate) fn retry<T: crate::transport::CellTransport>(
+        &self, r: &NodeRuntime<T>, job: &mut ProduceJob, now: impl FnOnce() -> u64,
+    ) -> bool {
+        if r.node().selected_tip() != self.tip {
+            r.rebind_parents(job);
+            return true;
+        }
+        let now = now();
+        if !self.relief_due(now) {
+            return false;
+        }
+        job.block.header.timestamp = now.max(job.block.header.timestamp);
+        let dag = r.node().dag();
+        let sp = dag.selected_parent_of(&job.block.header.parents);
+        job.block.header.work = crate::miner::adaptive_work_at(dag, sp, job.block.header.timestamp);
+        true
+    }
+}
 
 pub fn grind_job<T: crate::transport::CellTransport>(
     rt: &std::sync::Mutex<NodeRuntime<T>>,
@@ -268,31 +373,24 @@ pub fn grind_job<T: crate::transport::CellTransport>(
     now_unix_ms: fn() -> u64,
 ) -> Option<Block> {
     loop {
-        // ⛔ A-F145 RELIEF: the window's figure and the selected parent's stamp, read once a rebind, so the grind sees when its own
-        // wait has lowered the work it must meet (`miner::relieved_work`) without taking the lock per hash
-        let (duty, tip0, window_work, parent_ts, spacing) = {
+        // ⛔ A-F145 RELIEF: the window's figure and the selected parent's stamp, read once a rebind, so the grind can see when its
+        // own wait has lowered the work it must meet (`miner::relieved_work`) without taking the lock per hash
+        let round = {
             let r = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let dag = r.node().dag();
-            let sp = dag.selected_parent_of(&job.block.header.parents);
-            (
-                r.grind_duty_milli(now_unix_ms()),
-                r.node().selected_tip(),
-                crate::miner::adaptive_work(dag, sp),
-                sp.and_then(|p| dag.get(&p)).map(|n| n.header.timestamp),
-                dag.params().target_spacing_ms,
-            )
+            GrindRound::begin(&r, job, now_unix_ms())
         };
-        let header_work = job.block.header.work;
-        let relief_due = |now: u64| parent_ts.is_some_and(|pts| crate::miner::relieved_work(window_work, pts, now, spacing) < header_work);
-        let tries = std::cell::Cell::new(0u32);
-        // the stop is checked once every 64 hashes (a lock-check cadence, not a log): a new tip, or a wait that lowered the work
+        let tries = std::cell::Cell::new(0u64);
+        // mine_paced checks the winning digest first. Never discard a winner.
         let stop = || {
             tries.set(tries.get().wrapping_add(1));
-            tries.get() & 63 == 0 && (relief_due(now_unix_ms()) || rt.try_lock().map_or(false, |r| r.node().selected_tip() != tip0))
+            round.interrupted(tries.get(), |tip| rt.try_lock().is_ok_and(|r| r.node().selected_tip() != tip), now_unix_ms)
         };
         let mut header = job.block.header.clone();
-        match miner.mine_paced(&mut header, duty, 200_000_000, &stop) {
-            Ok(pi) => {
+        match miner.mine_paced_with_cost(&mut header, round.duty, 200_000_000, &stop) {
+            Ok((pi, winning_ns)) => {
+                job.record_winning_hash(now_unix_ms(), winning_ns, round.duty);
+                // A-F213b: the digest just ground, remembered off the lock for the fold step that folds this block.
+                Node::remember_ground_digest(&header, &pi);
                 let mut b = job.block.clone();
                 b.header = header;
                 b.pow_proof = pi;
@@ -304,26 +402,26 @@ pub fn grind_job<T: crate::transport::CellTransport>(
             }
             Err(_) => {
                 let r = rt.lock().unwrap_or_else(|e| e.into_inner());
-                if r.node().selected_tip() == tip0 {
-                    let now = now_unix_ms();
-                    if !relief_due(now) {
-                        return None;
-                    }
-                    // ⛔ A-F145 RELIEF: the same proven job, stamped now and held to the lower work its wait earned (the body
-                    // binds neither, so nothing is proved again); every door computes this figure from the same two stamps
-                    job.block.header.timestamp = now.max(job.block.header.timestamp);
-                    let dag = r.node().dag();
-                    let sp = dag.selected_parent_of(&job.block.header.parents);
-                    job.block.header.work = crate::miner::adaptive_work_at(dag, sp, job.block.header.timestamp);
-                    continue;
+                if !round.retry(&r, job, now_unix_ms) {
+                    return None;
                 }
-                r.rebind_parents(job);
             }
         }
     }
 }
 
-pub fn complete_produce_job(mut job: ProduceJob) -> Result<ProduceJob, Vec<Hash32>> {
+/// The off-lock half of production: proves the job's classes and roots ([`complete_produce_job_inner`]), then warms the
+/// node's OWN block root off the lock (`node::warm_block_root`, ⛔ A-F213) so the graft that follows, under the runtime lock,
+/// finds the root's program and its verdict already cached.
+pub fn complete_produce_job(job: ProduceJob) -> Result<ProduceJob, Vec<Hash32>> {
+    let out = complete_produce_job_inner(job);
+    if let Ok(j) = &out {
+        crate::node::warm_block_root(&j.block);
+    }
+    out
+}
+
+fn complete_produce_job_inner(mut job: ProduceJob) -> Result<ProduceJob, Vec<Hash32>> {
     // ⭐ THE FOUR CLASSES PROVED AT ONCE (link 28). Each transition is built and self-verified from its own inputs alone —
     // pure functions of the template (`Node::finish_*`: no node state) — so they run side by side and are laid in the order
     // below, the one they were proved in before: the same block, the same refusals (a refused bond class still skips the
@@ -336,25 +434,54 @@ pub fn complete_produce_job(mut job: ProduceJob) -> Result<ProduceJob, Vec<Hash3
     let ledger_bound = job.ledger_double();
     let (covers, pb, p) = (job.pending_cover.take(), job.pending_bond.take(), job.pending_transition.take());
     let pt = job.pending_tree.take();
+    let pp = crate::node::payments_payouts(&job.block); // ⭐ V8 piece 3: the payouts the block names
+    // ⛔ WIDE-LEDGER-BESIDE (docs/MODEL-NODE-GAP-DEEP-AUDIT-20261128.md): the parts' tie openings and leaves are drawn HERE, natively,
+    // before any proof (`node::block_tie_draws`), and the leaves sealed and laid on the pair lane now — so every ledger node, a wide
+    // block's included (it reads that lane), proves beside the root below, and the tie proves over these same draws. A draw that
+    // fails lays none of the block's payments, exactly as a root that does not prove (the block is dropped either way).
+    let draws: Vec<crate::node::TieDraw> = match (pt.as_ref(), pp.as_ref()) {
+        (Some((ids, runs)), Some(pp)) => {
+            let Some(d) = crate::node::block_tie_draws(runs, pp) else {
+                eprintln!("[produce-job] ⛔ the parts' tie openings did not draw: its payments leave this block"); // fixed string
+                return Err(ids.clone());
+            };
+            // ⛔⛔ UNTIED-DROP (lane o1, 2026-12-01): a PADDED run whose parts do not fill their slots draws no tie, and an untied padded block
+            // states slots its body does not hold — every peer refuses it on the root io tie (run 15's TIE-COUNT, run 9's 12 refusals).
+            // It is dropped here, before any proof: its payments stay pooled and the next template lays them.
+            if d.is_empty() && runs.iter().any(|r| matches!(r, crate::node::TreeRun::Padded(_))) {
+                eprintln!("[produce-job] ⛔ UNTIED-DROP: a padded template's parts do not fill their slots (reals + pads + held ≠ 32): it is not proven; its payments stay pooled"); // fixed string
+                return Err(ids.clone());
+            }
+            crate::node::seal_tied_parts(&mut job.block, d.iter().map(|(_, b)| b.clone()).collect()); // ⭐⭐ SC9-PADS
+            if let Some(tl) = job.tie_lane.as_ref() {
+                crate::node::lay_tie_leaf_units_with(&mut job.block, tl); // ⭐⭐ OBJ-ROOM: the live path's F1, as the inline path
+            }
+            d
+        }
+        _ => Vec::new(),
+    };
     let t0 = std::time::Instant::now();
     #[cfg(test)]
     let net = crate::params::thread_network_for_test(); // a simulated process's provers run under ITS network
+    let inherited = crate::budget_clock::capture_worker_inherit(); // and under ITS tree double (`None` outside a simulation)
     let lane = || {
+        crate::budget_clock::apply_worker_inherit(inherited);
         #[cfg(test)]
         crate::params::adopt_thread_network_for_test(net);
     };
-    let (cover_t, bond_t, note_t, member_t, agg_t) = std::thread::scope(|s| {
+    let (cover_t, bond_t, ledger_side, agg_t) = std::thread::scope(|s| {
         // ⭐ lane agg: the block's ONE root over its tree-form payments (a leaf each, then the merges), the fifth class,
         // proved beside the others
         let agg = s.spawn(|| {
             lane();
             pt.as_ref().map(|(ids, runs)| {
                 let t = std::time::Instant::now();
-                let roots = crate::node::prove_block_roots(runs);
+                let roots = pp.as_ref().and_then(|pp| crate::node::prove_block_roots_drawn(runs, pp, &draws));
                 if let Some(r) = roots.as_ref() {
                     let ms = t.elapsed().as_millis() as u64;
                     // DIGITAL-CASH-PRIVACY-REVIEWED: counts and a duration; no id, amount or owner.
-                    eprintln!("[agg] laid {} root(s) over {} payment(s) in {ms} ms", r.len(), ids.len());
+                    note_root_prove_ms(ms); // ⭐ PHONE-SHARE
+                    eprintln!("[agg] laid {} root(s) over {} payment(s) in {ms} ms", r.0.len(), ids.len());
                 }
                 (ids.clone(), roots)
             })
@@ -372,26 +499,69 @@ pub fn complete_produce_job(mut job: ProduceJob) -> Result<ProduceJob, Vec<Hash3
             p.as_ref().map(|p| crate::node::Node::finish_member_transition(p, bound))
         });
         let note_t0 = std::time::Instant::now();
-        let note = p.as_ref().map(|p| crate::node::Node::finish_note_transition(p, bound, ledger_bound));
+        // ⭐ V3 WIDTH D5 (p2): a wide block's ledgers are finished together after the scope (`finish_block_ledgers`)
+        let note = p.as_ref().map(|p| if p.further.is_empty() { crate::node::Node::finish_note_transition(p, bound, ledger_bound) } else { None });
         if p.is_some() {
             // lane agg: the transition's OWN prove time (this thread; the tables prove beside it on theirs)
             TRANSITION_ONLY_MS.store(note_t0.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         // a prover that panicked lays NOTHING of its class: the cover class is dropped (never required), a bond or member
         // class becomes the refusal the slot-skip below already handles — fail closed on the items, never on the process
+        let member_t = crate::fixed::join_or_else(member, "member transition prover", || Some(None));
+        // ⛔ LEDGER-BESIDE-ROOT (docs/MODEL-NODE-GAP-DEEP-AUDIT-20261128.md C1): a one-part block's whole ledger chain — the joined
+        // ledger proof and its self-verify (`finish_member_after`), then the ledger node and tree (`node::solstice_ledger_tree`) —
+        // runs HERE, beside the payments root, instead of after it: it reads nothing the root makes (the statement reads the note
+        // transition, `output_notes_root` and `cover_seed_commit`, none of which the post-root seals write), and only the top
+        // merge waits for both. ⛔ WIDE-LEDGER-BESIDE: a wide block's ledgers (`finish_block_ledgers`) and its ledger nodes (which
+        // read the pair lane, laid above before the scope) run here too: one path for every width. SCALE: the same proofs as before,
+        // on a second thread of the node's own; nothing kept past the job. AI RESISTANT (a): the tree is checked by every node at the
+        // root's io.
+        let tree_of = |nt: &crate::note_transition::NoteTransition, further: &[crate::note_transition::NoteTransition]| {
+            if pt.is_none() {
+                return None;
+            }
+            let mut view = job.block.clone();
+            view.note_transition = Some(nt.clone());
+            view.solstice_ledgers = further.to_vec();
+            crate::node::solstice_ledger_tree(&mut view)
+        };
+        let ledger_side = match (p.as_ref(), note) {
+            (Some(p), Some(n)) if p.further.is_empty() => {
+                let had_note = n.is_some();
+                let laid = n.and_then(|(mut nt, statements)| {
+                    let mt = crate::node::Node::finish_member_after(p, &mut nt, statements, member_t.flatten(), ledger_bound)?;
+                    Some((nt, mt, Vec::new()))
+                });
+                let tree = laid.as_ref().and_then(|(nt, _, further)| tree_of(nt, further));
+                Some((laid, had_note, tree))
+            }
+            (Some(p), _) => {
+                let laid = crate::node::Node::finish_block_ledgers(p, bound, ledger_bound);
+                let tree = laid.as_ref().and_then(|(nt, _, further)| tree_of(nt, further));
+                Some((laid, true, tree))
+            }
+            _ => None,
+        };
         (
             crate::fixed::join_or_else(cover, "cover transition prover", || None),
             crate::fixed::join_or_else(bond, "bond transition prover", || Some(None)),
-            note,
-            crate::fixed::join_or_else(member, "member transition prover", || Some(None)),
+            ledger_side,
             crate::fixed::join_or_else(agg, "root prover", || pt.as_ref().map(|(ids, _)| (ids.clone(), None))),
         )
     });
     // ⭐ lane agg: a root this node's own prover could not lay takes its payments out of this block (evicted; their
     // origins re-push them), exactly as a refused transition's spends are
     match agg_t {
-        Some((ids, None)) => return Err(ids),
-        Some((_, Some(root))) => job.block.agg_tables = root,
+        Some((ids, None)) => {
+            eprintln!("[produce-job] ⛔ the payments root did not prove: its payments leave this block"); // fixed string
+            return Err(ids);
+        }
+        Some((_, Some((root, _ties)))) => {
+            job.block.agg_tables = root;
+            // ⛔ WIDE-LEDGER-BESIDE: the parts' ties were sealed and their leaves laid before the scope, from the same draws the
+            // tie proved over (`_ties` is those draws' bodies)
+            crate::node::seal_solstice_header(&mut job.block); // ⭐ SOLSTICE V2-d: the id binds the one root's io and count
+        }
         None => {}
     }
     // ⭐ THE CONSTANT-WIDTH HALF, INDEPENDENT. A block may carry either transition, both, or neither, so a cover transition
@@ -417,28 +587,57 @@ pub fn complete_produce_job(mut job: ProduceJob) -> Result<ProduceJob, Vec<Hash3
                     b"MUSD-bond-pad",
                 );
             }
-            None => return Err(pb.ids),
+            None => {
+                eprintln!("[produce-job] ⛔ the bond transition did not prove: its bonds leave this block");
+                return Err(pb.ids);
+            }
         }
     }
-    let (Some(p), Some(note_t)) = (p, note_t) else {
+    let Some(p) = p else {
         // a block that states no spend still proved its cover and bond classes above: its prove time is that, never the
         // figure a spending block left behind
         PRODUCE_TRANSITION_MS.store(t0.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        JOIN_LEDGER_MS.store(0, std::sync::atomic::Ordering::Relaxed);
         // DB-223: the header commits the transitions this block carries — sealed after the last one is attached and
         // before the miner grinds the header.
         job.block.seal_transitions_root();
         return Ok(job);
     };
-    // DB-223: and the stated spends' membership transition, proved beside it off the lock (§RF-3: a ledger block's
-    // member ledger proves after the note ledger, over its published cells — `Node::finish_member_after`).
-    let laid = note_t.and_then(|(mut nt, statements)| {
-        let mt = crate::node::Node::finish_member_after(&p, &mut nt, statements, member_t.flatten(), ledger_bound)?;
-        Some((nt, mt))
-    });
+    let (laid, had_note, tree) = ledger_side.unwrap_or((None, false, None));
+    // ⭐ V3 WIDTH D5 (p2): a WIDE block — every ledger proven and bound once over their union (the one finish rule, `finish_block_ledgers`,
+    // run in the scope above beside the root), then joined
+    if !p.further.is_empty() {
+        let Some((nt, mt, further)) = laid else {
+            eprintln!("[produce-job] ⛔ a wide block's ledgers did not prove: its stated spends leave this block");
+            return Err(p.all_stated_ids());
+        };
+        PRODUCE_TRANSITION_MS.store(t0.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        job.block.note_transition = Some(nt);
+        job.block.solstice_ledgers = further;
+        let join_t0 = std::time::Instant::now();
+        if crate::node::solstice_join_ledger_with(&mut job.block, tree).is_none() {
+            eprintln!("[produce-job] ⛔ a wide block's ledger did not join the one root: its stated spends leave this block");
+            return Err(p.all_stated_ids());
+        }
+        JOIN_LEDGER_MS.store(join_t0.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        job.block.member_transition = mt;
+        job.block.seal_transitions_root();
+        return Ok(job);
+    }
+    // DB-223: and the stated spends' membership transition, proved beside the root off the lock (§RF-3: a ledger block's
+    // member ledger proves after the note ledger, over its published cells — `Node::finish_member_after`, in the scope above).
     match laid {
-        Some((nt, mt)) => {
+        Some((nt, mt, _)) => {
             PRODUCE_TRANSITION_MS.store(t0.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
             job.block.note_transition = Some(nt);
+            // ⭐ SOLSTICE V2-j (3): the ledger node joins the one root (a refusal lays none of the payments); ⛔ LEDGER-BESIDE-ROOT:
+            // its tree was proven beside the root, so only the top merge runs here
+            let join_t0 = std::time::Instant::now();
+            if crate::node::solstice_join_ledger_with(&mut job.block, tree).is_none() {
+                eprintln!("[produce-job] ⛔ the ledger did not join the one root: its stated spends leave this block");
+                return Err(p.stated_spend_ids.clone());
+            }
+            JOIN_LEDGER_MS.store(join_t0.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
             job.block.member_transition = mt;
             job.block.seal_transitions_root();
             Ok(job)
@@ -450,17 +649,93 @@ pub fn complete_produce_job(mut job: ProduceJob) -> Result<ProduceJob, Vec<Hash3
         // list was empty and it stayed in the pool, ending every slot — the testnet stopped. A refused slot with no stated spend to
         // blame evicts every pooled tx the template carried; an honest one is re-sent by its sender, the bad one costs one slot.
         // SAFE-FALLBACK: eviction only drops pool entries this node failed to lay; every later template runs every door unchanged.
-        None => Err(if p.stated_spend_ids.is_empty() { job.block.tx_ids.clone() } else { p.stated_spend_ids }),
+        None => {
+            eprintln!("[produce-job] ⛔ {}: its stated spends leave this block", if had_note { "the member ledger refused" } else { "the note ledger did not prove" });
+            Err(if p.stated_spend_ids.is_empty() { job.block.tx_ids.clone() } else { p.stated_spend_ids })
+        }
     }
 }
 
 /// DB-105: wall time of the last off-lock note-transition prove.
 pub static PRODUCE_TRANSITION_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// ⭐ lane agg: this node's last measured wall time of ONE leaf and of ONE merge (ms; 0 = never measured), written by
-/// `node::prove_block_root`. The tree form's hold budget reads them (`NodeRuntime::agg_room`). CACHE-ONLY: this
-/// process's own measurement.
-pub static TREE_LEAF_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static TREE_MERGE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ⛔ PACE-STAMP-2 (docs/MODEL-NODE-GAP-DEEP-AUDIT-20261128.md C3): wall time of the last block's ledger join (the top merge, and a
+/// wide block's ledger tree), printed by `[produce-time]` so the whole cycle splits. CACHE-ONLY: this process's own timer.
+pub static JOIN_LEDGER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// ⭐ PHONE-SHARE — the share of its wall time a node spends proving its own blocks' roots, in thousandths: 1,000 on a desktop (a
+/// gap never shorter than the node's own root), 150 on a phone build (the `Pphone-cpu` 0.25-core target less the 0.10 cores its root
+/// verifies take at the day-one pace, perfect-chain.reach.py), and one
+/// setting, `MUSD_ROOT_DUTY_MILLI`, on any device. One software, no tiers: the rule is the same, the device sets one number.
+/// ⭐ PHONE-RAM SPILL (lane speed5-b4, 2026-11-27; docs/PROOF-STACK-WASTE-DEEP-AUDIT-20261127.md) — arm the prover crate's program
+/// spill: cached program tables keep their slot words in `<state dir>/programs` and stream them (`usdm_agg::ssa::FixedRows::
+/// spilled_to`), so ~400 MB of program words leave the node's memory. On by default on a phone build (the same device switch as
+/// PHONE-SHARE's duty), and anywhere with `MUSD_PROGRAM_SPILL=1` (a rig runs exactly what a phone runs); off, every table stays
+/// in memory as before. The folder is emptied first: its files are a cache the node lays again, never state.
+/// LOCAL-STORAGE-REQUIRED: declared at `FixedRows::spilled_to` (a program-table cache, never chain state).
+/// bound: one file per cached program kind, a constant of the protocol version.
+/// The folder is the port's own (`programs-<port>`): nodes that share a state folder never empty each other's.
+pub fn arm_program_spill(state_dir: &std::path::Path, port: u16) -> bool {
+    // ⛔ SPILL-DEFAULT (2026-11-29; docs/MODEL-NODE-GAP-DEEP-AUDIT-20261128.md, MEASURED): the spill is EVERY build's default — one
+    // software, no tiers (FAST, CHEAP, SCALABLE: phone-class RAM on every device). MEASURED on one Solstice node (feature.py ram-spill /
+    // prove-phases-1t, 2026-11-29): resident 1,217 MB → 153 MB after 12 blocks; the price, ~15 % of the transition prove at one thread
+    // (15.1 s against 13.3 s), stated here. `MUSD_PROGRAM_SPILL=0` keeps every table in memory (a measurement's reference, never a tier).
+    let on = !std::env::var("MUSD_PROGRAM_SPILL").is_ok_and(|v| v.trim() == "0");
+    if !on {
+        return false;
+    }
+    let dir = state_dir.join(format!("programs-{port}"));
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    usdm_agg::ssa::set_spill_dir(dir);
+    // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string.
+    eprintln!("[program-spill] cached program tables keep their slots on disk (PHONE-RAM)");
+    true
+}
+
+/// ⛔ A-F257 (lane eco, 2026-12-07) — THE DAEMON BUILDS THE PAYMENT ROOT'S CONSTANTS ON ITS OWN THREAD AT START
+/// ([`crate::node::prebuild_root_constants`]; its doc carries the measurement), so the first payment block after a start proves at
+/// the pace of every later one. Spawned once a process by the daemon's start (`main.rs` `run_serve`), after the program spill is
+/// armed, so the constants' programs keep their slots on disk like every other cached program (a named thread on the default
+/// stack, as the `own-leaf` and `bundle-leaf` provers are).
+/// NOT the wallet's in-process node (`serve.rs`): a phone would spend minutes of battery at every open on a block it may never
+/// produce; there the first payment block builds them where it meets them, as before.
+/// WAIT: none is added. Nothing joins this thread; a producer that needs a constant waits on that constant's own cell, bounded by
+/// its one proof — the wait it had before, now shorter or none.
+/// ⛔ A-F257 REDESIGN (2026-12-08): `dir` is the node's state folder, where the dummy's proofs are kept between starts
+/// (`prebuild_root_constants` says how each is verified before use); `None` keeps them in memory only.
+/// O1-INFINITY-REVIEWED: a public constant's proofs, at most PART_HEIGHT + 1 = 6 whatever the height; no chain state comes from them.
+/// Returns whether the thread started. One that cannot start is named, and the first payment block builds the constants as before.
+pub fn spawn_root_prebuild(dir: Option<std::path::PathBuf>) -> bool {
+    let started = std::thread::Builder::new().name("root-prebuild".into()).spawn(move || {
+        let t = std::time::Instant::now();
+        let built = crate::node::prebuild_root_constants(dir.as_deref());
+        let ms = t.elapsed().as_millis();
+        if built {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string and a duration.
+            eprintln!("[root-prebuild] the payment root's constants are built in {ms} ms: the first payment block proves at the later blocks' pace");
+        } else {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string and a duration.
+            eprintln!("[root-prebuild] ⛔ a payment root constant did not build ({ms} ms): the first payment block meets the same refusal");
+        }
+    });
+    if let Err(e) = &started {
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string and the OS's error.
+        eprintln!("[root-prebuild] ⛔ its thread did not start ({e}): the first payment block builds the constants, as before");
+    }
+    started.is_ok()
+}
+
+fn root_duty_milli() -> u64 {
+    static D: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        let default = if cfg!(target_os = "ios") { 150 } else { 1_000 };
+        std::env::var("MUSD_ROOT_DUTY_MILLI").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|d| (1..=1_000).contains(d)).unwrap_or(default)
+    })
+}
 /// lane agg — the most band steps a node may lag and still hold a payment for aggregation (`NodeRuntime::agg_room`): the
 /// steady lag (1: the newest step waits for the next block to carry its transition) plus one step of slack.
 const AGG_BAND_LAG_HOLD: usize = 2;
@@ -475,11 +750,77 @@ pub static BUNDLE_MERGE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 enum BundleJobKind {
     /// One held payment's leaf (its three carriers verified in circuit): a bundle of one.
     Leaf(crate::hash::Hash32),
-    /// Two bundles of one size merged into one of twice it.
-    Merge(crate::hash::Hash32, crate::hash::Hash32),
+    /// ⛔⛔ ORIGIN-PROVES-OWN-LEAF (lane o1, 2026-12-01) — the leaf of a payment THIS node's own wallet sent (by its full id), proven by
+    /// this node from the full body it pools, so the push carries the leaf whatever becomes of the wallet's process (`own_payer_leaf`:
+    /// the first leaf to arrive, this one or the wallet's, sends the push). MEASURED why (Solstice run 18, 12079002): the payer's wallet
+    /// process ended right after its send (the check closes it, as a phone suspends an app), its leaf thread with it — no `[payer-leaf]`
+    /// line — so the push waited the whole OWN_LEAF_WAIT_MS and left as the 348,594 B full body. SECURITY PAID BY THE SECURED: the
+    /// payer's own node proves its own payment. AI RESISTANT (a): the receiver checks the leaf against the payment's statement
+    /// (`verify_root`), as any payer's leaf. SCALE: one leaf per own payment, at most `prover_jobs()` jobs at once.
+    OwnLeaf(crate::hash::Hash32),
+    /// ⭐ FAN4: `arity_for_size` bundles of one size merged into the next canonical node, with the new merge's c − 1 payouts
+    /// (⭐ V8 piece 3; `None` unpaid).
+    Merge(Vec<crate::hash::Hash32>, Vec<Option<crate::prover_payout_tx::ProverPayoutTx>>),
 }
 
-/// ⭐ §14 — the one bundle job in flight (a thread; its result is polled each relay tick).
+/// ⭐⭐ PROVER-JOBS (2026-11-24, lane speed5-b4) — how many bundle jobs (leaves and merges) a holder proves AT ONCE: one a proving thread the
+/// chain's pace counts (`chain_timing::REF_PROVER_THREADS`). READ (this file, `bundle_work_tick`, and `node.rs` `prove_parts_tree`): a node
+/// held ONE job at a time while the pace and the reach model multiply one thread's cost by REF_PROVER_THREADS, and the one-thread
+/// measurement (`v8l2_leaf_r5_cap5_pow24_t1-20261124.log`) showed a merge gets ≈ 1.9× from its own rayon sites — so a node proved at
+/// ≈ 1.9 threads' rate where the pace counted 4. Each job is its own thread over its own bundles (a merge marks its sides merging; a
+/// leaf job's id is skipped by the next), so jobs never share an input. SCALE: a constant number of threads a node. cons: up to 4
+/// merges' RAM at once (≈ 1 GB each at the sixteen-merge, NOT MEASURED side by side).
+///
+/// ⭐⭐ PROVERS MARKET, SIZED TO THE DEVICE (lane speed5-b4 focus step 2 (3), user 2026-11-26: "every node takes merge jobs in proportion
+/// to the capacity it measures on itself, so a phone takes few or none (one software, no node tiers)"): the count is no longer the pace's
+/// reference for every device but [`prover_jobs_for`] of what this machine measures on itself — its cores (one kept for the node's own
+/// relay, fold and production) and its memory (half of it for proving, at [`MERGE_RAM_MB`] a job) — never more than the pace's reference.
+/// A desktop of 10 cores and 16 GB takes the reference 4; a 4 GB device takes 2, a 2 GB phone 1, a 1 GB one none. The chain's pace still counts the
+/// reference (`chain_timing::REF_PROVER_THREADS`): a node that takes fewer jobs takes fewer, it never slows the chain, and the market's
+/// other provers take the rest. `MONEROUSD_PROVER_JOBS` names the count outright (an operator's own choice, capped the same way).
+/// SCALE: a constant a node, read once a process. AI RESISTANT: (b) ordinary code; it decides how much work a node offers, never what is
+/// proved or accepted.
+fn prover_jobs() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let reference = usdm_ledger::chain_timing::REF_PROVER_THREADS as usize;
+        if let Some(n) = crate::penv::var("MONEROUSD_PROVER_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            return n.min(reference);
+        }
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let n = prover_jobs_for(cores, machine_ram_mb());
+        eprintln!("[prover-jobs] this node proves {n} merge job(s) at once ({cores} cores, {} MB of memory; the pace's reference is {reference})", machine_ram_mb().map_or("unknown".to_string(), |m| m.to_string()));
+        n
+    })
+}
+
+/// The memory one merge job holds at its peak, MB (the PROVER-JOBS line above: ≈ 1 GB at the sixteen-merge; NOT MEASURED side by side).
+const MERGE_RAM_MB: u64 = 1_024;
+
+/// ⭐ How many merge jobs a machine of `cores` and `ram_mb` takes: one core kept for the node's own work, half its memory for proving at
+/// [`MERGE_RAM_MB`] a job, never more than the pace's reference. Unknown memory counts the cores alone.
+#[must_use]
+pub fn prover_jobs_for(cores: usize, ram_mb: Option<u64>) -> usize {
+    let reference = usdm_ledger::chain_timing::REF_PROVER_THREADS as usize;
+    let by_cores = cores.saturating_sub(1);
+    let by_ram = ram_mb.map_or(usize::MAX, |m| usize::try_from(m / 2 / MERGE_RAM_MB).unwrap_or(usize::MAX));
+    by_cores.min(by_ram).min(reference)
+}
+
+/// This machine's physical memory, MB (`sysconf`'s page count × page size on Unix); `None` where it cannot be read.
+fn machine_ram_mb() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf` reads two system constants; no pointer is passed.
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        if pages > 0 && size > 0 {
+            return Some((pages as u64).saturating_mul(size as u64) / (1024 * 1024));
+        }
+    }
+    None
+}
+
+/// ⭐ §14 — one bundle job in flight (a thread; its result is polled each relay tick).
 struct BundleJob {
     kind: BundleJobKind,
     handle: std::thread::JoinHandle<Option<Vec<u8>>>,
@@ -508,6 +849,33 @@ const BUNDLE_LEASE_MS: u64 = OWN_PUSH_AGAIN_MS / 2;
 /// ⭐ §14 — how often a holder offers each free bundle again: once a mesh target (a new producer is due about that often).
 const BUNDLE_OFFER_EVERY_MS: u64 = crate::dag::MESH_TARGET_SPACING_MS;
 
+/// ⭐ A-F359 — THE COIN LANES' TWO ANSWERS the rebalance statements read (`Node::own_rebalance_sigs`), one arm per coin of
+/// `REBALANCE_COINS`: whether THIS custodian's own source showed vault `from`'s part of ledger `asset` arrive (its take), and whether
+/// one of its own coin lanes signed a move of vault `from`'s part (then it never signs that part's cancel). A coin joins
+/// `REBALANCE_COINS` with its arm here; any other ledger has arrived nowhere.
+/// CACHE-ONLY: each lane's own view of its chain; it decides only what THIS custodian signs.
+pub(crate) fn rebalance_views<'a>(
+    node: &'a crate::node::Node,
+    btc: &'a crate::btc_payout::PayoutLane,
+    xmr: &'a crate::xmr_payout::XmrPayoutLane,
+    eth: &'a crate::eth_payout::EthPayoutLane,
+    sol: &'a crate::sol_payout::SolPayoutLane,
+    zec: &'a crate::zec_payout::ZecPayoutLane,
+) -> (impl Fn(u32, u32) -> bool + 'a, impl Fn(u32) -> bool + 'a) {
+    let arrived = move |from: u32, asset: u32| match asset {
+        crate::peg::NATIVE_PEG_ASSET_ID => btc.rebalance_arrived(node, from),
+        crate::peg::XMR_PEG_ASSET_ID => xmr.rebalance_arrived(node, from),
+        crate::peg::ETH_PEG_ASSET_ID => eth.rebalance_arrived(node, from),
+        crate::peg::SOL_PEG_ASSET_ID => sol.rebalance_arrived(node, from),
+        crate::peg::ZEC_PEG_ASSET_ID => zec.rebalance_arrived(node, from),
+        _ => false,
+    };
+    let moved = move |from: u32| {
+        btc.rebalance_signed(node, from) || xmr.rebalance_signed(node, from) || eth.rebalance_signed(node, from) || sol.rebalance_signed(node, from) || zec.rebalance_signed(node, from)
+    };
+    (arrived, moved)
+}
+
 /// ⭐ §14 — is the bundle relay on? On unless `MONEROUSD_BUNDLE_RELAY=0`: one binary, the built rule kept beside it so a
 /// real-node run measures one against the other (charter §5, "screen many hypotheses"). Read once a process.
 pub fn bundle_relay_on() -> bool {
@@ -515,10 +883,10 @@ pub fn bundle_relay_on() -> bool {
     // ⛔ OFF UNTIL PROVEN (2026-11-16): its three node pins and the real-node check `bundle-relay` have not passed yet, so a
     // node runs the relay only when started with MONEROUSD_BUNDLE_RELAY=1 (the rig's check sets it). The default flips to on
     // in the commit that records those passes; until then every node on main behaves as built.
-    *ON.get_or_init(|| std::env::var("MONEROUSD_BUNDLE_RELAY").is_ok_and(|v| v == "1"))
+    // ⭐⭐ SOLSTICE SC11: ON under the switch — a payment reaches its producer as its holder's bundle (one root and the members'
+    // tree forms), never as each member's full body (§9.10); off before it, as built
+    crate::canon_chain::canon_live() || *ON.get_or_init(|| crate::penv::var("MONEROUSD_BUNDLE_RELAY").is_ok_and(|v| v == "1"))
 }
-/// lane agg — how many spends this node's last template stated (its slot demand).
-pub static LAST_STATED_SPENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// lane agg — the last note transition's OWN prove time (without the root that proves beside it).
 pub static TRANSITION_ONLY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static AGG_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -582,9 +950,6 @@ const BULK_BUNDLE_SERVE_MIN_MS: u64 = 5_000;
 /// The production relay floor — derived in [`crate::dag::PRODUCTION_RELAY_FLOOR_MS`] (its full derivation and measurements live
 /// there, beside the fold depth that reads the same value), named here for the producer that spaces its blocks by it.
 pub(crate) const PRODUCTION_RELAY_FLOOR_MS: u64 = crate::dag::PRODUCTION_RELAY_FLOOR_MS;
-/// SPEED L1/L2 — how many of its own measured relay rounds a node keeps, and how many it needs before it reads them.
-const RELAY_ROUND_RING: usize = 16;
-const RELAY_ROUND_MIN: usize = 4;
 
 /// SPEED L1 — one finished by-id pull's relay round: this node's clock from the EARLIEST ask of `id` still in the pull
 /// ring (so an ask that was re-armed counts its whole wait) to `now_ms`. `None` for an id never asked, or a clock that
@@ -658,13 +1023,6 @@ pub(crate) fn proven_busy_overlap_ms(
     total
 }
 
-/// SPEED L1 — keep the newest RELAY_ROUND_RING samples.
-pub(crate) fn push_relay_round(samples: &mut std::collections::VecDeque<u64>, took_ms: u64) {
-    samples.push_back(took_ms);
-    while samples.len() > RELAY_ROUND_RING {
-        samples.pop_front();
-    }
-}
 
 /// The relay-round record's header and its one size: the header and RELAY_ROUND_RING slots of 8 bytes (a zero slot is empty).
 const RELAY_ROUND_MAGIC: &[u8; 8] = b"MUSDRRD1";
@@ -712,55 +1070,37 @@ pub(crate) fn relay_round_median(samples: &std::collections::VecDeque<u64>) -> O
     Some(v[n / 2])
 }
 
-/// SPEED L2 — the longest of the NEWEST RELAY_ROUND_MIN relay rounds; `None` until that many exist.
-/// "The longest, so one fast moment never shortens a wait" needs a few samples, and RELAY_ROUND_MIN is the count this
-/// code already calls a measure. It read the longest of the WHOLE ring until 2026-11-10. MEASURED that day (two real
-/// nodes, one of them cut off from the other for 616 s): the fetches that finished when the link healed measured 454
-/// to 481 s (a sample runs from an id's first ask), the voter's wait became sixteen minutes, it signed at the constant
-/// depth, and finality stood 7 to 8 levels behind the tip for the rest of the run — until SIXTEEN later fetches had
-/// pushed those samples out, about eight minutes on a two-node network, for a link that was already healthy.
-/// Over the newest four, a slow fetch still lifts the wait the moment it is measured, and a healed link is believed
-/// after four fetches: the same four a node with no measure at all needs.
-/// Voter policy (and the small-round measure beside it); the median the PRODUCER reads keeps the whole ring.
-/// cons: a voter forgets a slow spell after four fetches instead of sixteen, so it may sign a level sooner after one;
-/// a level signed too early is skipped and the next agreed level finalizes its past (the risk R2 carries; liveness only).
-pub(crate) fn relay_round_max(samples: &std::collections::VecDeque<u64>) -> Option<u64> {
-    if samples.len() < RELAY_ROUND_MIN {
-        return None;
-    }
-    samples.iter().rev().take(RELAY_ROUND_MIN).copied().max()
-}
 
-/// ⭐ SPEED stage 2 — THIS PROCESS'S MEASURED SMALL ROUND TRIPS: the exchange time of each bulk-lane fetch whose answer
-/// is under [`SMALL_ROUND_BYTES`] (an inventory, an empty page, a not-found) — an ask and a few bytes back over one
-/// onion circuit, the cost of ANNOUNCING something as opposed to moving a block. Fed by the transport where it already
-/// times every fetch (`arti_transport`, the "[bulk] page fetched" site); read by the voter's settle wait.
-/// CACHE-ONLY: a measurement of this node's own transport; no chain rule reads it, and a restart starts it empty.
-/// O1-FOOTPRINT-REVIEWED: a ring of [`RELAY_ROUND_RING`] durations.
-static SMALL_ROUND_MS: std::sync::Mutex<std::collections::VecDeque<u64>> = std::sync::Mutex::new(std::collections::VecDeque::new());
-/// An answer under this many bytes is a small round trip (one cell's worth; a block part is hundreds of kilobytes).
-pub const SMALL_ROUND_BYTES: usize = 4096;
 
-/// One finished bulk fetch: `bytes` answered in `exchange_ms`. A small one joins the ring.
-pub fn note_bulk_exchange(bytes: usize, exchange_ms: u64) {
-    if bytes >= SMALL_ROUND_BYTES || exchange_ms == 0 {
-        return;
-    }
-    let mut ring = SMALL_ROUND_MS.lock().unwrap_or_else(|e| e.into_inner());
-    push_relay_round(&mut ring, exchange_ms);
-}
 
-/// The LONGEST of this process's last measured small round trips (the longest, as the relay round's is, so one fast
-/// moment never shortens a wait); `None` until [`RELAY_ROUND_MIN`] of them exist.
-#[must_use]
-pub fn small_round_max_ms() -> Option<u64> {
-    relay_round_max(&SMALL_ROUND_MS.lock().unwrap_or_else(|e| e.into_inner()))
-}
 
 /// SPEED L1 — the production floor a measured median gives: the measure itself, never above the derived constant, and the
 /// constant while there is no measure.
 pub(crate) fn production_floor_from_round(median_ms: Option<u64>) -> u64 {
     median_ms.map_or(PRODUCTION_RELAY_FLOOR_MS, |r| r.min(PRODUCTION_RELAY_FLOOR_MS))
+}
+
+/// Missing parents get one local relay round before a producer retries on its current tip.
+/// Polls between packets carry no new evidence. Freeze the deadline when the round starts,
+/// renew it on progress, and allow one attempt when it expires. The outer catch-up bound
+/// and liveness floor can release earlier. The ordinary grind has no additional delay.
+/// This is one transient clock per producer. Restart forgets it and rechecks the local DAG.
+fn orphan_relay_pending(retry: &mut Option<u64>, now_ms: u64, round_ms: u64, progressed: bool) -> bool {
+    if progressed || retry.is_none() {
+        *retry = Some(now_ms.saturating_add(round_ms));
+    }
+    if retry.is_some_and(|due| now_ms < due) {
+        return true;
+    }
+    *retry = None;
+    false
+}
+
+/// Only a locally applied peer block or adoption can start another recovery
+/// period. The runtime forgets these clocks on restart. A report, a local
+/// block, and a peer observation from a previous period cannot renew it.
+fn parent_recovery_renewed(started: u64, applied: u64, now: u64, round: u64) -> bool {
+    applied > started && now.checked_sub(applied).is_some_and(|age| age <= round)
 }
 
 /// ⭐⭐ A-F67 (lane deathfix, 2026-11-15) — HOW MANY PRODUCERS THE DAG SHOWS: the DAA window's blue rate times the mean gap
@@ -847,6 +1187,18 @@ pub(crate) const PACE_SAMPLES: usize = 4;
 pub const GRIND_RAMP_MS: u64 = 64 * crate::dag::MESH_TARGET_SPACING_MS;
 /// A-F110: the slow start's first duty, 1 / this of the node's share (TCP's initial window; the A-F60 pace's 1/32 before it).
 pub const GRIND_SLOW_START_DIV: u64 = 32;
+
+/// Local producer pacing, rebuilt from the boot report on every start. A verified
+/// resume has no first-attempt delay even when the clock is younger than a ramp.
+/// Nothing here changes a block's work, the configured share or chain state.
+#[derive(Clone, Copy, Default)]
+enum GrindStart {
+    #[default]
+    Fresh,
+    Ramping(u64),
+    Resumed,
+}
+
 /// ⭐ A-F93 — the window the mesh's rate is read over, in targets (16 × 1,953 ms ≈ 31 s).
 pub(crate) const PACE_WINDOW_TARGETS: u64 = 16;
 /// ⭐ A-F93 — the decrease fires only past this many thousandths of the target (1.5 ×), and returns the node to the target.
@@ -946,8 +1298,55 @@ pub(crate) fn peer_chain_advancing_at(moved_ms: u64, now_ms: u64, window_ms: u64
     moved_ms != 0 && now_ms.saturating_sub(moved_ms) <= window_ms && best_peer > ahead_of
 }
 
+/// A lagging anchor on a different branch can answer our outstanding
+/// request even when its score trails ours. A strict work lead is checked
+/// by the caller. This only schedules verification, once per request.
+/// Catch-up after a jump keeps using its own progress tests.
+fn trailing_branch_offer(asked: bool, joining: bool, ours: u64, offered: u64, separate: impl FnOnce() -> bool) -> bool {
+    asked && !joining && offered < ours && separate()
+}
+
+/// Schedule verification when a fresh heavier peer has outrun the live body window.
+/// A frozen response may cover only part of that distance. It must offer progress
+/// in both score and work. The beacon never authorizes adoption or supplies work
+/// to the verifier. Only the latest work increase carries a score, lost on restart.
+fn bundle_lane_gap(ours: u64, offered: u64, peer: u64, advancing: bool, heavier: impl FnOnce() -> bool) -> u64 {
+    let gap = offered.saturating_sub(ours);
+    let live = peer.saturating_sub(ours);
+    if gap > 0 && live > LIVE_CATCH_UP_DEPTH && advancing && heavier() { live.max(gap) } else { gap }
+}
+
 pub(crate) fn pace_after_stall(pace_milli: u64, tip_unchanged_ms: u64, window_ms: u64) -> Option<u64> {
     (pace_milli > 1_000 && window_ms > 0 && tip_unchanged_ms >= window_ms).then_some(1_000)
+}
+
+/// ⛔⛔ PACE-COMPOUND (lane speed5-tests, 2026-12-09) — ONE MULTIPLICATIVE DECREASE PER WINDOW. The pace is re-read at every new tip
+/// over a TIME window of the selected chain (`samples`, newest first, [`PACE_WINDOW_TARGETS`]); a decrease (`next_pace_milli` over
+/// the target) sets the pace to `pace × rate / want`, which already slows this node by the whole measured excess. The blocks that
+/// made that excess stay in the window for up to a window's length after it, so the next tips read the SAME excess and multiplied
+/// again: one fast stretch compounded to the 32× cap. MEASURED (netsim, 2 nodes, seat and ui-live-add-btc on 31dba3775): node 0's
+/// pace 1,472 → 2,285 → 3,745 → 6,378 → 11,385 → 18,810 → 32,000 at seven tips running in its first minutes (each read 1.65–1.8×
+/// the target), a block a node every ~160–200 s; the stall split the pair onto two selected chains for ~90 steps, and the floor
+/// release that rejoined them reorganised the fold below its 64-step journal (A-F85: folding stopped for good, add-btc's "both
+/// daemons hold their seats" red). The live 11-27 PACE-RUNAWAY (1,515 → 565,861) was this compounding; its cap only bounded it.
+/// BORROWED: TCP's congestion window is cut at most ONCE PER ROUND TRIP (RFC 5681 §3.1, RFC 6582's recovery point): losses
+/// inside the round that caused a cut are the same congestion. Here the round is the window: after a decrease at the tip stamped
+/// `last_decrease_ts`, no further decrease while the window's OLDEST sample is stamped at or before it (the window still holds
+/// blocks made at the old pace). The additive increase and the starved-mesh restore are unchanged (never gated: they only speed
+/// a node up). Returns (the pace, the decrease mark to keep). Pure, so it is pinned directly.
+/// What protects it: (b) code — this node's own production timer; the DAA's work still prices every block. SCALE: two comparisons a
+/// tip, one u64 kept; constant in nodes, users and height.
+pub(crate) fn paced_at_tip(pace_milli: u64, samples: &[(u64, u64)], want_per_ks: u64, min_milli: u64, last_decrease_ts: u64) -> (u64, u64) {
+    let Some(rate) = dag_rate_per_ks(samples) else { return (pace_milli, last_decrease_ts) };
+    let next = next_pace_milli(pace_milli, rate, want_per_ks, min_milli);
+    if next <= pace_milli {
+        return (next, last_decrease_ts);
+    }
+    let (newest, oldest) = (samples.first().map_or(0, |s| s.0), samples.last().map_or(0, |s| s.0));
+    if last_decrease_ts != 0 && oldest <= last_decrease_ts {
+        return (pace_milli, last_decrease_ts); // the window still holds the blocks the last cut already answered
+    }
+    (next, newest)
 }
 
 /// ⛔ A-F93 — whether the pace may run under the fair share (down to [`pace_min_milli`]). OFF: on a fast link it let a
@@ -967,6 +1366,471 @@ pub(crate) const PACE_AIMD_STEP_MILLI: u64 = 10;
 /// ⛔ W-LIVE-7 — below this many thousandths of the target rate the mesh is STALLED and a node returns to its fair share at once
 /// ([`next_pace_milli`]): a quarter of the target, far under any honest crowd's sawtooth (which rides at the target).
 pub(crate) const PACE_STARVED_MILLI: u64 = 250;
+
+#[cfg(test)]
+mod prover_jobs_tests {
+    use super::*;
+
+    /// ⭐ PROVERS MARKET SIZED TO THE DEVICE PIN — a desktop (10 cores, 16 GB) takes the pace's reference 4; a phone-class device (4 cores,
+    /// 4 GB) takes 1, and one of 2 GB none; one core takes none (the node keeps it); unknown memory counts the cores alone; nothing ever
+    /// exceeds the reference, however large the machine.
+    /// TWO-PARTY-REVIEWED: a pure function of the machine's own reading; the market-wide effect (the other provers take the rest) is the
+    /// reach model's P2market term and the rig's settled rate.
+    #[test]
+    fn a_node_takes_merge_jobs_in_proportion_to_its_own_device() {
+        let reference = usdm_ledger::chain_timing::REF_PROVER_THREADS as usize;
+        assert_eq!(prover_jobs_for(10, Some(16_384)), reference, "a desktop takes the reference");
+        assert_eq!(prover_jobs_for(4, Some(4_096)), 2.min(reference), "a 4 GB device: half its memory, two jobs");
+        assert_eq!(prover_jobs_for(6, Some(2_048)), 1, "a 2 GB phone: one job");
+        assert_eq!(prover_jobs_for(8, Some(1_024)), 0, "⛔ a 1 GB device took a merge it cannot hold");
+        assert_eq!(prover_jobs_for(1, Some(65_536)), 0, "⛔ the node's only core went to the market");
+        assert_eq!(prover_jobs_for(3, None), 2, "unknown memory: the cores alone");
+        assert_eq!(prover_jobs_for(128, Some(1 << 20)), reference, "⛔ a large machine took more than the pace's reference");
+    }
+}
+
+/// ⛔ A-F257 — the daemon's prebuild thread starts, and once the payment root's constants stand, each one the producer reads is a
+/// cache read: the half-part (`node::prove_padded_parts` pads a whole all-dummy half with it, and the tie's quiet part is made of
+/// it), the dummy's leaf (a padded slot), and the dummy's two tags (every epoch tree's seed). RED when the prebuild proves a
+/// different constant than the producer reads: that read proves it now, tens of seconds past the bound (the dummy's leaf alone took
+/// 27,199-34,252 ms on rig nodes, 2026-12-07).
+/// LONG: it proves the dummy payment once, the first proof of a process (155-228 s of a first payment root on rig nodes).
+/// TWO-PARTY-REVIEWED: a process-local constant; the effect between nodes (the first payment block's prove time) is read from the
+/// rig's `[agg] laid` lines.
+#[cfg(test)]
+mod root_prebuild_tests {
+    use super::*;
+
+    #[test]
+    fn af257_the_prebuild_thread_leaves_every_constant_a_payment_root_reads_proven() {
+        use usdm_agg::tree_ssa::{child_height, dummy_subtree, dummy_tags, verified_dummy_trees, PART_HEIGHT};
+        // ⛔ A-F257 REDESIGN: the state folder the proofs are saved in (a fresh one: this run proves, then writes)
+        let dir = std::env::temp_dir().join(format!("af257-dummy-trees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // the thread keeps its proofs in memory (no folder), so the only writer of `dir` is this test's own calls below
+        assert!(spawn_root_prebuild(None), "⛔ A-F257: the prebuild thread did not start");
+        // waits on the thread's own cells (a `OnceLock` is filled once) until every constant stands
+        assert!(crate::node::prebuild_root_constants(Some(&dir)), "⛔ A-F257: a payment root constant was refused");
+        // the REAL proofs saved pass the real root verifier whole (what a restart meets)
+        // O1-INFINITY-REVIEWED: a test reads a public constant's file, at most 6 proofs whatever the height; no chain state.
+        let file = dir.join(crate::node::ROOT_CONSTANTS_FILE);
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("⛔ A-F257: the dummy trees were not saved at {}: {e}", file.display()));
+        let (kept, refused) = verified_dummy_trees(&bytes).expect("⛔ A-F257: the saved file is not one");
+        let half_part = child_height(PART_HEIGHT);
+        let want = [0, child_height(half_part), half_part];
+        let missing: Vec<usize> = want.into_iter().filter(|w| !kept.iter().any(|k| k.0 == *w)).collect();
+        assert!(missing.is_empty(), "⛔ A-F257: the saved proofs at {missing:?} were refused by the root verifier ({refused:?})");
+        assert!(refused.is_empty(), "⛔ A-F257: a saved real proof was refused: {refused:?}");
+        // a second start over the same folder rewrites nothing (the file holds exactly what the cells hold)
+        let before = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        assert!(crate::node::prebuild_root_constants(Some(&dir)), "⛔ A-F257: a constant was refused on the second read");
+        assert_eq!(std::fs::metadata(&file).and_then(|m| m.modified()).ok(), before, "⛔ A-F257: an unchanged file was written again");
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = std::time::Instant::now();
+        let half = child_height(PART_HEIGHT);
+        assert!(dummy_subtree(half).is_some(), "⛔ A-F257: the all-dummy half-part (height {half}) was refused");
+        assert!(dummy_subtree(child_height(half)).is_some(), "⛔ A-F257: the all-dummy subtree below the half-part was refused");
+        assert!(dummy_subtree(0).is_some(), "⛔ A-F257: the dummy's leaf was refused");
+        assert!(dummy_tags().is_some(), "⛔ A-F257: the epoch trees' seed tags were refused");
+        let ms = t.elapsed().as_millis();
+        assert!(ms < 1_000, "⛔ A-F257: a constant the producer reads was proven AFTER the prebuild ({ms} ms): it proved a different one");
+    }
+}
+
+// TWO-PARTY-REVIEWED: A-F213H's runtime pin (lane eco, 2026-12-07): a new test; it weakens, deletes or rewrites no assertion.
+#[cfg(test)]
+mod root_warm_tests {
+    use super::*;
+
+    /// A-F213c/d's saved block (`node::agg_tree_tests::saved_tree_block`, read the same way): a tree-form block both nodes of
+    /// lap 5's cash rig grafted, its root tied there.
+    fn saved_tree_block() -> Block {
+        let rel = "tests/fixtures/af213-tree-block-20261206/block.blk";
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = [dir.join("..").join(rel), dir.join(rel)].into_iter().find(|p| p.exists()).unwrap_or_else(|| panic!("the saved block {rel} is missing"));
+        // O1-INFINITY-REVIEWED: a TEST reads one saved fixture file (one block, ~200 KB, fixed); no node authority is read back
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("the saved block {}: {e}", path.display()));
+        crate::block_window::decode_entry_block_for_test(&bytes).expect("the saved window entry decodes")
+    }
+
+    /// ⛔ A-F213H (lane eco, 2026-12-07) — THE RUNTIME VERIFIES A COLD ROOT ON A JOB OF ITS OWN, NOTES IT, AND THE FOLD'S VERIFY
+    /// UNDER THE LOCK IS THEN A CACHE READ. A real tree-form block held unfolded and asked for by the fold's gate: the next
+    /// `root_warm_tick` starts ONE job for it (not yet noted warmed while it runs; asked again, no second job), the job ends within
+    /// its bound and the block is noted warmed, and `solstice_root_proves` (the fold's respend read) then passes without a full
+    /// verify (`usdm_agg::tree_ssa::root_verify_runs` does not move; run alone, as the fast proof runs it).
+    /// RED FIRST: `root_warm_tick` spawning nothing (the jobs removed) leaves the block cold, and this pin is red.
+    #[test]
+    fn af213h_the_runtime_warms_a_wanted_root_off_the_lock_and_the_folds_verify_is_a_cache_read() {
+        let mut rt = NodeRuntime::new(
+            crate::node::Node::new_folding_at_tip_for_test(super::tests::genesis()).unwrap(),
+            crate::transport::MultiTransport::new(vec![]),
+        );
+        let blk = saved_tree_block();
+        let sts = crate::node::solstice_block_statements(&blk);
+        assert!(!sts.is_empty() && blk.agg_tables.len() == 1, "PRECONDITION: the saved block carries one root over a tree-form payment");
+        let id = blk.id();
+        rt.node.push_unfolded_for_test(blk.clone());
+        {
+            let first = rt.node.root_warm_body(&id).unwrap();
+            let second = rt.node.root_warm_body(&id).unwrap();
+            assert!(std::ptr::eq(first.block(), second.block()), "warm jobs must share the held block");
+            assert_eq!(first.block(), &blk);
+        }
+        rt.root_warm_tick(0);
+        assert!(rt.root_warm_jobs.is_empty(), "⛔ a job started with nothing asked for");
+        rt.node.want_root_warm(&[id]);
+        rt.root_warm_tick(0);
+        assert_eq!(rt.root_warm_jobs.len(), 1, "⛔ the cold root the fold asked for got no job");
+        rt.node.want_root_warm(&[id]);
+        rt.root_warm_tick(0);
+        assert!(rt.root_warm_jobs.len() <= 1, "⛔ a root asked for twice got two jobs");
+        let t0 = std::time::Instant::now();
+        let mut now = 0u64;
+        while !rt.root_warm_jobs.is_empty() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(300), "⛔ the warm job did not end in 300 s");
+            assert!(!rt.node.root_warmed(&id), "⛔ the block was noted warmed while its job still ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            now += 20;
+            rt.root_warm_tick(now.min(NodeRuntime::<crate::transport::MultiTransport>::ROOT_WARM_EXPIRY_MS - 1));
+        }
+        assert!(rt.node.root_warmed(&id), "⛔ the job ended and the block is still cold: its step would wait for good");
+        let runs = usdm_agg::tree_ssa::root_verify_runs();
+        assert!(crate::node::solstice_root_proves(&blk, &sts), "PRECONDITION: the saved root proves its statements");
+        assert_eq!(usdm_agg::tree_ssa::root_verify_runs(), runs, "⛔ the fold's verify ran in full after the warm (it would hold the lock)");
+    }
+}
+
+// TWO-PARTY-REVIEWED: A-F213I's runtime pins (lane eco, 2026-12-07): new tests; they weaken, delete or rewrite no assertion.
+#[cfg(test)]
+mod af213i_tests {
+    use super::*;
+
+    /// A producer A carries one real note in a block; a peer B grafts the block's WIRE shape (its notes are not on the wire), so B
+    /// holds the block's header root and neither the record nor an ordinal row for it: the header-root arm of the fetched-record
+    /// door is what admits the record on B (the DB-402 pin's fixture, `node::pins`). Returns (A, B, the record's address).
+    fn peer_without_the_record() -> (Node, Node, u64) {
+        let mut a = crate::node::tests::testnet_party_folding_at_tip();
+        let mut b = crate::node::tests::testnet_party_folding_at_tip();
+        let mut note = vec![0u8; crate::cover::PQ_NOTE_BYTES];
+        note[..32].copy_from_slice(blake3::hash(b"af213i-a-root-off-the-lock").as_bytes());
+        let (blk, rid) = a.carry_notes_in_a_block_for_test(5_000, &note);
+        let wire: Block = postcard::from_bytes(&postcard::to_allocvec(&blk).expect("a block serializes")).expect("the wire bytes deserialize");
+        assert!(matches!(b.ingest_block(wire, 6_000), RelayOutcome::Added(_)), "PRECONDITION: B grafts the carrier block from its wire bytes");
+        assert!(a.da_record_held(rid), "PRECONDITION: the producer holds the block's record");
+        assert!(b.da_record_ordinal(rid).is_none(), "PRECONDITION: B holds no ordinal row for the record");
+        assert!(b.unplaced_record_header_root(rid).is_some(), "PRECONDITION: B's held block names the record's notes root");
+        (a, b, rid)
+    }
+
+    /// One record page as the range door answers it: `[responder][from][covered_upto][peer tip]` ‖ the ledger page.
+    fn page_of(rec: crate::protocol::LedgerRecord) -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in [9u64, 0, 0, 0] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&crate::protocol::encode_ledger_page(&[rec]));
+        out
+    }
+
+    /// ⛔ A-F213I (lane eco, 2026-12-07) — A PARKED PAGE'S HEADER ROOTS ARE COMPUTED OFF THE RUNTIME'S THREAD, AND A FORGERY IS STILL
+    /// REFUSED. B's runtime takes A's record as a page (`on_notes_resp`, then the pump to the page's end): the entry's WHIR root is
+    /// computed by the page's warm job, and the record is admitted chain-bound by its header root while THIS thread (the runtime's,
+    /// where every lock hold runs) computes no WHIR root (`block::da_root_computes_on_this_thread`, a per-thread meter; the memo is
+    /// emptied first, so a root A's own production left in it decides nothing). The same page with a real note's front altered
+    /// (the one alteration the cover strip lets through) has its root warmed too, names no header and binds nothing.
+    /// RED FIRST: `on_notes_resp` spawning no warm job (the A-F213I gate removed) computes the root on this thread.
+    #[test]
+    fn af213i_a_parked_pages_header_roots_are_computed_off_the_lock_and_a_forgery_is_still_refused() {
+        let (a, b, rid) = peer_without_the_record();
+        let rec = a.ledger_record_for_rid(rid).expect("the producer serves the record");
+        let mut rt = NodeRuntime::new(b, crate::transport::MultiTransport::new(vec![]));
+        let mut report = TickReport::default();
+        let bound = |rt: &NodeRuntime<crate::transport::MultiTransport>| rt.node.record_bytes_are_chain_bound(crate::node::RecAddr::from_wire(rid));
+        let mut forged = a.ledger_record_for_rid(rid).expect("the producer serves the record again");
+        forged.notes[17] ^= 0x80;
+        crate::block::da_root_memo_clear_for_test();
+        rt.on_notes_resp(page_of(forged), 0, &mut report);
+        rt.pump_parked_page_to_end_for_test(&mut report);
+        assert!(!bound(&rt), "⛔ a page entry with an altered note front was bound by the header root");
+        crate::block::da_root_memo_clear_for_test();
+        let before = crate::block::da_root_computes_on_this_thread();
+        rt.on_notes_resp(page_of(rec), 0, &mut report);
+        rt.pump_parked_page_to_end_for_test(&mut report);
+        assert!(rt.node.da_record_held(rid) && bound(&rt), "⛔ the honest page was not admitted chain-bound by its header root");
+        let here = crate::block::da_root_computes_on_this_thread() - before;
+        assert_eq!(here, 0, "⛔ A-F213I: the runtime's thread computed {here} WHIR root(s) admitting the page — each held the runtime lock");
+    }
+
+    /// ⛔ A-F213I (lane eco, 2026-12-07) — A DA CHUNK ASK'S CODEWORD HOLDER IS BUILT BEFORE THE SERVE TAKES THE LOCK, AND THE PIN
+    /// OUTLIVES THE MEMO. A's runtime serves a kind-10 chunk of its own record: cold, the serve builds the holder itself (the
+    /// calibration: what lap 18m measured under the lock). Through the closure's first step (`bulk_ask_off_lock`) the holder is
+    /// built before the lock and pinned, and the serve under the lock builds none and answers the same bytes, even after four other
+    /// records' holders, built on another thread, evicted it from the shared memo (`DA_HOLDERS`). Meter: per thread
+    /// (`node::da_holder_builds_on_this_thread`).
+    /// RED FIRST: (A) `bulk_ask_off_lock` gathering no reals for a DA ask; (B) `da_holder` not reading the pin (the eviction step).
+    #[test]
+    fn af213i_a_da_asks_holder_is_built_before_the_lock_and_its_serve_builds_none() {
+        let (a, _b, rid) = peer_without_the_record();
+        let req = crate::protocol::encode_da_chunk_req(rid, 0);
+        let rt = std::sync::Mutex::new(NodeRuntime::new(a, crate::transport::MultiTransport::new(vec![])));
+        let (budget, turn) = (crate::protocol::RECORD_ANSWER_BUDGET_BYTES, crate::transport::BulkServeTurn::Arrival);
+        crate::node::da_holder_memo_clear_for_test();
+        let c0 = crate::node::da_holder_builds_on_this_thread();
+        let cold = rt.lock().expect("the runtime lock").serve_bulk_bytes(&req, turn, budget);
+        assert!(!cold.is_empty(), "PRECONDITION: the producer answers a chunk of its own record");
+        assert_eq!(crate::node::da_holder_builds_on_this_thread(), c0 + 1, "CALIBRATION: a cold serve builds the holder under the lock");
+        crate::node::da_holder_memo_clear_for_test();
+        let (decided, pin) = bulk_ask_off_lock(&rt, &req);
+        assert!(decided.is_none(), "PRECONDITION: a DA ask is no pushed send");
+        assert!(pin.is_some(), "⛔ A-F213I: a DA chunk ask of a held record got no holder before the lock");
+        let c1 = crate::node::da_holder_builds_on_this_thread();
+        let warm = rt.lock().expect("the runtime lock").serve_bulk_bytes(&req, turn, budget);
+        assert_eq!(crate::node::da_holder_builds_on_this_thread(), c1, "⛔ A-F213I: the serve built the holder under the runtime lock");
+        assert_eq!(warm, cold, "⛔ the pinned holder answered other bytes than the record's own");
+        std::thread::spawn(|| {
+            for i in 1..=4u8 {
+                drop(crate::node::pin_da_holder(&crate::block::da_notes_blob(&vec![i; crate::cover::PQ_NOTE_BYTES])));
+            }
+        })
+        .join()
+        .expect("the evicting thread ends");
+        let evicted = rt.lock().expect("the runtime lock").serve_bulk_bytes(&req, turn, budget);
+        assert_eq!(crate::node::da_holder_builds_on_this_thread(), c1, "⛔ A-F213I: the pinned holder was lost to the memo's eviction and rebuilt under the lock");
+        assert_eq!(evicted, cold, "⛔ the pinned holder answered other bytes after the eviction");
+        drop(pin);
+    }
+}
+
+// TWO-PARTY-REVIEWED: A-F213L's runtime pin (lane eco, 2026-12-08): a new test; it weakens, deletes or rewrites no assertion.
+#[cfg(test)]
+mod af213l_tests {
+    use super::*;
+
+    #[test]
+    fn a_referenced_payload_requires_the_entire_sealed_copy_and_cannot_create_a_second_credit() {
+        let mut peer = crate::node::tests::testnet_party_folding_at_tip();
+        let mut note = vec![9u8; crate::cover::PQ_NOTE_BYTES];
+        let cm = crate::spend_frontier::canonical_filler_bytes(0x71);
+        note[..32].copy_from_slice(&cm);
+        let credit = crate::bridge_credit_tx::BridgeCreditTx {
+            deposit_id: [0x51; 32],
+            asset_tag: usdm_decider::whir_rec_block::USDM_ASSET_TAG,
+            amount: 1_000,
+            note: note.clone(),
+            owner_clue: Vec::new(),
+            attestors: Vec::new(),
+        };
+        let mut original = crate::node::tests::genesis_block();
+        original.cover_key = Some(crate::cover::fresh_cover_key());
+        original.output_notes = note.clone();
+        original.note_commitments = peer.note_commitment_carrier_for_test(&note);
+        original.seal_output_notes();
+        let carriage = crate::chain_object::carriage_of(&credit.wire()).unwrap();
+        original.credit_set = crate::node::tests::sealed_credit_set(&original, &[carriage]);
+        original.header.credit_set_root = crate::block::credit_set_root_of(&original.credit_set);
+        let mut wire = crate::block::gossip_decode(&crate::block::gossip_encode(&original)).unwrap();
+        assert!(wire.output_notes.is_empty());
+        peer.rehydrate_block_body(&mut wire);
+        assert!(wire.output_notes.is_empty(), "a reference alone supplies no payload");
+        let addr = 7_001;
+        peer.record_note_payload_at(addr, &note, Some(crate::cover::fresh_cover_key()));
+        assert_eq!(peer.da_carriage_count(&cm), 1);
+        assert!(peer.da_record_held(addr) && peer.da_record_notes(addr).is_some());
+        let mut wrong = wire.clone();
+        let mut other = credit.clone();
+        other.note[101] ^= 1;
+        let altered = crate::chain_object::carriage_of(&other.wire()).unwrap();
+        wrong.credit_set = crate::node::tests::sealed_credit_set(&wrong, &[altered]);
+        wrong.header.credit_set_root = crate::block::credit_set_root_of(&wrong.credit_set);
+        peer.rehydrate_block_body(&mut wrong);
+        assert!(wrong.output_notes.is_empty(), "the same commitment with a different payload digest is insufficient");
+        peer.rehydrate_block_body(&mut wire);
+        assert!(wire.output_notes == note, "the peer already holds the exact referenced payload");
+        assert_eq!(peer.da_carriage_count(&cm), 1, "reconstruction cannot create another credit record");
+        assert_eq!(peer.mempool().len(), 0);
+    }
+
+    #[test]
+    fn a_fresh_peer_rebuilds_the_exact_carried_payment_body_without_the_producers_pool() {
+        // SC9 pads use the real tree transaction format, including one whole note and one pair unit.
+        // Exercise the envelope and reconstruction in isolation, without proving a new ledger here.
+        let peer = crate::node::tests::testnet_party_folding_at_tip();
+        let mut original = crate::node::tests::genesis_block();
+        let ctx = crate::pad::PadContext {
+            word: 77 << usdm_decider::whir_rec_block::KEY_REFINE_BITS,
+            end: [100; 8], now: [200; 8], r: [300; 8], epoch: 3, clock_ms: 1_800_000_000_000,
+            weight: 4096, stamp_bits: peer.mempool().required_stamp_bits(), pair_units: 1, window_of: [9; 32],
+        };
+        for seed in [11u8, 12] {
+            let tx = crate::pad::pad_tx(&crate::pad::PadSecrets::of_seed(&[seed; 32]), &ctx).unwrap();
+            assert_eq!(tx.output_notes.len(), crate::cover::PQ_NOTE_BYTES);
+            original.tx_ids.push(tx.id);
+            original.output_notes.extend_from_slice(&tx.output_notes);
+            original.tx_bodies.push(postcard::to_allocvec(&tx).unwrap());
+        }
+        original.cover_key = Some(crate::cover::fresh_cover_key());
+        original.note_commitments = peer.note_commitment_carrier_for_test(&original.output_notes);
+        original.seal_output_notes();
+        let mut wire = crate::block::gossip_decode(&crate::block::gossip_encode(&original)).unwrap();
+        assert_eq!(wire.tx_bodies.len(), 2);
+        assert!(wire.output_notes.is_empty() && wire.cover_key.is_some());
+        let mut missing = wire.clone();
+        missing.tx_bodies.pop();
+        peer.rehydrate_block_body(&mut missing);
+        assert!(missing.output_notes.is_empty(), "a partial record must stay missing");
+        let mut damaged = wire.clone();
+        let mut tx = crate::chain_object::decode_exact::<crate::mempool::PqTx>(&damaged.tx_bodies[0]).unwrap();
+        tx.output_notes[0] ^= 1;
+        damaged.tx_bodies[0] = postcard::to_allocvec(&tx).unwrap();
+        peer.rehydrate_block_body(&mut damaged);
+        assert!(damaged.output_notes.is_empty(), "a damaged output cannot fill the record");
+        let mut unrelated = wire.clone();
+        unrelated.tx_ids[0] = Hash32::hash(b"another transaction");
+        peer.rehydrate_block_body(&mut unrelated);
+        assert!(unrelated.output_notes.is_empty(), "unlisted bytes cannot supply the record");
+        let mut mislabeled = wire.clone();
+        let mut wrong = crate::block::decode_tx_body(&mislabeled.tx_bodies[0]).unwrap();
+        wrong.blob.push(1);
+        mislabeled.tx_bodies[0] = postcard::to_allocvec(&wrong).unwrap();
+        peer.rehydrate_block_body(&mut mislabeled);
+        assert!(mislabeled.output_notes.is_empty(), "a foreign blob with the same ID cannot supply a note");
+        let mut reordered = wire.clone();
+        reordered.tx_ids.reverse();
+        peer.rehydrate_block_body(&mut reordered);
+        assert!(reordered.output_notes.is_empty(), "matching individual slots cannot replace the ordered root");
+        wire.tx_bodies.reverse();
+        assert!(peer.hydrate_seed_candidate(&wire).as_deref() == Some(original.output_notes.as_slice()));
+        peer.rehydrate_block_body(&mut wire);
+        assert!(wire.output_notes == original.output_notes, "a peer without pooled transactions must recover the committed body in ID order");
+        assert_eq!(peer.mempool().len(), 0);
+        crate::node::tests::check_parallel_body_reconstruction(&original);
+    }
+
+    /// ⛔ A-F213L (lane eco, 2026-12-08) — A PEER BLOCK'S BODY ROOT IS COMPUTED OFF THE RUNTIME'S THREAD, AND THE BLOCK STILL APPLIES.
+    /// A producer A carries one real note in a block; its WIRE bytes (the notes are not on the wire) go through a peer B's runtime as
+    /// gossip does (the verifier lane, then the apply). The root memo is emptied first, so A's own production decides nothing. The
+    /// apply holds the block (`body_root_wait`) while the job warms the candidate's root, then grafts it, and THIS thread (the
+    /// runtime's, where every lock hold runs) computed no WHIR root for it (`block::da_root_computes_on_this_thread`, a per-thread
+    /// meter). RED FIRST: `next_preverified` holding nothing (the A-F213L hold removed): the hydrate computes the root here.
+    #[test]
+    fn af213l_a_peer_blocks_body_root_is_computed_off_the_lock_and_the_block_still_applies() {
+        let mut a = crate::node::tests::testnet_party_folding_at_tip();
+        let b = crate::node::tests::testnet_party_folding_at_tip();
+        let mut note = vec![0u8; crate::cover::PQ_NOTE_BYTES];
+        note[..32].copy_from_slice(blake3::hash(b"af213l-a-body-root-off-the-lock").as_bytes());
+        let (blk, _rid) = a.carry_notes_in_a_block_for_test(5_000, &note);
+        // §22: gossip carries the envelope (wire form ‖ cover key), and the verifier lane decodes exactly that
+        let bytes = crate::block::gossip_encode(&blk);
+        let wire = crate::block::gossip_decode(&bytes).expect("the gossip envelope decodes");
+        assert!(wire.output_notes.is_empty() && wire.cover_key.is_some(), "PRECONDITION: the peer holds the key and not the notes");
+        let id = wire.id();
+        let mut rt = NodeRuntime::new(b, crate::transport::MultiTransport::new(vec![]));
+        crate::block::da_root_memo_clear_for_test();
+        let candidate = rt.node.hydrate_seed_candidate(&wire).expect("PRECONDITION: the peer gathers a candidate body for the block");
+        assert!(!crate::block::da_root_memoized(&candidate), "PRECONDITION: the candidate's root is cold");
+        rt.preverify_inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rt.preverify_tx.send(bytes).expect("the verifier lane takes the block");
+        let mut report = TickReport::default();
+        let before = crate::block::da_root_computes_on_this_thread();
+        let watchdog = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut held = false;
+        while rt.node.dag().get(&id).is_none() {
+            assert!(std::time::Instant::now() < watchdog, "the block did not apply within 30 s (held: {held})");
+            rt.apply_preverified_blocks(6_000, &mut report);
+            held |= rt.body_root_wait.is_some();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let here = crate::block::da_root_computes_on_this_thread() - before;
+        assert_eq!(here, 0, "⛔ A-F213L: the runtime's thread computed {here} WHIR root(s) applying a peer block — each held the runtime lock");
+        assert!(held, "⛔ A-F213L: the block was applied without being held for its body root");
+        assert!(crate::block::da_root_memoized(&candidate), "⛔ A-F213L: the candidate's root was not warmed");
+    }
+}
+
+#[cfg(test)]
+mod push_decided_tests {
+    use super::*;
+
+    /// ⛔ A-F213J (lane eco, 2026-12-07) — A PUSHED SEND DECIDED WITH THE LOCK RELEASED IS POOLED WITHOUT A SECOND VERDICT UNDER IT,
+    /// AND A LYING ONE IS STILL REFUSED. A real wallet-shaped member-leg send (the A-F213F pin's fixture), pushed to a peer's runtime
+    /// as kind 26: `push_body` reads it as a plain send, `push_gather` gathers it, `decide_push` decides it (one verdict, off the
+    /// lock), and `serve_bulk_bytes_decided` pools (or holds) it with NO further send verdict on this thread; an echo of it then buys
+    /// no verify. The same push with a flipped absence-proof byte is refused by its off-lock verdict and then by the whole door, and
+    /// is never pooled. The verdict meter is per thread (`node::send_verdicts_on_this_thread`), so no test beside this one moves it.
+    /// RED FIRST: the push door ignoring the decision (every body judged whole under the lock) runs the verdict a second time.
+    /// TWO-PARTY-REVIEWED: A builds and confirms the note; B's runtime decides and pools the pushed bytes from its own gathers.
+    #[test]
+    fn af213j_a_pushed_send_decided_off_the_lock_pools_without_a_second_verdict_and_a_lie_is_refused() {
+        let mut a = crate::node::tests::testnet_party_folding_at_tip();
+        let mut b = crate::node::tests::testnet_party_folding_at_tip();
+        let (note, cm) = Node::test_spendable_note(217);
+        let (funding, _) = a.carry_notes_in_a_block_for_test(5_000, &note);
+        assert!(matches!(b.ingest_block(funding, 5_500), RelayOutcome::Added(_)), "PRECONDITION: B holds the funding block");
+        let mut ts = 6_000u64;
+        for i in 0..4u64 {
+            if a.member_path_ready_for_test(&cm) && b.member_path_ready_for_test(&cm) {
+                break;
+            }
+            let blk = a.produce(ts, Hash32::hash(&i.to_le_bytes()), Hash32::hash(b"af213j-a")).expect("A produces an empty block");
+            assert!(matches!(b.ingest_block(blk, ts + 100), RelayOutcome::Added(_)), "PRECONDITION: B grafts it");
+            ts += 600;
+        }
+        assert!(a.member_path_ready_for_test(&cm) && b.member_path_ready_for_test(&cm), "PRECONDITION: the note confirmed on both");
+        let (full, _nf) = a.production_spend_tx_for_test(&cm, 217).expect("the wallet-shaped spend builds");
+        let mut leg_only = full.clone();
+        leg_only.membership_carrier.clear();
+        leg_only.membership_tip.clear();
+        let push = |tx: &PqTx| {
+            let mut r = vec![crate::arti_transport::BULK_REQ_KIND_TX_PUSH];
+            r.extend_from_slice(&postcard::to_allocvec(tx).expect("the send encodes"));
+            r
+        };
+        let budget = crate::protocol::RECORD_ANSWER_BUDGET_BYTES;
+        let turn = crate::transport::BulkServeTurn::Arrival;
+        let mut rt = NodeRuntime::new(b, crate::transport::MultiTransport::new(vec![]));
+        let taken = |rt: &NodeRuntime<crate::transport::MultiTransport>, id: &Hash32| {
+            rt.node.mempool().contains(id) || rt.node.agg_held.values().any(|h| h.full.id == *id)
+        };
+
+        // TWO-PARTY-REVIEWED: the lying push is judged by B's runtime, from B's own gathers.
+        let mut lie = leg_only.clone();
+        let mut wrappers = crate::nf_sparse::canon_wrappers(&lie.nullifier_absence[0]);
+        assert_eq!(wrappers.len(), 2, "calibration: the send carries one absence wrapper per payment leg");
+        let mid = wrappers[0].proof.len() / 2;
+        wrappers[0].proof[mid] ^= 1;
+        lie.nullifier_absence[0].proof = postcard::to_allocvec(&wrappers).expect("the wrappers encode");
+        let req_lie = push(&lie);
+        let tx_lie = push_body(&req_lie).expect("calibration: the lie reads as a plain pushed send");
+        let first = rt.push_gather(&tx_lie).expect("calibration: the lie is not refused before a verify");
+        let d = decide_push(tx_lie, first);
+        assert!(d.decided.is_err(), "⛔ A-F213J: a flipped absence-proof byte passed the push's off-lock verdict ({:?})", d.decided);
+        assert_eq!(rt.serve_bulk_bytes_decided(&req_lie, turn, budget, d), crate::arti_transport::TX_PUSHED_TAG.to_vec());
+        assert!(!taken(&rt, &lie.id), "⛔⛔ A-F213J: a pushed send with a flipped absence proof was pooled");
+
+        let req = push(&leg_only);
+        let tx = push_body(&req).expect("the wallet-shaped send reads as a plain pushed send");
+        let first = rt.push_gather(&tx).expect("an unpooled send is gathered");
+        let before = crate::node::send_verdicts_on_this_thread();
+        let d = decide_push(tx, first);
+        assert!(d.decided.as_ref().is_ok_and(|arms| arms.spend && arms.cover), "the off-lock verdict admits the send ({:?})", d.decided);
+        assert_eq!(crate::node::send_verdicts_on_this_thread(), before + 1, "calibration: the off-lock decision is one verdict");
+        assert_eq!(rt.serve_bulk_bytes_decided(&req, turn, budget, d), crate::arti_transport::TX_PUSHED_TAG.to_vec());
+        assert!(taken(&rt, &leg_only.id), "⛔ A-F213J: the decided push was neither pooled nor held");
+        assert_eq!(
+            crate::node::send_verdicts_on_this_thread(),
+            before + 1,
+            "⛔ A-F213J: the push door decided the pushed send AGAIN under the runtime lock"
+        );
+        // an echo of a send pooled in full form is refused by the pool before any verify (a send held in tree form leaves the pool
+        // under its aggregate id, and an echo of its full form is judged as before: the hold's own rule)
+        if rt.node.mempool().contains(&leg_only.id) {
+            assert!(
+                push_body(&req).and_then(|t| rt.push_gather(&t)).is_none(),
+                "⛔ an echo of a pooled send was gathered for an off-lock verify"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod pace_recovery_tests {
@@ -1037,6 +1901,37 @@ mod pace_recovery_tests {
         assert_eq!(pace_after_stall(pace, window - 1, window), None, "⛔ a tip that moved inside the window was overridden");
         assert_eq!(pace_after_stall(1_000, 10 * window, window), None, "⛔ a pace at the share was touched");
         assert_eq!(pace_after_stall(pace, window, 0), None, "⛔ a zero window restored the share");
+    }
+
+    /// ⛔ PACE-COMPOUND: one fast stretch read at seven tips running is ONE multiplicative decrease, not seven; a fresh window (every
+    /// sample stamped after that decrease) may decrease again; the additive increase is never gated. NEGATIVE CONTROL: the same
+    /// readings through `next_pace_milli` alone (the rule before) compound to the 32× cap, as netsim measured (seat, add-btc on
+    /// 31dba3775: 1,472 → 32,000 in seven tips).
+    #[test]
+    fn a_fast_stretch_still_in_the_window_cuts_the_pace_once_not_at_every_tip() {
+        let p = crate::params::ChainParams::default();
+        let want = 1_000_000 / p.target_spacing_ms.max(1);
+        let spacing = p.target_spacing_ms;
+        // a window of 9 chain blocks stamped `spacing × 6 / 10` apart: 1.67× the target, the measured reading
+        let burst = |newest: u64| -> Vec<(u64, u64)> { (0..9u64).map(|i| (newest - i * spacing * 6 / 10, 100 - i)).collect() };
+        let (mut before, mut pace, mut mark) = (1_472u64, 1_472u64, 0u64);
+        for k in 0..7u64 {
+            let s = burst(1_000_000 + k * spacing * 6 / 10);
+            before = next_pace_milli(before, dag_rate_per_ks(&s).expect("a rate"), want, 1_000);
+            (pace, mark) = paced_at_tip(pace, &s, want, 1_000, mark);
+        }
+        assert_eq!(before, PACE_MAX_MILLI, "NEGATIVE CONTROL: the rule before compounded the same stretch to the cap");
+        let once = next_pace_milli(1_472, dag_rate_per_ks(&burst(1_000_000)).expect("a rate"), want, 1_000);
+        assert!(once > 1_472, "CALIBRATION: the reading is over the target's slack");
+        assert_eq!(pace, once, "⛔ the stretch the first cut answered cut the pace again");
+        // a window whose oldest sample was stamped after the cut's tip: a new excess, cut again
+        let fresh: Vec<(u64, u64)> = (0..9u64).map(|i| (mark + 1 + (8 - i) * spacing * 6 / 10, 200 - i)).collect();
+        let (again, mark2) = paced_at_tip(pace, &fresh, want, 1_000, mark);
+        assert!(again > pace && mark2 > mark, "⛔ a fresh window over the target was not cut");
+        // under the target the additive increase applies even inside the cut's window
+        let slow: Vec<(u64, u64)> = (0..9u64).map(|i| (mark - i * spacing * 3, 50 - i)).collect();
+        let (sped, mark3) = paced_at_tip(pace, &slow, want, 1_000, mark);
+        assert!(sped < pace && mark3 == mark, "⛔ the additive increase was gated: {sped} vs {pace}");
     }
 }
 
@@ -1109,8 +2004,81 @@ const OWN_PUSH_MAX: usize = 64;
 /// again through a fresh random node. A pushed body is announced at its receiver's next relay tick and an inventory crosses in
 /// seconds, so a minute only ever runs out on a lost push.
 const OWN_PUSH_AGAIN_MS: u64 = 60_000;
+/// ⭐ SOLSTICE (A-F134's leaf path) — how long an own payment waits for its payer's leaf before it leaves as its full body. A
+/// bounded wait whose expiry does the push (S-WAIT); the leaf's ARRIVAL ends it at once (`own_payer_leaf`), so its length costs a
+/// payment nothing unless its wallet sends no leaf. ⛔ PAYER-LEAF-RIDES (lane o1, 2026-12-01): half the echo window, not the
+/// unloaded leaf time. MEASURED why (Solstice run 17, 44adec43, load 42 on 10 cores): the same leaf prover took 9.6, 14.1 and 19.9 s
+/// on the nodes, so a 10 s wait sent the 348 KB full body before the payer's leaf came (`[tx-origin] pushed … (348593 B)`); the
+/// push target had no proving room, pooled it unheld, and the payment waited 57.7 s in the pool and then had its leaf proved again
+/// by a holder (14.1 s). With the leaf the push is adopted as a ready bundle of one (`adopt_bundle`, a 271 ms root check, no room
+/// needed). cons: an own payment whose wallet never sends a leaf enters the network up to 30 s after its submit (20 s later than
+/// before); a transaction that can carry no leaf (an object, a bond, an asset spend) waits for none (`send_own_tx`).
+const OWN_LEAF_WAIT_MS: u64 = OWN_PUSH_AGAIN_MS / 2;
+
+
 /// Pushed transactions this node has taken, for its log.
 static PUSHES_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// ⭐ A-F213J — a pushed send's verdict taken with the runtime lock released, and the gather it was decided from. Built only by
+/// [`NodeRuntime::decide_push`] (the pure verdict), consumed by the push door under the lock, which admits the send on it only when
+/// a fresh gather has the same inputs. It lives for one ask: nothing accumulates.
+pub struct PushDecided {
+    tx: PqTx,
+    first: crate::node::SendGather,
+    decided: Result<crate::node::SendArms, crate::node::SendRefusal>,
+}
+
+/// ⭐ A-F213J (lane eco, 2026-12-07) — A PLAIN PUSHED SEND THE PUSH DOOR DECIDES WITH THE RUNTIME LOCK RELEASED: kind 26 (never the
+/// leaf form), a body that decodes exactly, an ordinary send (no framed chain object: those are judged by `admissible`), and no
+/// legacy one-step membership carrier (its verify reads a record in this node's window, so it keeps the lock, as at the RPC door).
+/// PURE: the bulk serve's closure calls it before it locks. Anything else is served exactly as before.
+/// MEASURED why (fd17, lap 17f): the push door held the runtime lock 920 ms (node 0) and 2,424 ms (node 1) on one pushed send, every
+/// one of its proofs verified inside the bulk serve's lock while the RPC door (A-F213f) verified the same proofs off it.
+/// THE BORROWED SHAPE is the RPC door's (geth's txpool, Bitcoin Core's script cache): state gathered under the lock
+/// ([`NodeRuntime::push_gather`]), proofs checked with it released ([`decide_push`]), the state read again under it and the send
+/// admitted only on the same inputs (`NodeRuntime::pushed_send_admissible`).
+/// §9.6 (the push door, changed): (1) no PoW on a tx; (2) every proof of the send door, by [`crate::node::SendGather::verdict`] off
+/// the lock, the member gate again under it (its wrappers a memo read, A-F265); (3) value: `admit_tx_shared`'s conservation and
+/// double-spend gates, unchanged, under the lock; (4) the pool's id set and the nullifier set, unchanged; (5) one gather (state
+/// reads) and one verdict per pushed body, an echo or a cheaply refused body none; (6) parity: the same verdict function and the
+/// same admission as the gossip door, and a body the verdict refuses goes to that door whole; (7) a constant per pushed body; (8)
+/// (a): every arm is a proof this node checks; a lying prover's body is refused by the verdict and then by the whole door, as before.
+#[must_use]
+pub fn push_body(req: &[u8]) -> Option<PqTx> {
+    if req.first() != Some(&crate::arti_transport::BULK_REQ_KIND_TX_PUSH) {
+        return None;
+    }
+    let tx = crate::chain_object::decode_exact::<PqTx>(req.get(1..)?)?;
+    (crate::chain_object::unframe(&tx.blob).is_none() && tx.membership_carrier.is_empty()).then_some(tx)
+}
+
+/// A-F213J step 2, the lock RELEASED: the send's verdict from its gather ([`crate::node::SendGather::verdict`], every proof verify
+/// of the send door, PURE). The one constructor of [`PushDecided`].
+#[must_use]
+pub fn decide_push(tx: PqTx, first: crate::node::SendGather) -> PushDecided {
+    let decided = first.verdict(&tx);
+    PushDecided { tx, first, decided }
+}
+
+/// ⛔ A-F213J + A-F213I (lane eco, 2026-12-07) — WHAT AN INBOUND BULK ASK NEEDS COMPUTED BEFORE ITS SERVE TAKES THE RUNTIME LOCK, the
+/// one step the bulk serve's closure (`serve.rs`) runs first: a plain pushed send's decision (A-F213J: [`NodeRuntime::push_gather`]
+/// under one short hold, [`decide_push`] with none), and a DA chunk or rows ask's codeword holder (A-F213I: the record's reals read
+/// under one short hold, [`crate::node::pin_da_holder`] building the holder with none, pinned for this thread until the returned
+/// guard drops). The serve then reads the decision (`serve_bulk_bytes_decided`) and the pinned holder (`da_holder`). Any other ask
+/// gathers nothing and is served exactly as before.
+/// S-WAIT: no wait of its own; each hold is one state read. SCALE: per ask, one gather or one record's reals (≤ the 295,168-byte
+/// blob) and the work the serve did under the lock before, now off it.
+pub fn bulk_ask_off_lock<T: CellTransport>(
+    rt: &std::sync::Mutex<NodeRuntime<T>>,
+    req: &[u8],
+) -> (Option<PushDecided>, Option<crate::node::DaHolderPin>) {
+    if let Some(tx) = push_body(req) {
+        let decided = rt.lock().ok().and_then(|r| r.push_gather(&tx)).map(|first| decide_push(tx, first));
+        return (decided, None);
+    }
+    let blob = rt.lock().ok().and_then(|r| r.node.da_ask_blob(req));
+    (None, blob.and_then(|b| crate::node::pin_da_holder(&b)))
+}
 /// ⭐ DB-444 — inventory ids waiting for a fetch at most (Bitcoin Core's per-peer announcement bound): four whole
 /// inventories; the oldest want leaves first, and a later inventory naming it queues it again.
 const TX_WANT_MAX: usize = 4 * crate::protocol::TX_INV_MAX;
@@ -1136,11 +2104,6 @@ struct BandOffer {
     id: [u8; 32],
     announcers: Vec<Option<u64>>,
 }
-/// ⭐ DB-454 — the band step answer's tag: `BANDSTEP ‖ id(32)` alone is the `notfound`; `‖ len(u32 LE) ‖ BandTransition`
-/// carries it (the tx fetch's frame shape, DB-444).
-const BAND_STEP_TAG: &[u8; 8] = b"BANDSTEP";
-/// ⭐ DB-444 — the tx body answer's tag: `TXBODIES ‖ id(32)` alone is the `notfound`; `‖ len(u32 LE) ‖ PqTx` carries it.
-const TX_BODIES_TAG: &[u8; 8] = b"TXBODIES";
 /// DB-30 (2026-09-18): ONE record-ladder span blob over the BULK lane — `[14][span u64 LE]` →
 /// `LADDRESP` ‖ span ‖ blob (128 KB: `DA_LADDER_SPAN × LADDER_SLOT_BYTES`). Before this the blob rode the
 /// PACED cell lane as a 32-cell page (~0.8 s of the whole lane each); run 41 measured the collapse: a node
@@ -1345,19 +2308,6 @@ fn spawn_pivot_worker(
     crate::budget_clock::OffLockJob::spawn("nf-pivot-warm", now_ms, move || pivot_worker(w, tail, page, span, held))
 }
 
-/// The #29 certified-bundle ask (kind 4).
-const BUNDLE_ASK: [u8; 1] = [4];
-/// ⭐ DB-339 part 5: the VOUCHED-ONLY bundle ask, from a caught-up node that holds no sparse pivot. A server that cannot
-/// vouch for its own root answers it empty (`bundle_ask_refused_unvouched`). A server on an older binary serves it as the
-/// plain ask, because its dispatch arm and `bulk_req_kind_slot` read the first byte only.
-const BUNDLE_ASK_VOUCHED_ONLY: [u8; 2] = [4, 1];
-/// ⭐ THE BUNDLE ASK'S `notfound`: its tag alone. Every refusal of a kind-4 ask (serve window, unvouched, building with no
-/// servable install) answers this, never an empty frame — both transports drop an empty frame before the runtime sees it
-/// (arti `deposit_bulk_page`, netsim's intake), so the asker's in-flight latch never cleared, and DB-166 refreshed it on
-/// every unrelated page. MEASURED (lane b, scratchpad/night/sim-20261023-115408.log): joiner n2's 4th ask was refused at
-/// line 12,764 ("inside the 5000ms serve window — empty frame") and it never asked again — 431 blocks behind, "an ask is
-/// still in flight" for the rest of the run. BORROWED-FROM Bitcoin Core: a `getdata` it cannot serve answers `notfound`.
-const DSYNC_BUNDLE_NOTFOUND: [u8; 9] = *b"DSYNCBNDL";
 
 /// ⭐ DB-339 part 5: does this serve refuse `req` because it cannot vouch for its sparse root? Only the exact vouched-only
 /// shape, and only while `vouched_root` is ZERO (DB-321's "no claim").
@@ -1397,26 +2347,6 @@ const HEAVIER_UNKNOWN_TIP_PATIENCE_MS: u64 = 20_000;
 const PAGE_GRAFT_BUDGET_MS: u128 = 400;
 /// The shell backlog is bounded by one served page's width — never by history.
 const PAGE_SHELL_BACKLOG_MAX: usize = 256;
-/// A live peer behind by up to this many blocks catches up on the block lanes (batch, by id, ladder)
-/// — the bodies are held in the node's LIVE_LANE_DEPTH ring — and never jumps. The certified-bundle
-/// jump is the door for JOINERS and real outages. MEASURED run 63 (2026-09-18): at a 32-block
-/// threshold two live nodes over Tor jumped 17 times between them, the origin skipping 411 blocks
-/// of note payload.
-/// 2026-09-21 (the one-DAG rule): the depth is the MERGE DEPTH now that every whole block above the DAG's
-/// horizon is held on disk (`crate::block_window`) — a peer behind by up to the merge depth is paged block
-/// by block from a store every node keeps, and only a peer below it takes the certified bundle. It was
-/// half of a 512-block RAM ring before, which a restart emptied.
-/// DB-148 (2026-09-22 03:05, live joiner): the depth is FIVE MINUTES of blocks, not the merge depth. Set to the merge
-/// depth (3,600) on 2026-09-21, it made every gap under 30 minutes a page-lane job; measured tonight, pages close a gap
-/// at 1–2.6× production, so the live joiner paged 21,422 → 22,023 in 150 s against a 3,000-block gap the origin widened
-/// at 2 blocks/s — hours of catch-up while serving nothing, and the stall rule read the bursts as "closing". Kaspa's
-/// rule is IBD when materially behind: inside 600 blocks the page lane (DB-142's locator) closes a gap in under a
-/// minute; beyond it the O(1) certified bundle is taken at once. A 20 s restart never sees a gap of 600 (DB-138 stays
-/// closed) and DB-145 keeps a lagging node from building a branch a later jump would discard.
-/// 2026-11-05: the depth is the span whose blocks still carry proofs (`crate::block_window::WHOLE_KEEP`). Below it no peer can
-/// serve a verifiable block, because proofs are what filled every node's disk (about 6.8 GB at 0.87 MB a block), so a peer further
-/// behind takes the bundle, the O(1) sync the chain promises. The jump's old cost, a node skipping note payload, ends with direct cash.
-pub const LIVE_CATCH_UP_DEPTH: u64 = crate::block_window::WHOLE_KEEP;
 
 /// DB-99 (run 102, 2026-09-19): how long the block lanes get to CLOSE a gap inside `LIVE_CATCH_UP_DEPTH`
 /// before the certified jump takes over. MEASURED run 102 (a CPU-starved joiner): 65–200 blocks behind for
@@ -1429,6 +2359,15 @@ pub const LIVE_CATCH_UP_STALL_MS: u64 = 90_000;
 /// bundle is asked (`NodeRuntime::active_sync_ask_verdict`). 30 s: many beacon intervals and several block times, so ordinary relay lag
 /// (a tip held within seconds) never reads as a fork.
 pub const FORK_ASK_MS: u64 = 30_000;
+
+#[derive(Clone, Copy)]
+struct MissingPeerTip {
+    tip: [u8; 32],
+    work: u128,
+    link: Option<u64>,
+    last_ms: u64,
+}
+
 /// The daemon's maintenance pass period (serve.rs auto-peer loop sleep) and the anti-eclipse certified pull's share of
 /// it (every 6th pass = 30 s) — [`NodeRuntime::maintenance_tick_at`].
 pub const MAINTENANCE_PASS_MS: u64 = 5_000;
@@ -1548,34 +2487,11 @@ pub fn live_catch_up_stalled(samples: &[(u64, u64)], now_ms: u64, gap_now: u64) 
         _ => false,
     }
 }
-/// ⭐ link 84 — THE BAND RELAY'S REACH, judged against a served bundle: does the bundle's band wait more fold steps past this
-/// node's (`served` vs `ours`, each a `band_next_ordinal`) than any honest door's journal serves below its pointer (`reach`,
-/// `BandDoor::journal_reach`)? Then the block lanes can bring this node every block and still no peer can relay the band
-/// steps between: it proves each one ALONE while the mesh moves on — an O(history) catch-up wearing a live lane. MEASURED
-/// (night/link83-real.txt): such a joiner verified 0 relayed steps and proved 396 itself in 2,200 simulated s, 74 fold
-/// steps behind the mesh the whole time. BORROWED-FROM Kaspa's pruning-point sync: a node whose next needed data lies
-/// below every peer's pruning point syncs from the pruning point, since no peer can serve what it pruned. Ordinals count
-/// idle steps too (no proof, no journal slot), so a gap past the reach only MAY strand the node — one inside it never does.
-/// Pure; pinned directly.
-/// cons: a joined node whose band trails by more than the reach in ordinals but by fewer band-moving steps takes one
-/// certified adopt (≈ 1.45 MB, the measured real-lane bundle) where the relay could have served it.
-pub(crate) fn band_past_journal_reach(ours: u64, served: u64, reach: usize) -> bool {
-    served.saturating_sub(ours) > reach as u64
-}
 
 /// DB-38: an orphan expiry counts as a fork signal for this long after it happened.
 const ORPHAN_EXPIRY_FRESH_MS: u64 = 60_000;
 /// DB-40: how long held shells are given to the body lane before a certified bundle is polled for them.
 const SHELL_BODY_PATIENCE_MS: u64 = 60_000;
-/// Blocks per batch page — at the 34 KB block this is ~550 KB, a few seconds on a Tor circuit, and it
-/// covers a second or two of two producers' output per round trip. A page never exceeds the bulk frame.
-// DB-65c: a page is one Tor round trip. ⛔ DB-308: since DB-165 a whole block is ~29 KB framed, so 26 of 32 fit inside
-// BLOCK_BATCH_BYTES_MAX, not all 32 — the serve cuts the rest at its byte rule and the asker keeps them wanted
-// (`getdata_named`), so the cut costs no round trip.
-// ⛔ A-F94 (2026-11-17): THAT FIGURE IS STALE — blocks are ~390-445 KB today (chain_timing::RELAY_BLOCK_BYTES 390,544; netsim
-// "serving 1 of 32 named whole block(s) (444,871 byte(s))"), so a page carries ONE body; the catch-up rate comes from the by-id
-// window beside the page (`catch_up_by_id_beside_the_page`), not from the page.
-const BLOCK_BATCH_MAX: usize = 32;
 /// ⭐ A-F67 — the own blocks a node must have made before it counts the producers by its share of blocks
 /// (`NodeRuntime::measure_fair_share`): four, so one block more or less moves the count by at most a quarter. f(fixed constants).
 const OWN_SHARE_MIN: usize = 4;
@@ -1589,6 +2505,133 @@ const OWN_SHARE_KEEP: usize = 256;
 pub(crate) const BATCH_PAGE_OUTSTANDING_MS: u64 = 45_000; // DB-68b: a 672 KB page on a ~56 KB/s lane is 12 s alone; 20 s re-asked mid-flight
 const BATCH_FLOWING_REARM_MS: u64 = 500; // DB-101: a flowing lane re-asks as soon as its page landed (one page outstanding still)
 pub(crate) const BLOCK_BATCH_BYTES_MAX: usize = 768 * 1024;
+
+// A full payment part alone is 36,896 bytes before its sidecars. For the paced
+// transport, keep its normal batch target and
+// allow at most one part of extra note bytes for a single indivisible row.
+const CELL_PAGE_BYTES: usize = 36_000;
+const CELL_SINGLE_RECORD_BYTES: usize =
+    CELL_PAGE_BYTES + crate::block::PART_PAYMENTS * crate::cover::PQ_NOTE_BYTES;
+
+#[derive(Clone, Copy)]
+enum NotesPageBudget {
+    PacedCells,
+    Strict(usize),
+}
+
+impl NotesPageBudget {
+    fn batch_bytes(self) -> usize {
+        match self {
+            Self::PacedCells => CELL_PAGE_BYTES,
+            Self::Strict(budget) => budget,
+        }
+    }
+}
+/// A-F77. The parent count is a breadth. After an adopt, keep
+/// catching up through the ordinary fold depth and always inside
+/// the finality depth. Established producers keep their relay slot.
+/// This reads the existing latch only. No timer or chain rule changes.
+fn catch_up_margin(width: u64, fold_depth: u64, joining: bool) -> u64 {
+    let width = width.max(1);
+    if joining {
+        width.min(fold_depth.max(1)).min(crate::node::FINAL_BLUE_DEPTH.saturating_sub(1))
+    } else {
+        width
+    }
+}
+
+/// A-F94. A page is limited by bytes. Reserve the leading names
+/// actually carried last round for the page, including bodies already
+/// in verification. DB-308 still requeues every unserved tail.
+fn carried_prefix(named: &[[u8; 32]], carried: &std::collections::HashSet<[u8; 32]>) -> usize {
+    named.iter().take_while(|id| carried.contains(*id)).count().clamp(1, BLOCK_BATCH_MAX)
+}
+
+/// Only old requests outside the adopted suffix are stale. Verified
+/// suffix headers descend from the new anchor. Their bodies must
+/// still pass the normal verifier and wait for every missing parent.
+fn stale_join_requests(
+    requests: impl Iterator<Item = [u8; 32]>, suffix: &[[u8; 32]],
+) -> std::collections::HashSet<[u8; 32]> {
+    let live: std::collections::HashSet<_> = suffix.iter().copied().collect();
+    requests.filter(|id| !live.contains(id)).collect()
+}
+
+#[test]
+fn catch_up_outlasts_a_gap_that_can_already_have_finalized() {
+    assert_eq!(catch_up_margin(32, 4, true), 4);
+    assert!(catch_up_margin(32, 64, true) < crate::node::FINAL_BLUE_DEPTH);
+    assert_eq!(catch_up_margin(32, 4, false), 32);
+    assert_eq!(catch_up_margin(1, 4, true), 1);
+}
+
+#[test]
+fn a_two_body_page_leaves_the_third_name_for_the_parallel_window() {
+    let ids = [[1; 32], [2; 32], [3; 32]];
+    let mut got = std::collections::HashSet::from([ids[0], ids[1]]);
+    assert_eq!(&ids[carried_prefix(&ids, &got)..], &[ids[2]]);
+    got.remove(&ids[0]);
+    assert_eq!(carried_prefix(&ids, &got), 1);
+    assert_eq!(carried_prefix(&ids, &Default::default()), 1);
+}
+
+#[test]
+fn a_late_child_above_the_adopted_anchor_is_not_pre_anchor_history() {
+    let stale = stale_join_requests([[7; 32], [105; 32], [104; 32]].into_iter(), &[[104; 32], [105; 32]]);
+    assert_eq!(stale, std::collections::HashSet::from([[7; 32]]));
+}
+
+/// A-F94. Bitcoin headers-first download: schedule whole bodies from
+/// the verified suffix, in its parent-first order. A later inventory
+/// still repairs a miss. A restart drops this queue, a new fork clears
+/// it at DB-282 and a forward jump keeps the remaining useful names.
+/// No body, score or finality is installed by a download hint.
+fn prioritize_join_bodies(
+    queue: &mut std::collections::VecDeque<[u8; 32]>,
+    suffix: Vec<[u8; 32]>,
+) {
+    if suffix.is_empty() { return; }
+    let mut seen = std::collections::HashSet::new();
+    *queue = suffix.into_iter().chain(queue.iter().copied())
+        .filter(|id| seen.insert(*id)).take(BLOCK_INV_MAX).collect();
+}
+
+#[test]
+fn a_served_join_suffix_queues_missing_parents_before_a_later_voucher() {
+    let root = crate::block::genesis_header();
+    let mut a = root.clone();
+    a.parents = vec![root.id()];
+    let mut b = root.clone();
+    b.parents = vec![a.id()];
+    let mut c = root.clone();
+    c.parents = vec![b.id()];
+    let suffix = crate::join_proof::serving_suffix(
+        root.id().as_bytes(), &[], root.id().as_bytes(),
+        [(&c, 3, true), (&b, 2, false), (&a, 1, false)].into_iter(),
+    );
+    let mut queue = std::collections::VecDeque::from([c.id().0]);
+    prioritize_join_bodies(&mut queue, suffix.iter().map(|h| h.id().0).collect());
+    assert_eq!(queue, [a.id().0, b.id().0, c.id().0]);
+}
+
+#[test]
+fn verified_join_downloads_start_at_the_first_missing_ancestor() {
+    let mut queue = std::collections::VecDeque::from([[100; 32], [82; 32], [129; 32]]);
+    prioritize_join_bodies(&mut queue, vec![[81; 32], [82; 32], [82; 32], [83; 32]]);
+    assert_eq!(queue, [[81; 32], [82; 32], [83; 32], [100; 32], [129; 32]]);
+    let unchanged = queue.clone();
+    prioritize_join_bodies(&mut queue, Vec::new());
+    assert_eq!(queue, unchanged);
+    let mut full = (0..BLOCK_INV_MAX).map(|i| {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        id
+    }).collect();
+    prioritize_join_bodies(&mut full, vec![[255; 32]]);
+    assert_eq!(full.len(), BLOCK_INV_MAX);
+    assert_eq!(full.front(), Some(&[255; 32]));
+}
+
 /// ⭐ Catch-up across the lanes (2026-11-07; A-F94 2026-11-17): whole bodies a node behind pulls by id at once, each split across
 /// every bulk lane — the by-id slot's cap in parts over the parts per block (8 / 4 = 2).
 const CATCHUP_BY_ID: usize = crate::arti_transport::BULK_BY_ID_INFLIGHT / crate::block_part::PARTS;
@@ -1619,21 +2662,25 @@ struct PageIntake {
 }
 
 pub(crate) fn batch_page_frame(hint: &crate::hash::Hash32, blocks: &[crate::block::Block]) -> (Vec<u8>, usize) {
-    let mut out = Vec::with_capacity(9 + 32 + blocks.len() * (4 + 40 * 1024));
+    encoded_batch_page_frame(hint, blocks.iter().map(crate::block::gossip_encode), blocks.len() * 40 * 1024)
+}
+
+fn encoded_batch_page_frame(
+    hint: &crate::hash::Hash32,
+    blocks: impl ExactSizeIterator<Item = Vec<u8>>,
+    payload_bytes: usize,
+) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(9 + 32 + blocks.len() * 4 + payload_bytes);
     out.extend_from_slice(b"BLOCKBTCH");
     out.extend_from_slice(hint.as_bytes());
     let mut n = 0usize;
-    for b in blocks {
-        let bytes = crate::block::gossip_encode(b); // §22: a page frame is the envelope (wire form ‖ cover key)
+    for bytes in blocks { // §22: a page frame is the envelope (wire form ‖ cover key)
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&bytes);
         n += 1;
     }
     (out, n)
 }
-/// DB-275: ids per inventory — 32 GETDATA pages' worth (32 KB of ids), so a catch-up costs one extra round trip per
-/// 1,024 lacking blocks. Derived from the page size, not tuned.
-const BLOCK_INV_MAX: usize = BLOCK_BATCH_MAX * 32;
 
 /// ⭐ DB-446 — a follow page's INVENTORY TAIL, after its bodies: `0u32 ‖ count u16 LE ‖ count × id`. The zero length is
 /// the terminator every body walk already stops at (`intake_page_bodies`, the simulator census), so the tail is additive
@@ -1649,31 +2696,6 @@ pub(crate) fn push_follow_inventory(out: &mut Vec<u8>, ids: &[crate::block::Bloc
     }
 }
 
-/// ⭐ DB-446 — THE ONE PARSER of a follow page's inventory tail (the follower's intake, arti's GETDATA-host affinity and the
-/// simulator's routing all read it, §9.5). `body` is the page after its 9-byte `BLOCKFOLW` tag (the 32-byte hint first).
-/// Walks the body entries by their lengths (nothing is decoded); returns the ids when a well-formed tail follows them —
-/// count in 1..=BLOCK_INV_MAX and exactly 2 + 32 × count bytes after the terminator — else `None` (a malformed tail is
-/// ignored whole, never truncated into a guess).
-pub(crate) fn follow_page_inventory(body: &[u8]) -> Option<&[u8]> {
-    let mut off = 32usize;
-    while off + 4 <= body.len() {
-        let len = u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]) as usize;
-        off += 4;
-        if len == 0 {
-            if off + 2 > body.len() {
-                return None;
-            }
-            let count = u16::from_le_bytes([body[off], body[off + 1]]) as usize;
-            let ids = &body[off + 2..];
-            return (count > 0 && count <= BLOCK_INV_MAX && ids.len() == 32 * count).then_some(ids);
-        }
-        if len > crate::arti_transport::BULK_FRAME_MAX || off + len > body.len() {
-            return None; // a truncated body: no tail can be found past it
-        }
-        off += len;
-    }
-    None
-}
 /// Ids a batch ask names as ALREADY HELD — bodies recently handed to the verifier, and bodies a peer
 /// re-served that this node already held WHOLE. ⛔ NEVER parked (orphan) ids: see `Node::batch_have_ids`
 /// (DB-177) — the serve side EXCLUDES named ids from its candidate set, so naming an orphan deletes the
@@ -1744,78 +2766,19 @@ struct ParkedPage {
     /// ⭐ DB-433 — the by-record-id ask this page answers ([`record_ask_tag`] of the ask's bytes, echoed in the answer's
     /// header); 0 = no tag (a range page, or a peer that predates DB-433). Its completion ends that ask.
     ask_tag: u64,
+    /// ⛔ A-F213I — the off-lock job computing the DA roots the header-root arm will read for this page's unplaced entries
+    /// (`node::warm_fetched_record_root`, spawned by `NodeRuntime::on_notes_resp`). The verify loop waits for its result, its
+    /// loss or `RECORD_ROOT_WARM_EXPIRY_MS`; `None` when no entry needs a root, and once the wait has ended.
+    root_warm: Option<crate::budget_clock::OffLockJob<()>>,
 }
 
-/// ⭐ DB-433 — THE TAG OF ONE BY-RECORD-ID ASK (kind 2): the first eight bytes of blake3 over the ask's exact bytes, never 0.
-/// The serve echoes it in the answer header's second word (`[0][tag][covered_upto = 0][peer tip]`), so the asker can tell
-/// the answer to ITS outstanding ask from any other page — including an answer that names nothing (the peer holds none of
-/// the ids) and one the drain had to shed. BORROWED-FROM Bitcoin's `getdata` → `block` | `notfound`: every ask ends in an
-/// answer the asker sees. DIGITAL-CASH-PRIVACY-REVIEWED: a hash of the asker's own request, returned only to the asker
-/// inside its own onion stream — it names no record, note, amount, key or owner the asker did not already send.
-/// DB-434: kind 1 (a held block's record by its block id) carries the same tag, echoed by `serve_notes_by_id_bytes`.
-pub(crate) fn record_ask_tag(req: &[u8]) -> u64 {
-    u64::from_le_bytes(blake3::hash(req).as_bytes()[..8].try_into().unwrap_or([0u8; 8])).max(1)
-}
 
 /// ⭐ DB-434 — `NodeRuntime::record_ask_out`'s slot for the by-BLOCK-id ask (kind 1).
 pub(crate) const BY_BLOCK_ID: usize = 0;
 /// ⭐ DB-433 — `NodeRuntime::record_ask_out`'s slot for the by-RECORD-id ask (kind 2).
 pub(crate) const BY_RECORD_ID: usize = 1;
 
-/// ⭐ DB-433 — the by-record-id ask a received page answers: its header's second word, read only on a record page
-/// (`covered_upto == 0`, the by-id lane's mark). 0 = none.
-fn answered_record_ask(page: &[u8]) -> u64 {
-    if page.len() < 32 || page[16..24] != [0u8; 8] {
-        return 0;
-    }
-    u64::from_le_bytes(page[8..16].try_into().unwrap_or([0u8; 8]))
-}
 
-/// ⭐ link 64 — THE ANSWER THAT CARRIES NOTHING FOR ITS ASK, in the protocol's own words: an empty frame (`page` None), or
-/// the by-id record lanes' `notfound` — a kind-1 (DB-434) or kind-2 (DB-433) answer that is its tagged header alone. The
-/// transport marks that host TRIED for the ask either way (DB-348), so the same ask's next pick moves to the next
-/// candidate. BORROWED-FROM Bitcoin Core's `TxRequestTracker`: a NOTFOUND moves the request to the next peer.
-/// MEASURED why (link 64, netsim at n = 8 on arti's own host choice): DB-433 made a non-holder answer with the 32-byte
-/// header instead of an empty frame, so DB-348 never saw an empty answer and `pick_bulk_host` (a hash of the ask's leading
-/// bytes) sent every re-ask to the same host — node 0's fold waited 4,275 passes on a record six of its seven peers held,
-/// and 18 of 72 funded notes never became spendable.
-pub(crate) fn bulk_answer_carries_nothing(req: &[u8], page: Option<&[u8]>) -> bool {
-    let Some(page) = page else { return true };
-    // DB-444: a tx fetch's `notfound` is its tag and the asked id alone
-    if crate::arti_transport::is_tx_fetch_ask(req) {
-        return page.len() == 8 + 32 && &page[..8] == TX_BODIES_TAG && page[8..] == req[2..];
-    }
-    // §14: a bundle take's and a member ask's `notfound` are their tag and the asked id (and index) alone
-    if crate::arti_transport::is_bundle_take_ask(req) {
-        return page.len() == 8 + 32 && &page[..8] == crate::arti_transport::BUNDLE_HEAD_TAG && page[8..] == req[1..];
-    }
-    if crate::arti_transport::is_bundle_member_ask(req) {
-        return page.len() == 8 + 34 && &page[..8] == crate::arti_transport::BUNDLE_MEMBER_TAG && page[8..] == req[1..];
-    }
-    // A-F114 U2: a canonical window pull's `notfound` is its tag alone
-    if crate::canon_chain::parse_canon_page_ask(req).is_some() {
-        return page.len() == 8 && &page[..8] == crate::canon_chain::CANON_PAGE_TAG;
-    }
-    // DB-454: a band step pull's `notfound` is its tag and the asked id alone
-    if crate::arti_transport::is_band_step_ask(req) {
-        return page.len() == 8 + 32 && &page[..8] == BAND_STEP_TAG && page[8..] == req[1..];
-    }
-    // SPEED: a sealed body pull's `notfound` is its tag and the asked id alone
-    if crate::sealed_body::is_ask(req) {
-        return crate::sealed_body::is_notfound(req, page);
-    }
-    // R4: a block part's `notfound` is its tag, the asked id and the part alone
-    if let Some((_, _, compact)) = crate::block_part::parse_ask_any(req) {
-        let tag = if compact { crate::block_part::BLOCK_PART_COMPACT_TAG } else { crate::block_part::BLOCK_PART_TAG };
-        return page.len() == 8 + 33 && &page[..8] == tag && page[8..] == req[1..];
-    }
-    // a bundle ask's `notfound` is its tag alone
-    if req == BUNDLE_ASK || req == BUNDLE_ASK_VOUCHED_ONLY {
-        return page == DSYNC_BUNDLE_NOTFOUND;
-    }
-    let by_id_record_ask = req.len() != 12 && matches!(req.first(), Some(1u8) | Some(2u8)); // 12 bytes: the legacy range form
-    by_id_record_ask && page.len() == 32 && answered_record_ask(page) == record_ask_tag(req)
-}
 
 /// ⛔ DB-301 — where a parked page's tail stands. The apply and the byte drop resume across ticks exactly like the
 /// verify loop above them: same entries, same order, same calls. The clocks sum the lock time over every tick.
@@ -1833,14 +2796,14 @@ struct PageTail {
 impl ParkedPage {
     /// A freshly parked page: nothing verified yet. The ONE constructor the page door uses.
     fn new(entries: Vec<crate::protocol::LedgerRecord>, fresh: Vec<bool>, covered_upto: u64) -> Self {
-        ParkedPage { entries, fresh, idx: 0, verified: 0, refused: [0; crate::node::FetchRefusal::ALL.len()], covered_upto, tail: None, ask_tag: 0 }
+        ParkedPage { entries, fresh, idx: 0, verified: 0, refused: [0; crate::node::FetchRefusal::ALL.len()], covered_upto, tail: None, ask_tag: 0, root_warm: None }
     }
 
     /// A page whose verify loop has already walked every entry, so the next pump call starts its TAIL (DB-301 pin).
     #[cfg(test)]
     fn verified_for_test(entries: Vec<crate::protocol::LedgerRecord>, fresh: Vec<bool>, covered_upto: u64) -> Self {
         let n = entries.len();
-        ParkedPage { entries, fresh, idx: n, verified: 0, refused: [0; crate::node::FetchRefusal::ALL.len()], covered_upto, tail: None, ask_tag: 0 }
+        ParkedPage { entries, fresh, idx: n, verified: 0, refused: [0; crate::node::FetchRefusal::ALL.len()], covered_upto, tail: None, ask_tag: 0, root_warm: None }
     }
 }
 
@@ -1877,13 +2840,95 @@ pub enum RelaySource {
     Onion(std::sync::Arc<std::sync::Mutex<RelayFetch>>),
     /// The simulator's relays: the body relay `i` serves at the simulated `now_ms`, read by the same parser.
     #[cfg(test)]
-    Sim(fn(usize, u64) -> Option<Vec<u8>>),
+    Sim(fn(usize, u64) -> Option<Vec<u8>>, fn(crate::price_relay::Network) -> Option<Vec<u8>>),
 }
 
 /// ⭐ A-F19 — the opening-share lane's relay-once set: the newest messages seen (each a few hundred bytes on the wire).
 const OPENING_SHARE_SEEN_MAX: usize = 256;
+/// ⭐⭐ FIN-ASK-PREP — how many next-spend shards a wallet may name for prepared lock streams (two notes' committees). A bound on
+/// prepared CIRCUITS, never on a check: an ask outside them dials a fresh circuit as before.
+pub const LOCK_PREP_SHARDS: usize = 2;
+/// ⭐⭐ FIN-ASK-HUB — how long a payment waits on its hub before it asks the members directly: one MEASURED Tor round trip's p90
+/// (measured-logs/tor_small_rtt-20261125.log: 1,990 ms). A bound on waiting for ONE node, never on a check.
+pub const HUB_FALLBACK_MS: u64 = 2_000;
+/// The hub rings' bound (statements forwarded, own asks made). O1-FOOTPRINT-REVIEWED: bounded by protocol constant (4,096 entries).
+pub const HUB_FORWARDED_MAX: usize = 4_096;
+
+/// ⭐ A-F224 — THE TWIN'S CUSTODY LANES: a second set of every vault-specific lane, its relay rings and its proving jobs, for
+/// the twin this custodian serves (`Node::twin_here`). They run ONLY inside [`NodeRuntime::as_twin`], which exchanges them
+/// with the runtime's own, enters the twin's context on the node (`Node::enter_vault`) and names the lanes' files for the twin
+/// (`persist::with_lane_vault`) — so each lane runs its own code, unchanged, against the twin's book, files and openings.
+/// The Monero lanes are here so the other lanes' reads of them find no wallet; they are never ticked inside the twin (a
+/// wallet-rpc keeps one wallet open, so a twin holds no Monero key and its parent's quorum keeps Monero custody; the twin's
+/// own Monero custody is the open feature `bridge:xmr-twin-custody`, `docs/FOUNDER-FREE-VAULT-DEEP-AUDIT-20261206.md`).
+/// SAFE AT SCALE: one more set per custodian of a vault with a heavy member, never per bonded node; dropped when the twin is
+/// no longer served. O1-FOOTPRINT-REVIEWED: every field has the bound of the runtime field it mirrors.
+#[allow(clippy::type_complexity)]
+pub struct TwinLanes {
+    vault: u32,
+    payout_lane: crate::btc_payout::PayoutLane,
+    xmr_custody: crate::xmr_custody::CustodyLane,
+    xmr_payout: crate::xmr_payout::XmrPayoutLane,
+    eth_payout: crate::eth_payout::EthPayoutLane,
+    frost_lane: crate::frost_lane::FrostLane,
+    sol_payout: crate::sol_payout::SolPayoutLane,
+    zec_payout: crate::zec_payout::ZecPayoutLane,
+    xmr_sweep: crate::xmr_sweep::SweepLane,
+    opening_share_seen: std::collections::VecDeque<[u8; 32]>,
+    opening_share_asked: std::collections::HashMap<(u8, u32), u64>,
+    opening_share_gave: std::collections::HashMap<([u8; 32], u8, u32), u64>,
+    coin_share_seen: std::collections::VecDeque<[u8; 32]>,
+    share_bound: crate::node::opening_share::ShareRelayBound,
+    vault_key_framed: Option<([u8; 32], u64)>,
+    reserve_cost_job: Option<(
+        crate::reserve_cost_tx::ReserveCostHeader,
+        Vec<crate::psm::MintAttestor>,
+        crate::budget_clock::OffLockJob<Option<(crate::spend_frontier::Digest4, Vec<u8>, Vec<u8>)>>,
+    )>,
+    reserve_cost_framed: Option<(crate::reserve_cost_tx::ReserveCostHeader, u64)>,
+    rebalance_job: Option<(Vec<crate::psm::MintAttestor>, crate::budget_clock::OffLockJob<Option<crate::vault_rebalance_tx::VaultRebalance>>)>,
+    rebalance_framed: Option<(crate::vault_rebalance_tx::VaultRebalanceHeader, u64)>,
+    cover_job: Option<crate::budget_clock::OffLockJob<Option<crate::vault_cover_tx::VaultCover>>>,
+    cover_framed: Option<(u32, u64, u64)>,
+}
+
+impl TwinLanes {
+    /// The twin's lanes as a restarted process finds them: each lane loads its own files, named for the twin (the caller runs
+    /// this inside `persist::with_lane_vault(vault, …)`).
+    fn new(vault: u32) -> Self {
+        TwinLanes {
+            vault,
+            payout_lane: crate::btc_payout::PayoutLane::new(),
+            xmr_custody: crate::xmr_custody::CustodyLane::new(),
+            xmr_payout: crate::xmr_payout::XmrPayoutLane::new(),
+            eth_payout: crate::eth_payout::EthPayoutLane::new(),
+            frost_lane: crate::frost_lane::FrostLane::new(),
+            sol_payout: crate::sol_payout::SolPayoutLane::new(),
+            zec_payout: crate::zec_payout::ZecPayoutLane::new(),
+            xmr_sweep: crate::xmr_sweep::SweepLane::new(),
+            opening_share_seen: std::collections::VecDeque::new(),
+            opening_share_asked: std::collections::HashMap::new(),
+            opening_share_gave: std::collections::HashMap::new(),
+            coin_share_seen: std::collections::VecDeque::new(),
+            share_bound: crate::node::opening_share::ShareRelayBound::default(),
+            vault_key_framed: None,
+            reserve_cost_job: None,
+            reserve_cost_framed: None,
+            rebalance_job: None,
+            rebalance_framed: None,
+            cover_job: None,
+            cover_framed: None,
+        }
+    }
+}
+
 
 pub struct NodeRuntime<T: CellTransport> {
+    // Only the wallet simulation opts in, for the lifetime of one journey.
+    #[cfg(all(test, feature = "pins-harness"))]
+    pub(crate) payment_conversions: Option<crate::harness::ui_layer2::PaymentConversions>,
+    /// One bounded public view per runtime, shared with its own RPC listeners.
+    pub(crate) live_rpc: std::sync::Arc<crate::rpc_http::LiveRpc>,
     /// TRUE when an EXTERNAL producer loop owns block production (the daemon's serve loop drives
     /// the off-lock begin_produce → mine → finish_produce trio). The tick then never produces
     /// inline and never claims spacing slots — MEASURED 2026-08-22: with both paths active each
@@ -1987,6 +3032,9 @@ pub struct NodeRuntime<T: CellTransport> {
     pace_tip: Option<crate::block::BlockId>,
     /// ⛔ PACE-RUNAWAY — when this node's selected tip last changed (ms; 0: never), read by `repace_on_stall`. CACHE-ONLY.
     pace_tip_ms: u64,
+    /// ⛔ PACE-COMPOUND — the header stamp of the tip at which the pace last took a multiplicative decrease (0: never), so the next
+    /// one waits until the window holds only blocks made after it (`paced_at_tip`). CACHE-ONLY: this node's own production timer.
+    pace_decrease_ts: u64,
     /// ⛔⛔⛔ STALL-FLOOR — the selected tip the liveness floor last saw and when it changed: the floor's OWN clock, moved only by a
     /// real tip change (never by the pace's resets or a behind-peers read). CACHE-ONLY.
     floor_tip: Option<crate::block::BlockId>,
@@ -1999,9 +3047,16 @@ pub struct NodeRuntime<T: CellTransport> {
     /// STALE-ADOPT-SOLO BY WORK — the most work a same-network peer has announced; `peer_score_moved_ms` moves only when it rises.
     /// CACHE-ONLY: a scalar.
     best_peer_blue_work: u128,
-    /// ⛔⛔⛔ FORK-ASK — when a run of beacons naming a heavier tip this DAG does not hold began (ms; 0: no run). Reset by any beacon whose
-    /// tip this DAG holds. A run of `FORK_ASK_MS` opens the certified-bundle ask whatever the height gap (`active_sync_ask_verdict`).
-    /// CACHE-ONLY: a scalar.
+    /// Score from the same beacon as the latest work increase, never the all-time maximum score.
+    best_work_score: u64,
+    // A previously corroborated announcer gets one directed bundle pull.
+    // Subsequent requests rotate until a certified state really advances us.
+    best_work_link: Option<u64>,
+    bundle_probe_used: bool,
+    /// One unresolved same-network announcement. A different peer on our own
+    /// branch cannot clear this clock. Hints authorize only a throttled fetch.
+    /// The ordinary bundle verifier and work comparison still decide adoption.
+    missing_peer_tip: Option<MissingPeerTip>,
     peer_fork_since_ms: u64,
     /// FORK-VS-BEHIND — the gap to the best announced score when the current FORK-ASK run began. CACHE-ONLY: a scalar.
     peer_fork_gap0: u64,
@@ -2011,11 +3066,13 @@ pub struct NodeRuntime<T: CellTransport> {
     /// ⛔⛔⛔ BEHIND-EXPIRY-SOLO — when the behind deferral's window ran out while a peer's chain was advancing and the node began
     /// asking a certified bundle instead of producing (ms; 0: not holding). Bounds that hold to LIVE_CATCH_UP_STALL_MS. CACHE-ONLY.
     behind_reanchor_since_ms: u64,
-    /// ⭐ A-F77 (lane af57, 2026-11-16): `Node::dsync_adopts` when this runtime last looked, and whether this node is JOINING —
-    /// set by a new certified #29 adopt, cleared for good the first time its tip comes within one DAG width of its best peer
-    /// (BORROWED: Bitcoin Core's IsInitialBlockDownload latch, which once false never turns true again on its own). Two scalars.
+    /// A-F77. Bitcoin Core's initial download latch, with two milestones
+    /// per adoption. A fork may be probed within one width. Production
+    /// catches up to fold depth. Only another adopt can reset either bit.
+    /// A restart starts both clear, as it restarts the adoption counter.
     seen_dsync_adopts: u64,
     joining: bool,
+    join_catchup: bool,
     /// A-F75: by-id fetches whose whole body joined and matched its id, not yet through the verify door:
     /// (id, asked_ms, joined_ms). Bounded by `BLOCK_PULL_RING`. CACHE-ONLY: this node's own fetch clock.
     fetch_joined: std::collections::VecDeque<([u8; 32], u64, u64)>,
@@ -2026,9 +3083,10 @@ pub struct NodeRuntime<T: CellTransport> {
     /// DB-412: the memoryless gap drawn at the last production attempt (`schedule_next_production`); 0 until the first, so
     /// a fresh node produces at once. A scalar.
     next_produce_gap_ms: u64,
-    /// A-F110: when this node's grind began (its first production attempt; 0 = not yet) — the start of its slow start
-    /// ([`Self::grind_duty_milli`]). A scalar.
-    grind_start_ms: u64,
+    /// One local deadline independent of tip-driven pace updates. Reorgs
+    /// never multiply it, and a fresh runtime has no previous hash to pace.
+    winner_ready_ms: u64,
+    grind_start: GrindStart,
     /// DB-412: production attempts drawn so far — the draw counter keyed into `Node::production_gap_uniform`. A scalar.
     produce_draws: u64,
     /// ⭐ A-F67: the producers the DAG showed at the last measure ([`dag_seen_producers`]) — the cap on the fair-share count;
@@ -2092,15 +3150,22 @@ pub struct NodeRuntime<T: CellTransport> {
     last_range_req_ms: u64,
     /// Tip-follow throttle: last time the newest-page pull fired (see the beacon handler).
     tip_follow_last_ms: u64,
-    /// Last spend-fold heal by-id ask (ms). The heal used to re-ask its WHOLE id set EVERY tick —
-    /// measured 2026-08-21 at ~110 ids/tick, saturating the peer's serve lock 3-4.5s per answer while
-    /// the set only grew. Same 2s cadence as `tip_follow_last_ms`; the answer drains entries, so a
-    /// paced ask converges where the storm could not.
-    heal_req_last_ms: u64,
+    /// O1-FOOTPRINT-REVIEWED: at most ASK_RING public block ids and request times.
+    /// New gaps can use the idle lane. Only a repeat waits out the two second
+    /// retry interval. This cache never decides that a record is present. A
+    /// restart forgets timers, and the node still derives its missing set.
+    block_record_asks: crate::record_ask_ledger::AskLedger<Hash32>,
+    // O1-FOOTPRINT-REVIEWED: one public block id for round-robin service.
+    // Restart forgets ordering only. The node still derives every debt.
+    payload_after: Option<Hash32>,
+    // Two scalar hints for folded bodies. Never persisted or used by consensus.
+    pair_recovery: (Option<u64>, Option<u64>),
     /// ⭐ DB-290 (A'') — the in-flight PIVOT WARM of this node's copath source (see `PivotSlot`). `None` while the node
     /// holds a view, or before the first tick of a warm. Sequential by construction: one job, one worker at a time.
-    /// O1-FOOTPRINT-REVIEWED: one scratch tree, the same O(spent) the view it becomes already holds, bounded by
-    /// NF_WARM_STREAM_MAX_TAGS; dropped the moment it installs, its pivot moves, or the pivot expires.
+    /// O1-FOOTPRINT-REVIEWED: ZERO in every production node: `params::CANON_LIVE` is a constant, and under it
+    /// `drive_nf_pivot_job` sets this `None` at every tick before a warm can start (A-F114 U1). Only a test thread that
+    /// turns the switch off runs a warm; there it is one scratch tree, bounded by NF_WARM_STREAM_MAX_TAGS, dropped the
+    /// moment it installs, its pivot moves, or the pivot expires.
     nf_pivot: Option<PivotSlot>,
     /// Last C1 block-lane (7u8) by-id BLOCK ask (ms). Same 2s cadence as the heal ask above; the
     /// want drains when the block LANDS (`wanted_block_ids` frees the slot), so a paced ask
@@ -2112,6 +3177,8 @@ pub struct NodeRuntime<T: CellTransport> {
     last_block_ask_digest: [u8; 32],
     /// Edge-trigger latch for the adopt-gap probe: last (applied, peer_top) printed.
     last_adopt_gap_state: (u64, u64),
+    /// ⛔ A-F163: the missing-record scan's place in the DAG's receive index (`Node::blocks_missing_ledger_records`). One u64.
+    missing_record_cursor: u64,
     /// Last periodic name-directory push (see the anti-entropy block: rise-only was measured insufficient).
     last_name_sync_ms: u64,
     /// G2c — when this node last answered a differing `ClueDigest` with a re-push (None = never); one re-push per
@@ -2141,6 +3208,20 @@ pub struct NodeRuntime<T: CellTransport> {
     last_band_ask_ms: u64,
     /// ⭐ A-F114 U2 — when this node last asked for a run of the canonical window it is pulling (one ask in flight a round).
     last_canon_ask_ms: u64,
+    /// ⭐⭐ FIN-CERT-DIRECT D2 — when this node last asked its own payments' committees for their locks.
+    last_lock_ask_ms: u64,
+    /// ⭐⭐ FIN-ASK-PREP — the tag shards of the next spends this node's wallet named (`/lock/prepare`, at most
+    /// `LOCK_PREP_SHARDS`), and when this node last re-aimed its prepared lock streams at their committees. VOLATILE: the wallet
+    /// names them again after each send and at its start; with none named an ask dials a fresh circuit, as before.
+    lock_prep_shards: Vec<u32>,
+    last_lock_prep_ms: u64,
+    /// ⭐⭐ FIN-ASK-HUB — the statements this node, as a hub, already forwarded to its committee (once each), and its own payments'
+    /// hub asks with when each went (the direct fallback opens HUB_FALLBACK_MS later). VOLATILE: bounded rings; a restart asks again.
+    hub_forwarded: std::collections::VecDeque<[u8; 32]>,
+    hub_asked: std::collections::VecDeque<([u8; 32], u64)>,
+    /// ⭐⭐ FIN-STAGE S3 — this node's lock signer (the write-ahead table + the vote key), its one owner. CACHE-ONLY: installed by the
+    /// serve loop at boot; `None` on a node that does not vote.
+    pub(crate) lock_signer: Option<crate::spend_lock::LockSigner>,
     /// ⭐⭐ DB-454 — THE BAND STEP OFFERS: every step a peer announced (`BandInv`) that this door cannot serve yet, with the
     /// links that announced it (asked first-to-last; a `notfound`, a bad answer or a timed-out fetch drops one). The fetch
     /// tick pulls the steps the door WANTS from here. O1-FOOTPRINT-REVIEWED: ≤ 2 × the journal reach entries (oldest out),
@@ -2204,6 +3285,21 @@ pub struct NodeRuntime<T: CellTransport> {
     #[allow(clippy::type_complexity)]
     rebalance_job: Option<(Vec<crate::psm::MintAttestor>, crate::budget_clock::OffLockJob<Option<crate::vault_rebalance_tx::VaultRebalance>>)>,
     rebalance_framed: Option<(crate::vault_rebalance_tx::VaultRebalanceHeader, u64)>,
+    /// ⭐⭐ BRIDGE-COVER — the cover lane's one proving job in flight and the last cover framed (vault, quarter, the blue score it
+    /// was framed at). O1-FOOTPRINT-REVIEWED: at most ONE of each.
+    cover_job: Option<crate::budget_clock::OffLockJob<Option<crate::vault_cover_tx::VaultCover>>>,
+    cover_framed: Option<(u32, u64, u64)>,
+    /// ⛔ A-F213H — the root-warm jobs in flight: (the block, the job). O1-FOOTPRINT-REVIEWED: at most `ROOT_WARM_JOBS_MAX`, each
+    /// ended by its result, its loss or `ROOT_WARM_EXPIRY_MS` (`root_warm_tick`).
+    root_warm_jobs: Vec<(crate::block::BlockId, crate::budget_clock::OffLockJob<()>)>,
+    /// ⛔ A-F213L — the ONE verified peer block held at the head of the apply while its body root is computed off the lock: (its
+    /// lane's item: gossip bytes, the block, its gates; the job). O1-FOOTPRINT-REVIEWED: at most ONE, ended by its result, its loss
+    /// or `BODY_ROOT_EXPIRY_MS` (`next_preverified`).
+    #[allow(clippy::type_complexity)]
+    body_root_wait: Option<(
+        (Vec<u8>, crate::block::Block, Result<(), crate::consensus::ConsensusError>),
+        crate::budget_clock::OffLockJob<()>,
+    )>,
     /// When the custody lanes (key, cost, merge) last signed, judged and tallied: once per `PAYOUT_POLL_MS`.
     custody_lanes_ms: u64,
     /// The coin-list lane's relay-once ring (`WireMsg::CoinShare`): the hash of every message this node relayed.
@@ -2213,6 +3309,9 @@ pub struct NodeRuntime<T: CellTransport> {
     /// current window (`opening_share::ShareRelayBound`). O1-FOOTPRINT-REVIEWED: one counter per signer seen in the
     /// window, cleared with it.
     share_bound: crate::node::opening_share::ShareRelayBound,
+    /// ⭐ A-F224 — the twin's custody lanes (`TwinLanes`) while this custodian serves a twin; `None` otherwise. Built the first
+    /// time the twin is served, dropped when it is not.
+    twin_lanes: Option<Box<TwinLanes>>,
     /// ⭐ §BR-3 17.5 — the theft repayment prover's one job in flight (header, ≥2/3 attestations, the off-lock leg job) and
     /// the last repayment framed. O1-FOOTPRINT-REVIEWED: at most ONE of each.
     theft_repay_job: Option<(
@@ -2331,6 +3430,18 @@ pub struct NodeRuntime<T: CellTransport> {
     /// answer lost on the wire ([`Self::end_record_ask`] is the one end). O1-FOOTPRINT-REVIEWED: two slots of two words,
     /// replaced on every ask.
     record_ask_out: [Option<(u64, u64)>; 2],
+    /// ⭐ A-F318 — the by-RANGE (kind 0) record asks in flight, one per ordinal until it expires
+    /// ([`crate::record_ask_ledger::AskLedger`]); every entry expires by itself after BATCH_PAGE_OUTSTANDING_MS, so an adopt
+    /// needs no reset (a want re-judged under the adopted state is asked at most one interval later). O1-FOOTPRINT-REVIEWED:
+    /// a fixed ring.
+    record_range_asks: crate::record_ask_ledger::AskLedger,
+    /// ⭐ A-F318 — the kind-8 range asks in flight, keyed by the range's first ordinal ([`Self::range_follow_ask`]).
+    /// O1-FOOTPRINT-REVIEWED: a fixed ring.
+    record_follow_asks: crate::record_ask_ledger::AskLedger,
+    /// Scheduling only. A restart drops both hints. A new cursor makes the old hint stale.
+    /// Each is two fixed-width integers, independent of chain length.
+    range_pending: Option<(u64, u32)>,
+    range_ahead: Option<(u64, u64)>,
     /// ⭐ B13: the by-record-id asks in flight — (tag, sent at, aimed link, the real ids asked); see the lane loop.
     record_asks_in_flight: Vec<(u64, u64, Option<u64>, Vec<u64>)>,
     /// The last batch page carried bodies — the lane is flowing and the catch-up cadence keeps asking (DB-66).
@@ -2371,19 +3482,37 @@ pub struct NodeRuntime<T: CellTransport> {
     /// wanted (Bitcoin's `mapBlocksInFlight`): when the page lands, the ids after its last carried body go back to the
     /// queue's front; when the ask ends with nothing delivered, or the backstop expires, all of them do.
     /// O1-FOOTPRINT-REVIEWED: bounded by BLOCK_BATCH_MAX (32 ids, 1 KB), replaced on every ask.
+    // One bounded scheduling hint for the one outstanding GETDATA
+    // stream. Reset on boot. A different page size corrects it on receipt.
+    page_prefix: usize,
     getdata_named: Vec<[u8; 32]>,
     /// ⭐⭐ DB-444 — TX RELAY BY INVENTORY. Ids this node pooled and has not announced yet (flushed every relay tick as
     /// `TxInv`, so a node never serves a body before it announced it). O1-FOOTPRINT-REVIEWED: bounded by
     /// `TX_ANNOUNCE_MAX`; drained every tick.
     tx_announce: std::collections::VecDeque<crate::hash::Hash32>,
+    /// ⭐ SOLSTICE SC10 (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.6-9.7) — ids OFFERED to this node (`TxInv`) whose
+    /// bodies it has not fetched: under the switch a body is pulled only by a node about to produce (`tx_pull_for_block`), so
+    /// a node's body intake is its share of the blocks, never every payment. CACHE-ONLY. O1-FOOTPRINT-REVIEWED: bounded by
+    /// `TX_WANT_MAX` (oldest out), an id leaves when it is pooled, gone or pulled.
+    tx_offered: std::collections::VecDeque<TxWant>,
+    /// SC10: this process's private order over offered ids (`blake3(salt ‖ id)`), so producers pull different payments
+    /// first. DIGITAL-CASH-PRIVACY-REVIEWED: a random salt drawn at boot, never on a wire, a route or a log.
+    tx_pull_salt: [u8; 32],
     /// This node's wallets' own transactions waiting to leave by push, each with when it is next due (`send_own_tx`).
     /// O1-FOOTPRINT-REVIEWED: bounded by `OWN_PUSH_MAX`, and an id leaves when the pool does or the network echoes it.
     own_push: Vec<(crate::hash::Hash32, u64)>,
+    /// ⭐ SOLSTICE (A-F134's leaf path) — the payer's own leaf for an own payment waiting to leave (`/agg/leaf`), so the push
+    /// carries the tree form and the leaf, never the full body. CACHE-ONLY. O1-FOOTPRINT-REVIEWED: bounded by `OWN_PUSH_MAX`.
+    own_leaf: Vec<(crate::hash::Hash32, Vec<u8>)>,
+    /// ⛔ PAYER-LEAF-RIDES (lane o1, 2026-12-01) — when each own transaction was submitted here, for the leaf's arrival line
+    /// (`own_payer_leaf`). CACHE-ONLY, a diagnostic: it decides nothing. O1-FOOTPRINT-REVIEWED: bounded by `OWN_PUSH_MAX`.
+    own_submit: Vec<(crate::hash::Hash32, u64)>,
     /// When each own push first left, for the echo's log line. O1-FOOTPRINT-REVIEWED: at most `OWN_PUSH_MAX`.
     own_push_started: Vec<(crate::hash::Hash32, u64)>,
     /// ⭐ §14 — the ONE bundle job (a leaf or a merge) this node proves off the lock. CACHE-ONLY: its result is a bundle in
     /// `Node::agg_bundles` or nothing; a restart drops it with the held payments.
-    bundle_job: Option<BundleJob>,
+    /// ⭐ PROVER-JOBS (2026-11-24): the bundle jobs in flight, at most `prover_jobs()` (sized to this device, never past the pace's reference).
+    bundle_jobs: Vec<BundleJob>,
     /// ⭐ §14 — bundles other nodes offered: (bundle id, payments, the link it came on, when seen). CACHE-ONLY.
     /// O1-FOOTPRINT-REVIEWED: at most `BUNDLE_OFFERS_MAX`, oldest out, and an offer older than the echo window is dropped.
     bundle_offers: std::collections::VecDeque<([u8; 32], u8, u64, u64)>,
@@ -2610,12 +3739,11 @@ pub struct NodeRuntime<T: CellTransport> {
     produce_deferrals: u64,
     /// W7 (A-F138): when the re-anchor production gate first held in its current run (0 = not holding).
     reanchor_wait_since_ms: u64,
-    /// The orphan count observed at the previous deferral, and how many consecutive deferrals have failed
-    /// to reduce it. A deferral that is making progress is healthy; one that is not is a halt.
+    /// Falling orphan count renews one relay round within the existing hard bound.
     last_orphan_count: usize,
     /// The held DAG size at the last deferral look — growth means pages are grafting (DB-69).
     last_deferral_held: usize,
-    stalled_deferrals: u64,
+    orphan_retry_ms: Option<u64>,
     mesh_joined: bool,
     /// The join event's own words (empty until joined) — published by `/get_info` as `mesh_joined_how`, so a
     /// reader can tell a live join from the resume rule from the operator directive without the log.
@@ -2651,6 +3779,11 @@ pub struct NodeRuntime<T: CellTransport> {
     xmr_payout: crate::xmr_payout::XmrPayoutLane,
     /// B3-E4: the ether payout lane (inert until the coin table holds an ether row and the node names an Ethereum source).
     eth_payout: crate::eth_payout::EthPayoutLane,
+    /// B4-LANE: the key-generation lane (inert until a coin row's key is generated, `AddressKind::key_is_generated`).
+    frost_lane: crate::frost_lane::FrostLane,
+    /// B4-SIGN: the SOL payout lane (inert until the chain records the vault's Solana key and the node names a Solana source).
+    sol_payout: crate::sol_payout::SolPayoutLane,
+    zec_payout: crate::zec_payout::ZecPayoutLane,
     /// SAFE AT SCALE, stage three (A-F20) — the Monero sweep lane: a replaced key's wallet to the vault's current key.
     xmr_sweep: crate::xmr_sweep::SweepLane,
     /// ⭐⭐ §BR-10 — the ONE release this node keeps (the newest ≥ 3 builders attest), served to peers over the bulk lane
@@ -2750,8 +3883,89 @@ pub(crate) fn bulk_page_kind(page: &[u8]) -> &'static str {
         p if p.len() >= 9 + 32 && &p[..9] == b"BLOCKBTCH" => "pulled-block-batch",
         p if p.len() >= 9 + 32 && &p[..9] == b"BLOCKFOLW" => "follow-page",
         p if p.len() >= 8 + 32 + 2 && &p[..8] == b"BLOCKINV" => "block-inventory",
+        // ⭐ A-F213 HOLD ATTRIBUTION (lane eco, 2026-12-07): every other arm of the ONE router, by the router's own constants.
+        // MEASURED (lap 16f's plain rig, fd13, node 0): 135,465 ms of runtime lock in 74 slow drains (max 9,481 ms) were named
+        // "record-page", the fall-through for any page of 32 bytes or more this list did not name, while the router owns 15
+        // more prefixes (block parts, tx bodies, bundles, band steps, lock and canon pages, sealed bodies, release chunks, the
+        // Veil, keeper and mix answers). Census-pinned from the router's source (`bulk_page_kind_tests`).
+        p if p.starts_with(crate::block_part::BLOCK_PART_TAG) => "block-part",
+        p if p.starts_with(crate::block_part::BLOCK_PART_COMPACT_TAG) => "block-part-compact",
+        p if p.starts_with(crate::arti_transport::RELAY_FACES_TAG) => "relay-faces",
+        p if p.starts_with(crate::arti_transport::TX_PUSHED_TAG) => "tx-pushed",
+        p if p.starts_with(TX_BODIES_TAG) => "tx-bodies",
+        p if p.starts_with(crate::arti_transport::BUNDLE_HEAD_TAG) => "bundle-head",
+        p if p.starts_with(crate::arti_transport::BUNDLE_MEMBER_TAG) => "bundle-member",
+        p if p.starts_with(BAND_STEP_TAG) => "band-step",
+        p if p.starts_with(crate::spend_lock::LOCK_PAGE_TAG) => "lock-page",
+        p if p.starts_with(crate::canon_chain::CANON_PAGE_TAG) => "canon-page",
+        p if p.starts_with(crate::sealed_body::SEALED_BODY_TAG) => "sealed-body",
+        p if p.starts_with(crate::release::RELEASE_CHUNK_TAG) => "release-chunk",
+        p if crate::veil_lane::is_answer(p) => "veil-answer",
+        p if p.starts_with(crate::keeper::KEEPER_ANSWER_TAG) => "keeper-answer",
+        p if p.starts_with(crate::entry_mix::MIX_ANSWER_TAG) => "mix-answer",
         p if p.len() >= 32 => "record-page",
         _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod bulk_page_kind_tests {
+    /// The comparators of the router's arms that [`super::bulk_page_kind`]'s source does not contain: each `&page[..N] == X`,
+    /// `&page[..] == X`, `page.starts_with(X)` and `X(&page)` of `router`.
+    fn arms_without_a_kind(router: &str, kind_fn: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut rest = router;
+        while let Some(i) = rest.find("] == ") {
+            let tail = &rest[i + 5..];
+            let end = tail.find(|c: char| c.is_whitespace() || c == '{').unwrap_or(tail.len());
+            tokens.push(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+        let mut rest = router;
+        while let Some(i) = rest.find("page.starts_with(") {
+            let tail = &rest[i + 17..];
+            let end = tail.find(')').unwrap_or(tail.len());
+            tokens.push(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+        let mut rest = router;
+        while let Some(i) = rest.find("(&page)") {
+            let head = &rest[..i];
+            let start = head.rfind(|c: char| c.is_whitespace() || c == '!' || c == '(').map_or(0, |s| s + 1);
+            // an arm's CONDITION only (`if X(&page)`); a call inside an arm's body is that arm's work, never an arm
+            if head[..start].trim_end().ends_with("if") {
+                tokens.push(head[start..].to_string());
+            }
+            rest = &rest[i + 7..];
+        }
+        tokens.into_iter().filter(|t| !kind_fn.contains(t.as_str())).collect()
+    }
+
+    /// ⭐ A-F213 HOLD ATTRIBUTION — the tick-slow line names the handler that held the runtime lock, so a hold is named by the
+    /// page kind that spent it; an arm of the ONE router (`dispatch_consensus_page`) that `bulk_page_kind` cannot name was
+    /// printed as "record-page" (135 s of one rig's holds, unattributed). The census reads both from this file's source, so an
+    /// arm added later without its name fails here; its own control is a router with one arm more, which it must name.
+    /// TWO-PARTY-REVIEWED: a log label of one node's own drain; no value crosses a boundary (the pages' doors are pinned by
+    /// their own two-party tests).
+    #[test]
+    fn every_router_arm_has_its_own_bulk_page_kind() {
+        let src = include_str!("node_runtime.rs");
+        let cut = |from: &str, end: &str| {
+            let s = src.find(from).expect("the function exists");
+            let body = &src[s..];
+            body[..body.find(end).expect("its end")].to_string()
+        };
+        let kind_fn = cut("pub(crate) fn bulk_page_kind(", "\n}\n");
+        let router = cut("fn dispatch_consensus_page(", "\n    }\n");
+        assert!(router.matches("] == ").count() >= 20, "calibration: the census reads every router arm");
+        assert_eq!(arms_without_a_kind(&router, &kind_fn), Vec::<String>::new(), "⛔ a router arm the tick-slow line cannot name");
+        let more = format!("{router}\n        }} else if page.len() >= 8 && &page[..8] == b\"NEWKIND1\" {{");
+        assert_eq!(arms_without_a_kind(&more, &kind_fn), vec!["b\"NEWKIND1\"".to_string()], "CONTROL: the census names a new arm");
+        let page = |tag: &[u8]| [tag, &[0u8; 64][..]].concat();
+        assert_eq!(super::bulk_page_kind(&page(crate::block_part::BLOCK_PART_TAG)), "block-part");
+        assert_eq!(super::bulk_page_kind(&page(crate::sealed_body::SEALED_BODY_TAG)), "sealed-body");
+        assert_eq!(super::bulk_page_kind(&page(crate::canon_chain::CANON_PAGE_TAG)), "canon-page");
+        assert_eq!(super::bulk_page_kind(&[7u8; 64]), "record-page", "a page no arm names is a record page");
     }
 }
 
@@ -2793,12 +4007,13 @@ impl<T: CellTransport> NodeRuntime<T> {
         // The ambient boot directive is honored ONLY in real (non-test) builds — unit tests are hermetic (a
         // test that wants the directive hands it to `new_with_directive` explicitly).
         let ambient =
-            !cfg!(test) && std::env::var("MONEROUSD_MESH_BOOTSTRAP").ok().as_deref() == Some("1");
+            !cfg!(test) && crate::penv::var("MONEROUSD_MESH_BOOTSTRAP").ok().as_deref() == Some("1");
         Self::new_with_directive(node, transport, ambient)
     }
 
     /// The constructor proper, with the boot directive as a plain argument (see `new`).
     pub(crate) fn new_with_directive(node: Node, transport: T, ambient: bool) -> Self {
+        usdm_agg::tree_ssa::warm_process_constants(); // WARM-OFF-LOCK: the dummy's constants build off the lock, once a process
         let spacing_ms = node.params().target_spacing_ms;
         // JOIN-MESH-OR-NOTHING (chain-split impossible BY CONSTRUCTION): production starts DISABLED and is
         // enabled THIS SESSION only by a genuine LIVE join — a verified #29 DSYNC adopt or a consensus-graft of
@@ -2889,7 +4104,11 @@ impl<T: CellTransport> NodeRuntime<T> {
         // runtime exists (`Node::arm_template_double_for_test`); a node binary reads `false`.
         let template_double = node.template_double();
         let ledger_double = node.ledger_double();
+        // the simulation's tree double, read on the building thread as the hasher is: an unarmed worker would judge a double
+        // tree node with the real verifier and refuse every peer block of an armed mesh
+        let inherited = crate::budget_clock::capture_worker_inherit();
         std::thread::spawn(move || {
+            crate::budget_clock::apply_worker_inherit(inherited);
             while let Ok(bytes) = preverify_rx.recv() {
                 match crate::block::gossip_decode(&bytes) { // §22: the envelope (wire form ‖ cover key)
                     Some(block) => {
@@ -2932,6 +4151,9 @@ impl<T: CellTransport> NodeRuntime<T> {
             }
         });
         let mut rt = NodeRuntime {
+            #[cfg(all(test, feature = "pins-harness"))]
+            payment_conversions: None,
+            live_rpc: Default::default(),
             external_producer: false,
             ion_pages_left: ION_PAGES_A_PASS,
             parked_notes_resp: None,
@@ -2945,21 +4167,28 @@ impl<T: CellTransport> NodeRuntime<T> {
             pace_milli: PACE_SLOW_START_MILLI,
             pace_tip: None,
             pace_tip_ms: 0,
+            pace_decrease_ts: 0,
             floor_tip: None,
             floor_tip_ms: 0,
             peer_score_moved_ms: 0,
             best_peer_blue_work: 0,
+            best_work_score: 0,
+            best_work_link: None,
+            bundle_probe_used: false,
+            missing_peer_tip: None,
             peer_fork_since_ms: 0,
             peer_fork_gap0: 0,
             behind_since_ms: 0,
             behind_reanchor_since_ms: 0,
             seen_dsync_adopts: 0,
             joining: false,
+            join_catchup: false,
             fetch_joined: std::collections::VecDeque::new(),
             fetch_proven: std::collections::VecDeque::new(),
             last_produce_ms: 0,
             next_produce_gap_ms: 0,
-            grind_start_ms: 0,
+            winner_ready_ms: 0,
+            grind_start: GrindStart::Fresh,
             produce_draws: 0,
             share_dag_seen: None,
             share_count: 0,
@@ -2981,11 +4210,14 @@ impl<T: CellTransport> NodeRuntime<T> {
             roots_ask_out: None,
             last_range_req_ms: 0,
             tip_follow_last_ms: 0,
-            heal_req_last_ms: 0,
+            block_record_asks: crate::record_ask_ledger::AskLedger::default(),
+            payload_after: None,
+            pair_recovery: (None, None),
             nf_pivot: None,
             block_ask_last_ms: 0,
             last_block_ask_digest: [0u8; 32],
             last_adopt_gap_state: (u64::MAX, u64::MAX),
+            missing_record_cursor: 0,
             last_name_sync_ms: 0,
             last_clue_push_ms: None,
             last_reseat_check_ms: 0,
@@ -2998,6 +4230,12 @@ impl<T: CellTransport> NodeRuntime<T> {
             last_nf_ask_ms: 0,
             last_band_ask_ms: 0,
             last_canon_ask_ms: 0,
+            last_lock_ask_ms: 0,
+            lock_prep_shards: Vec::new(),
+            last_lock_prep_ms: 0,
+            hub_forwarded: std::collections::VecDeque::new(),
+            hub_asked: std::collections::VecDeque::new(),
+            lock_signer: None,
             band_offers: std::collections::VecDeque::new(),
             band_fetch_out: Vec::new(),
             sealed: crate::sealed_body::SealedBodies::new(),
@@ -3015,9 +4253,14 @@ impl<T: CellTransport> NodeRuntime<T> {
             vault_merge_framed: None,
             rebalance_job: None,
             rebalance_framed: None,
+            cover_job: None,
+            cover_framed: None,
+            root_warm_jobs: Vec::new(),
+            body_root_wait: None,
             custody_lanes_ms: 0,
             coin_share_seen: std::collections::VecDeque::new(),
             share_bound: crate::node::opening_share::ShareRelayBound::default(),
+            twin_lanes: None,
             theft_repay_job: None,
             theft_repay_framed: None,
             pot_fills_framed: Vec::new(),
@@ -3062,6 +4305,10 @@ impl<T: CellTransport> NodeRuntime<T> {
             batch_waste: std::collections::VecDeque::new(),
             batch_ask_outstanding_ms: 0,
             record_ask_out: [None; 2],
+            record_range_asks: crate::record_ask_ledger::AskLedger::default(),
+            record_follow_asks: crate::record_ask_ledger::AskLedger::default(),
+            range_pending: None,
+            range_ahead: None,
             record_asks_in_flight: Vec::new(),
             batch_lane_flowing: false,
             page_bodies_in_verify: std::collections::VecDeque::new(),
@@ -3071,11 +4318,20 @@ impl<T: CellTransport> NodeRuntime<T> {
             inv_queue: std::collections::VecDeque::new(),
             own_produced: std::collections::VecDeque::new(),
             own_share_blues: std::collections::VecDeque::new(),
+            page_prefix: 1,
             getdata_named: Vec::new(),
             tx_announce: std::collections::VecDeque::new(),
+            tx_offered: std::collections::VecDeque::new(),
+            tx_pull_salt: {
+                let mut b = [0u8; 32];
+                let _ = crate::oscall::os_random(&mut b); // a failed draw leaves zeros: the order is still a valid order
+                b
+            },
             own_push: Vec::new(),
+            own_leaf: Vec::new(),
+            own_submit: Vec::new(),
             own_push_started: Vec::new(),
-            bundle_job: None,
+            bundle_jobs: Vec::new(),
             bundle_offers: std::collections::VecDeque::new(),
             bundle_take: None,
             bundle_announced: Vec::new(),
@@ -3134,7 +4390,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             reanchor_wait_since_ms: 0,
             last_orphan_count: 0,
             last_deferral_held: 0,
-            stalled_deferrals: 0,
+            orphan_retry_ms: None,
             live_peer_contacts: 0,
             live_peer_contacts_at_last_probe: 0,
             live_peer_contacts_delta: 0,
@@ -3156,11 +4412,14 @@ impl<T: CellTransport> NodeRuntime<T> {
             xmr_custody: crate::xmr_custody::CustodyLane::new(),
             xmr_payout: crate::xmr_payout::XmrPayoutLane::new(),
             eth_payout: crate::eth_payout::EthPayoutLane::new(),
+            frost_lane: crate::frost_lane::FrostLane::new(),
+            sol_payout: crate::sol_payout::SolPayoutLane::new(),
+            zec_payout: crate::zec_payout::ZecPayoutLane::new(),
             xmr_sweep: crate::xmr_sweep::SweepLane::new(),
             release_store: crate::release::ReleaseStore::open(&crate::persist::state_dir().join(format!("release-{}", crate::persist::serving_port()))),
             release_wants: std::collections::BTreeSet::new(),
             release_asked_ms: 0,
-            release_seed_path: std::env::var_os("MONEROUSD_SEED_RELEASE").map(std::path::PathBuf::from),
+            release_seed_path: crate::penv::var_os("MONEROUSD_SEED_RELEASE").map(std::path::PathBuf::from),
             mix_rounds: Vec::new(),
             mix_epoch: u64::MAX,
             mix_announced_ms: 0,
@@ -3343,7 +4602,16 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// DB-77: this custodian opens its envelope on a request and acts — proposes from its own opening and
     /// puts the proposal on the matching attestation lane (the rest of the lane is unchanged: relayed
     /// once, attested by every custodian that can open its leg, completed by the tick).
+    /// ⭐ A-F224: as its seated vault, then as the twin it serves (`as_twin`): the request is sealed to this custodian's one
+    /// identity, so both open the same envelope, and each proposes only what its own vault's keys hold (a deposit address
+    /// is one vault's, `reserve_address_is_ours`; the other's pass proposes nothing and re-checks on the tick's clock).
     pub fn custodian_act_on_request(&mut self, req: &crate::peg_attest::PegRequest, now_ms: u64) {
+        self.custodian_act_here(req, now_ms);
+        self.as_twin(|rt| rt.custodian_act_here(req, now_ms));
+    }
+
+    /// [`Self::custodian_act_on_request`] for the vault in hand (the seated one, or the twin inside `as_twin`).
+    fn custodian_act_here(&mut self, req: &crate::peg_attest::PegRequest, now_ms: u64) {
         let Some(secret) = self.node.custodian_open_request(req) else {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed line and the public request kind; no id, amount, address or key.
             eprintln!("[peg-request] a request of kind {} names no envelope this custodian opens (not sealed to it, or not a seated custodian)", req.kind);
@@ -3693,7 +4961,7 @@ impl<T: CellTransport> NodeRuntime<T> {
 
     /// ⭐ A-F114 — send the rpc call's spender wrappers (`canon_chain::spender_wrappers`) for a request this node relays to
     /// custody, and keep them here too. Nothing before the network upgrade, or when the call carried none.
-    fn relay_spender_wrappers(&mut self, legs: &[([u8; 32], crate::spend_frontier::Digest4)]) {
+    pub(crate) fn relay_spender_wrappers(&mut self, legs: &[([u8; 32], crate::spend_frontier::Digest4)]) {
         let (true, Some(w), Some(first)) = (crate::params::canon_live(), crate::canon_chain::spender_wrappers(), legs.first()) else {
             return;
         };
@@ -3714,7 +4982,16 @@ impl<T: CellTransport> NodeRuntime<T> {
         };
         let ws: Vec<crate::nf_sparse::CanonAbsence> = postcard::from_bytes(&w).unwrap_or_default();
         let Some(first) = legs.first() else { return false };
-        if legs.len() != ws.len() || legs.iter().zip(&ws).any(|((nf, lc), a)| self.node.canon_absence_refusal(nf, lc, a).is_some()) {
+        // ⭐ B4: a relayed request names no epoch of its own, so each wrapper is read at the epoch it states (a courtesy that
+        // decides only keeping and relaying; the slot's own proof's epoch is joined at custody's intake, `slot_live`, and at
+        // the pool and the fold)
+        if legs.len() != ws.len() {
+            return false;
+        }
+        if let Some(why) = legs.iter().zip(&ws).find_map(|((nf, lc), a)| self.node.canon_absence_refusal(nf, lc, a.epoch, a)) {
+            // ⛔ A-F148 (S-REASON-DROPPED, lane eco 2026-12-03): a peer's wrapper refused with its cause, said once per cause
+            // (`refusal_said`: a hostile peer's flood writes one line; a fixed string, no tag, key, note, amount or peer).
+            crate::refusal_said::once("a peer's spend wrapper is refused", why);
             return false;
         }
         if self.node.canon_held_wrappers.iter().any(|(k, held)| *k == first.0 && *held == w) {
@@ -3742,6 +5019,295 @@ impl<T: CellTransport> NodeRuntime<T> {
     }
 
     /// §BR-6 — this node's wallet reads the current epoch's round views (raw signed bytes, newest per ladder unit).
+    /// ⭐⭐ SC8-restore-by-part — a locator route asked of restore SOURCE `src` ≥ 1 (`Node::oli_sources`, peers whose custody covers
+    /// the parts this node lacks): `Ok(Some(json))` once its answer arrived, `Ok(None)` while it is asked (the wallet asks again),
+    /// `Err` for a source that does not exist. `route` 1 the index parameters, 2 the table of `shard`.
+    pub fn oli_forward(&mut self, src: u64, route: u8, shard: Option<u64>) -> Result<Option<String>, &'static str> {
+        let sources = self.node.oli_sources();
+        let host = usize::try_from(src).ok().and_then(|s| s.checked_sub(1)).and_then(|i| sources.get(i)).ok_or("no such restore source")?.clone();
+        // the source's host rides the body, so two sources' answers are held apart (a source reads `shard` alone)
+        let body = match shard {
+            Some(sid) => format!("{{\"shard\":{sid},\"to\":\"{host}\"}}"),
+            None => format!("{{\"to\":\"{host}\"}}"),
+        };
+        let ask = crate::node::part_fetch::oli_fwd_ask(route, body.as_bytes());
+        if let Some(j) = self.node.oli_forward_answer(&ask) {
+            return Ok(Some(j));
+        }
+        let _ = self.channel.mix_request_to(&host, &ask);
+        Ok(None)
+    }
+
+    /// One forward answer's `bytes` (hex in its JSON), when it arrived for `ask`.
+    fn forward_bytes(&self, ask: &[u8], field: &str) -> Option<Vec<u8>> {
+        let json = self.node.oli_forward_answer(ask)?;
+        let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+        let h = v[field].as_str()?;
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect()
+    }
+
+    /// ⭐⭐ U1e-d3b — THE CUSTODY TAKE, once a maintenance pass (custody on, k > 1): each shard of this node's custody run it does not
+    /// hold yet is taken at its MERGED span s (`Succinct::merged`: G, k, the next span) — its core before s asked of the shard's
+    /// subnet (route 5) and its siblings in G asked of the same peers as mergers (route 4), checked `span_merge::state_takes(G, k, j,
+    /// state, siblings)` and installed (`TakeCore::install`); a held shard then catches up by the custodian's span-proof objects from
+    /// its next span (route 6) through the one adoption door (`apply_chain_span_proof`), until the custodian has none newer and the
+    /// blocks carry the rest. Nothing is taken on a peer's word: a wrong core or sibling misses G, a wrong proof is refused at the
+    /// door. SCALE: the custody run only (`custodied_tag_shards`: O(held)), 3 peers an ask, a constant a pass.
+    /// ⭐⭐ SOLSTICE LEAF-TO-PROVER (design §9.24) — ROUTE A PAYER'S LEAF TO A PROVER: once a maintenance pass, the known nodes
+    /// whose signed records offer proving threads (`PeerRecord::prove_threads`, verified at adoption, each ≤ `PROVE_THREADS_MAX`)
+    /// become the Tor push's prover table (`arti_transport::note_prover_hosts`); the mixnet draws from its own view's records
+    /// (`View::weighted_prover`). A push that carries its leaf (kind 36: the tree form + the leaf) is then aimed at a prover drawn
+    /// by those threads, which holds it as a bundle of one and merges it on its own cores and the workers beside it — so the leaf
+    /// never crosses a holder's link a second time (the market path's bound, design §9.24), and a producer takes the merged bundle
+    /// by its head (the tree forms and one root). With no prover known, the push goes to a random node as before.
+    /// §9.6: (1)-(4) the door the push meets is the unchanged kind-36 door (the leaf verified over the tree's own statement, the
+    /// member through the tree door); (5) one table a pass, O(known peers); (6) parity: a random node's door and a prover's are
+    /// one door; (7) constant per push, the table O(known peers); (8) (b) a prover's claim is economics — a liar draws pushes in
+    /// proportion to a capped claim and each returns to the payer's next push period (`OWN_PUSH_AGAIN_MS`). PRIVACY: the push
+    /// leaves on a fresh circuit or through the mix as every push does (the prover learns no sender); what it holds is the tree
+    /// form and the leaf, public data a block publishes.
+    fn route_leaf_to_prover(&mut self) {
+        let table: Vec<(String, u32)> = self
+            .node
+            .known_peers()
+            .into_iter()
+            .filter(|p| p.prove_threads > 0)
+            .filter_map(|p| Some((crate::peer_directory::onion_host_of(&p.addr)?, p.prove_threads.min(crate::peer_directory::PROVE_THREADS_MAX))))
+            .collect();
+        crate::arti_transport::note_prover_hosts(table);
+    }
+
+    /// ⭐⭐ U1e-h (piece 3) — THE SUBNET MERGE, once a maintenance pass: the assembler proves the next member it leads whose inputs
+    /// are here (`Node::subnet_merge_tick`) and names what it misses; each missing input is asked of its first shard's subnet (3
+    /// peers): a group mate's core (route 5) and span proof (route 6), a child member (route 7). An answer held from an earlier
+    /// pass is handed to the assembler, which takes nothing on a peer's word (the proofs decide). SCALE: the asks of the members
+    /// this node leads, 3 peers each, a constant per member a pass.
+    fn request_subnet_merge(&mut self) {
+        if !crate::canon_chain::canon_live() {
+            return;
+        }
+        for ask in self.node.subnet_merge_tick() {
+            let field = if ask.route == 7 { "member" } else { "bytes" };
+            let (a, g) = if ask.route == 7 {
+                let v: Option<serde_json::Value> = serde_json::from_str(&format!("{{{}}}", ask.body)).ok();
+                let a = v.as_ref().and_then(|v| v.get("a")?.as_u64()).unwrap_or(0) as usize;
+                let g = v.as_ref().and_then(|v| v.get("g")?.as_u64()).unwrap_or(0) as usize;
+                (a, g)
+            } else {
+                (ask.j, 1)
+            };
+            for host in self.node.part_subnet(ask.j, ask.k as u64).into_iter().take(3) {
+                let fwd = crate::node::part_fetch::oli_fwd_ask(ask.route, format!("{{{},\"to\":\"{host}\"}}", ask.body).as_bytes());
+                match self.forward_bytes(&fwd, field) {
+                    Some(bytes) => {
+                        self.node.subnet_merge.put(&ask, a, g, &bytes);
+                        break;
+                    }
+                    None => {
+                        let _ = self.channel.mix_request_to(&host, &fwd);
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_custody_takes(&mut self) {
+        if !crate::canon_chain::canon_live() || !usdm_ledger::chain_timing::PARTS_TO_CUSTODIANS {
+            return;
+        }
+        let Some(m) = self.node.succinct.merged.clone() else { return };
+        let k = m.k.max(1);
+        if k <= 1 || !k.is_power_of_two() {
+            return;
+        }
+        let log = k.trailing_zeros();
+        let (start, count) = self.node.custodied_tag_shards(log);
+        let lanes = |u: &[u32; 8]| -> usdm_agg::absence_ssa::Lanes { core::array::from_fn(|i| <usdm_decider::hiding_decider::Fa4 as p3_field::PrimeCharacteristicRing>::from_u32(u[i])) };
+        for i in 0..count {
+            let j = (start + i) % k as usize;
+            if j == 0 {
+                continue;
+            }
+            let subnet: Vec<String> = self.node.part_subnet(j, k).into_iter().take(3).collect();
+            match self.node.succinct_shards.get(j).map(|s| s.next_span) {
+                // not held: the core and its siblings at the merged span, checked against G
+                None => {
+                    let s = m.next_span;
+                    let (mut core, mut sib) = (None, None);
+                    for host in &subnet {
+                        let ask5 = crate::node::part_fetch::oli_fwd_ask(5, format!("{{\"shard\":{j},\"span\":{s},\"to\":\"{host}\"}}").as_bytes());
+                        let ask4 = crate::node::part_fetch::oli_fwd_ask(4, format!("{{\"shard\":{j},\"span\":{s},\"to\":\"{host}\"}}").as_bytes());
+                        if core.is_none() {
+                            core = self.forward_bytes(&ask5, "bytes").and_then(|b| postcard::from_bytes::<crate::node::objects::span_proof_tx::TakeCore>(&b).ok());
+                            if core.is_none() {
+                                let _ = self.channel.mix_request_to(host, &ask5);
+                            }
+                        }
+                        if sib.is_none() {
+                            sib = self.forward_bytes(&ask4, "siblings").and_then(|b| postcard::from_bytes::<Vec<usdm_agg::absence_ssa::Lanes>>(&b).ok());
+                            if sib.is_none() {
+                                let _ = self.channel.mix_request_to(host, &ask4);
+                            }
+                        }
+                    }
+                    if let (Some(core), Some(sib)) = (core, sib) {
+                        let takes = core.next_span == s && core.state().is_some_and(|st| usdm_agg::span_merge::state_takes(&lanes(&m.g), k as usize, j, &st, &sib));
+                        if takes {
+                            self.node.succinct_shards.insert(j, core.install());
+                            // the fold's window, pulled around the G-checked end (record 16·s − 1), beside a fold that never waits
+                            let anchor = (s * crate::canon_carrier_core::SPAN as u64 - 1, crate::canon_chain::of_lanes(&lanes(&core.c)));
+                            let floor = self.node.canon_index.saturating_sub(crate::canon_chain::CANON_RECENT_RECORDS as u64);
+                            if self.node.canon_shard_takes.width != self.node.canon_shards.width {
+                                self.node.canon_shard_takes = crate::canon_chain::ShardMap::new(self.node.canon_shards.width);
+                            }
+                            self.node.canon_shard_takes.insert(j, crate::canon_chain::AnchoredFill::new(anchor, floor));
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a shard index and a span number.
+                            eprintln!("[custody] U1e-d3b: shard {j} taken at span {s}, checked against the merged G");
+                        } else {
+                            eprintln!("[custody] ⛔ U1e-d3b: a core or siblings for shard {j} at span {s} missed the merged G — not taken");
+                        }
+                    }
+                }
+                // held: catch up by the custodian's proofs from its next span (the blocks carry the newer ones), and pull the fold's
+                // window until its top is the fold's own index, then install the shard for the fold
+                Some(next) => {
+                    let at = self.node.canon_index;
+                    let ready = self.node.canon_shard_takes.get(j).filter(|t| t.top() == (at, true)).and_then(|t| Some((t.ring()?, t.top_end()?)));
+                    if let Some((ring, end)) = ready {
+                        let imt = crate::node::Node::imt_of_ring(&ring, at);
+                        if self.node.canon_shards.get(j).is_none() {
+                            self.node.canon_shards.insert(j, crate::canon_chain::ShardChain { c: Some(end), recent: Some(ring), imt: Some(imt) });
+                        }
+                        self.node.canon_shard_takes.remove(j);
+                        // DIGITAL-CASH-PRIVACY-REVIEWED: a shard index and the chain's own record index.
+                        eprintln!("[custody] U1e-d3b: shard {j}'s window is whole to record {at} — it folds");
+                    } else if let Some((from, count)) = self.node.canon_shard_takes.get(j).and_then(|t| t.ask(at)) {
+                        let ask = crate::canon_chain::canon_page_ask_shard(from, count, u16::try_from(j).unwrap_or(u16::MAX));
+                        if let Some(host) = subnet.first() {
+                            let _ = self.channel.mix_request_to(host, &ask);
+                        }
+                    }
+                    for host in &subnet {
+                        let ask6 = crate::node::part_fetch::oli_fwd_ask(6, format!("{{\"shard\":{j},\"span\":{next},\"to\":\"{host}\"}}").as_bytes());
+                        match self.forward_bytes(&ask6, "bytes") {
+                            Some(blob) => {
+                                // CHAIN-OBJECT: the `Class::SpanProof` object a block carried at this span, re-read from shard j's
+                                // custodian and adopted through the one door, which verifies it against the shard state this taker
+                                // holds (a custodian's wrong blob refuses there). It moves no pool: a span's paying count is credited
+                                // only by the merged state's close (k ≥ 2 here: `advance_merged_one_shard` returns at k ≠ 1)
+                                let _ = crate::node::objects::span_proof_tx::apply_chain_span_proof(&mut self.node, &blob);
+                                break;
+                            }
+                            None => {
+                                let _ = self.channel.mix_request_to(host, &ask6);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// ⭐⭐ U1e-i (c) — THE KEEPER'S VIEW ASKS, once a maintenance pass: for each settled close the keeper waits on
+    /// (`keeper::wanted_closes`), each held shard's view not yet here is asked (the forward ask's route 3) of that shard's subnet
+    /// (its public custodians, who hold or have taken the view), and an arrived answer is kept (`keeper::put_view`); once every held
+    /// shard's view is here, the epoch goes to the keeper as the fold would have handed it. SCALE: ≤ `keeper::VIEW_WANTS_MAX` closes ×
+    /// the held shards × the subnet's few peers an ask, a constant. Nothing here when no note is kept.
+    /// ⭐⭐ A-F120 K3 — ONE KEEPER REPAIR ROUND, once a keeper flush (`keeper::take_repair_due`, set by the keeper's epoch flush: chain
+    /// time, never a wall clock): every ask `keeper::repair_asks` returns goes out on a fresh circuit (`mix_request_to`); the nodes a
+    /// note may be handed to are its tag shard's public subnet (`Node::part_subnet`, the peers the view asks use). Nothing when no note
+    /// is kept. SCALE: ≤ KEEPER_KEYS_MAX notes × ≤ KEEPER_LIST_MAX small asks a round, plus ≤ KEEPER_PULLS_MAX pulls: a constant.
+    fn keeper_repair_round(&mut self) {
+        if !crate::keeper::take_repair_due() {
+            return;
+        }
+        if let Some(a) = self.channel.own_address() {
+            crate::keeper::set_own_addr(&a);
+        }
+        let ep = crate::canon_carrier_core::EPOCH as u64;
+        let k = self.node.k_of_epoch(self.node.canon_index / ep);
+        let node = &self.node;
+        let known_for = |word: u64| -> Vec<String> {
+            let j = usize::try_from(crate::keeper::word_shard(word, k)).unwrap_or(0);
+            node.part_subnet(j, k).into_iter().take(crate::keeper::KEEPER_LIST_MAX).collect()
+        };
+        let asks = crate::keeper::repair_asks(&known_for);
+        for (addr, ask) in asks {
+            let _ = self.channel.mix_request_to(&addr, &ask);
+        }
+    }
+
+    fn request_keeper_views(&mut self) {
+        if !crate::keeper::active() {
+            return;
+        }
+        let ep = crate::canon_carrier_core::EPOCH as u64;
+        for close in crate::keeper::wanted_closes() {
+            let e = close / ep;
+            let k = self.node.k_of_epoch(e);
+            if k <= 1 {
+                crate::keeper::views_done(close);
+                continue;
+            }
+            let mut held: Vec<usize> = std::iter::once(0usize).chain(self.node.canon_shards.keys().filter(|&j| j > 0 && (j as u64) < k)).collect();
+            held.sort_unstable();
+            held.dedup();
+            let mut all = true;
+            for j in held {
+                if crate::keeper::view_of(e, j as u64).is_some() {
+                    continue;
+                }
+                all = false;
+                for host in self.node.part_subnet(j, k).into_iter().take(3) {
+                    let ask = crate::node::part_fetch::oli_fwd_ask(3, format!("{{\"epoch\":{e},\"shard\":{j},\"to\":\"{host}\"}}").as_bytes());
+                    let got = self.node.oli_forward_answer(&ask).and_then(|json| {
+                        let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+                        let b: Vec<u8> = (0..v["view"].as_str()?.len()).step_by(2).map(|i| u8::from_str_radix(v["view"].as_str()?.get(i..i + 2)?, 16).ok()).collect::<Option<_>>()?;
+                        postcard::from_bytes::<(usdm_agg::span_chain::ShardView, usdm_agg::absence_ssa::Lanes)>(&b).ok()
+                    });
+                    match got {
+                        Some((view, start)) => {
+                            crate::keeper::put_view(e, j as u64, view, start);
+                            break;
+                        }
+                        None => {
+                            let _ = self.channel.mix_request_to(&host, &ask);
+                        }
+                    }
+                }
+            }
+            if all {
+                if let Some((start, eps)) = self.node.keeper_epochs_at(close) {
+                    crate::keeper::submit_epochs(start, eps);
+                }
+            }
+        }
+    }
+
+    /// ⭐ SC8-restore-by-part — how many restore sources a wallet walks beside this node.
+    pub fn oli_source_count(&self) -> usize {
+        self.node.oli_sources().len()
+    }
+
+    /// ⭐ SC8-restore-by-part — part `part`'s lane of block `id` for a restore: held (a body or the early ring), else asked of its
+    /// subnet now (`None`: the wallet asks again).
+    pub fn restore_part_lane(&mut self, id: &crate::hash::Hash32, part: usize) -> Option<Vec<u8>> {
+        if let Some(l) = self.node.part_lane_held(id, part) {
+            return Some(l);
+        }
+        for (host, req) in self.node.want_part_for_restore(id, part) {
+            match host {
+                Some(h) => {
+                    let _ = self.channel.mix_request_to(&h, &req);
+                }
+                None => {
+                    let _ = self.channel.bulk_raw_request(&req);
+                }
+            }
+        }
+        None
+    }
+
     pub fn mix_views(&self) -> Vec<Vec<u8>> {
         self.mix_views.values().cloned().collect()
     }
@@ -3822,6 +5388,12 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// cannot aim at an address (the ask is then not sent anywhere else: it would tell a stranger what was asked).
     fn veil_ask_to(&mut self, onion: &str, req: &[u8]) -> bool {
         self.channel.mix_request_to(onion, req)
+    }
+
+    /// ⭐ V6b — a payer's direct ask (`arti_transport::is_direct_ask`) to a payee's RECEIVE onion, on a circuit of its own.
+    /// False for any other shape, and when the transport cannot aim (nothing is sent anywhere else).
+    pub(crate) fn direct_send(&mut self, onion: &str, req: &[u8]) -> bool {
+        crate::arti_transport::is_direct_ask(req) && onion.ends_with(".onion") && self.channel.direct_session_send(onion, req)
     }
 
     /// ⭐ MonerousD Veil — the read lane's clock: for each site this node's own wallet asked to read and lacks, send
@@ -4025,14 +5597,51 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// what it records back (`settle_reserve_release_observed`) mirrors a payout this node's own Bitcoin source
     /// watched confirm — no MonerousD transition is decided here, exactly as the deposit watcher decides none.
     pub fn payout_lane_tick(&mut self, now_ms: u64) {
-        let out = self.payout_lane.tick(&mut self.node, now_ms);
-        self.queue_lane_out(out);
-        // OWED, the hand-over: this custodian's asks for the cash-out legs a payout named that it does not hold (it
-        // joined after their blocks left its window). Map reads when nothing is wanted.
-        // CACHE-ONLY: asks for a copy of public parts of `Class::PegOut` objects the chain already applied; a leg is
-        // booked only under the custody quorum's own signatures, and no chain state moves.
-        let asks = self.payout_lane.leg_share_tick(&self.node, now_ms);
-        self.queue_lane_out(asks);
+        // CACHE-ONLY: the lane's messages (`payout_lane_out`); a leg or a ticket is booked only under the custody quorum's own
+        // signatures or the ticket's signed commitment, and no chain state moves.
+        for out in self.payout_lane_out(now_ms) {
+            self.queue_lane_out(out);
+        }
+        // ⭐ A-F224 — inside the twin (`as_twin`) only the vault's own lanes run: the DeFi, mix and release lanes are the
+        // node's, run once by its seated pass, and the twin holds no Monero custody (one wallet-rpc keeps one wallet open)
+        let seated = self.node.acting_vault().is_none();
+        if seated {
+            self.node_lanes_tick(now_ms);
+        }
+        self.foreign_handoff_tick();
+        self.coin_floors_watch();
+        self.coin_lanes_tick(seated, now_ms);
+    }
+
+    /// ⭐ A-F354 — each coin lane's settlement floor reads what it may stand on (`node_files::SettleFloor::watch`) after the payout
+    /// lane took in this tick's burns (a gap it found counts now) and before any coin lane settles or reads its reserve.
+    /// CACHE-ONLY: each lane's own record; it decides only this node's own issuance hold.
+    fn coin_floors_watch(&mut self) {
+        self.eth_payout.watch_floor(&self.node);
+        self.sol_payout.watch_floor(&self.node);
+        self.zec_payout.watch_floor(&self.node);
+    }
+
+    /// The BTC ticket book's messages this tick: its payout lane's; OWED, the hand-over: this custodian's asks for the cash-out legs
+    /// a payout named that it does not hold (it joined after their blocks left its window; map reads when nothing is wanted); and
+    /// ⭐ A-F343 part 2, this node's own wallet's ticket keys handed to custody for a release still owed after its epoch's release
+    /// hour (a twin's lane keeps none: only this node's own `/peg_out_ticket` keeps them).
+    /// CACHE-ONLY: asks for a copy of public parts of `Class::PegOut` objects the chain already applied, and copies of this node's own
+    /// keys; a leg is booked only under the custody quorum's own signatures, a key only through the ticket's signed commitment.
+    fn payout_lane_out(&mut self, now_ms: u64) -> [Vec<WireMsg>; 3] {
+        // ⭐ A-F349: a fully paid unit close's own key is queued for release before leg_share_tick drops the close from the book.
+        // CACHE-ONLY: queues this custodian's signature; the key leaves the owed set only by the Class::ReleaseConfirm a block carries
+        self.payout_lane.release_paid_closes(&mut self.node);
+        [
+            self.payout_lane.tick(&mut self.node, now_ms),
+            self.payout_lane.leg_share_tick(&self.node, now_ms),
+            self.payout_lane.hand_ticket_keys(&self.node, now_ms),
+        ]
+    }
+
+    /// The node's own lanes (DeFi batches, the sealed pull, the release, veil and entry-mix lanes): one pass per tick, from the
+    /// seated pass only — they are no vault's, so a twin pass never runs them a second time.
+    fn node_lanes_tick(&mut self, now_ms: u64) {
         // §BR-15 — the DeFi custodian lane: its batch runs ride the same cell channel. Each message's departure mark goes
         // back to the lane, so its re-send timer runs from when the message LEFT this node (RFC 6298 §5.1), and its own
         // bytes are never relayed back to it (`DefiLane::queued`).
@@ -4070,6 +5679,13 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.release_lane_tick(now_ms);
         self.veil_lane_tick(now_ms);
         self.entry_mix_tick(now_ms);
+    }
+
+    /// The hand-over from the vault's Bitcoin lane to each other coin's lane: minted deposits to sweep and burns owed in another
+    /// coin. ⭐ A-F224: inside the twin a burn owed in Monero is still BOOKED (into the twin's Monero lane's own book file),
+    /// never dropped — the twin's ticket door refuses a Monero destination (`peg_out_ticket`), so none is expected, and one
+    /// that reached the book anyway waits there, recorded, for a Monero custody of the twin instead of being lost.
+    fn foreign_handoff_tick(&mut self) {
         // DB-121x — burns the Bitcoin lane opened whose destination is a Monero address belong to the Monero
         // lane; the same block event, handed across. CHAIN-OBJECT: Class::PegOut, the event's own source.
         // B3-SWEEP: minted deposits of other coins, to the lane of each coin by the coin table (Monero's wallet sweeps its own; a
@@ -4077,43 +5693,91 @@ impl<T: CellTransport> NodeRuntime<T> {
         for (address, d_blind) in self.payout_lane.take_foreign_coins() {
             match crate::bridge_assets::by_address(&address).address_kind {
                 crate::bridge_assets::AddressKind::Monero | crate::bridge_assets::AddressKind::NativeRest => {}
+                // B3-SWEEP: a minted ether deposit, booked for the ether lane's sweep (it re-derives the address before it books it)
+                crate::bridge_assets::AddressKind::Ethereum => self.eth_payout.note_deposit(&self.node, &address, &d_blind),
+                // B4-SIGN: a minted SOL deposit, booked for the SOL lane's sweep after it re-derives the account
+                crate::bridge_assets::AddressKind::Solana => self.sol_payout.note_deposit(&self.node, crate::peg::COIN_SOL_ASSET_ID, &address, &d_blind),
+                // B5-PAYOUT: a ZEC deposit is a diversified address of the vault's own key: its note is already the vault's (no sweep)
+                crate::bridge_assets::AddressKind::Zcash => {}
             }
-            let _ = d_blind;
+        }
+        // ⭐ A-F244: the Monero deposits this custodian's own legs named at their apply, into the Monero lane's persisted book
+        for ev in std::mem::take(&mut self.node.deposit_keys_booked) {
+            self.xmr_payout.book_deposit_key(&self.node, ev);
         }
         // ONE LANE PER ADDRESS KIND, chosen by the coin table (audit BRIDGE-ETH-WIRING E4): a new kind does not compile here
         // until its payout lane takes its obligations, so a coin is never listed with no lane that can pay it.
-        for (nf, ob) in self.payout_lane.take_foreign_obligations() {
+        // A-F340: each with its burn's set nullifier, so the ETH, SOL and ZEC lanes (whose readings count their books) can tell a
+        // burn an adopt abandoned (dormant) from one the chain released; the Monero lane counts no book and keeps no tag
+        for (nf, ob, tag) in self.payout_lane.take_foreign_obligations() {
             match crate::bridge_assets::by_address(&ob.redeem_to).address_kind {
                 crate::bridge_assets::AddressKind::Monero => {
                     self.xmr_payout.book_obligation(&self.node, nf, ob.release_sats, ob.redeem_to, ob.burn_height, ob.pay_after);
+                }
+                crate::bridge_assets::AddressKind::Ethereum => {
+                    // B3-E4: a burn owed in ether, booked into the ether lane (its atoms are gwei: the coin ledger's)
+                    self.eth_payout.book_obligation(&self.node, nf, ob.release_sats, ob.redeem_to, ob.burn_height, ob.pay_after, tag);
+                }
+                crate::bridge_assets::AddressKind::Solana => {
+                    // B4-SIGN: a burn owed in SOL, booked into the SOL lane (its atoms are lamports: the coin ledger's)
+                    self.sol_payout.book_obligation(&self.node, nf, ob.release_sats, ob.redeem_to, ob.burn_height, ob.pay_after, tag);
+                }
+                crate::bridge_assets::AddressKind::Zcash => {
+                    // B5-PAYOUT: a burn owed in ZEC, booked into the Zcash lane (its atoms are zatoshis: the coin ledger's)
+                    self.zec_payout.book_obligation(&self.node, nf, ob.release_sats, ob.redeem_to, ob.burn_height, ob.pay_after, tag);
                 }
                 // the Bitcoin lane keeps its own and never hands one across
                 crate::bridge_assets::AddressKind::NativeRest => {}
             }
         }
+    }
+
+    /// Each coin's custody lanes for the vault in hand. `seated` false is the twin's pass (`as_twin`): the Monero lanes do
+    /// not run there (one wallet-rpc keeps one wallet open, and the twin holds no Monero key).
+    fn coin_lanes_tick(&mut self, seated: bool, now_ms: u64) {
         // CACHE-ONLY: the Monero custody and payout lanes read this node's own wallet-rpc and the block-derived
         // book; what they record back (`set_xmr_custody_address`, `settle_reserve_release_observed`) mirrors the
         // custodians' wallets' own state and a payout this node's wallet watched confirm — no MonerousD
         // transition is decided here.
         let signer = self.bridge_signer.clone();
         let signer_ref = signer.as_ref().map(|(p, s)| (p.as_slice(), s.as_slice()));
-        for m in self.xmr_custody.tick(&mut self.node, signer_ref, now_ms) {
-            let _ = self.channel.queue_message(&m);
-        }
-        for m in self.xmr_payout.tick(&mut self.node, &self.xmr_custody, signer_ref, now_ms) {
-            let _ = self.channel.queue_message(&m);
+        if seated {
+            for m in self.xmr_custody.tick(&mut self.node, signer_ref, now_ms) {
+                let _ = self.channel.queue_message(&m);
+            }
+            for m in self.xmr_payout.tick(&mut self.node, &self.xmr_custody, signer_ref, now_ms) {
+                let _ = self.channel.queue_message(&m);
+            }
         }
         // B3-E4 — CACHE-ONLY: the ether lane reads this node's own Ethereum source and the block-derived book; the release
         // it records rides `Class::ReleaseConfirm` (two thirds of the vault), never a local mutation of the ledger.
         for m in self.eth_payout.tick(&mut self.node, now_ms) {
             let _ = self.channel.queue_message(&m);
         }
+        // B4-LANE — CACHE-ONLY: a vault member's key generation; the key reaches the chain only as the members' key statement
+        // (`Class::VaultKey`, two thirds of the vault), never as a local mutation
+        {
+            let signer = self.bridge_signer.clone();
+            let kem = self.custody_kem.clone();
+            let signer_ref = signer.as_ref().map(|(p, s)| (p.as_slice(), s.as_slice()));
+            for m in self.frost_lane.tick(&mut self.node, signer_ref, kem.as_ref(), now_ms) {
+                let _ = self.channel.queue_message(&m);
+            }
+            // B4-SIGN — CACHE-ONLY: the SOL lane signs and sends on Solana; its release rides `Class::ReleaseConfirm`
+            for m in self.sol_payout.tick(&mut self.node, &self.frost_lane, crate::peg::COIN_SOL_ASSET_ID, signer_ref, now_ms) {
+                let _ = self.channel.queue_message(&m);
+            }
+            // B5-PAYOUT — CACHE-ONLY: the ZEC lane signs a sealed PCZT and hands it to Zcash; its release rides `Class::ReleaseConfirm`
+            for m in self.zec_payout.tick(&mut self.node, &self.frost_lane, kem.as_ref(), signer_ref, now_ms) {
+                let _ = self.channel.queue_message(&m);
+            }
+        }
         // ⭐ SAFE AT SCALE, stage three (A-F20) — the sweep lane, after the lanes that use the CURRENT set's wallet: one
         // visit to a replaced key's wallet when this node's own chain says its sweep is due, and the current wallet is
         // open again before the visit returns. A key holder the chain no longer seats runs this and nothing else of
         // Monero custody. The fees of sweeps in flight to the ledger are handed to the custody lane's solvency reading.
         // CACHE-ONLY: a custodian's own wallet work on a foreign chain; the ledger moves only by `Class::ReserveCost`.
-        if self.xmr_sweep.poll_due(now_ms) {
+        if seated && self.xmr_sweep.poll_due(now_ms) {
             // a wallet-rpc is asked for only by a node that already runs one, or that an alive key with a Monero
             // address still names (a custodian that left never ran the custody lane's tick in this process)
             let named = signer_ref.is_some_and(|(pk, _)| {
@@ -4122,14 +5786,374 @@ impl<T: CellTransport> NodeRuntime<T> {
             });
             if named || self.xmr_custody.rpc().is_some() {
                 if let Some((rpc, password, current)) = self.xmr_custody.sweep_handle() {
+                    // ⛔ A-F356 v4: a received rebalance's fee is booked on this vault's Monero ledger beside every sweep's, so the
+                    // sweep's gate counts it (one ledger, one count)
+                    // CACHE-ONLY: this custodian's own wallet's reading; it decides only whether this member signs a sweep
+                    let rebalances = self.xmr_payout.rebalance_fees_in_flight(&self.node);
+                    self.xmr_sweep.set_rebalance_fees(rebalances);
                     let msgs = self.xmr_sweep.tick(&self.node, rpc, password, current.as_deref(), signer_ref, now_ms);
+                    // XMR-DEPOSIT-BOOK: the minted deposits a settled key-rotation sweep moved leave the minted book
+                    for (ledger, txid, swept) in self.xmr_sweep.take_released() {
+                        self.node.queue_own_release(ledger, txid, Vec::new(), swept);
+                    }
                     // spec §3g.1: a rebalance move's fee on its way to the ledger is counted back as a sweep's is
-                    let in_flight = self.xmr_sweep.fees_in_flight(&self.node, rpc).saturating_add(self.xmr_payout.rebalance_fees_in_flight(&self.node));
+                    let in_flight = self.xmr_sweep.fees_in_flight(&self.node, rpc).saturating_add(rebalances);
                     for m in msgs {
                         let _ = self.channel.queue_message(&m);
                     }
                     self.xmr_custody.set_fees_in_flight(in_flight);
                 }
+            }
+        }
+    }
+
+    /// ⭐ A-F224 — exchange every twin-specific runtime field with `t`'s. Exhaustive destructuring: a field added to
+    /// [`TwinLanes`] and not exchanged here does not compile.
+    fn exchange_twin_lanes(&mut self, t: &mut TwinLanes) {
+        let TwinLanes {
+            vault: _,
+            payout_lane,
+            xmr_custody,
+            xmr_payout,
+            eth_payout,
+            frost_lane,
+            sol_payout,
+            zec_payout,
+            xmr_sweep,
+            opening_share_seen,
+            opening_share_asked,
+            opening_share_gave,
+            coin_share_seen,
+            share_bound,
+            vault_key_framed,
+            reserve_cost_job,
+            reserve_cost_framed,
+            rebalance_job,
+            rebalance_framed,
+            cover_job,
+            cover_framed,
+        } = t;
+        std::mem::swap(&mut self.payout_lane, payout_lane);
+        std::mem::swap(&mut self.xmr_custody, xmr_custody);
+        std::mem::swap(&mut self.xmr_payout, xmr_payout);
+        std::mem::swap(&mut self.eth_payout, eth_payout);
+        std::mem::swap(&mut self.frost_lane, frost_lane);
+        std::mem::swap(&mut self.sol_payout, sol_payout);
+        std::mem::swap(&mut self.zec_payout, zec_payout);
+        std::mem::swap(&mut self.xmr_sweep, xmr_sweep);
+        std::mem::swap(&mut self.opening_share_seen, opening_share_seen);
+        std::mem::swap(&mut self.opening_share_asked, opening_share_asked);
+        std::mem::swap(&mut self.opening_share_gave, opening_share_gave);
+        std::mem::swap(&mut self.coin_share_seen, coin_share_seen);
+        std::mem::swap(&mut self.share_bound, share_bound);
+        std::mem::swap(&mut self.vault_key_framed, vault_key_framed);
+        std::mem::swap(&mut self.reserve_cost_job, reserve_cost_job);
+        std::mem::swap(&mut self.reserve_cost_framed, reserve_cost_framed);
+        std::mem::swap(&mut self.rebalance_job, rebalance_job);
+        std::mem::swap(&mut self.rebalance_framed, rebalance_framed);
+        std::mem::swap(&mut self.cover_job, cover_job);
+        std::mem::swap(&mut self.cover_framed, cover_framed);
+    }
+
+    /// ⭐ A-F224 — RUN `f` AS THE TWIN this custodian serves: the twin's lanes in the runtime's lane fields, the twin's context on
+    /// the node (`vault_here()` answers the twin), the lanes' files named for the twin — then everything back. Nothing runs
+    /// when this node serves no twin (every node of a chain whose vaults have no heavy member), and the twin's lanes are dropped
+    /// then. Straight-line: no return between the entry and the exit.
+    /// CACHE-ONLY: what the twin's lanes publish rides the same chain objects every vault's do; the twin's quorum is judged at
+    /// the ledger door (`peg::vault_signed`).
+    fn as_twin(&mut self, f: impl FnOnce(&mut Self)) {
+        // one twin pass at a time: a handler the twin pass runs that would open the twin pass again does nothing more (its
+        // lanes are out of `twin_lanes` while the pass runs)
+        if self.node.acting_vault().is_some() {
+            return;
+        }
+        let Some(twin) = self.node.twin_here() else {
+            self.twin_lanes = None;
+            self.node.retire_twin_ctx_if_gone();
+            return;
+        };
+        if self.twin_lanes.as_ref().is_none_or(|t| t.vault != twin) {
+            self.twin_lanes = Some(Box::new(crate::persist::with_lane_vault(twin, || TwinLanes::new(twin))));
+        }
+        let Some(mut lanes) = self.twin_lanes.take() else { return };
+        let entry = self.node.enter_vault(twin);
+        if entry == crate::node::vault_ctx::VaultEntry::Refused {
+            self.twin_lanes = Some(lanes);
+            return;
+        }
+        self.exchange_twin_lanes(&mut lanes);
+        crate::persist::with_lane_vault(twin, || f(self));
+        self.exchange_twin_lanes(&mut lanes);
+        self.node.leave_vault(entry);
+        self.twin_lanes = Some(lanes);
+    }
+
+    /// Relay the custody message in hand unless this tick's other vault pass already did: one copy per message whatever the
+    /// passes (`on_vault_msg`).
+    fn relay_once(&mut self, msg: &WireMsg, relayed: &mut bool) {
+        if !*relayed {
+            *relayed = true;
+            let _ = self.channel.queue_message(msg);
+        }
+    }
+
+    /// The Zcash payout lane's messages (`crate::zec_payout`), for the vault in hand.
+    fn on_zec_msg(&mut self, msg: &WireMsg, now_ms: u64, relayed: &mut bool) {
+        match msg {
+            WireMsg::ZecRound(bytes) => {
+                // B5-PAYOUT — a ZEC signing round: its parts' signatures and slots checked on this node's chain, this node's own
+                // commitments and shares added when the PCZT sealed to it pays exactly what its own book owes; relayed while it grows
+                let signer = self.bridge_signer.clone();
+                let kem = self.custody_kem.clone();
+                let signer_ref = signer.as_ref().map(|(p, s)| (p.as_slice(), s.as_slice()));
+                self.want_legs(crate::zec_payout::ZecPayoutLane::legs_named(bytes).into_iter().map(|nf| (nf, self.zec_payout.holds_leg(&nf))).collect());
+                let (grew, out) = self.zec_payout.on_round(bytes, &self.node, &self.frost_lane, kem.as_ref(), signer_ref);
+                if grew {
+                    for m in out {
+                        let _ = self.channel.queue_message(&m);
+                    }
+                }
+            }
+            WireMsg::ZecDest(bytes) => {
+                // ⭐ A-F336 — a current-row member's signed hand-over address: kept when it checks on this node's chain (a replaced row
+                // of this vault, the current row, a member of it, its validator signature), relayed when new or once a relay interval
+                if self.zec_payout.on_dest(bytes, &self.node, now_ms) {
+                    self.relay_once(msg, relayed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// ⭐ A-F224 — ONE CUSTODY MESSAGE, for the vault in hand (the seated one, or the twin inside `as_twin`): its answers are
+    /// queued here in the order they always were, and the message itself is relayed at the same point, ONCE across both
+    /// passes (`relayed`). Any other message (the drain's arm names the custody messages that come here) does nothing.
+    fn on_vault_msg(&mut self, msg: &WireMsg, now_ms: u64, relayed: &mut bool) {
+        match msg {
+            WireMsg::PegAttestReq(bytes) => {
+                // ⭐ A PEG-IN ATTESTATION REQUEST. Every node records the proposal (so it can verify
+                // the signatures that follow) and re-gossips it ONLY on first sight (dedup per deposit
+                // + statement); a bonded custodian additionally answers with its own attestation.
+                // Nothing here reads an amount: the delta is sealed per custodian.
+                let Some(p) = crate::peg_attest::PegInProposal::decode(bytes) else { return };
+                let now = self.now_unix_ms();
+                if self.node.peg_attest_note_proposal(p.clone(), None, false, now) {
+                    self.relay_once(msg, relayed);
+                }
+                self.answer_peg_attest_request(&p, now);
+            }
+            WireMsg::PegAttestResp(bytes) => {
+                // ⭐ ONE custodian's attestation — counted against a proposal this node holds, from a
+                // bonded key, with the signature verified over that proposal's statement; re-gossiped
+                // only when fresh (the finality-vote shape: dedup on the signer).
+                if crate::peg_attest::PegInAttestation::decode(bytes).is_some_and(|a| self.node.peg_attest_ingest(&a, &crate::pqauth::MlDsaVerifier)) {
+                    self.relay_once(msg, relayed);
+                }
+            }
+            WireMsg::PegOutAttestReq(bytes) => {
+                // ⭐ The peg-out lane's request: relayed when fresh, answered by every bonded
+                // custodian that can open its envelope, verify the burn and re-derive the commits.
+                let Some(p) = crate::peg_attest::PegOutProposal::decode(bytes) else { return };
+                let now = self.now_unix_ms();
+                if self.node.peg_out_attest_note_proposal(p.clone(), None, false, now) {
+                    self.relay_once(msg, relayed);
+                }
+                self.answer_peg_out_attest_request(&p, now);
+            }
+            WireMsg::PegOutAttestResp(bytes) => {
+                if crate::peg_attest::PegOutAttestation::decode(bytes).is_some_and(|a| self.node.peg_out_attest_ingest(&a, &crate::pqauth::MlDsaVerifier)) {
+                    self.relay_once(msg, relayed);
+                }
+            }
+            WireMsg::OpeningShare(bytes) => {
+                // ⭐ A-F19 — an ask is answered when this node's opening opens exactly the commitments it names (at most once per
+                // asker and opening per GIVE_EVERY_MS); a give is taken only when it is addressed here and reproduces the chain's
+                // commitments. A-F30: only a message a bonded custodian signed is read or relayed (once), a bounded
+                // count per signer (`share_in`), and an ask must be its signer's own.
+                use crate::node::opening_share::{OpeningShare, GIVE_EVERY_MS, LANE_OPENING, SHARE_BODY_MAX_OPENING};
+                let id = *blake3::hash(bytes).as_bytes();
+                if self.opening_share_seen.contains(&id) {
+                    return;
+                }
+                let opened = self.share_in(LANE_OPENING, bytes, SHARE_BODY_MAX_OPENING, now_ms).and_then(|(body, sender)| {
+                    OpeningShare::decode(&body).filter(|m| !matches!(m, OpeningShare::Ask { from, .. } if *from != sender))
+                });
+                let Some(m) = opened else { return };
+                self.opening_share_seen.push_back(id);
+                let mut relay = true;
+                match &m {
+                    OpeningShare::Ask { kind, key, from, .. } => {
+                        let due = self.opening_share_gave.get(&(*from, *kind, *key)).is_none_or(|t| now_ms >= t.saturating_add(GIVE_EVERY_MS));
+                        if due {
+                            if let Some(give) = self.node.opening_share_answer(&m).and_then(|g| self.share_out(LANE_OPENING, g.encode())) {
+                                self.opening_share_gave.insert((*from, *kind, *key), now_ms);
+                                self.opening_share_seen.push_back(*blake3::hash(&give).as_bytes());
+                                let _ = self.channel.queue_message(&WireMsg::OpeningShare(give));
+                            }
+                        }
+                    }
+                    OpeningShare::Give { .. } => {
+                        if self.node.opening_share_take(&m) {
+                            relay = false;
+                        }
+                    }
+                }
+                while self.opening_share_seen.len() > OPENING_SHARE_SEEN_MAX {
+                    self.opening_share_seen.pop_front();
+                }
+                if relay {
+                    self.relay_once(msg, relayed);
+                }
+            }
+            WireMsg::CoinShare(bytes) => {
+                // ⭐ SAFE AT SCALE, stage three — the coin list of a custody vault: an ask from a custodian that
+                // cannot see its vault's coins, or an answer sealed to one. Relayed once (the seen ring); the
+                // lane answers an ask of its own vault and books an answer's entries only on its own check
+                // (`PayoutLane::on_coin_share`). A-F30: read and relayed only under a bonded custodian's signature,
+                // a bounded count per signer (`share_in`); bounded at the decode.
+                let h = *blake3::hash(bytes).as_bytes();
+                if self.coin_share_seen.contains(&h) {
+                    return;
+                }
+                use crate::node::opening_share::{LANE_COIN, SHARE_BODY_MAX_COIN};
+                let now = self.now_unix_ms();
+                let Some((body, sender)) = self.share_in(LANE_COIN, bytes, SHARE_BODY_MAX_COIN, now) else { return };
+                let (ok, out) = self.payout_lane.on_coin_share(&body, sender, &self.node, now);
+                if ok {
+                    self.coin_share_seen.push_back(h);
+                    self.relay_once(msg, relayed);
+                    self.queue_lane_out(out);
+                }
+            }
+            WireMsg::LegShare(bytes) => {
+                // ⭐ OWED, the hand-over — a cash-out leg asked for by, or handed to, a custodian that adopted after
+                // its block left every body window. Read and relayed only under a bonded custodian's signature, a
+                // bounded count per signer (`share_in`, A-F30), once (the hand-over lanes' shared seen ring). A leg
+                // is booked only if the custody quorum signed exactly the handed parts
+                // (`Node::recover_peg_out_leg_signed`).
+                let h = *blake3::hash(bytes).as_bytes();
+                if self.coin_share_seen.contains(&h) {
+                    return;
+                }
+                use crate::node::opening_share::{LANE_LEG, SHARE_BODY_MAX_LEG};
+                let now = self.now_unix_ms();
+                let Some((body, sender)) = self.share_in(LANE_LEG, bytes, SHARE_BODY_MAX_LEG, now) else { return };
+                let (ok, out) = self.payout_lane.on_leg_share(&body, sender, &mut self.node, now);
+                if ok {
+                    self.coin_share_seen.push_back(h);
+                    self.relay_once(msg, relayed);
+                    self.queue_lane_out(out);
+                }
+            }
+            WireMsg::PayoutProposal(bytes) => {
+                // ⭐ DB-121 — a Bitcoin PAYOUT PROPOSAL. Every node relays it once; a bonded custodian judges
+                // it against its OWN book, source and chain and answers with its own signatures. No
+                // destination rides in it (DB-110); nothing here moves MonerousD state.
+                let now = self.now_unix_ms();
+                let (fresh, out) = self.payout_lane.on_proposal(bytes, &self.node, now);
+                if fresh {
+                    self.relay_once(msg, relayed);
+                }
+                for m in out {
+                    let _ = self.channel.queue_message(&m);
+                }
+            }
+            WireMsg::PayoutSig(bytes) => {
+                // DB-121 — one custodian's signatures over a proposal this node holds; counted only if each
+                // verifies over the input it signs (the finality-vote shape), relayed only when fresh.
+                let now = self.now_unix_ms();
+                let (fresh, out) = self.payout_lane.on_sig(bytes, &self.node, now);
+                if fresh {
+                    self.relay_once(msg, relayed);
+                }
+                for m in out {
+                    let _ = self.channel.queue_message(&m);
+                }
+            }
+            WireMsg::EpochRelease(_) | WireMsg::TicketKey(_) => self.on_ticket_opening_msg(msg, relayed),
+            WireMsg::SolRound(bytes) => {
+                // B4-SIGN — a SOL signing round: its parts' signatures and slots checked on this node's chain, this node's own
+                // commitments and shares added when its own book, chain and source agree; relayed while it grows
+                let signer = self.bridge_signer.clone();
+                let signer_ref = signer.as_ref().map(|(p, s)| (p.as_slice(), s.as_slice()));
+                self.want_legs(crate::sol_payout::SolPayoutLane::legs_named(bytes).into_iter().map(|nf| (nf, self.sol_payout.holds_leg(&nf))).collect());
+                let (grew, out) = self.sol_payout.on_round(bytes, &self.node, &self.frost_lane, crate::peg::COIN_SOL_ASSET_ID, signer_ref);
+                if grew {
+                    for m in out {
+                        let _ = self.channel.queue_message(&m);
+                    }
+                }
+            }
+            WireMsg::ZecRound(_) | WireMsg::ZecDest(_) => self.on_zec_msg(msg, now_ms, relayed),
+            WireMsg::CoinKeyGen(bytes) => {
+                // B4-LANE — a key-generation message: its sender's signature and slots checked on this node's chain, its packages
+                // taken into the session, relayed when it is not this node's own sealed batch
+                let signer = self.bridge_signer.clone();
+                let kem = self.custody_kem.clone();
+                let signer_ref = signer.as_ref().map(|(p, s)| (p.as_slice(), s.as_slice()));
+                let (relay, out) = self.frost_lane.on_msg(bytes, &mut self.node, signer_ref, kem.as_ref());
+                if relay {
+                    self.relay_once(msg, relayed);
+                }
+                for m in out {
+                    let _ = self.channel.queue_message(&m);
+                }
+            }
+            WireMsg::EthPayout(_) | WireMsg::EthHandover(_) => self.on_eth_msg(msg),
+            _ => {}
+        }
+    }
+
+    /// The Ether payout lane's messages (`crate::eth_payout`), for the vault in hand: each is judged on this node's own book, chain
+    /// and Ethereum source, co-signed when it agrees, and its merged form queued while its signatures grow.
+    /// ⭐ A-F342 — OWED, THE HAND-OVER FOR EVERY COIN: each burn a payout round names, with whether that coin's lane holds its leg.
+    /// One this custodian holds no leg for (it joined after that block left its window, adopted a state past it, or lost its book)
+    /// joins the legs its ticket book asks its vault for (`btc_payout::PayoutLane::note_leg_wanted`, which asks only for a burn the
+    /// chain holds pending and only on a seated custodian); the leg opens there and is handed to its coin's lane like any other.
+    /// CACHE-ONLY: what this custodian is missing; it decides nothing for the chain.
+    fn want_legs(&mut self, legs: Vec<([u8; 32], bool)>) {
+        for (nf, held) in legs {
+            self.payout_lane.note_leg_wanted(&self.node, &nf, held);
+        }
+    }
+
+    fn on_ticket_opening_msg(&mut self, msg: &WireMsg, relayed: &mut bool) {
+        let relay = match msg {
+            // ⭐ §BR-9a step (c) — a custodian's epoch release: every node relays it once; a custodian opens the bundle sealed to it
+            // and, at two thirds, the epoch's key and its tickets; a dealer the bundles convict is published with its fraud proof.
+            // Nothing is readable by a relaying node.
+            WireMsg::EpochRelease(bytes) => {
+                let (relay, faults) = self.payout_lane.on_epoch_release(bytes, &self.node);
+                for p in faults {
+                    let _ = self.node.publish_epoch_fraud(&p);
+                }
+                relay
+            }
+            // ⭐ A-F343 part 2 — an owner's ticket key: every node relays it once while it shows the release owed; a custodian
+            // holding that ticket unopened opens its own seal and believes the key only through the signed commitment
+            WireMsg::TicketKey(bytes) => self.payout_lane.on_ticket_key(bytes, &self.node),
+            _ => false,
+        };
+        if relay {
+            self.relay_once(msg, relayed);
+        }
+    }
+
+    /// The Ether payout lane's messages (`crate::eth_payout`), for the vault in hand: each is judged on this node's own book, chain
+    fn on_eth_msg(&mut self, msg: &WireMsg) {
+        let (grew, out) = match msg {
+            // B3-E4 — an ether payout round. No destination rides in it (DB-110).
+            WireMsg::EthPayout(bytes) => {
+                self.want_legs(crate::eth_payout::EthPayoutLane::legs_named(bytes).into_iter().map(|nf| (nf, self.eth_payout.holds_leg(&nf))).collect());
+                self.eth_payout.on_round(bytes, &self.node)
+            }
+            // ⭐ A-F334 — a replaced key row's hand-over of its contract's ether to the current row's contract
+            WireMsg::EthHandover(bytes) => self.eth_payout.on_handover(bytes, &self.node),
+            _ => return,
+        };
+        if grew {
+            for m in out {
+                let _ = self.channel.queue_message(&m);
             }
         }
     }
@@ -4144,6 +6168,15 @@ impl<T: CellTransport> NodeRuntime<T> {
         &self.payout_lane
     }
 
+    /// ⭐ A-F343 part 2 — keep the ticket key `/peg_out_ticket` drew for this node's own wallet's cash-out `nf` (sealed to `vault`'s
+    /// custodians under `epoch`'s key) until it is paid (`btc_payout::PayoutLane::keep_ticket_hand`; `pieces`, A-F348: a unit
+    /// close's ladder pieces, 0 for a cash-out's). `false` when not kept.
+    /// CACHE-ONLY: this node's own key for its own wallet's ticket; it moves no chain state.
+    #[must_use]
+    pub fn keep_ticket_hand(&mut self, nf: [u8; 32], key: [u8; 32], vault: u32, epoch: u64, pieces: u32) -> bool {
+        self.payout_lane.keep_ticket_hand(&self.node, nf, key, vault, epoch, pieces)
+    }
+
     /// DB-77: the lane's clock — runs in BOTH ticks (`tick` for the in-process mesh, `tick_relay` for the
     /// daemon). (1) the requester re-gossips its own open requests; (2) a custodian re-tries requests its
     /// watcher had not confirmed, re-broadcasts its authored proposals, and PUBLISHES every completed one.
@@ -4154,8 +6187,11 @@ impl<T: CellTransport> NodeRuntime<T> {
         // own in-flight redeem mid-gathering. Nothing here decides or moves value.
         self.node.retire_settled_peg_slots();
         // IonSwap pools: every node forms the settlement of each pool with pending orders (no committee, no key: the
-        // fold recomputes it). Nothing is formed, and nothing is hashed, while no order is pending.
-        let _ = self.node.publish_ion_settlements();
+        // fold recomputes it). Nothing is formed, and nothing is hashed, while no order is pending. The node's, never a
+        // vault's: the twin's pass (`as_twin`) does not form them a second time.
+        if self.node.acting_vault().is_none() {
+            let _ = self.node.publish_ion_settlements();
+        }
         for wire in self.node.peg_requests_due_for_broadcast(now_ms) {
             let _ = self.channel.queue_message(&WireMsg::PegRequest(wire));
         }
@@ -4554,18 +6590,36 @@ impl<T: CellTransport> NodeRuntime<T> {
         // STALE-ADOPT-SOLO, BY WORK (2026-11-28): a peer's chain advanced only when its announced WORK rose — fork choice is by work
         if b.blue_work > self.best_peer_blue_work {
             self.best_peer_blue_work = b.blue_work;
+            self.best_work_score = b.blue_score;
             self.peer_score_moved_ms = now_ms.max(1);
+            self.best_work_link = self.channel.last_message_link();
         }
-        // ⛔⛔⛔ FORK-ASK (lane livediag, 2026-11-27) — a run of beacons naming a HEAVIER tip this DAG never holds is a fork: on one chain a
-        // peer's announced tip is held within seconds, so the run breaks. Reset by any beacon whose tip this DAG holds.
-        if self.node.dag().get(&crate::hash::Hash32(b.tip)).is_some() {
+        let ours = self.our_tip_blue_work();
+        let held = self.node.dag().get(&crate::hash::Hash32(b.tip)).is_some();
+        // emit_beacon sends a local tip. The receiving TipBeacon arm consumes
+        // it directly, so this is the announcing neighbour's link.
+        let link = self.channel.last_message_link();
+        let resolved = self.missing_peer_tip.is_some_and(|prior| {
+            ours >= prior.work || self.node.dag().get(&crate::hash::Hash32(prior.tip)).is_some()
+                || (held && link.is_some() && link == prior.link)
+                || now_ms.saturating_sub(prior.last_ms) >= FORK_ASK_MS
+        });
+        if resolved {
+            self.missing_peer_tip = None;
             self.peer_fork_since_ms = 0;
-        } else {
-            let ours = self.node.selected_tip().and_then(|t| self.node.dag().get(&t).map(|n| n.blue_work)).unwrap_or(0);
-            if b.blue_work > ours && self.peer_fork_since_ms == 0 {
+        }
+        if !held && b.blue_work > ours {
+            if self.missing_peer_tip.is_none() {
                 self.peer_fork_since_ms = now_ms.max(1);
-                // FORK-VS-BEHIND: the gap when the run began; a fork is a run whose gap never shrinks (`on_lighter_fork`)
+                // Compare against the same network high-water mark as on_lighter_fork.
                 self.peer_fork_gap0 = self.best_peer_blue_score.saturating_sub(self.node.tip_height());
+                self.missing_peer_tip = Some(MissingPeerTip { tip: b.tip, work: b.blue_work, link, last_ms: now_ms });
+            } else if let Some(prior) = self.missing_peer_tip.as_mut() {
+                // Keep the original tip while the same peer advances. Acquiring
+                // that ancestor distinguishes a healthy download from a fork.
+                if prior.link == link || prior.tip == b.tip {
+                    prior.last_ms = now_ms;
+                }
             }
         }
         self.best_peer_band_next = self.best_peer_band_next.max(b.band_next);
@@ -4613,6 +6667,12 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// one shared site. BORROWED-FROM: Bitcoin Core counts blocks in flight in ONE place (`MarkBlockAsInFlight` /
     /// `MarkBlockAsReceived`), never at each caller.
     /// cons: none — the same send; one add (undone if the worker is gone).
+    /// ⛔ SOL-RAM-1 — the bodies handed to the off-lock verifier whose verdict is not applied yet (each one a whole frame in the
+    /// channel or the worker), for the node's per-block memory attribution line.
+    pub fn preverify_inflight_count(&self) -> usize {
+        self.preverify_inflight.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn hand_to_verifier(&self, bytes: Vec<u8>) {
         self.preverify_inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.preverify_tx.send(bytes).is_err() {
@@ -4679,10 +6739,14 @@ impl<T: CellTransport> NodeRuntime<T> {
         let mut any = false;
         for part in self.block_parts.missing(&id) {
             let ask = crate::block_part::ask_as(&id, part, compact);
-            any |= match aim {
+            let sent = match aim {
                 Some(link) => self.channel.bulk_raw_request_to(&ask, link),
                 None => self.channel.bulk_raw_request(&ask),
             };
+            if !sent {
+                self.block_parts.unavailable(&id, part, compact);
+            }
+            any |= sent;
         }
         if !any && !was_open {
             self.block_parts.close_unasked(&id);
@@ -4718,7 +6782,16 @@ impl<T: CellTransport> NodeRuntime<T> {
                 a.compact = compact;
                 a
             }
-            Ok(None) => return, // the server no longer holds it: the by-id re-arm asks again
+            Ok(None) => {
+                // decode_answer checked the id and part. An explicit notfound
+                // ends this slice only. Re-asks retain the original cooldown.
+                if let Some((&part, key)) = body.split_last() {
+                    if let Ok(id) = <&[u8; 32]>::try_from(key) {
+                        self.block_parts.unavailable(id, part, compact);
+                    }
+                }
+                return;
+            }
             Err(()) => {
                 eprintln!("[block-lane] a block part was malformed — refused");
                 return;
@@ -4769,10 +6842,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // A-F93/A-F88: a by-id pull's joined body arrived on this link: its `Added` verdict stamps the delivering peer
         let part_link = self.channel.last_message_link();
         self.note_block_arrival(id, part_link);
-        let mut whole = Vec::with_capacity(4 + bytes.len());
-        whole.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        whole.extend_from_slice(&bytes);
-        self.on_pulled_tip_block(&whole);
+        self.on_pulled_tip_bytes(std::borrow::Cow::Owned(bytes));
     }
 
     /// ⭐ SPEED stage 2 — is a block this node was TOLD ABOUT still on its way here? Any id it asked for by id within the
@@ -4859,6 +6929,50 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// speculatively (the speculative bytes were refused anyway).
     /// ⛔ DB-431: and only while this node OWES record bytes (`Node::owes_record_bytes`) — a node that owes none asked
     /// its whole record stream again and again, every entry refused as already held (1.96 M entries in one fast journey).
+    /// ⭐ A-F318 — THE ONE DOOR of every kind-8 range ask (the record-parity watch, the tip-follow, the relay tick's backfill):
+    /// [`Self::range_ask_bound`]'s rows-first bound, and the range starting at `from` is asked only when no ask for it is in
+    /// flight ([`crate::record_ask_ledger::AskLedger`], expiring after BATCH_PAGE_OUTSTANDING_MS). A page that lands moves the
+    /// cursor, so the next range is asked at once; one whose answer was lost is asked again after the interval. MEASURED
+    /// (netsim Earn, 0d66034aa): 218 MB of kind-8 answers in ~35 simulated minutes, the same range re-asked every 2 s while a
+    /// page took longer than that to cross the modelled link.
+    fn range_follow_ask(&mut self, from: u64, want: u32, now_ms: u64) -> Option<(u64, u32)> {
+        let width = self.range_ask_bound(from, want)?;
+        if !self.record_follow_asks.due(&[from], now_ms, BATCH_PAGE_OUTSTANDING_MS).is_empty() {
+            self.range_pending = Some((from, width));
+            return Some((from, width));
+        }
+        let (base, next) = self.range_ahead?;
+        if self.range_pending.is_some() || base != from || next <= from || self.node.da_addr_at_ordinal(next).is_none() {
+            return None;
+        }
+        let width = self.range_ask_bound(next, want)?;
+        if self.record_follow_asks.due(&[next], now_ms, BATCH_PAGE_OUTSTANDING_MS).is_empty() {
+            return None;
+        }
+        self.range_pending = Some((next, width));
+        Some((next, width))
+    }
+
+    /// A full page can name the next request without claiming any coverage.
+    /// Keep one volatile hint tied to the first owed row. Rejoining or moving the
+    /// cursor invalidates it. Lost responses leave the head retry on its own timer.
+    fn range_reply_hint(&mut self, from: u64, end: u64, count: usize, last: Option<u64>) {
+        let Some((sent, width)) = self.range_pending else { return };
+        let Some(rid) = last else { return };
+        if sent != from || count == 0 || count > width as usize || end.checked_sub(from) != Some(count as u64) {
+            return;
+        }
+        if end - 1 > self.node.record_row_top() || self.node.da_addr_at_ordinal(end - 1) != Some(rid) {
+            return;
+        }
+        self.range_pending = None;
+        let head = self.node.note_backfill_cursor();
+        let ahead = self.range_ahead.filter(|&(base, _)| base == head).map_or(head, |(_, next)| next);
+        if from == head || from == ahead {
+            self.range_ahead = Some((head, ahead.max(end)));
+        }
+    }
+
     fn range_ask_bound(&self, from: u64, want: u32) -> Option<u32> {
         if !self.node.owes_record_bytes() {
             return None;
@@ -4909,8 +7023,8 @@ impl<T: CellTransport> NodeRuntime<T> {
                 // cell path still fires) — no growth, no privacy change (range coordinates
                 // only, the same figures the beacon itself carries).
                 let applied_now = self.node.note_backfill_cursor();
-                if let Some(want) = self.range_ask_bound(applied_now, 4096) {
-                    let _ = self.channel.bulk_notes_request(applied_now, want);
+                if let Some((start, want)) = self.range_follow_ask(applied_now, 4096, now_ms) {
+                    let _ = self.channel.bulk_notes_request(start, want);
                 }
             }
         }
@@ -4936,9 +7050,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         if served_top > cursor
             && now_ms.saturating_sub(self.tip_follow_last_ms) >= 10_000 // DB-34: was 2 s
         {
-            if let Some(want) = self.range_ask_bound(cursor, 256) {
+            if let Some((start, want)) = self.range_follow_ask(cursor, 256, now_ms) {
                 self.tip_follow_last_ms = now_ms;
-                let _ = self.channel.bulk_notes_request(cursor, want);
+                let _ = self.channel.bulk_notes_request(start, want);
             }
         }
     }
@@ -4984,12 +7098,13 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.pull_block_by_id_as(id, now_ms, why, false)
     }
 
-    /// ⭐ C1 — a by-id pull of a block just ANNOUNCED (a tip beacon, a follow page: the relay window), asked in the
-    /// compact form: its carried spends were relayed moments ago, so this node's pool holds them and only the block's
-    /// own bytes cross. Every other pull (catch-up, a parked parent, a shell's body) is of a block whose spends may be
-    /// long gone from the pool, and is asked whole.
+    /// BIP152 compact fill assumes the receiver could already have pooled the carried transactions.
+    /// SC9 pads are made locally by the producer. Request the full envelope in one round in this mode
+    /// (107 compact misses in two wallet simulations on 98d9fe8d1f77). This can cost more bytes when
+    /// every slot was already pooled. Use only the public mode, never pool contents or wallet state.
+    /// The same in-flight ring, admission and retry rules cover both forms. No history is retained.
     fn pull_announced_block_by_id(&mut self, id: [u8; 32], now_ms: u64, why: &str) -> bool {
-        self.pull_block_by_id_as(id, now_ms, why, true)
+        self.pull_block_by_id_as(id, now_ms, why, !crate::node::tied_padding_enabled())
     }
 
     fn pull_block_by_id_as(&mut self, id: [u8; 32], now_ms: u64, why: &str, compact: bool) -> bool {
@@ -5239,11 +7354,9 @@ impl<T: CellTransport> NodeRuntime<T> {
             return 0; // the verifier backlog gates this as it gates the page
         }
         let mut pulled = 0usize;
-        // FIRST the page's own named tail. A page carries what fits BLOCK_BATCH_BYTES_MAX — ONE body at today's frame — so the
-        // ids it named after its first are exactly the bodies catch-up waits for. MEASURED (netsim, main 4d451039): skipping
-        // every named id left the window one pull in a whole run (0 of 4 joiners followed). The first id stays the page's; a
-        // tail id pulled here is skipped when the cut tail re-leads (`inv_id_lacked` reads `by_id_pull_fresh`).
-        let tail: Vec<[u8; 32]> = self.getdata_named.iter().skip(1).copied().collect();
+        // 30bffd7b carried two bodies per page. Pulling the second by
+        // id at the same time wasted half of the page on each round.
+        let tail: Vec<[u8; 32]> = self.getdata_named.iter().skip(self.page_prefix).copied().collect();
         for id in tail {
             if pulled >= CATCHUP_BY_ID {
                 return pulled;
@@ -5284,7 +7397,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     }
 
     /// ⛔⛔ R1 (lane speed5, 2026-11-17; docs/JOIN-FINALITY-DEEP-AUDIT-20261117.md R1) — IS THIS NODE MATERIALLY BEHIND ITS PEERS? A peer
-    /// more than one DAG width ahead (the production gate's own test, `peer_ahead`: inside one width is CONCURRENT, not behind).
+    /// An established producer uses one width. A joining node uses the shorter catch-up margin.
     /// Only then may catch-up take the by-id slot. MEASURED (netsim 6 seeds, main + fd4530ef): the beacon arm heard 21,440 announced
     /// tips and pulled 23 by id — 17,251 were "by-id REFUSED by the lane" — because the catch-up window beside the page (333 pulls)
     /// and the page path's own catch-up (37) held the 2-block by-id slot on seeds sitting at the tip. Live relay starved, seeds held
@@ -5292,10 +7405,30 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// BORROWED: Bitcoin Core relays new blocks ahead of IBD downloads; Kaspa separates its relay flow from IBD.
     /// AI RESISTANT: (b) — a peer can claim a higher beacon to switch catch-up on, which only spends this node's slot on real blocks
     ///   it lacks; the live relay is refused nothing it was not refused before.
-    /// SCALE: one comparison. cons: a node within one width of its peers closes a small gap by pages and the relay, not by-id catch-up.
+    /// The by-id window and production read the same condition, including
+    /// a new adopt before the next call to begin_produce records the latch.
     fn behind_by_a_width(&self) -> bool {
-        let dag_width = self.node.params().dag_width.max(1) as u64;
-        self.best_peer_blue_score > self.node.tip_height().saturating_add(dag_width)
+        let p = self.node.params();
+        let joining = self.join_catchup || self.node.dsync_adopts != self.seen_dsync_adopts;
+        let margin = catch_up_margin(p.dag_width as u64, p.record_fold_depth, joining);
+        self.best_peer_blue_score > self.node.tip_height().saturating_add(margin)
+    }
+
+    // C1-JOINER-FORK-ASK. Holding back a new template while blocks
+    // arrive must not suppress a fork request in the same interval.
+    fn note_join_progress(&mut self, gap_to_peer: u64, peer_ahead: bool) {
+        let adopts = self.node.dsync_adopts;
+        if adopts != self.seen_dsync_adopts {
+            self.seen_dsync_adopts = adopts;
+            self.joining = true;
+            self.join_catchup = true;
+        }
+        if self.joining && gap_to_peer <= self.node.params().dag_width.max(1) as u64 {
+            self.joining = false;
+        }
+        if !peer_ahead {
+            self.join_catchup = false;
+        }
     }
 
     fn pull_block_batch(&mut self, now_ms: u64, want: usize, why: &str) -> bool {
@@ -5621,6 +7754,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         for want in expired {
             self.tx_want_again(want);
         }
+        self.tx_pull_for_block(now_ms);
         let peers = self.channel.peering_live_writers().max(1);
         let cap = peers.min(crate::arti_transport::TX_FETCH_INFLIGHT);
         while self.tx_fetch_out.len() < cap {
@@ -5644,6 +7778,63 @@ impl<T: CellTransport> NodeRuntime<T> {
                 break;
             }
             self.tx_fetch_out.push((want, now_ms));
+        }
+    }
+
+    /// ⭐⭐ SOLSTICE SC10 — THE PRODUCER PULLS ITS BLOCK'S BODIES (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md §9.7). Under
+    /// the switch an offered id's body is fetched only here: once this node's next block is due within one mesh spacing (the
+    /// predicate `bundle_take_tick` uses), up to one block's spends worth of offered ids move to the want queue, the ids first
+    /// in this node's private order, so two producers mostly pull different payments. A block relays without its payments'
+    /// bodies (V2-j) and the fold needs the block's statements, never a payment body (`node/fold.rs` `whole_body`), so no other
+    /// node needs one. MEASURED why (read, A-F134): every pooled body was offered to every link and fetched by every peer
+    /// (~482 KB a payment on every node: 0.83 payments/s at any N).
+    /// §9.6: (1)-(4) unchanged — a pulled body enters only through door B (`on_tx_bodies` → `ingest_tx`); (5) at most one
+    /// block's spends a tick, from a `TX_WANT_MAX` ring; (6) parity: the same want queue and door as the flood it replaces.
+    /// (7) SCALE: a node's body intake is P × body × (its share of the blocks) — falling as 1/N; its id intake 32 B a payment.
+    /// (8) AI RESISTANT: (b) code — a liar's offer costs one fetch; a conflicting spend is refused by the pool that holds both
+    /// and by the fold's set whatever pool it reached. PRIVACY: who pulls is the next producer, chosen by the pace, never by
+    /// the payment's payer or payee; no node asks for a body because its wallet is party to it.
+    /// cons: a node that is not about to produce holds no offered body (a wallet's V6 receipt reads `held` only on the push
+    /// target or a producer: the payee learns the payment at its block); one pull lap (one leg + the bodies) sits before a
+    /// block may include an offered payment.
+    fn tx_pull_for_block(&mut self, now_ms: u64) {
+        if !crate::canon_chain::canon_live() || self.tx_offered.is_empty() {
+            return;
+        }
+        let pool = self.node.mempool();
+        self.tx_offered.retain(|w| {
+            let h = crate::hash::Hash32(w.id);
+            !pool.contains(&h) && !pool.recently_gone(&h)
+        });
+        let due_in = self.next_production_at_ms().saturating_sub(now_ms);
+        if due_in > crate::dag::MESH_TARGET_SPACING_MS {
+            return;
+        }
+        // ⭐⭐ PRIV-1: a part's spend slots (32), never a send's tag width
+        let room = crate::cover::BLOCK_FIXED_SPEND_TX_COUNT * self.node.template_parts().max(1);
+        let want_room = room.saturating_sub(self.tx_wants.len() + self.tx_fetch_out.len());
+        if want_room == 0 {
+            return;
+        }
+        let salt = self.tx_pull_salt;
+        let key = |id: &[u8; 32]| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"MUSD-SC10-PULL1");
+            h.update(&salt);
+            h.update(id);
+            *h.finalize().as_bytes()
+        };
+        let mut order: Vec<usize> = (0..self.tx_offered.len()).collect();
+        order.sort_by_key(|&i| key(&self.tx_offered[i].id));
+        order.truncate(want_room);
+        order.sort_unstable_by(|a, b| b.cmp(a)); // remove from the back so the indices stay valid
+        for i in order {
+            if let Some(w) = self.tx_offered.remove(i) {
+                if self.tx_wants.len() >= TX_WANT_MAX {
+                    self.tx_wants.pop_front();
+                }
+                self.tx_wants.push_back(w);
+            }
         }
     }
 
@@ -5830,6 +8021,20 @@ impl<T: CellTransport> NodeRuntime<T> {
                 note(w);
                 continue;
             }
+            // ⭐ SC10: under the switch the id is only OFFERED; its body is pulled when this node is about to produce
+            if crate::canon_chain::canon_live() {
+                if let Some(w) = self.tx_offered.iter_mut().find(|w| w.id == id) {
+                    note(w);
+                    continue;
+                }
+                if self.tx_offered.len() >= TX_WANT_MAX {
+                    self.tx_offered.pop_front();
+                }
+                let mut want = TxWant { id, tries: 0, announcers: Vec::new() };
+                note(&mut want);
+                self.tx_offered.push_back(want);
+                continue;
+            }
             if self.tx_wants.len() >= TX_WANT_MAX {
                 self.tx_wants.pop_front();
             }
@@ -5896,16 +8101,61 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// repeat is refused by the pool's id set; (5) one body of at most a mixed ask's size, one verify; (6) parity with the
     /// fetch door B: the same `pool_relayed_tx`, so a pushed body can never be judged by less than a fetched one.
     /// The answer is a fixed tag whether the body was admitted or not, so it says nothing about the pool to the sender.
-    fn serve_tx_push(&mut self, req: &[u8]) -> Vec<u8> {
+    /// ⭐ A-F213J: `decided` is a plain pushed send's verdict taken with the runtime lock released ([`push_body`],
+    /// [`Self::push_gather`], [`decide_push`]); without one the body is judged whole here, as before.
+    fn serve_tx_push_at(&mut self, req: &[u8], decided: Option<PushDecided>) -> Vec<u8> {
+        // ⭐⭐ SOLSTICE (A-F134's leaf path): a tree form + its payer's leaf is adopted as a bundle of one — the leaf verified
+        // over the tree's own statement, the member through the tree door (`Node::adopt_bundle_by_trees`); the answer is the
+        // same fixed tag, so the sender learns nothing. §9.6: (2) the leaf, by this node; (6) parity with a taken bundle's door.
+        if req.first() == Some(&crate::arti_transport::BULK_REQ_KIND_TX_PUSH_LEAF) {
+            if crate::canon_chain::canon_live() && req.len() > 5 {
+                let n = u32::from_le_bytes([req[1], req[2], req[3], req[4]]) as usize;
+                if let (Some(tb), Some(leaf)) = (req.get(5..5 + n), req.get(5 + n..)) {
+                    if let Some(tree) = crate::chain_object::decode_exact::<PqTx>(tb) {
+                        let head = crate::node::BundleHead { tree: vec![tree], root: leaf.to_vec(), payouts: Vec::new() };
+                        match self.node.adopt_bundle(head, Vec::new()) {
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase; no id, amount, owner or sender.
+                            Ok(_) => eprintln!("[agg] took a pushed payment by its tree and its payer's leaf (no leaf proved here)"),
+                            Err(why) => eprintln!("[agg] ⛔ refused a pushed tree + leaf: {why}"),
+                        }
+                    }
+                }
+            }
+            return crate::arti_transport::TX_PUSHED_TAG.to_vec();
+        }
+        // ⭐ A-F213J: a send whose proofs were checked with the lock released is admitted without checking them again here
+        if let Some(tx) = decided.and_then(|d| self.pushed_send_admissible(d)) {
+            return self.take_pushed_tx(tx, true);
+        }
         if let Some(tx) = crate::chain_object::decode_exact::<PqTx>(&req[1..]) {
+            return self.take_pushed_tx(tx, false);
+        }
+        crate::arti_transport::TX_PUSHED_TAG.to_vec()
+    }
+
+    /// The push door's body for one decoded transaction: held for this node's own block when its spare proving covers it, else
+    /// pooled and announced. `decided`: its verdict passed with the lock released (A-F213J), so its admission is
+    /// [`crate::node::Node::ingest_tx_decided`]; otherwise the whole door ([`crate::node::Node::ingest_tx`]) judges it, as before.
+    fn take_pushed_tx(&mut self, tx: PqTx, decided: bool) -> Vec<u8> {
+        {
             let fresh = !self.node.mempool().contains(&tx.id);
             // ⭐ lane agg (D2): a pushed send this node's measured spare proving covers is HELD for its own block in
             // tree form; the reply is the same fixed tag, so the sender learns nothing new
             let room = if fresh { self.agg_room() } else { 0 };
             if room > 0 {
-                match self.node.hold_for_aggregation(tx.clone(), room) {
-                    crate::node::AggHold::Held(_) => {
+                let held = if decided {
+                    self.node.hold_for_aggregation_decided(tx.clone(), room)
+                } else {
+                    self.node.hold_for_aggregation(tx.clone(), room)
+                };
+                match held {
+                    crate::node::AggHold::Held(_tree_id) => {
+                        #[cfg(all(test, feature = "pins-harness"))]
+                        if let Some(seen) = &mut self.payment_conversions {
+                            seen.observe(&self.node, tx.id, _tree_id);
+                        }
                         AGG_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.adopt_own_leaf(&tx.id); // ⛔ PAYER-LEAF-RIDES: an own payment pushed back here takes its payer's kept leaf
                         // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase and a count; no id, amount, owner or sender.
                         eprintln!(
                             "[agg] held a pushed payment for this node's own block (tree form; never announced) — {} held, band lag {}",
@@ -5921,12 +8171,38 @@ impl<T: CellTransport> NodeRuntime<T> {
                     crate::node::AggHold::NotHeld => {}
                 }
             }
-            self.pool_relayed_tx(tx, "tx-push", None);
+            self.pool_relayed_tx_with(tx, "tx-push", None, decided);
             let n = PUSHES_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             // DIGITAL-CASH-PRIVACY-REVIEWED: a count and a flag; no id, amount, owner or sender, which this node never learns.
             eprintln!("[tx-origin] took a pushed transaction ({n} so far, new here: {fresh}) and announced it as this node's own");
         }
         crate::arti_transport::TX_PUSHED_TAG.to_vec()
+    }
+
+    /// A-F213J step 1, UNDER the lock (state reads only, no proof verify): the gather a pushed send's verdict reads, or `None` for a
+    /// body the pool refuses before any verify (a recent reject, an echo of a pooled tx, an unstamped flood, an id that does not bind
+    /// its blob), which the ordinary door then refuses in microseconds as before: an echo never buys a verify off the lock either.
+    #[must_use]
+    pub fn push_gather(&self, tx: &PqTx) -> Option<crate::node::SendGather> {
+        if self.node.recently_rejected(&tx.id) || self.node.mempool().cheap_refusal(tx).is_some() {
+            return None;
+        }
+        Some(self.node.send_gather(tx))
+    }
+
+    /// A-F213J step 3, under the lock again: the decided send when a fresh gather has the same inputs (else decided again from the
+    /// fresh one, under this lock: one more verify, never a stale admission) and its verdict passed with a verifying spend-or-decoy
+    /// carrier; `None` sends it to the ordinary door, which judges it whole as before (its anchor wait, its refusal line).
+    fn pushed_send_admissible(&self, d: PushDecided) -> Option<PqTx> {
+        let fresh = self.node.send_gather(&d.tx);
+        let verdict = if d.first.same_inputs(&fresh, &d.tx) {
+            d.decided
+        } else {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a FIXED string, no note, tag, amount or key.
+            eprintln!("[tx-push] the chain moved while a pushed send's proofs were checked: decided again on this node's state now");
+            fresh.verdict(&d.tx)
+        };
+        verdict.is_ok_and(|arms| arms.cover).then_some(d.tx)
     }
 
     /// ⭐ §14 THE BUNDLE RELAY — THIS NODE'S PROVING, ONE JOB AT A TIME, OFF THE LOCK: a leaf for each held payment in no
@@ -5936,18 +8212,21 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// it in full). SCALE: one job a node; the network's merges a second are the nodes' sum — that sum is the throughput
     /// term (spec §14.2). (8) (a): every leaf and merge is a proof the taker and every peer check.
     fn bundle_work_tick(&mut self, now_ms: u64) {
-        if let Some(job) = self.bundle_job.as_ref() {
-            if !job.handle.is_finished() {
-                return;
+        // ⭐ PROVER-JOBS: harvest every finished job, then start new ones until prover_jobs() are in flight
+        let mut i = 0;
+        while i < self.bundle_jobs.len() {
+            if !self.bundle_jobs[i].handle.is_finished() {
+                i += 1;
+                continue;
             }
-            let Some(job) = self.bundle_job.take() else { return };
+            let job = self.bundle_jobs.swap_remove(i);
             let out = job.handle.join().unwrap_or(None); // a prover that panicked made nothing
             let ms = now_ms.saturating_sub(job.started_ms).max(1);
             match job.kind {
                 BundleJobKind::Leaf(id) => match out {
                     Some(leaf) => {
                         BUNDLE_LEAF_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
-                        self.node.add_bundle(vec![id], leaf, false);
+                        self.node.add_bundle(vec![id], leaf, false, Vec::new()); // a bundle of one has no merge
                         // DIGITAL-CASH-PRIVACY-REVIEWED: a duration and counts; no id, amount or owner.
                         eprintln!("[bundle] proved a leaf in {ms} ms — {} bundle(s) held over {} payment(s)", self.node.agg_bundles.len(), self.node.agg_held.len());
                     }
@@ -5957,12 +8236,20 @@ impl<T: CellTransport> NodeRuntime<T> {
                         eprintln!("[bundle] ⛔ a held payment's leaf was refused by the prover — it leaves the hold and the pool");
                     }
                 },
-                BundleJobKind::Merge(a, b) => {
+                BundleJobKind::OwnLeaf(id) => match out {
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: a duration and fixed phrases; no id, amount or owner.
+                    Some(leaf) => {
+                        eprintln!("[agg] this node proved its own wallet's payment's leaf in {ms} ms");
+                        self.own_payer_leaf(id, leaf);
+                    }
+                    None => eprintln!("[agg] ⛔ this node's own wallet's payment's leaf did not prove: its push leaves as the full body at the wait's end"),
+                },
+                BundleJobKind::Merge(ids, tops) => {
                     let merged = out.is_some();
                     if merged {
                         BUNDLE_MERGE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
                     }
-                    self.node.finish_bundle_merge(&a, &b, out);
+                    self.node.finish_bundle_merge(&ids, out, tops);
                     // DIGITAL-CASH-PRIVACY-REVIEWED: a duration and counts; no id, amount or owner.
                     eprintln!("[bundle] merge {} in {ms} ms — sizes now {:?}", if merged { "proved" } else { "REFUSED" }, self.node.agg_bundles.iter().map(|b| b.members.len()).collect::<Vec<_>>());
                 }
@@ -5972,38 +8259,96 @@ impl<T: CellTransport> NodeRuntime<T> {
         if self.node.band_lag() > AGG_BAND_LAG_HOLD {
             return;
         }
+        while self.bundle_jobs.len() < prover_jobs() {
+            if !self.start_bundle_job(now_ms) {
+                break;
+            }
+        }
+    }
+
+    /// ⭐ PROVER-JOBS — start ONE bundle job (a leaf for a held payment no job holds, else a merge of free bundles); `false` when
+    /// there is none to start.
+    fn start_bundle_job(&mut self, now_ms: u64) -> bool {
         #[cfg(test)]
         let net = crate::params::thread_network_for_test(); // a simulated process's provers run under ITS network
-        if let Some(id) = self.node.loose_held_ids().into_iter().next() {
-            let Some((st, spend, member, cover)) = self.node.leaf_input_of(&id) else { return };
+        // ⛔⛔ ORIGIN-PROVES-OWN-LEAF: first, an own wallet's payment whose push still waits for its leaf (no leaf held for it, none
+        // proving): its push is the one a person is waiting on
+        let own_leafing: Vec<crate::hash::Hash32> =
+            self.bundle_jobs.iter().filter_map(|j| if let BundleJobKind::OwnLeaf(id) = &j.kind { Some(*id) } else { None }).collect();
+        let own_next = self.own_push.iter().map(|(id, _)| *id).find(|id| {
+            !own_leafing.contains(id) && !self.own_leaf.iter().any(|(t, _)| t == id) && !self.own_push_started.iter().any(|(t, _)| t == id)
+        });
+        if let Some(id) = own_next {
+            let input = self.node.mempool().get(&id).filter(|t| crate::node::Node::is_usdm_spend_tx(t) && crate::node::Node::agg_unholdable_why(t).is_none()).and_then(|full| {
+                let (_, st) = crate::spend_evidence::tree_form_of(full, 0)?; // the statement the wallet's own leaf proves (SOLSTICE V8 p1)
+                crate::node::leaf_input_of_full(full, &st)
+            });
+            if let Some((st, spend, member, cover)) = input {
+                let inherited = crate::budget_clock::capture_worker_inherit();
+                let spawned = std::thread::Builder::new().name("own-leaf".into()).spawn(move || {
+                    crate::budget_clock::apply_worker_inherit(inherited);
+                    #[cfg(test)]
+                    crate::params::adopt_thread_network_for_test(net);
+                    crate::agg_root::prove_leaf(&st, &spend, &member, &cover)
+                });
+                if let Ok(handle) = spawned {
+                    self.bundle_jobs.push(BundleJob { kind: BundleJobKind::OwnLeaf(id), handle, started_ms: now_ms });
+                    return true;
+                }
+            }
+        }
+        let leafing: Vec<crate::hash::Hash32> =
+            self.bundle_jobs.iter().filter_map(|j| if let BundleJobKind::Leaf(id) = &j.kind { Some(*id) } else { None }).collect();
+        if let Some(id) = self.node.loose_held_ids().into_iter().find(|id| !leafing.contains(id)) {
+            let Some((st, spend, member, cover)) = self.node.leaf_input_of(&id) else { return false };
+            let inherited = crate::budget_clock::capture_worker_inherit();
             let spawned = std::thread::Builder::new().name("bundle-leaf".into()).spawn(move || {
+                crate::budget_clock::apply_worker_inherit(inherited);
                 #[cfg(test)]
                 crate::params::adopt_thread_network_for_test(net);
                 crate::agg_root::prove_leaf(&st, &spend, &member, &cover)
             });
-            if let Ok(handle) = spawned {
-                self.bundle_job = Some(BundleJob { kind: BundleJobKind::Leaf(id), handle, started_ms: now_ms });
-            }
-            return;
+            return match spawned {
+                Ok(handle) => {
+                    self.bundle_jobs.push(BundleJob { kind: BundleJobKind::Leaf(id), handle, started_ms: now_ms });
+                    true
+                }
+                Err(_) => false,
+            };
         }
-        let Some((a, b)) = self.node.merge_pair(now_ms) else { return };
+        let Some(ids) = self.node.merge_pair_for_self(now_ms) else { return false }; // ⭐ L2: a group no market job holds first (FAN4: 4 or 2)
+        // ⭐ V8 piece 3: each side's payouts (its root absorbed them), and this node's own for the new merge, sealed now
         let inputs = |n: &crate::node::Node, id: &crate::hash::Hash32| {
             let bundle = n.agg_bundles.iter().find(|x| x.id == *id)?;
-            Some((n.bundle_statements(&bundle.members)?, bundle.root.clone()))
+            let lanes = if bundle.payouts.is_empty() { Vec::new() } else { crate::node::payout_lanes(&bundle.payouts)? };
+            Some((n.bundle_statements(&bundle.members)?, bundle.root.clone(), lanes))
         };
-        let (Some((sa, ra)), Some((sb, rb))) = (inputs(&self.node, &a), inputs(&self.node, &b)) else { return };
-        self.node.set_bundle_merging(&a, true);
-        self.node.set_bundle_merging(&b, true);
+        let Some(sides) = ids.iter().map(|id| inputs(&self.node, id)).collect::<Option<Vec<_>>>() else { return false };
+        // ⭐ FAN4: this node's own payouts for the new merge, one a share it pays (c − 1), each sealed now
+        let tops: Vec<Option<crate::prover_payout_tx::ProverPayoutTx>> = (1..ids.len()).map(|_| self.node.seal_prover_payout()).collect();
+        let Some(top_lanes) = crate::node::payout_lanes(&tops) else { return false };
+        for id in &ids {
+            self.node.set_bundle_merging(id, true);
+        }
+        let inherited = crate::budget_clock::capture_worker_inherit();
         let spawned = std::thread::Builder::new().name("bundle-merge".into()).spawn(move || {
+            crate::budget_clock::apply_worker_inherit(inherited);
             #[cfg(test)]
             crate::params::adopt_thread_network_for_test(net);
-            crate::agg_root::merge_bundles((&sa, &ra), (&sb, &rb))
+            let refs: Vec<(&[crate::agg_root::PaymentStatement], &[u8], &[crate::agg_root::PayoutLanes])> =
+                sides.iter().map(|(s, r, l)| (s.as_slice(), r.as_slice(), l.as_slice())).collect();
+            crate::agg_root::merge_bundles_n(&refs, &top_lanes)
         });
         match spawned {
-            Ok(handle) => self.bundle_job = Some(BundleJob { kind: BundleJobKind::Merge(a, b), handle, started_ms: now_ms }),
+            Ok(handle) => {
+                self.bundle_jobs.push(BundleJob { kind: BundleJobKind::Merge(ids, tops), handle, started_ms: now_ms });
+                true
+            }
             Err(_) => {
-                self.node.set_bundle_merging(&a, false);
-                self.node.set_bundle_merging(&b, false);
+                for id in &ids {
+                    self.node.set_bundle_merging(id, false);
+                }
+                false
             }
         }
     }
@@ -6016,7 +8361,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         let offers = self.node.offerable_bundles(now_ms);
         let ids: Vec<[u8; 32]> = offers.iter().map(|(id, _)| id.0).collect();
         self.bundle_announced.retain(|(id, _)| ids.contains(id));
-        let loose = !self.node.loose_held_ids().is_empty() || matches!(self.bundle_job.as_ref().map(|j| &j.kind), Some(BundleJobKind::Leaf(_)));
+        let loose = !self.node.loose_held_ids().is_empty() || self.bundle_jobs.iter().any(|j| matches!(j.kind, BundleJobKind::Leaf(_)));
         let mut body = vec![0u8];
         for (id, n) in &offers {
             let partner = offers.iter().any(|(o, m)| o != id && m == n);
@@ -6080,8 +8425,13 @@ impl<T: CellTransport> NodeRuntime<T> {
                 return;
             }
         }
-        let due_in = self.last_produce_ms.saturating_add(self.next_produce_gap_ms).saturating_sub(now_ms);
-        let free = crate::node::AGG_HOLD_MAX.saturating_sub(self.node.agg_held.len());
+        let due_in = self.next_production_at_ms().saturating_sub(now_ms);
+        // ⭐ SC9-fill: a take adopts tree forms under the switch (SC11), held against their own bound; full bodies against AGG_HOLD_MAX
+        let free = if crate::canon_chain::canon_live() {
+            self.node.agg_tree_hold_max().saturating_sub(self.node.agg_tree_held())
+        } else {
+            crate::node::AGG_HOLD_MAX.saturating_sub(self.node.agg_held.len())
+        };
         let pick = if due_in <= crate::dag::MESH_TARGET_SPACING_MS {
             // a producer about to produce: the largest offer it has room for
             self.bundle_offers
@@ -6090,7 +8440,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                 .filter(|(_, o)| usize::from(o.1) <= free && !self.node.agg_bundles.iter().any(|b| b.id.0 == o.0))
                 .max_by_key(|(_, o)| (o.1, o.3))
                 .map(|(i, _)| i)
-        } else if self.bundle_job.is_none() {
+        } else if self.bundle_jobs.len() < prover_jobs() {
             // ⭐ §14.3 (6) THE FUNNEL: a node whose prover is idle and that holds an UNPAIRED free bundle of size s takes an
             // offer of size s to merge it with its own, so two thin streams meet on one prover. Only the node whose own
             // bundle id is the lower takes (a pure rule both sides read alike), so two holders never take each other's.
@@ -6200,6 +8550,17 @@ impl<T: CellTransport> NodeRuntime<T> {
             return;
         };
         let n = head.tree.len();
+        // ⭐⭐ SOLSTICE SC11: under the switch the head IS the bundle — its members' tree forms and the root that proves their
+        // statements — so it is adopted at once (`Node::adopt_bundle_by_trees`) and no member's full body is pulled
+        if crate::canon_chain::canon_live() {
+            let asked_ms = self.bundle_take.take().map_or(0, |t| t.asked_ms);
+            match self.node.adopt_bundle(head, Vec::new()) {
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a count, a duration and a fixed reason; no id, amount or owner.
+                Ok(_) => eprintln!("[bundle] took a bundle of {n} payment(s) by its head in {} ms; this node lays it", crate::pqmix::runtime::now_ms().saturating_sub(asked_ms)),
+                Err(why) => eprintln!("[bundle] ⛔ refused a taken bundle of {n} payment(s): {why}"),
+            }
+            return;
+        }
         if let Some(t) = self.bundle_take.as_mut() {
             t.head = Some(head);
             t.fulls = vec![None; n];
@@ -6263,7 +8624,58 @@ impl<T: CellTransport> NodeRuntime<T> {
             if self.own_push.len() >= OWN_PUSH_MAX {
                 self.own_push.remove(0);
             }
-            self.own_push.push((id, 0));
+            // ⭐ under the switch the push waits for the payer's leaf (its wallet proves it beside the submit, ≈ 4.7 s): a
+            // BOUNDED wait whose expiry DOES the push (the full body, as before) — never a drop (S-WAIT)
+            // ⛔ PAYER-LEAF-RIDES (lane o1, 2026-12-01): only a payment a holder can take in tree form ever gets a leaf (the wallet proves
+            // one only for a USDm spend, `wallet_send`'s payer-leaf thread); every other own transaction leaves at once. MEASURED why:
+            // every own object, bond and asset spend waited the whole leaf wait for a leaf no wallet makes.
+            let leafable = self.node.mempool().get(&id).is_some_and(|t| crate::node::Node::is_usdm_spend_tx(t) && crate::node::Node::agg_unholdable_why(t).is_none());
+            let now = crate::pqmix::runtime::now_ms();
+            let due = if crate::canon_chain::canon_live() && leafable { now.saturating_add(OWN_LEAF_WAIT_MS) } else { 0 };
+            self.own_push.push((id, due));
+            self.own_submit.retain(|(t, _)| *t != id);
+            if self.own_submit.len() >= OWN_PUSH_MAX {
+                self.own_submit.remove(0);
+            }
+            self.own_submit.push((id, now));
+        }
+    }
+
+    /// ⭐ SOLSTICE (A-F134's leaf path) — the wallet's leaf for its own payment `id` (by its full id): kept for the push, which
+    /// then leaves at once as the tree form + this leaf. `false` when `id` is no own payment waiting to leave.
+    pub(crate) fn own_payer_leaf(&mut self, id: crate::hash::Hash32, leaf: Vec<u8>) -> bool {
+        let Some(i) = self.own_push.iter().position(|(t, _)| *t == id) else { return false };
+        self.own_leaf.retain(|(t, _)| *t != id);
+        while self.own_leaf.len() >= OWN_PUSH_MAX {
+            self.own_leaf.remove(0);
+        }
+        self.own_leaf.push((id, leaf));
+        let now = crate::pqmix::runtime::now_ms();
+        let waiting = self.own_push[i].1 > now && !self.own_push_started.iter().any(|(t, _)| *t == id);
+        if waiting {
+            self.own_push[i].1 = 0; // not yet left: it leaves now, with its leaf
+        }
+        // ⛔ PAYER-LEAF-RIDES (lane o1, 2026-12-01): when the payer's leaf came, and whether it caught the push. MEASURED why: run 17 had no
+        // line for either, so a 57.7 s pool wait could not say whether the leaf was late, lost, or used.
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a duration and a fixed phrase on this node's own log; no id, amount or owner.
+        let after = self.own_submit.iter().find(|(t, _)| *t == id).map_or_else(|| "?".to_string(), |(_, s)| now.saturating_sub(*s).to_string());
+        eprintln!(
+            "[agg] the payer's leaf for this node's own payment arrived {after} ms after its submit: {}",
+            if waiting { "the push leaves now with it (tree form + leaf)" } else { "its full body had already left; this node adopts the leaf if it holds the payment itself" }
+        );
+        true
+    }
+
+    /// ⛔ PAYER-LEAF-RIDES (lane o1, 2026-12-01) — a payment of this node's own wallet that this node now HOLDS for aggregation (the
+    /// network echoed it and the HELD-BY-NONE sweep took it, or a push brought it back) takes its payer's kept leaf: a 271 ms root
+    /// check (`Node::adopt_payer_leaf`) in place of a leaf proved here (9.6–19.9 s measured in run 17). A leaf the check refuses
+    /// changes nothing: the worker proves it as before. `full_id` is the payment's full send id (the wallet's key for its leaf).
+    fn adopt_own_leaf(&mut self, full_id: &crate::hash::Hash32) {
+        let Some(leaf) = self.own_leaf.iter().find(|(t, _)| t == full_id).map(|(_, l)| l.clone()) else { return };
+        match self.node.adopt_payer_leaf(full_id, leaf) {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: fixed phrases; no id, amount or owner.
+            Ok(()) => eprintln!("[agg] an own payment this node holds took its payer's leaf (no leaf proved here)"),
+            Err(why) => eprintln!("[agg] ⛔ an own payment's kept payer leaf was not adopted: {why} — the worker proves its leaf"),
         }
     }
 
@@ -6278,10 +8690,37 @@ impl<T: CellTransport> NodeRuntime<T> {
                 continue;
             }
             let Some(bytes) = self.node.mempool().get(&id).and_then(|tx| postcard::to_allocvec(tx).ok()) else { continue };
-            let mut req = Vec::with_capacity(1 + bytes.len());
-            req.push(crate::arti_transport::BULK_REQ_KIND_TX_PUSH);
-            req.extend_from_slice(&bytes);
+            // ⭐ with the payer's leaf: the tree form (its stamp at the pool's floor) + the leaf, never the full body
+            #[cfg(all(test, feature = "pins-harness"))]
+            let mut pushed_tree = None;
+            let leafed = self.own_leaf.iter().find(|(t, _)| *t == id).and_then(|(_, leaf)| {
+                let full = self.node.mempool().get(&id)?;
+                let (tree, _) = crate::spend_evidence::tree_form_of(full, self.node.mempool().required_stamp_bits())?;
+                let tb = postcard::to_allocvec(&tree).ok()?;
+                let mut r = vec![crate::arti_transport::BULK_REQ_KIND_TX_PUSH_LEAF];
+                r.extend_from_slice(&u32::try_from(tb.len()).ok()?.to_le_bytes());
+                r.extend_from_slice(&tb);
+                r.extend_from_slice(leaf);
+                #[cfg(all(test, feature = "pins-harness"))]
+                if self.payment_conversions.is_some() {
+                    pushed_tree = Some(tree);
+                }
+                Some(r)
+            });
+            let req = leafed.unwrap_or_else(|| {
+                let mut req = Vec::with_capacity(1 + bytes.len());
+                req.push(crate::arti_transport::BULK_REQ_KIND_TX_PUSH);
+                req.extend_from_slice(&bytes);
+                req
+            });
             if self.channel.bulk_raw_request(&req) {
+                // A direct tree + leaf push skips both producer hold paths. Record the
+                // actual queued pair, in memory only. The peer must still fold this tree.
+                #[cfg(all(test, feature = "pins-harness"))]
+                if let (Some(seen), Some(tree)) = (&mut self.payment_conversions, pushed_tree) {
+                    let full = self.node.mempool().get(&id).expect("PAY: submitted payment left during push");
+                    seen.observe_pair(id, tree.id, full, &tree);
+                }
                 Self::tx_trace("push", &id.0, None);
                 if due == 0 {
                     self.own_push_started.push((id, now_ms));
@@ -6300,11 +8739,17 @@ impl<T: CellTransport> NodeRuntime<T> {
     }
 
     fn pool_relayed_tx(&mut self, tx: PqTx, door: &str, report: Option<&mut TickReport>) {
+        self.pool_relayed_tx_with(tx, door, report, false);
+    }
+
+    /// [`Self::pool_relayed_tx`] with its admission named: `decided` (A-F213J, a pushed send whose verdict passed with the lock
+    /// released) admits through [`crate::node::Node::ingest_tx_decided`]; otherwise the whole door, [`crate::node::Node::ingest_tx`].
+    fn pool_relayed_tx_with(&mut self, tx: PqTx, door: &str, report: Option<&mut TickReport>, decided: bool) {
         Self::tx_trace(door, &tx.id.0, None);
         // the clone is taken only for a spend whose anchor this node does not hold yet (the one answer that keeps the body)
         let waiting = (!tx.member_tuple.is_empty() && !self.node.member_anchor_held(&tx)).then(|| tx.clone());
         let c0 = crate::budget_clock::charged_cpu_us();
-        let verdict = self.node.ingest_tx(tx);
+        let verdict = if decided { self.node.ingest_tx_decided(tx) } else { self.node.ingest_tx(tx) };
         let slot = match &verdict {
             Ok(_) => 0,
             Err(crate::mempool::MempoolError::AlreadyKnown | crate::mempool::MempoolError::AlreadySettled) => 1,
@@ -6627,6 +9072,19 @@ impl<T: CellTransport> NodeRuntime<T> {
             self.on_bundle_member(&page[8..]); // §14: one taken member's full body
         } else if page.len() >= 8 + 32 && &page[..8] == BAND_STEP_TAG {
             self.on_band_step_page(&page[8..]); // DB-454 door B
+        } else if page.len() >= 8 && &page[..8] == crate::spend_lock::LOCK_PAGE_TAG {
+            // ⭐⭐ FIN-CERT-DIRECT D2: a committee member's locks on one of this node's own payments (each verified at the lock door)
+            // ⭐⭐ FIN-ASK-HUB: a page answering this node's FORWARD (as a hub) is kept for the payers' collects
+            let hub_page = postcard::from_bytes::<Vec<crate::spend_lock::SpendLock>>(&page[8..])
+                .ok()
+                .and_then(|ls| ls.first().map(|l| l.statement))
+                .is_some_and(|s| self.hub_forwarded.contains(&s));
+            if hub_page {
+                let _ = self.node.hub_lock_take(&page[8..]);
+            } else {
+                let _ = self.node.lock_page_take(&page[8..]);
+            }
+            crate::arti_transport::lock_notify(); // ⭐⭐ FIN-ASK-HUB: a held collect streams the new locks
         } else if page.len() >= 8 && &page[..8] == crate::canon_chain::CANON_PAGE_TAG {
             // ⭐ A-F114 U2: a run of the canonical window this node is pulling (checked link by link; the tag alone = notfound)
             if self.node.canon_page_take(&page[8..]) {
@@ -6641,6 +9099,12 @@ impl<T: CellTransport> NodeRuntime<T> {
             if let Some(mut host) = crate::veil::host() {
                 crate::veil_lane::client().on_answer(&mut host, &page);
             }
+        } else if page.starts_with(crate::keeper::KEEPER_ANSWER_TAG) {
+            // ⭐⭐ A-F120 K3 — a fellow keeper's answer to one of this node's repair asks; a hand-off page is adopted only through its two
+            // verifies (≈ a wrapper verify each), on its own thread so the page loop never waits on them
+            let newest = (self.node.canon_index / crate::canon_carrier_core::EPOCH as u64).checked_sub(1);
+            let p = page.clone();
+            std::thread::spawn(move || crate::keeper::on_answer(&p, newest));
         } else if page.starts_with(crate::entry_mix::MIX_ANSWER_TAG) {
             // §BR-6 — the coordinator's answer to one of this node's wallet's registrations
             if let Some(a) = crate::entry_mix::parse_answer(&page) {
@@ -6943,6 +9407,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         // skipped BEFORE its last carried body is one the server does not hold: it leaves, as before — no retry loop.
         // MEASURED gate Q10: n1 `serving 26 of 32 named whole block(s)` 9 times; n2 dropped the 6 each time and ~300 of
         // its page bodies parked on them. BORROWED: Bitcoin's `mapBlocksInFlight` — requested and not received stays wanted.
+        if !named.is_empty() {
+            self.page_prefix = carried_prefix(&named, &carried);
+        }
         if let Some(last) = named.iter().rposition(|n| carried.contains(n)) {
             let back = &named[last + 1..];
             for id in back.iter().rev() {
@@ -7031,6 +9498,21 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// than the producers the DAG shows (`share_dag_seen`, measured in [`Self::schedule_next_production`]), so an idle
     /// connection slows nobody.
     fn fair_share_spacing_ms(&self) -> u64 {
+        // ⭐ PHONE-SHARE: never a gap shorter than this node's own root proving allows at its duty (`device_root_gap_ms`)
+        self.fair_share_spacing_ms_inner().max(Self::device_root_gap_ms())
+    }
+
+    /// ⭐ PHONE-SHARE (2026-11-27) — the shortest gap at which this node's own roots fit its proving duty: its measured root prove
+    /// time ÷ its duty (`root_duty_milli`). A desktop at duty 1,000 never produces faster than it proves (the gap only floors at
+    /// what it can do); a phone at 150 produces about a seventh as often, so a phone beside capable producers carries mostly verifies
+    /// while they carry the pace. NOTHING HALTS: a gap is a delay, never a refusal, so a lone phone still produces at its own
+    /// floor; 0 until the node has measured a root (it then produces at the fair share). SCALE: one atomic read, a constant.
+    /// AI RESISTANT: (b) code — a node's own pace; a peer gains nothing by it (every block is judged by its proofs).
+    fn device_root_gap_ms() -> u64 {
+        ROOT_PROVE_MS.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(1_000) / root_duty_milli()
+    }
+
+    fn fair_share_spacing_ms_inner(&self) -> u64 {
         let writers = self.live_writers_held() as u64;
         if writers == 0 {
             // No live peer, nothing to fork with: a lone node (bootstrap, a partition, a single-party test)
@@ -7226,7 +9708,10 @@ impl<T: CellTransport> NodeRuntime<T> {
             // on f96b563f). With the share as the bound the rule is the one that gate passed. The bound returns only when the
             // pace controller can tell a band-held chain from a slow one (it must not wind a node down while P7 holds it).
             let min = if PACE_BELOW_SHARE { pace_min_milli(self.share_base_ms(), self.production_floor_ms()) } else { 1_000 };
-            dag_rate_per_ks(&samples).map_or(self.pace_milli, |rate| next_pace_milli(self.pace_milli, rate, want, min))
+            // ⛔ PACE-COMPOUND: one multiplicative decrease per window (`paced_at_tip`)
+            let (next, mark) = paced_at_tip(self.pace_milli, &samples, want, min, self.pace_decrease_ts);
+            self.pace_decrease_ts = mark;
+            next
         };
         if next != self.pace_milli {
             // A-F93: what sets this node's gap, read on real nodes (never a model's guess). DIGITAL-CASH-PRIVACY-REVIEWED:
@@ -7429,6 +9914,149 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// window is this node's own LEAF queue — the leaves it still owes ([`Node::loose_held_ids`]) plus this one, at its
     /// MEASURED leaf time (`BUNDLE_LEAF_MS`; one when never measured, which is the measurement). The rest of the window
     /// is the take and the taker's block. `MONEROUSD_BUNDLE_RELAY=0` keeps the built rule below, to measure against.
+    /// ⛔ HELD-BY-NONE (lane o1, 2026-11-30) — THE EXPIRY THAT DOES THE WORK for a payment pooled in full form: a padded template
+    /// lays only payments this node holds for aggregation (`lay_pads`, OBJ-ROOM-7), and a payment is held only when its push
+    /// arrives with room, so one pooled at a busy instant waited for ever (see `Node::hold_pooled_for_aggregation`, MEASURED there).
+    /// Each tick, while `agg_room` lasts, a pooled full-form payment no one holds is held: one this node did not originate at once,
+    /// its own wallet's only once its embargo is over (the embargo's rule: this node's block names its sender only when no other
+    /// node carried it in time). A payment two nodes hold is laid by whichever block the chain orders first; the other's copy is a
+    /// respend the fold refuses (DB-358), so no value moves twice. Bounded: O(pool) a tick, at most `agg_room` holds.
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: a count of this node's own pool entries; no id, note, amount, key or owner.
+    /// ⛔ THE ROOM IS A DELAY, NEVER A STARVATION (lane o1, 2026-11-30; NOTHING HALTS: "every wait names what bounds it and its
+    /// expiry DOES the work"). MEASURED (Solstice e2fed3b4, rig ~/.usdmd-net-o1-solcash4): `agg_room` read 0 on both nodes for the
+    /// whole run (0 holds by this sweep), and node 1 again kept a payment and dropped it at `lay_pads`. So a payment pooled for one
+    /// record-fold depth (`params::RECORD_FOLD_DEPTH_DEFAULT` blocks, the chain's own depth) with no holder is held whatever the room,
+    /// at most ONE such a tick: this node's block proves one more leaf (MEASURED ≈ 7.7 s at two threads, usdm-agg t1/t2) instead of
+    /// the payment never settling.
+    /// ⛔⛔ S-PRODUCE-PATHS (lane o1, 2026-12-01) — THE ONE PRE-TEMPLATE STEP, run by BOTH production paths: `tick` (tests, netsim's
+    /// inline runtime) and `begin_produce` (the daemon's split production, `main.rs`/`serve.rs`). The pace follows the mesh (A-F60), a
+    /// stalled tip restores the share (PACE-RUNAWAY), and every pooled full-form payment no node holds is held while room lasts, an
+    /// overdue one whatever the room (HELD-BY-NONE). MEASURED why: the HELD-BY-NONE sweep was wired into `tick` alone, so it never ran
+    /// on a real node — Solstice run 10 (cf1e484e) kept the pay check's payment pooled on its origin node in full form, held by no
+    /// node (its push to the peer never arrived), dropped it at `lay_pads` in 25 templates (`[spends-unlaid] … after pads 0`), and the
+    /// payee never received. A rule placed here runs on real nodes exactly as in the tests (`secure.py` S-PRODUCE-PATHS refuses a
+    /// production path without it, and the sweep anywhere else). SCALE: O(pool) a call, at most `agg_room` holds (one overdue).
+    fn pre_template_step(&mut self, now_ms: u64) {
+        self.repace_on_new_tip(now_ms); // A-F60: the pace follows the mesh's rate as the DAG records it
+        self.repace_on_stall(now_ms); // PACE-RUNAWAY: and a stalled tip restores the share on the clock
+        // ⛔ HELD-BY-NONE (lane o1, 2026-11-30): before a template, every pooled full-form payment no node holds is held while room lasts
+        // (`Node::hold_pooled_for_aggregation`), so a padded block can lay it
+        self.hold_waiting_payments();
+    }
+
+    fn hold_waiting_payments(&mut self) {
+        if !crate::canon_chain::canon_live() || !crate::block::SC9_PADDING {
+            return;
+        }
+        let mut room = self.agg_room();
+        let overdue: std::collections::HashSet<Hash32> =
+            self.node.mempool().pooled_at_least(crate::params::RECORD_FOLD_DEPTH_DEFAULT).into_iter().collect();
+        // ⭐ HELD-BY-NONE-INPUTS (lane o1, 2026-11-30): what this rule reads, once a minute while a full-form payment waits unheld.
+        // MEASURED why (Solstice run 6, c15a625b): node 0 kept two real payments and dropped both at `lay_pads` in 45 templates over
+        // 20+ minutes, and neither the hold (`[agg] held … pooled`) nor its refusal (`[agg] ⛔ … cannot be held`) ever printed, so the
+        // early return below took every tick; the pool's own stuck warning (`pooled >= 4 blocks without settling`) has never
+        // printed on any rig either. This names the inputs (pool height, the oldest unheld payment's age in blocks, room, overdue).
+        // DIGITAL-CASH-PRIVACY-REVIEWED: counts and heights of this node's own pool, local stderr; no id, amount or owner.
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000 {
+                let pool = self.node.mempool();
+                let unheld: Vec<u64> = pool
+                    .iter()
+                    .filter(|t| {
+                        crate::node::Node::is_usdm_spend_tx(t)
+                            && !crate::spend_evidence::is_tree_form(t)
+                            && !self.node.agg_held.contains_key(&t.id)
+                            && !self.node.pad_secrets.contains_key(&t.id)
+                    })
+                    .map(|t| pool.admitted_at(&t.id).map_or(u64::MAX, |h| pool.height().saturating_sub(h)))
+                    .collect();
+                if !unheld.is_empty() {
+                    LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "[agg] HELD-BY-NONE inputs: {} full-form payment(s) unheld, the oldest pooled {} block(s) at pool height {}; room {room}, overdue {}",
+                        unheld.len(),
+                        unheld.iter().copied().filter(|a| *a != u64::MAX).max().map_or_else(|| "?".to_string(), |a| a.to_string()),
+                        pool.height(),
+                        overdue.len()
+                    );
+                }
+            }
+        }
+        if room == 0 && overdue.is_empty() {
+            return;
+        }
+        let mut forced = 0usize;
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let waiting: Vec<Hash32> = self
+            .node
+            .mempool()
+            .iter()
+            .filter(|t| {
+                crate::node::Node::is_usdm_spend_tx(t)
+                    && !crate::spend_evidence::is_tree_form(t)
+                    && !self.node.agg_held.contains_key(&t.id)
+                    && !self.node.pad_secrets.contains_key(&t.id)
+                    && !self.node.own_tx_embargoed(&t.id, wall)
+            })
+            .map(|t| t.id)
+            .collect();
+        let mut held = 0usize;
+        for id in waiting {
+            let with = if room > 0 {
+                room
+            } else if forced == 0 && overdue.contains(&id) {
+                1 // the expiry: one overdue payment a tick, whatever the room
+            } else {
+                continue;
+            };
+            if let crate::node::AggHold::Held(_tree_id) = self.node.hold_pooled_for_aggregation(&id, with) {
+                #[cfg(all(test, feature = "pins-harness"))]
+                if let Some(seen) = &mut self.payment_conversions {
+                    seen.observe(&self.node, id, _tree_id);
+                }
+                held += 1;
+                self.adopt_own_leaf(&id); // ⛔ PAYER-LEAF-RIDES: its payer's leaf, when this node's own wallet sent one
+                if room > 0 {
+                    room -= 1;
+                } else {
+                    forced += 1;
+                }
+            } else if overdue.contains(&id) {
+                // ⭐ SPENDS-UNHOLDABLE (lane o1, 2026-11-30): an overdue payment the hold refused is one no padded block lays; name why,
+                // once a payment. DIGITAL-CASH-PRIVACY-REVIEWED: a fixed reason string, never an id, amount, key or owner.
+                static NAMED: std::sync::Mutex<Vec<Hash32>> = std::sync::Mutex::new(Vec::new());
+                let mut named = NAMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !named.contains(&id) {
+                    if named.len() >= 256 {
+                        named.clear(); // a diagnostic's memory: bounded, a repeat name is harmless
+                    }
+                    named.push(id);
+                    let full_hold = self.node.agg_full_held() >= crate::node::AGG_HOLD_MAX;
+                    let why = self
+                        .node
+                        .mempool()
+                        .get(&id)
+                        .map(|t| {
+                            crate::node::Node::agg_unholdable_why(t).unwrap_or(if full_hold {
+                                "this node already holds its most payments for aggregation (AGG_HOLD_MAX)"
+                            } else {
+                                "its tree form or its re-verify was refused (tree_form_of / ingest_tx)"
+                            })
+                        })
+                        .unwrap_or("it left the pool");
+                    eprintln!("[agg] ⛔ a payment pooled past the fold depth cannot be held for aggregation: {why} — no padded block lays it");
+                }
+            }
+        }
+        if held > 0 {
+            eprintln!(
+                "[agg] held {held} pooled payment(s) no node held for aggregation ({forced} past the fold depth with no room; a padded block lays only held payments)"
+            );
+        }
+    }
+
     fn agg_room(&self) -> usize {
         if bundle_relay_on() {
             if self.node.band_lag() > AGG_BAND_LAG_HOLD {
@@ -7436,7 +10064,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             }
             let per = BUNDLE_LEAF_MS.load(std::sync::atomic::Ordering::Relaxed);
             let fits = if per == 0 { 1 } else { usize::try_from((OWN_PUSH_AGAIN_MS / 2) / per).unwrap_or(0) };
-            let room = crate::node::AGG_HOLD_MAX.saturating_sub(self.node.agg_held.len());
+            let room = crate::node::AGG_HOLD_MAX.saturating_sub(self.node.agg_full_held());
             return fits.saturating_sub(self.node.loose_held_ids().len()).min(room);
         }
         let transition = TRANSITION_ONLY_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -7444,7 +10072,8 @@ impl<T: CellTransport> NodeRuntime<T> {
             return 0;
         }
         let demand = LAST_STATED_SPENDS.load(std::sync::atomic::Ordering::Relaxed) as usize + self.node.agg_held.len();
-        if demand + 1 > crate::cover::BLOCK_FIXED_SPEND_TX_COUNT / 2 {
+        // ⭐ V3 WIDTH D5 (p5a): a wide block holds 32 spends a part (`Node::template_parts`)
+        if demand + 1 > crate::cover::BLOCK_FIXED_SPEND_TX_COUNT * self.node.template_parts() / 2 {
             return 0;
         }
         let leaf = TREE_LEAF_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -7463,7 +10092,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     }
 
     fn production_due(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_produce_ms) >= self.next_produce_gap_ms
+        now_ms >= self.next_production_at_ms()
     }
 
     /// ⭐ A-F60 (scale) — IS THIS NODE BEHIND ITS PEERS? Every download slot of its by-id lane is busy (`block_part::LIVE_JOINS`
@@ -7476,7 +10105,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// chain, never from what a peer announces.
     /// CACHE-ONLY: this node's own pull ring and fetch clock; no door reads it.
     fn behind_peers(&self, now_ms: u64) -> bool {
-        self.block_parts.live(now_ms, SYNC_SAME_ASK_REARM_MS) >= crate::block_part::LIVE_JOINS
+        self.block_parts.recently_asked(now_ms, SYNC_SAME_ASK_REARM_MS) >= crate::block_part::LIVE_JOINS
             && proven_busy_overlap_ms(
                 &self.fetch_proven,
                 now_ms,
@@ -7607,14 +10236,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         // What protects it: (b) economics — a block's weight is the hash its grind spent; the ramp and the delay limit only an honest node.
         // SCALE: a constant per attempt. cons: a producing node's thread grinds at its duty all the time (the security).
         let u = self.node.production_gap_uniform(self.produce_draws, now_ms);
-        // NETWORK UPGRADE 1: below the activation height the timer rule, unchanged, so a node never runs a rule its peers do not
-        let tip_blue = self.node.dag().selected_tip().and_then(|t| self.node.dag().get(&t)).map_or(0, |n| n.blue_score);
-        if !crate::params::upgrade1_active(self.node.params(), tip_blue.saturating_add(1)) {
-            self.next_produce_gap_ms = memoryless_gap_ms(self.fair_share_spacing_ms(), u);
-            return;
-        }
-        if self.grind_start_ms == 0 {
-            self.grind_start_ms = now_ms.max(1);
+        // SOLSTICE: the timer rule is deleted — A-F110's grind from genesis on every network (`params::upgrade1_height`)
+        if matches!(self.grind_start, GrindStart::Fresh) {
+            self.grind_start = GrindStart::Ramping(now_ms.max(1));
             self.next_produce_gap_ms = memoryless_gap_ms(GRIND_RAMP_MS, u);
         } else {
             self.next_produce_gap_ms = 0;
@@ -7627,21 +10251,34 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// delay, 14 s. A scalar.
     #[must_use]
     pub fn grind_duty_milli(&self, now_ms: u64) -> u64 {
-        // below NETWORK UPGRADE 1 the grind is the old flat-out few tries, as `PowMiner::mine` ran it
-        let tip_blue = self.node.dag().selected_tip().and_then(|t| self.node.dag().get(&t)).map_or(0, |n| n.blue_score);
-        if !crate::params::upgrade1_active(self.node.params(), tip_blue.saturating_add(1)) {
-            return 1_000;
-        }
-        let share = std::env::var("MONEROUSD_GRIND_SHARE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1_000).clamp(1, 1_000);
-        let ramps = if self.grind_start_ms == 0 { 0 } else { now_ms.saturating_sub(self.grind_start_ms) / GRIND_RAMP_MS.max(1) };
+        let share = crate::penv::var("MONEROUSD_GRIND_SHARE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1_000).clamp(1, 1_000);
+        let ramps = match self.grind_start {
+            GrindStart::Fresh => 0,
+            GrindStart::Ramping(since) => now_ms.saturating_sub(since) / GRIND_RAMP_MS.max(1),
+            GrindStart::Resumed => return share,
+        };
         let ramp = (1_000u64 / GRIND_SLOW_START_DIV).saturating_mul(1u64 << ramps.min(16)).min(1_000);
         (share.saturating_mul(ramp) / 1_000).max(1)
+    }
+
+    /// ⛔⛔ GRIND-RAMP-ON-RESTART (lane o1, 2026-12-02; docs/WORKFLOW-SPEED-DEEP-AUDIT-20261202.md) — A NODE THAT RESUMED ITS OWN SAVED
+    /// STATE GRINDS AT ONCE AND AT FULL DUTY. The first attempt's memoryless delay (mean [`GRIND_RAMP_MS`], ~2 min) and the slow start (1/32,
+    /// doubling each ramp: ~10 min to full duty, [`Self::grind_duty_milli`]) exist for a crowd that DOWNLOADED together (A-F110 W7: joiners
+    /// proving their first blocks at once); a node that resumed its own checkpoint (`BootReport::resumed`) downloaded nothing. MEASURED why
+    /// (2026-12-02 15:24-15:29, the launched rig restored from its saved state): no block on either node for ~4 min (tips [10, 7] from 0 to
+    /// 244 s), and every live roll of the origin pays the same. Joiners and a genesis start keep the ramp unchanged.
+    /// What protects it: (b) — the ramp limits only an honest node; a block's weight is still the hash its grind spent. cons: a fleet
+    /// restarted at once proves its next blocks together, as it did before the restart. SCALE: one assignment at boot.
+    pub fn resume_grind_at_full_duty(&mut self, _now_ms: u64) {
+        self.winner_ready_ms = 0;
+        self.grind_start = GrindStart::Resumed;
+        self.next_produce_gap_ms = 0;
     }
 
     /// When this node's next production attempt is due — for every clock that DRIVES a runtime (the in-process mesh
     /// scenarios): a clock stepping a fixed slot would measure its own fixture, not the schedule.
     pub(crate) fn next_production_at_ms(&self) -> u64 {
-        self.last_produce_ms.saturating_add(self.next_produce_gap_ms)
+        self.last_produce_ms.saturating_add(self.next_produce_gap_ms).max(self.winner_ready_ms)
     }
 
     /// TEST ONLY — this node's last production attempt happened at `at_ms`: the phase a scenario gives a producer (DB-412's
@@ -7830,6 +10467,28 @@ impl<T: CellTransport> NodeRuntime<T> {
         &self.node
     }
 
+    #[cfg(all(test, feature = "pins-harness"))]
+    pub(crate) fn twin_bitcoin_sale(&self, vault: u32) -> Option<([u8; 32], [u8; 32], u64)> {
+        let lanes = self.twin_lanes.as_ref()?;
+        if lanes.vault != vault || self.node.twin_here() != Some(vault) { return None; }
+        lanes.payout_lane.confirmed_sale
+    }
+
+    #[cfg(all(test, feature = "pins-harness"))]
+    pub(crate) fn final_eth_sale(&self) -> Option<crate::eth_payout::FinalSale> {
+        self.eth_payout.final_sale
+    }
+
+    #[cfg(all(test, feature = "pins-harness"))]
+    pub(crate) fn final_sol_sale(&self) -> Option<&crate::sol_payout::FinalSale> {
+        self.sol_payout.final_sale.as_ref()
+    }
+
+    #[cfg(all(test, feature = "pins-harness"))]
+    pub(crate) fn final_zec_sale(&self) -> Option<&crate::zec_payout::FinalSale> {
+        self.zec_payout.final_sale.as_ref()
+    }
+
     /// Mutable access to the running node — used by the loopback RPC to apply an authorized state change (the
     /// test-gated PSM mint records the buyer's note into the served index after a real ≥2/3 ML-DSA threshold
     /// authorization). Production mint inclusion rides block production; this accessor is not a bypass of it.
@@ -7864,8 +10523,12 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// §21 — the simulator's price relays for this node (each simulated validator samples them as a real one samples the onion
     /// relays, and reads their bodies with the production parser).
     #[cfg(test)]
-    pub fn set_sim_relays(&mut self, serve: fn(usize, u64) -> Option<Vec<u8>>) {
-        self.relay_source = RelaySource::Sim(serve);
+    pub fn set_sim_relays(
+        &mut self,
+        serve: fn(usize, u64) -> Option<Vec<u8>>,
+        exchange: fn(crate::price_relay::Network) -> Option<Vec<u8>>,
+    ) {
+        self.relay_source = RelaySource::Sim(serve, exchange);
     }
 
     /// ⭐ §21 — refresh this validator's relay answers for the current price epoch: the relays it samples by its own secret
@@ -7899,9 +10562,19 @@ impl<T: CellTransport> NodeRuntime<T> {
                     s.in_flight = true;
                     let slot = std::sync::Arc::clone(slot);
                     std::thread::spawn(move || {
-                        let got: Vec<crate::price_relay::Answer> =
+                        let mut got: Vec<crate::price_relay::Answer> =
                             picks.iter().filter_map(|i| crate::price_relay::fetch(&crate::price_relay::RELAYS[*i])).collect();
-                        eprintln!("[price-relay] {} of {} sampled relays answered", got.len(), picks.len()); // DIGITAL-CASH-PRIVACY-REVIEWED: two small counts, never which relay or a price
+                        let relays = got.len();
+                        // ⭐ PRICE-SOURCES (2026-12-02): every exchange's public ticker too, through the same Tor (a Tor exit, HTTPS), each
+                        // its own network for the two-network rule (`price_relay::EXCHANGES`); four small reads an ask
+                        got.extend(crate::price_relay::EXCHANGES.iter().filter_map(crate::price_relay::fetch_exchange));
+                        eprintln!(
+                            "[price-relay] {} of {} sampled relays answered; {} of {} exchanges answered",
+                            relays,
+                            picks.len(),
+                            got.len() - relays,
+                            crate::price_relay::EXCHANGES.len()
+                        ); // DIGITAL-CASH-PRIVACY-REVIEWED: four small counts, never which source or a price
                         let mut g = match slot.lock() {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
@@ -7912,12 +10585,17 @@ impl<T: CellTransport> NodeRuntime<T> {
                 }
             }
             #[cfg(test)]
-            RelaySource::Sim(serve) => {
+            RelaySource::Sim(serve, exchange) => {
                 let picks = crate::price_relay::sample(&secret, epoch, crate::price_relay::SAMPLE);
-                let got = picks
+                let mut got: Vec<_> = picks
                     .iter()
                     .filter_map(|i| crate::price_relay::parse(crate::price_relay::RELAYS[*i].network, &serve(*i, now_ms)?))
                     .collect();
+                // The live branch samples onion relays and asks every exchange.
+                // Supply only the wire bytes. Production parsing and agreement still apply.
+                got.extend(crate::price_relay::EXCHANGES.iter().filter_map(|source| {
+                    crate::price_relay::parse_exchange(source.network, &exchange(source.network)?, now_ms)
+                }));
                 self.node.set_relay_answers(got);
             }
         }
@@ -7933,6 +10611,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// Inject a local PQ tx (e.g. from the loopback RPC) into the mempool and gossip it to peers.
     /// Returns the tx id on accept, or the fail-closed [`MempoolError`].
     pub fn submit_tx(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
+        self.node.note_own_payment(&tx); // ⭐⭐ FIN-CERT-DIRECT D2: a wallet's own payment, whose committee this node asks for locks
         // DIGITAL-CASH: the tx carries NO nullifier witness on the wire — the raw `InsertWitness` would leak the
         // spent-nullifier tree neighbourhood + insertion ORDER (`low_index`/append copath), metadata an observer
         // must not get. Double-spend admission is a node-LOCAL self-verifying check (`Node::ingest_tx` verifies
@@ -7985,6 +10664,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// the (now brief) lock this does only the stateful double-spend gate + structural accept + gossip. Sound
     /// because the sole caller (`rpc_http` /submit_pq_tx) fails-closed on an invalid proof before calling this.
     pub fn submit_tx_prechecked(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
+        self.node.note_own_payment(&tx); // ⭐⭐ FIN-CERT-DIRECT D2
         // DIGITAL-CASH: no nullifier witness rides the tx (it would leak spent-nullifier neighbourhood + order).
         // Double-spend admission is the node-LOCAL self-verifying check in `ingest_tx_prechecked`.
         let id = self.node.ingest_tx_prechecked(tx)?;
@@ -8097,6 +10777,11 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.request_dir_refill();
         self.request_dir_pics();
         self.request_ion_refill();
+        self.request_keeper_views();
+        self.keeper_repair_round(); // ⭐⭐ A-F120 K3: once a keeper flush
+        self.request_custody_takes();
+        self.request_subnet_merge();
+        self.route_leaf_to_prover();
         if self.maintenance_passes % DSYNC_PULL_EVERY_PASSES == 0 {
             self.request_dsync_at(now_ms);
         }
@@ -8170,12 +10855,27 @@ impl<T: CellTransport> NodeRuntime<T> {
         node_sk: &[u8],
         now_ms: u64,
     ) -> bool {
-        let rec = crate::peer_directory::PeerRecord { peer_id: own_id, addr, x_pk, ek, seq: now_ms };
-        let msg = crate::peer_directory::peer_record_msg(&rec.peer_id, &rec.addr, &rec.x_pk, &rec.ek, rec.seq);
+        let rec = crate::peer_directory::PeerRecord { peer_id: own_id, addr, x_pk, ek, seq: now_ms, prove_threads: offered_prove_threads() };
+        let msg = crate::peer_directory::peer_record_msg(&rec);
         let Some(sig) = crate::pqauth::ml_dsa_sign(&msg, node_sk) else {
             return false;
         };
         self.announce_peer(crate::peer_directory::PeerGossip { record: rec, pubkey: node_pk.to_vec(), sig });
+        true
+    }
+
+    /// ⭐⭐ LF-6 — announce this node's hidden service on our own network (`peer_directory::MixServiceGossip`), signed by its node key:
+    /// its address, ML-KEM key and intro relays as the mix holds them now. False while the mix runs no service with an intro, or the
+    /// key cannot sign. SCALE: one ≈ 6.5 KB message an announce (every 5 minutes, or when the intros move).
+    pub fn announce_mix_service(&mut self, node_pk: &[u8], node_sk: &[u8], now_ms: u64) -> bool {
+        let Some((addr, kem_pk, intros, _)) = crate::pqmix::own_service() else { return false };
+        if intros.is_empty() {
+            return false;
+        }
+        let record = crate::peer_directory::MixServiceRecord { addr, kem_pk, intros, seq: now_ms };
+        let Some(sig) = crate::pqauth::ml_dsa_sign(&crate::peer_directory::mix_service_msg(&record), node_sk) else { return false };
+        let g = crate::peer_directory::MixServiceGossip { record, pubkey: node_pk.to_vec(), sig };
+        let _ = self.channel.queue_message(&WireMsg::MixService(g.to_wire()));
         true
     }
 
@@ -8758,12 +11458,18 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// and the gap holds or grows (MEASURED, split-past-the-cap: 14 → 21 → 23). A grafted peer block does not tell them apart (the
     /// cut-off party grafted 7 at 48cd63cf). So a fork also needs the gap not to have shrunk since the run began
     /// (`peer_fork_gap0`). SCALE: one more scalar.
-    fn on_lighter_fork(&self, now_ms: u64) -> bool {
+    fn on_lighter_fork(&mut self, now_ms: u64) -> bool {
         let gap_now = self.best_peer_blue_score.saturating_sub(self.node.tip_height());
         self.peer_fork_since_ms != 0
             && now_ms.saturating_sub(self.peer_fork_since_ms) >= FORK_ASK_MS
-            && now_ms.saturating_sub(self.last_peer_beacon_ms) < 30_000
-            && gap_now >= self.peer_fork_gap0
+            && now_ms.saturating_sub(self.last_peer_beacon_ms) < FORK_ASK_MS
+            && self.missing_peer_tip.is_none_or(|p| now_ms.saturating_sub(p.last_ms) < FORK_ASK_MS
+                && self.node.dag().get(&crate::hash::Hash32(p.tip)).is_none())
+            // Mining locally can shrink a height gap with no incoming
+            // ancestry at all. Use the same observed deeper fork as the
+            // beacon and response paths, only while peer work advances.
+            && (gap_now >= self.peer_fork_gap0
+                || (self.peer_chain_advancing(now_ms, FORK_ASK_MS) && self.deep_fork_recent(now_ms)))
             // a JOINING node (A-F77's latch: set at every DSYNC adopt, cleared once within one width of its best peer) is catching up
             // by definition, never on a fork. MEASURED at ae43faff: the launch simulator's joiner n4 still read as forked after an
             // adopt (its gap did not shrink at once), jumped three times, and held a different member-ring root at fold ordinal 274
@@ -8773,12 +11479,27 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// ⛔⛔ FORK-ASK-LATCH — on a lighter fork, an in-flight bundle ask that started FORK_ASK_MS ago or more no longer holds the next one
     /// back: it went to a host that could not answer (MEASURED: an ask sent during a partition held the latch 240 s past the heal).
     /// Bounded: each ask re-arms `sync_ask_started_ms`, so at most one ask per FORK_ASK_MS rides this.
-    fn fork_ask_overrides_inflight(&self, now_ms: u64) -> bool {
-        self.on_lighter_fork(now_ms) && now_ms.saturating_sub(self.sync_ask_started_ms) >= FORK_ASK_MS
+    fn fork_ask_overrides_inflight(&mut self, now_ms: u64) -> bool {
+        // A response still making progress must not compete with its retry.
+        now_ms.saturating_sub(self.sync_ask_started_ms.max(self.sync_ask_inflight_ms)) >= FORK_ASK_MS
+            && self.on_lighter_fork(now_ms)
     }
 
     fn sync_ask(&mut self) {
         self.sync_ask_with(&BUNDLE_ASK);
+    }
+
+    /// Prefer a recent advancing source only after its inventory has named
+    /// a block this DAG accepted. A beacon alone cannot keep the lane. One
+    /// local bit per node, reset by verified adoption, never by a new claim.
+    /// The first unanswered or stale response returns all retries to rotation.
+    fn bundle_source(&self, now_ms: u64) -> Option<u64> {
+        let link = self.best_work_link?;
+        if self.bundle_probe_used || !self.peer_chain_advancing(now_ms, FORK_ASK_MS) {
+            return None;
+        }
+        self.block_announcers.iter().any(|(id, via)| *via == link
+            && self.node.dag().get(&Hash32(*id)).is_some_and(|n| n.blue_score > 0)).then_some(link)
     }
 
     /// The #29 bundle ask in either shape: `BUNDLE_ASK`, or `BUNDLE_ASK_VOUCHED_ONLY` from a caught-up node holding no
@@ -8790,7 +11511,15 @@ impl<T: CellTransport> NodeRuntime<T> {
         }
         self.sync_ask_inflight_ms = self.now_unix_ms();
         self.sync_ask_started_ms = self.sync_ask_inflight_ms;
-        if !self.channel.bulk_raw_request(req) {
+        let sent = match self.bundle_source(self.sync_ask_started_ms) {
+            Some(link) => {
+                let sent = self.channel.bulk_raw_request_to(req, link);
+                self.bundle_probe_used = sent;
+                sent
+            }
+            None => self.channel.bulk_raw_request(req),
+        };
+        if !sent {
             // DB-19 (run 27, 2026-09-18): on a transport WITH a bulk lane the paced cell lane never
             // carries a bundle ask — the answer is an 885 KB bundle, ~1,700 cells, and node 1 queued
             // 1,203 SyncResp cells (0 cover cells: the constant-rate shape broken, every beacon behind
@@ -8827,13 +11556,139 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// THIS validator's own payment lock (`spend_lock::lock_tick`): through the same door a peer's enters
     /// (`Node::ingest_spend_lock`), then gossiped once. `true` when the door counted it (or kept it early).
     /// CACHE-ONLY: the lock book is this node's count of verified signatures; no chain transition reads it (stage 1).
-    pub fn submit_spend_lock(&mut self, lock: crate::spend_lock::SpendLock) -> bool {
-        let wire = lock.to_wire();
-        if self.node.ingest_spend_lock(lock).relays() {
-            let _ = self.channel.queue_message(&WireMsg::SpendLock(wire));
-            return true;
+    /// ⭐⭐ FIN-STAGE S3 — install this node's lock signer (the serve loop's boot step; its one owner from then on).
+    pub fn install_lock_signer(&mut self, signer: crate::spend_lock::LockSigner) {
+        self.lock_signer = Some(signer);
+    }
+
+    /// ⛔ LOCK-STATUS (lane o1, 2026-12-01; docs/UX-A-PLUS-DEEP-AUDIT-20261201.md "P9 — the lock's weight"): whether this node has a lock
+    /// signer installed and whether that key weighs NOW, by the same predicate its lock tick reads (`lock_signer_has_weight` at the fold
+    /// cursor), so a check waits for the weight on what the node holds. A seat weighs from the first finality epoch that starts after
+    /// its activation (`validator::finality_weight_of_at`, 224-level epochs), so a just-bonded seat signs no lock for up to one epoch.
+    pub fn lock_signer_status(&self) -> (bool, bool) {
+        match self.lock_signer.as_ref() {
+            Some(s) => (true, self.node.lock_signer_has_weight(&crate::pqauth::pubkey_id(&s.pk))),
+            None => (false, false),
         }
-        false
+    }
+
+    /// ⭐⭐ FIN-STAGE S3 — THE LOCK TICK, here: up to `LOCKS_A_TICK` lockable pool payments signed through the one signer (what
+    /// `spend_lock::lock_tick` did from the serve loop with its own copy of the table).
+    pub fn lock_tick_here(&mut self) -> usize {
+        let Some(mut s) = self.lock_signer.take() else {
+            Self::lock_diag("no lock signer is installed on this node: it signs no payment lock".to_string());
+            return 0;
+        };
+        let n = self.lock_sign_with(&mut s, None);
+        self.lock_signer = Some(s);
+        n
+    }
+
+    /// Sign the lockable payments (`only`: the one a lock ask names) through `s`: each tag reaches the write-ahead table BEFORE a
+    /// signature for it exists (`LockGuard::reserve`), then the lock enters this node's own book (`submit_spend_lock`).
+    /// ⛔ LOCK-DIAG (lane o1, 2026-12-01; A-F179's proof) — why this node's lock tick signs nothing, or what it signed: printed when the
+    /// reason changes or once a minute. MEASURED why: Solstice run 18 noted an own payment's lock want and then printed NO lock, guard,
+    /// vote or certificate line on either node, so which precondition stopped P9 could not be read. DIGITAL-CASH-PRIVACY-REVIEWED:
+    /// fixed phrases and counts on this node's own log; no statement, tag, key or amount.
+    fn lock_diag(why: String) {
+        static LAST: std::sync::Mutex<(u64, String)> = std::sync::Mutex::new((0, String::new()));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let mut l = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.1 != why || now.saturating_sub(l.0) >= 60_000 {
+            eprintln!("[lock-tick] {why}");
+            *l = (now, why);
+        }
+    }
+
+    fn lock_sign_with(&mut self, s: &mut crate::spend_lock::LockSigner, only: Option<crate::spend_lock::LockAsk>) -> usize {
+        if s.guard.is_locked() {
+            Self::lock_diag("⛔ the payment-lock record is locked (unreadable or two statements for one tag): this node signs no lock".to_string());
+            return 0;
+        }
+        let me = crate::pqauth::pubkey_id(&s.pk);
+        if !self.node.lock_signer_has_weight(&me) {
+            Self::lock_diag("this node's lock key has no bonded weight: it signs no lock".to_string());
+            return 0; // an unbonded key's lock weighs nothing: sign nothing
+        }
+        let genesis = self.node.params().genesis_parity_commit.clone();
+        let clock = self.node.lock_fold_step();
+        // ⛔ CANON-LOCK-CLOCK-HANDOFF: under the switch no live lock expires past the open epoch + 1; a row past it is the retired clock's
+        if crate::canon_chain::canon_live() {
+            s.guard.expire_beyond(clock, clock.saturating_add(1));
+        } else {
+            s.guard.expire(clock);
+        }
+        let asked = only.is_some();
+        let cands = match only {
+            Some(ask) => self.node.lock_work_for_ask(&me, &s.guard, &ask).into_iter().collect(),
+            None => self.node.lock_work_for(&me, &s.guard, crate::spend_lock::LOCKS_A_TICK),
+        };
+        // every tag reaches the write-ahead table BEFORE any vote or signature for it exists
+        let n_cands = cands.len();
+        let reserved: Vec<crate::spend_lock::LockCandidate> = cands.into_iter().filter(|c| s.guard.reserve(&c.tags, &c.statement, c.expiry)).collect();
+        let pool_payments = self.node.mempool().iter().filter(|t| crate::node::Node::is_usdm_spend_tx(t)).count();
+        if pool_payments > 0 || n_cands > 0 {
+            Self::lock_diag(format!(
+                "{} payment(s) in the pool; {n_cands} lockable by this node (its committee, signable at lock clock {clock}), {} reserved{}",
+                pool_payments,
+                reserved.len(),
+                if asked { " (an ask)" } else { "" }
+            ));
+        }
+        let mut locks: Vec<crate::spend_lock::SpendLock> = Vec::with_capacity(reserved.len());
+        // ⭐ RL4 — ONE ROUND VOTE over every reserved candidate whose round leaf can be built, when this validator's round signer may close a
+        // round now and the chain holds its public key as this validator's vote key (RL1); every other candidate (and every one when the
+        // round may not close yet, ≤ MIN_ROUND_MS after the last) is signed ML-DSA at once, so no lock waits.
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let chain_key = self.node.validators().vote_key_of(&me);
+        let mut ml: Vec<crate::spend_lock::LockCandidate> = Vec::new();
+        match s.round.as_mut() {
+            Some(rs) if rs.ready(now_ms) && chain_key.as_ref() == Some(&rs.public()) => {
+                let net = crate::spend_lock::network_fe(&genesis);
+                let (two, other): (Vec<_>, Vec<_>) = reserved.into_iter().partition(|c| c.tags.len() == 2);
+                ml.extend(other);
+                let leaves: Vec<usdm_decider::vote_sig::Digest> =
+                    two.iter().map(|c| usdm_decider::vote_sig::round_leaf(net, &[c.tags[0], c.tags[1]], &c.outs[0], &c.outs[1], c.expiry)).collect();
+                // RL5 write-ahead: the epoch this round spends is recorded spent on disk BEFORE its vote exists (a restart resumes past it)
+                let ahead = !two.is_empty() && crate::lock_vote::write_next_epoch(s.round_serial, rs.next_epoch().saturating_add(1));
+                match ahead.then(|| rs.close_round(&leaves, now_ms)).flatten() {
+                    Some(rls) => {
+                        for (c, rl) in two.into_iter().zip(rls) {
+                            locks.push(crate::spend_lock::SpendLock {
+                                pubkey: me.to_vec(),
+                                statement: c.statement,
+                                expiry: c.expiry,
+                                sig: Vec::new(),
+                                round: Some(crate::spend_lock::RoundProof { tags: [c.tags[0], c.tags[1]], out0_cm: c.outs[0], out1_cm: c.outs[1], lock: rl }),
+                            });
+                        }
+                    }
+                    None => ml.extend(two),
+                }
+            }
+            _ => ml = reserved,
+        }
+        for c in ml {
+            let sig = match crate::pqauth::ml_dsa_sign(&crate::spend_lock::lock_msg(&genesis, &c.statement, c.expiry), &s.sk) {
+                Some(x) if !x.is_empty() => x,
+                _ => continue,
+            };
+            locks.push(crate::spend_lock::SpendLock { pubkey: s.pk.clone(), statement: c.statement, expiry: c.expiry, sig, round: None });
+        }
+        let mut signed = 0;
+        for lock in locks {
+            if self.submit_spend_lock(lock) {
+                signed += 1;
+            }
+        }
+        signed
+    }
+
+    pub fn submit_spend_lock(&mut self, lock: crate::spend_lock::SpendLock) -> bool {
+        // ⭐⭐ FIN-CERT-DIRECT D3: a member's own lock stays in its book and is ANSWERED to the payer that asks (kind 40), never
+        // gossiped to every node (MEASURED why: 43 locks × 5.3 KB on every node a payment, the reach model's P2cert). A lock a
+        // peer gossips (a conflict's) is still relayed by the receive arm.
+        self.node.ingest_spend_lock(lock).relays()
     }
 
     /// Keep a counted certificate for the KIND 16 finality catch-up lane (see `BULK_REQ_KIND_FINALITY_CERTS`).
@@ -9443,8 +12298,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         //    mints its own island chain; it keeps relaying/dialing/DSYNC-pulling until it adopts the mesh.
         // ⭐ RE-OFFER any payment block the peer has not demonstrably taken. Cheap (a few blocks, capped at
         // 8) and self-limiting: once a peer's DAG holds the block it is dropped from the list.
-        self.repace_on_new_tip(now_ms); // A-F60: the pace follows the mesh's rate as the DAG records it
-        self.repace_on_stall(now_ms); // PACE-RUNAWAY: and a stalled tip restores the share on the clock
+        self.pre_template_step(now_ms); // ⛔ S-PRODUCE-PATHS: the one pre-template step both production paths run
         // A-F60 (scale): a node behind its peers defers (a fresh gap, bounded by one DAA window) — `behind_defers`
         if !self.external_producer && self.production_due(now_ms) && !self.behind_defers(now_ms)
         {
@@ -9585,6 +12439,14 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.channel.peering_live_writers()
     }
 
+    /// The figures the `[fair-share]` and `[pace]` lines print, for a quick proof to read without a log: the producers this node
+    /// counts (`fair_share_producers`: live writers + 1, capped by what the DAG shows) and its production floor in ms. Test builds
+    /// only; production reads the same two functions.
+    #[cfg(test)]
+    pub(crate) fn pace_reading_for_test(&self) -> (u64, u64) {
+        (fair_share_producers(self.live_writers_held() as u64, self.share_dag_seen), self.production_floor_ms())
+    }
+
     /// ⭐ LIQUIDATION §10.2 (4) — THE AUTOMATIC TRIGGER, on the runtime's own clock (spec §2.5: no operator, no RPC route):
     ///   1. a finished proving job is FRAMED (`Node::publish_liquidation`), but only while its header is still this node's
     ///      due header (a block that moved the PSM in between makes it stale; the door would refuse it at the fold anyway);
@@ -9632,10 +12494,12 @@ impl<T: CellTransport> NodeRuntime<T> {
         }
         match self.node.publish_vault_key(&key) {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a vault index — public chain structure; no member id, address or amount.
-            Ok(_) => eprintln!("[vault-key] framed a key statement of vault {} — its block applies it on every node", key.header.vault()),
+            Ok(_) => {
+                self.vault_key_framed = Some((id, blue));
+                eprintln!("[vault-key] framed a key statement of vault {} — its block applies it on every node", key.header.vault());
+            }
             Err(e) => eprintln!("[vault-key] ⛔ the pool refused the framed key statement: {e}"),
         }
-        self.vault_key_framed = Some((id, blue));
     }
 
     /// ⭐ SAFE AT SCALE, stage three (finding A-F21: the ledger follows every coin) — THE COST LANE'S TICK (no operator,
@@ -9689,10 +12553,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                     let cost = crate::reserve_cost_tx::ReserveCost { header, sum, bound, attestors };
                     match self.node.publish_reserve_cost(&cost) {
                         // DIGITAL-CASH-PRIVACY-REVIEWED: a ledger id and custody's own public foreign fee — no user's value.
-                        Ok(_) => eprintln!("[reserve-cost] framed: ledger {} falls by a foreign fee of {} — its block applies it on every node", header.ledger, header.cost),
+                        Ok(_) => {
+                            self.reserve_cost_framed = Some((header, self.node.selected_tip_blue_score().unwrap_or(0)));
+                            eprintln!("[reserve-cost] framed: ledger {} falls by a foreign fee of {} — its block applies it on every node", header.ledger, header.cost);
+                        }
                         Err(e) => eprintln!("[reserve-cost] ⛔ the pool refused the framed cost: {e}"),
                     }
-                    self.reserve_cost_framed = Some((header, self.node.selected_tip_blue_score().unwrap_or(0)));
                 }
                 _ => eprintln!("[reserve-cost] ⛔ the cost did not prove from this custodian's opening — nothing framed"),
             }
@@ -9712,11 +12578,16 @@ impl<T: CellTransport> NodeRuntime<T> {
         evidence.extend(self.xmr_sweep.cost_evidence(&self.node).into_iter().map(|e| (None, e)));
         // spec §3g.1: the rebalance moves this custodian's own wallet received (their fee came out of the part)
         evidence.extend(self.xmr_payout.rebalance_cost_evidence().into_iter().map(|e| (None, e)));
+        // ⭐ A-F334: Zcash: the replaced keys' hand-overs this custodian saw ten deep (the ZEC lane's own sibling file)
+        evidence.extend(self.zec_payout.cost_evidence(&self.node).into_iter().map(|e| (None, e)));
+        // ⭐ A-F335 / A-F334: Solana: the sweeps and hand-overs this custodian judged final (the SOL lane's own sibling file)
+        evidence.extend(self.sol_payout.cost_evidence(&self.node).into_iter().map(|e| (None, e)));
         evidence.extend(self.node.reserve_costs_unsigned(&pk).into_iter().map(|(_, e)| (None, e)));
         if !evidence.is_empty() {
             // each kind of evidence is judged on this custodian's own source of that chain: a Bitcoin consolidation on
             // its Bitcoin source, a Monero sweep on its own wallet of the current set (the two encodings never overlap)
             let btc = crate::btc_watch::btc_source(crate::bridge::btc_net());
+            let sol_src = crate::sol::SolRpc::from_env();
             for (own_txid, e) in evidence {
                 if let Some(txid) = own_txid {
                     // this lane's own evidence leaves once the chain has booked its fee
@@ -9725,9 +12596,21 @@ impl<T: CellTransport> NodeRuntime<T> {
                         continue;
                     }
                 }
-                let judged = btc
-                    .as_ref()
-                    .and_then(|src| self.payout_lane.judge_cost(&e, &self.node, src))
+                // ⭐ A-F334: a Zcash hand-over first: its judge refuses any other kind on its tag alone, asking no foreign source
+                let zec = self.zec_payout.judge_cost(&e, &self.node);
+                if zec.is_some() {
+                    // CACHE-ONLY: judged true on this custodian's own view of the receiving key; its fee counts as in flight here
+                    self.zec_payout.hold_cost_evidence(&e);
+                }
+                // ⭐ A-F335: a Solana move, judged on this custodian's own Solana source (its judge refuses any other kind by its tag)
+                let sol = zec.is_none().then(|| sol_src.as_ref().and_then(|rpc| self.sol_payout.judge_cost(&e, &self.node, rpc))).flatten();
+                if sol.is_some() {
+                    // CACHE-ONLY: judged true on this custodian's own Solana source; its fee counts as in flight here
+                    self.sol_payout.hold_cost_evidence(&e);
+                }
+                let judged = zec
+                    .or(sol)
+                    .or_else(|| btc.as_ref().and_then(|src| self.payout_lane.judge_cost(&e, &self.node, src)))
                     .or_else(|| self.xmr_custody.rpc().and_then(|rpc| self.xmr_sweep.judge_cost(&e, &self.node, rpc)))
                     .or_else(|| self.xmr_custody.rpc().and_then(|rpc| self.xmr_payout.judge_rebalance_cost(&e, &self.node, rpc)));
                 let Some((asset, cost, txid)) = judged else { continue };
@@ -9786,10 +12669,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                     if matches!(takes, crate::peg::PegOutcome::ConfidentialPublished) {
                         match self.node.publish_vault_merge(&merge) {
                             // DIGITAL-CASH-PRIVACY-REVIEWED: two vault indexes — public chain structure; no amount or member.
-                            Ok(_) => eprintln!("[vault-merge] framed: vault {}'s ledgers go to vault {} — its block applies it on every node", h.from, h.into),
+                            Ok(_) => {
+                                self.vault_merge_framed = Some(((h.from, h.into), self.node.selected_tip_blue_score().unwrap_or(0)));
+                                eprintln!("[vault-merge] framed: vault {}'s ledgers go to vault {} — its block applies it on every node", h.from, h.into);
+                            }
                             Err(e) => eprintln!("[vault-merge] ⛔ the pool refused the framed merge: {e}"),
                         }
-                        self.vault_merge_framed = Some(((h.from, h.into), self.node.selected_tip_blue_score().unwrap_or(0)));
                     } else {
                         // DIGITAL-CASH-PRIVACY-REVIEWED: a door's verdict on custody's own object; no amount or member.
                         eprintln!("[vault-merge] proven, not framed yet: the door would answer {takes:?} (the lists it needs are still gathering, or the chain moved)");
@@ -9803,10 +12688,18 @@ impl<T: CellTransport> NodeRuntime<T> {
             return;
         }
         if let Some((pk, sk)) = self.bridge_signer.clone() {
-            // what this custodian's own sources show: its last complete Bitcoin scan, its current Monero wallet
-            let btc_seen = self.payout_lane.coins_seen();
-            let xmr_seen = self.xmr_custody.last_balance().map(u128::from);
-            for s in self.node.own_vault_merge_sigs(&pk, &sk, btc_seen, xmr_seen) {
+            // what this custodian's own sources show under its vault's keys, each in its coin's atoms (A-F358: every coin the
+            // bridge holds, named by its coin-ledger id): its last complete Bitcoin scan, its current Monero wallet, its last
+            // Ether, Solana and Zcash readings of its vault's live rows
+            let seen = [
+                (crate::peg::COIN_BTC_ASSET_ID, self.payout_lane.coins_seen()),
+                (crate::peg::COIN_XMR_ASSET_ID, self.xmr_custody.last_balance().map(u128::from)),
+                (crate::peg::COIN_ETH_ASSET_ID, self.eth_payout.coins_seen()),
+                (crate::peg::COIN_SOL_ASSET_ID, self.sol_payout.coins_seen()),
+                (crate::peg::COIN_ZEC_ASSET_ID, self.zec_payout.coins_seen()),
+            ];
+            let seen_of = |coin: u32| seen.iter().find(|(c, _)| *c == coin).and_then(|(_, s)| *s);
+            for s in self.node.own_vault_merge_sigs(&pk, &sk, &seen_of) {
                 if self.node.vault_merge_sig_ingest(&s, &verifier) {
                     let _ = self.channel.queue_message(&WireMsg::VaultMergeSig(s.wire()));
                 }
@@ -9834,6 +12727,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// CHAIN-PUBLISH-REVIEWED: frames a `Class::VaultRebalance` object through `Node::publish_vault_rebalance`; every node,
     /// this one included, applies it only from a block.
     /// SAFE AT SCALE: one step at a time, one vault's signers, one proof job.
+    /// ⭐ A-F359: the coin lanes answer through `rebalance_views`, the Ether lane's part move and arrival among them.
     fn rebalance_tick(&mut self, now_ms: u64, due: bool) {
         let verifier = crate::pqauth::MlDsaVerifier;
         if let Some((_, job)) = self.rebalance_job.as_mut() {
@@ -9850,10 +12744,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                     if matches!(takes, crate::peg::PegOutcome::ConfidentialPublished) {
                         match self.node.publish_vault_rebalance(&r) {
                             // DIGITAL-CASH-PRIVACY-REVIEWED: a step name and vault indexes — public chain structure; no amount.
-                            Ok(_) => eprintln!("[vault-rebalance] framed: {:?} — its block applies it on every node", r.header),
+                            Ok(_) => {
+                                self.rebalance_framed = Some((r.header, self.node.selected_tip_blue_score().unwrap_or(0)));
+                                eprintln!("[vault-rebalance] framed: {:?} — its block applies it on every node", r.header);
+                            }
                             Err(e) => eprintln!("[vault-rebalance] ⛔ the pool refused the framed step: {e}"),
                         }
-                        self.rebalance_framed = Some((r.header, self.node.selected_tip_blue_score().unwrap_or(0)));
                     } else {
                         // DIGITAL-CASH-PRIVACY-REVIEWED: a door's verdict on custody's own object; no amount or member.
                         eprintln!("[vault-rebalance] proven, not framed yet: the door would answer {takes:?}");
@@ -9867,15 +12763,12 @@ impl<T: CellTransport> NodeRuntime<T> {
             return;
         }
         if let Some((pk, sk)) = self.bridge_signer.clone() {
-            let (btc, xmr) = (&self.payout_lane, &self.xmr_payout);
-            let node = &self.node;
-            let arrived = |from: u32, asset: u32| match asset {
-                crate::peg::NATIVE_PEG_ASSET_ID => btc.rebalance_arrived(node, from),
-                crate::peg::XMR_PEG_ASSET_ID => xmr.rebalance_arrived(node, from),
-                _ => false,
+            // A-F359: both views borrow the same node. Finish reading all five
+            // lanes before ingesting the owned results into that node.
+            let sigs = {
+                let (arrived, moved) = rebalance_views(&self.node, &self.payout_lane, &self.xmr_payout, &self.eth_payout, &self.sol_payout, &self.zec_payout);
+                self.node.own_rebalance_sigs(&pk, &sk, &arrived, &moved)
             };
-            let moved = |from: u32| btc.rebalance_signed(node, from) || xmr.rebalance_signed(node, from);
-            let sigs = node.own_rebalance_sigs(&pk, &sk, &arrived, &moved);
             for s in sigs {
                 if self.node.rebalance_sig_ingest(&s, &verifier) {
                     let _ = self.channel.queue_message(&WireMsg::VaultRebalanceSig(s.wire()));
@@ -9889,6 +12782,132 @@ impl<T: CellTransport> NodeRuntime<T> {
             return;
         }
         self.rebalance_job = crate::budget_clock::OffLockJob::spawn_on_cores("vault-rebalance-prove", now_ms, move || inputs.prove()).map(|job| (sigs, job));
+    }
+
+    /// ⛔ A-F213H — the most root-warm jobs a node runs at once. SCALE: a constant whatever the width, height or peers; a step's
+    /// cold members past it are asked for again by the fold's next pass.
+    pub const ROOT_WARM_JOBS_MAX: usize = 4;
+    /// ⛔ A-F213H — a warm job still running this long is given up: its block is noted warmed, so the fold's own verify under the
+    /// lock does the work (what ran before this gate). MEASURED: one root verify about 1 s (samp17r, `verify_node_io`), a tie
+    /// program's first build about 0.6 s more (fd16 n1, held 17).
+    pub const ROOT_WARM_EXPIRY_MS: u64 = 30_000;
+    /// ⛔ A-F213L — a held block's body-root job still running this long is given up: the block is applied, and its hydrate computes
+    /// the root under the lock (what ran before this gate). MEASURED: one block's body root 0.6 to 2.1 s under the lock at load 4.5
+    /// to 11 per core (lap 19t, `[apply-slow]` `seed+roots`), one root a block.
+    pub const BODY_ROOT_EXPIRY_MS: u64 = 30_000;
+    /// ⛔ A-F213I — a parked page's root warm still running this long is given up: the verify loop runs and computes any root
+    /// the warm did not under the lock (what ran before this gate). MEASURED: one record's WHIR root 0.5 to 4.6 s under the lock
+    /// on the rig (lap 18m, `record-page=` 520 to 4,645 ms), one root a held page entry.
+    pub const RECORD_ROOT_WARM_EXPIRY_MS: u64 = 30_000;
+
+    /// ⛔ A-F213H — THE FOLD'S ROOT-WARM JOBS (`Node::fold_step_ready`; docs/AF213-FOLD-OFF-LOCK-DEEP-AUDIT-20261206.md §A-F213H).
+    /// Run before and after the drain's fold pass:
+    ///   1. a job that ended (its result, or `Lost`) or that ran past `ROOT_WARM_EXPIRY_MS` notes its block warmed, so the next
+    ///      pass applies the step;
+    ///   2. each cold member the fold asked for, whose whole body it still holds, is verified on a job of its own
+    ///      (`node::warm_block_root`: the root's merge program and its passing verdict land in the process's caches, off the
+    ///      lock), up to `ROOT_WARM_JOBS_MAX` at once; a job that cannot be spawned notes its block warmed at once.
+    /// The gate is turned on here, so a node no runtime polls (a test driving `Node` by hand) folds as before.
+    /// S-WAIT: every wait the gate opens ends at its job's result, its loss or `ROOT_WARM_EXPIRY_MS`, and each of those opens it.
+    /// SCALE: at most `ROOT_WARM_JOBS_MAX` threads; O(jobs + wanted) work a call. LONG-TERM: nothing accumulates (the jobs end, the
+    /// node's warmed ids are bounded by `Node::ROOT_WARMED_MAX`); a restart starts with none, and the gate warms what it re-folds.
+    /// HIDES: a public block-id prefix and a duration. AI RESISTANT: (a) — the job only verifies; nothing it returns decides
+    /// anything, and the fold's own verifies still run (cache reads) under the lock.
+    fn root_warm_tick(&mut self, now_ms: u64) {
+        self.node.set_root_warm_gate(true);
+        let mut i = 0;
+        while i < self.root_warm_jobs.len() {
+            let (id, job) = &mut self.root_warm_jobs[i];
+            let id = *id;
+            let took = now_ms.saturating_sub(job.spawned_ms());
+            let ended = match job.poll(now_ms) {
+                crate::budget_clock::JobPoll::Ready(()) => Some("verified"),
+                crate::budget_clock::JobPoll::Lost => Some("NOT verified (its thread died): the fold verifies it under the lock,"),
+                crate::budget_clock::JobPoll::Pending if took >= Self::ROOT_WARM_EXPIRY_MS => {
+                    Some("NOT verified (past its expiry): the fold verifies it under the lock,")
+                }
+                crate::budget_clock::JobPoll::Pending => None,
+            };
+            if let Some(how) = ended {
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a public block-id prefix and this node's own duration.
+                eprintln!("[root-warm] block {}'s root {how} off the lock in {took} ms", &id.to_hex()[..8]);
+                self.node.note_root_warmed(id);
+                self.root_warm_jobs.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        for id in self.node.take_root_warm_wanted() {
+            if self.node.root_warmed(&id) || self.root_warm_jobs.iter().any(|(j, _)| *j == id) {
+                continue;
+            }
+            if self.root_warm_jobs.len() >= Self::ROOT_WARM_JOBS_MAX {
+                break; // the fold asks again for the rest on its next pass
+            }
+            let Some(body) = self.node.root_warm_body(&id) else { continue };
+            match crate::budget_clock::OffLockJob::spawn("root-warm", now_ms, move || crate::node::warm_block_root(&body)) {
+                Some(job) => self.root_warm_jobs.push((id, job)),
+                None => self.node.note_root_warmed(id), // no thread: the fold verifies it under the lock, as before
+            }
+        }
+    }
+
+    /// ⭐⭐ BRIDGE-COVER COVER-SYSTEM — THE COVER LANE (`node::cover_lane`): once a payout quarter, a custodian of a vault that stands
+    /// behind USDm proves the vault's cover and frames it.
+    ///   1. A finished proving job is framed only if its door would take it on this node's chain now (`Node::cover_door_takes`):
+    ///      a quarter that rolled, or a vault a mate covered while the proof ran, frames nothing.
+    ///   2. With no job in flight and the custody cadence due, a cover this custodian owes (`Node::cover_due`: this quarter's
+    ///      prover, or any member past half the quarter) is proven on a worker thread; framed once, again only if the vault is
+    ///      still unmarked four fold depths later (a lost publication).
+    /// CHAIN-PUBLISH-REVIEWED: frames a `Class::VaultCover` object through `Node::publish_vault_cover`; every node, this one
+    /// included, applies it only from a block.
+    /// SAFE AT SCALE: one job at a time, one object a vault a quarter on the honest path.
+    fn cover_tick(&mut self, now_ms: u64, due: bool) {
+        if let Some(job) = self.cover_job.as_mut() {
+            let proved = match job.poll(now_ms) {
+                crate::budget_clock::JobPoll::Pending => return,
+                crate::budget_clock::JobPoll::Ready(r) => r,
+                crate::budget_clock::JobPoll::Lost => None,
+            };
+            self.cover_job = None;
+            match proved {
+                Some(c) => {
+                    let takes = self.node.cover_door_takes(&c);
+                    if matches!(takes, crate::peg::PegOutcome::ConfidentialPublished) {
+                        match self.node.publish_vault_cover(&c) {
+                            // DIGITAL-CASH-PRIVACY-REVIEWED: a vault index and a quarter — public chain structure; no amount.
+                            Ok(_) => {
+                                self.cover_framed = Some((c.ride.vault, c.period, self.node.selected_tip_blue_score().unwrap_or(0)));
+                                eprintln!("[bridge-cover] framed: vault {} for quarter {} — its block applies it on every node", c.ride.vault, c.period);
+                            }
+                            Err(e) => eprintln!("[bridge-cover] ⛔ the pool refused the framed cover: {e}"),
+                        }
+                    } else {
+                        // DIGITAL-CASH-PRIVACY-REVIEWED: a door's verdict on custody's own object; no amount or member.
+                        eprintln!("[bridge-cover] proven, not framed: the door would answer {takes:?}");
+                    }
+                }
+                // the vault stands past its authority at the price now, or SAT is unpriced: the quarter closes short, as it should
+                None => eprintln!("[bridge-cover] ⛔ the cover did not prove from this custodian's openings — nothing framed"),
+            }
+            return;
+        }
+        if !due {
+            return;
+        }
+        let Some(inputs) = self.node.cover_due() else { return };
+        // a cover the rule says cannot form is said once by its cause (no amount), never proven to a None each cadence (lane eco,
+        // 2026-12-07: lap12_d's node 0 logged "did not prove" 233 times and no run could say why)
+        if let Some(why) = inputs.blocker() {
+            crate::refusal_said::once("the bridge cover", why);
+            return;
+        }
+        let blue = self.node.selected_tip_blue_score().unwrap_or(0);
+        let retry_after = self.node.params().record_fold_depth.saturating_mul(4).max(8);
+        if self.cover_framed.is_some_and(|(v, p, at)| v == inputs.vault && p == inputs.period && blue < at.saturating_add(retry_after)) {
+            return;
+        }
+        self.cover_job = crate::budget_clock::OffLockJob::spawn_on_cores("bridge-cover-prove", now_ms, move || inputs.prove());
     }
 
     /// A-F30 — one hand-over message of THIS custodian (a lane's own encoding), signed into the lanes' envelope with
@@ -10332,6 +13351,102 @@ impl<T: CellTransport> NodeRuntime<T> {
         }
     }
 
+    /// The verifier lane's next verdict, in its FIFO order. The lane momentarily empty: if blocks ARE in flight on the worker,
+    /// grant it ONE bounded turn (`grant`) — this is what keeps simulated-time test loops (which spin ticks in microseconds)
+    /// receiving verdicts, and on a live node it can only trigger while a verify is mid-run (≤5ms of lock time, not per
+    /// message). Nothing is refused on this path: an item that misses the grant is applied on the next tick, order preserved.
+    /// ⭐ A REPLAYABLE (frozen) node waits until the worker has settled EVERY body it was handed (`preverify_inflight` counts
+    /// handed bodies until their verdict is taken; a decode failure settles its own count), never a wall grant. MEASURED why
+    /// (replay-r20-seq.log, replay-r21.log): one seed parted at 160–164 s once blocks carried spends — a verify past the 5 ms
+    /// grant applied a tick later on a slower host. Each wait is bounded by the worker's own progress: a body is verified or
+    /// dropped, and a dead worker disconnects the lane. cons: none in a daemon (no frozen thread).
+    fn take_verdict(
+        &self,
+        grant: std::time::Duration,
+    ) -> Option<(Vec<u8>, crate::block::Block, Result<(), crate::consensus::ConsensusError>)> {
+        if let Ok(item) = self.verdict_rx.try_recv() {
+            return Some(item);
+        }
+        if crate::budget_clock::frozen() {
+            // Every submission increments this count before dispatch. An
+            // empty queue with no outstanding work cannot produce a result.
+            // A timed receive here cost a wall millisecond per empty tick.
+            while self.preverify_inflight.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                #[cfg(test)]
+                tests::FROZEN_RECEIVES.with(|n| n.set(n.get() + 1));
+                match self.verdict_rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                    Ok(item) => return Some(item),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            }
+            return None;
+        }
+        if self.preverify_inflight.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return self.verdict_rx.recv_timeout(grant).ok();
+        }
+        None
+    }
+
+    /// The next verified peer block [`Self::apply_preverified_blocks`] applies, in the lane's order: the block held for its body
+    /// root first, then the lane ([`Self::take_verdict`]). `None` ends this tick's apply: the lane is empty, or the held block's
+    /// root is still being computed.
+    ///
+    /// ⛔⛔ A-F213L (lane eco, 2026-12-08) — A PEER BLOCK'S BODY ROOT IS COMPUTED WITH THE LOCK RELEASED. A peer block's notes do
+    /// not travel (DB-165), so its hydrate (`Node::rehydrate_block_body`) rebuilds the candidate body and compares the WHIR root of
+    /// it with the header's `output_notes_root`: a memo miss for every block this node did not build, computed under the runtime
+    /// lock. MEASURED (fd20 8c6ebf3d0, lap 19t, a 2-shard rig, load 4.5 to 11.2 a core): `[apply-slow]` 57 times on node 0 and 61
+    /// on node 1, its `seed+roots` part 28,645 ms and 31,576 ms in total, max 2,140 ms (docs/AF213-FOLD-OFF-LOCK-DEEP-AUDIT-20261206.md).
+    /// Here, under the lock, the candidate is gathered through the ONE function the hydrate uses (`Node::hydrate_seed_candidate`: a
+    /// pool read and pure functions); when its root is not memoized an `OffLockJob` ("body-root") computes it, and the block waits
+    /// in ONE slot at the head of the lane (`body_root_wait`), still counted in flight. Nothing behind it is applied first, so the
+    /// order is kept. It is given back once its job ended or was lost, or `BODY_ROOT_EXPIRY_MS` after the spawn; its hydrate then
+    /// reads the memo, or computes the root under the lock as before (the expiry does the work: nothing waits for ever). No thread
+    /// (the spawn refused): the block is given back at once, as before. A refused block (its gates failed) is never held.
+    /// Over a year: nothing accumulates (one slot, one job); the root is one function of the same bytes on either thread, so no
+    /// verdict can differ; a restart drops the slot and the block is served again like any block the node lacks.
+    /// §9.6: (1)(2) the block's gates ran on the verifier before the lane; this moves WHERE a root is computed, never whether it
+    /// is compared (the comparison stays in the hydrate). (3) no value path: a forged body's warmed root never equals its header's.
+    /// (4) replay: the dag-has check and the relay's set, unchanged. (5) one job and one block at a time. (6) the same ingest door.
+    /// (7) constant per block, whatever the nodes and the height. (8) (a): the header's root, compared by every node.
+    /// Costs: a held block's candidate is gathered twice under the lock (here and in the hydrate; `pool derive` measured 0 to 54 ms);
+    /// one thread per held block; a held block applies one root's time later, with the lock free meanwhile; a block still missing
+    /// its parts warms a root no hydrate reads (work off the lock only); no wire or disk bytes.
+    fn next_preverified(
+        &mut self,
+        now_ms: u64,
+        grant: std::time::Duration,
+    ) -> Option<(Vec<u8>, crate::block::Block, Result<(), crate::consensus::ConsensusError>)> {
+        #[cfg(test)]
+        tests::VERDICT_POLLS.with(|n| n.set(n.get() + 1));
+        if let Some((item, mut job)) = self.body_root_wait.take() {
+            if matches!(job.poll(now_ms), crate::budget_clock::JobPoll::Pending)
+                && now_ms.saturating_sub(job.spawned_ms()) < Self::BODY_ROOT_EXPIRY_MS
+            {
+                self.body_root_wait = Some((item, job));
+                return None;
+            }
+            return Some(item);
+        }
+        let item = self.take_verdict(grant)?;
+        let cold = match &item.2 {
+            Ok(()) => self.node.hydrate_seed_candidate(&item.1).filter(|c| !crate::block::da_root_memoized(c)),
+            Err(_) => None,
+        };
+        let Some(candidate) = cold else {
+            return Some(item);
+        };
+        match crate::budget_clock::OffLockJob::spawn("body-root", now_ms, move || {
+            let _ = crate::block::da_notes_root_of(&candidate);
+        }) {
+            Some(job) => {
+                self.body_root_wait = Some((item, job));
+                None
+            }
+            None => Some(item),
+        }
+    }
+
     /// Apply the pre-verifier worker's finished blocks under the runtime lock — the IN-LOCK half
     /// of off-lock ingest. This is the old Block-arm body minus the three pure gates (they ran on
     /// the worker) and minus the decode (once, on the worker). Two vestigial per-block probes from
@@ -10350,66 +13465,31 @@ impl<T: CellTransport> NodeRuntime<T> {
         // used to gate only BETWEEN calls, and one call's inline cascade was the measured
         // `[tick-slow] drain held the rt lock 8368ms` (232 occurrences in one boot).
         let apply_deadline = apply_t0.plus_ms(200);
-        // The verifier's grant: 5 ms of lock time on a daemon (a verify mid-run). On a simulated node the verifier's work is
-        // off-lock and measured ~0 ms a block ([preverify] lines), so its verdict is ready the instant its body was handed;
-        // the node waits for it in wall time (no CPU, so no charge) rather than let a host's thread scheduling decide which
-        // tick applies it — the bound only stops a dead worker from holding the step.
+        // A daemon grants 5 ms. A charged simulation waits off its CPU clock
+        // for the worker, bounded in case the worker stops.
         let grant = if crate::budget_clock::charged() {
             std::time::Duration::from_secs(5)
         } else {
             std::time::Duration::from_millis(5)
         };
         let mut applied = 0usize;
-        loop {
+        // hand_to_verifier counts before enqueue. Only an undecodable body or
+        // a consumed verdict retires that count. Check again after each apply,
+        // including any child it enqueued. Still service stranded blocks below.
+        while self.body_root_wait.is_some() || self.preverify_inflight_count() != 0 {
             if applied > 0 && apply_t0.elapsed_ms() >= 200 {
                 break;
             }
-            let next = match self.verdict_rx.try_recv() {
-                Ok(item) => Some(item),
-                Err(_) => {
-                    // Channel momentarily empty. If blocks ARE in flight on the worker, grant it
-                    // ONE bounded 5ms turn — this is what keeps simulated-time test loops (which
-                    // spin ticks in microseconds) receiving verdicts, and on a live node it can
-                    // only trigger while a verify is mid-run (≤5ms of lock time, not per message).
-                    // Nothing is refused on this path: an item that misses the grant is applied
-                    // on the next tick, order preserved by the FIFO lane.
-                    // ⭐ A REPLAYABLE (frozen) node waits until the worker has settled EVERY body it was handed
-                    // (`preverify_inflight` counts handed bodies until their verdict is taken; a decode failure
-                    // settles its own count), never a wall grant. MEASURED why (replay-r20-seq.log, replay-r21.log):
-                    // one seed parted at 160–164 s once blocks carried spends — a verify past the 5 ms grant applied
-                    // a tick later on a slower host. Each wait is bounded by the worker's own progress: a body is
-                    // verified or dropped, and a dead worker disconnects the lane. cons: none in a daemon (no frozen thread).
-                    if crate::budget_clock::frozen() {
-                        loop {
-                            match self.verdict_rx.recv_timeout(std::time::Duration::from_millis(1)) {
-                                Ok(item) => break Some(item),
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    if self.preverify_inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                                        break None;
-                                    }
-                                }
-                            }
-                        }
-                    } else if self
-                        .preverify_inflight
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        > 0
-                    {
-                        self.verdict_rx.recv_timeout(grant).ok()
-                    } else {
-                        None
-                    }
-                }
-            };
-            let Some((bytes, block, gates)) = next else {
+            let Some((bytes, block, gates)) = self.next_preverified(now_ms, grant) else {
                 break;
             };
             applied += 1;
             self.verdict_taken();
             self.last_peer_block_in_ms = now_ms; // a PEER's block finished verification (never own production)
             match gates {
-                Ok(()) => {}
+                // ⛔ A-F213H: `Node::preverify_block` ends with `warm_block_root` once every gate passed, so this block's root was
+                // verified off the lock: the fold's root-warm gate lets its step through (`Node::fold_step_ready`)
+                Ok(()) => self.node.note_root_warmed(block.id()),
                 Err(e) => {
                     // Fail-closed refusal of the BAD block only — same outcome as the old inline
                     // gates, now decided off-lock. Rare by construction (a forged block), so the
@@ -10432,6 +13512,15 @@ impl<T: CellTransport> NodeRuntime<T> {
                 self.blocks_with_payload = self.blocks_with_payload.saturating_add(1);
             }
             let carries_targets = !block.account_targets.is_empty();
+            // ⭐⭐ SC8 g5: a wide block missing parts this node custodies waits for them (bounded; `Node::parts_ready` applies it)
+            let block = if self.node.dag().get(&block.id()).is_none() {
+                match self.node.park_for_parts(block, now_ms) {
+                    Some(b) => b,
+                    None => continue,
+                }
+            } else {
+                block
+            };
             if self.node.dag().get(&block.id()).is_some() {
                 // G2g-r2b: an owed fold-span body whose shell the DAG holds is placed here too — this arm never reaches
                 // the ingest doors' hook (`place_owed_fold_span_body_at_ingest`).
@@ -10471,8 +13560,8 @@ impl<T: CellTransport> NodeRuntime<T> {
                 now_ms,
                 Some(apply_deadline),
             );
-            // ⛔ DB-297 part 2 — an answer requested against the DAG the last adopt replaced: if it parks, it waits on
-            // history that DAG named, so it leaves at once through the one release path. Any other outcome only retires
+            // DB-297 part 2. Only a request outside the adopted suffix
+            // remains in this set. Release it if it parks, then forget
             // its id. MEASURED gate Q8 (n2 lines 1,204–1,243): a pre-adopt GETDATA page applied after the adopt
             // re-parked 26 pre-anchor bodies in one burst.
             if self.pre_adopt_answers.remove(&block_id) && matches!(outcome, RelayOutcome::Buffered { .. }) {
@@ -10491,9 +13580,18 @@ impl<T: CellTransport> NodeRuntime<T> {
                 eprintln!(
                     "[apply-slow] ONE block apply held the rt lock {one_ms}ms against a 200ms budget \
                      (outcome {outcome:?}, {applied} applied before it this tick; hydrate+owed {} ms, relay receive {} ms) — the \
-                     per-tick budget cannot bound a single call, so this is the unit that must become interruptible",
+                     per-tick budget cannot bound a single call, so this is the unit that must become interruptible; hydrate \
+                     parts: pool derive {} ms, credit set {} ms, seed+roots {} ms, owed span {} ms; tail: apply phases {} ms, \
+                     save {} ms, the closing fold {} ms",
                     ING_STAGE_HYDRATE_MS.load(std::sync::atomic::Ordering::Relaxed),
                     ING_STAGE_RECEIVE_MS.load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_HYDRATE_PARTS[0].load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_HYDRATE_PARTS[1].load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_HYDRATE_PARTS[2].load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_HYDRATE_PARTS[3].load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_TAIL_MS[0].load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_TAIL_MS[1].load(std::sync::atomic::Ordering::Relaxed),
+                    ING_STAGE_TAIL_MS[2].load(std::sync::atomic::Ordering::Relaxed),
                 );
             }
             let routine = matches!(
@@ -10519,6 +13617,13 @@ impl<T: CellTransport> NodeRuntime<T> {
             match outcome {
                 RelayOutcome::Added(added) => {
                     report.blocks_ingested += 1;
+                    // ⛔ P8-TIMELINE (lane o1, 2026-12-01): when a peer's block grafted here, on the wall clock the producer's `[p8-t]`
+                    // publication line uses, so P8's publication → graft leg is a difference of two printed times.
+                    // DIGITAL-CASH-PRIVACY-REVIEWED: a public block id, a public header stamp's age and the time, local log only.
+                    {
+                        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                        eprintln!("[p8-t] grafted a peer block {} at {wall} (stamped {} ms before)", &added.to_hex()[..8], wall.saturating_sub(block_ts));
+                    }
                     self.note_page_graft(added.0, now_ms);
                     self.note_fetch_grafted(&added.0);
                     { // A-F88: the link that carried it delivered a new block
@@ -10543,6 +13648,14 @@ impl<T: CellTransport> NodeRuntime<T> {
                     }
                 }
                 RelayOutcome::Buffered { missing, .. } => {
+                    // The peer that announced this child knew its parent. Prefer
+                    // the parent's own announcer when present. Only the first
+                    // request is aimed. Re-asks rotate in ask_block_parts_as.
+                    if !self.block_announcers.iter().any(|(id, _)| *id == missing.0) {
+                        let supplier = self.block_announcers.iter()
+                            .find(|(id, _)| *id == block_id).map(|(_, link)| *link);
+                        self.note_block_announcer(missing.0, supplier);
+                    }
                     // DB-60 (runs 64–69): the origin trailed a producing joiner by 150–230 blocks while
                     // recovering parked parents ONE block per Tor round trip (229 by-id pulls vs 85 batch
                     // pages in run 69). A parked gossip block means the peer's chain ran ahead of what we
@@ -10930,7 +14043,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // `da_load` actually failed to find - evidence, not a guess.
         stamp("want-records", &mut phase_t, &mut phase_n, &mut phase_ms);
         if self.node.has_wanted_records() {
-            let ords = self.node.wanted_record_ordinals();
+            let ords = self.range_asks_due(now_ms);
             if !ords.is_empty() {
                 let mut req = Vec::with_capacity(1 + ords.len() * 8);
                 req.push(0u8); // by-RANGE request; each named ordinal is its own single-record range
@@ -10984,6 +14097,40 @@ impl<T: CellTransport> NodeRuntime<T> {
             ); // DIGITAL-CASH-PRIVACY-REVIEWED: counts only; no address, index or note identity.
         }
         for req in self.node.da_sample_asks(now_ms) {
+            // ⭐ SC8 R6c/R6d: a part lane's sample goes to its part's subnet (the custodians that hold it)
+            if let Some(h) = self.node.part_sample_host(&req, now_ms / 1_000) {
+                if self.channel.mix_request_to(&h, &req) {
+                    continue;
+                }
+            }
+            if !self.channel.bulk_raw_request(&req) && !self.channel.has_bulk_lane() {
+                let _ = self.channel.queue_message(&WireMsg::NotesReq(req));
+            }
+        }
+        // ⭐⭐ SC8 g5: the parts this node's waiting blocks lack, asked of its peers; the blocks whose parts arrived (or whose wait
+        // expired: applied as they are, their missing shards followed by proof) applied here, through the verified door
+        if self.node.own_onion.is_none() {
+            // ⭐ SC8 g5b: this node's public custody material, from its transport (once it is published)
+            self.node.own_onion = self.channel.own_address().map(|a| crate::node::part_fetch::onion_key(&a));
+        }
+        let part_tick = now_ms / 1_000;
+        for (host, req) in self.node.part_fetch_asks(part_tick) {
+            match host {
+                // ⭐ SC8 g5b: a subnet member, on a circuit of its own (its answer returns as a bulk page)
+                Some(h) => {
+                    let _ = self.channel.mix_request_to(&h, &req);
+                }
+                None => {
+                    if !self.channel.bulk_raw_request(&req) && !self.channel.has_bulk_lane() {
+                        let _ = self.channel.queue_message(&WireMsg::NotesReq(req));
+                    }
+                }
+            }
+        }
+        for b in self.node.parts_ready(now_ms) {
+            let _ = self.node.ingest_block_preverified_budgeted(b, now_ms, None);
+        }
+        for req in self.node.da_rebuild_asks(now_ms) {
             if !self.channel.bulk_raw_request(&req) && !self.channel.has_bulk_lane() {
                 let _ = self.channel.queue_message(&WireMsg::NotesReq(req));
             }
@@ -10994,7 +14141,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         // v31: the canonical record fold runs every tick as well — a block that became eligible without a
         // local ingest (a DAG catch-up, a resume) folds here.
         stamp("fold+escalate", &mut phase_t, &mut phase_n, &mut phase_ms);
+        self.root_warm_tick(now_ms); // ⛔ A-F213H: a root-warm job that ended opens its step for this pass
         let _ = self.node.fold_canonical_records();
+        self.root_warm_tick(now_ms); // ⛔ A-F213H: the members this pass found cold start their jobs now
         // ⭐⭐⭐ A FOLD THAT CANNOT MOVE MUST JUMP, NOT WAIT. See `Node::fold_wait_is_unrecoverable`.
         self.escalate_an_unrecoverable_fold_wait();
         stamp("fold_canonical_records", &mut phase_t, &mut phase_n, &mut phase_ms);
@@ -11242,7 +14391,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             // unspendable on this node. The node names those exact blocks; ask for their ledger records by
             // id, and the entry drains on the answer (`payload_gap_settle`).
             {
-                let mut heal_ids = self.node.payload_gap_ids();
+                let heal_ids = self.node.payload_gap_page(self.payload_after);
                 // ⛔ C1's fold-wait block wants DO NOT ride this lane any more. The 1u8 lane
                 // answers with a block's RECORD (the del_cms sidecar this heal needs — its blocks
                 // are HELD, only their fold inputs are missing), but a C1 want names a block the
@@ -11253,16 +14402,10 @@ impl<T: CellTransport> NodeRuntime<T> {
                 // peer; the certified re-anchor and roots-run asks starved behind it, height froze
                 // at 319, and missing_records pinned at 33 on BOTH nodes for the whole run. The
                 // block wants ride their OWN 7u8 lane below, answered with the blocks THEMSELVES.
-                heal_ids.truncate(crate::protocol::TX_REQ_FIXED_COUNT);
-                // DB-434: the kind-1 lane's one outstanding ask is shared with the backfill (`ask_block_records`); the 2 s
-                // pace is spent only when an ask can leave.
-                if !heal_ids.is_empty()
-                    && now_ms.saturating_sub(self.heal_req_last_ms) >= 2_000
-                    && !self.record_ask_outstanding(BY_BLOCK_ID, now_ms)
-                {
-                    self.heal_req_last_ms = now_ms;
-                    // Privacy: a COUNT of public block ids only — never a tx id, cm, amount, key or owner.
-                    self.ask_block_records(&heal_ids, now_ms);
+                // A peer missing the first page must not strand the
+                // rest. Only advance when the transport took this ask.
+                if self.ask_block_records(&heal_ids, now_ms) {
+                    self.payload_after = heal_ids.last().copied();
                 }
             }
             // ⭐⭐⭐ DB-290 (A'') — THE COPATH SOURCE WARM, beside the payload-hole heal and for the same reason: the node
@@ -11353,8 +14496,31 @@ impl<T: CellTransport> NodeRuntime<T> {
                 // rate — so the shell backlog never drained: `[fold-stuck] 63–65 blocks unfolded`, heights 30–40
                 // apart for the whole run. BORROWED-FROM: Bitcoin/Kaspa headers-first — bodies of known headers
                 // are requested many at a time (MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16).
-                for id in self.node.held_shell_ids_oldest(BLOCK_BY_ID_WINDOW) {
+                let shells = self.node.held_shell_ids_oldest(BLOCK_BY_ID_WINDOW);
+                for id in &shells {
                     self.pull_shell_body_by_id(*id.as_bytes(), now_ms);
+                }
+                // A certified join can bring in a header and its main record
+                // without the body containing change. Use one spare slot for
+                // that public history, through the same verified block path.
+                if self.pair_recovery.0.is_none_or(|last| now_ms < last || now_ms - last >= 500) {
+                    self.pair_recovery.0 = Some(now_ms);
+                    // The historical lane is a separate bulk read. A full
+                    // queue of live block bodies must not block a restore.
+                    if let Some(req) = self.node.historical_pair_ask(now_ms) {
+                        let _ = self.bulk_ask_left(&req, None);
+                    }
+                    if shells.len() < BLOCK_BY_ID_WINDOW {
+                        if let Some((id, lane)) = self.node.next_pair_body(&mut self.pair_recovery.1) {
+                            if !shells.contains(&id) {
+                                if let Some(req) = lane {
+                                    let _ = self.bulk_ask_left(&req, None);
+                                } else {
+                                    self.pull_shell_body_by_id(*id.as_bytes(), now_ms);
+                                }
+                            }
+                        }
+                    }
                 }
                 // DB-44 (run 58): 43 orphans aged out waiting for a parent this node HELD WHOLE — a
                 // parent that landed by a door the relay does not drive (a pulled body, a batch page, a
@@ -11497,7 +14663,8 @@ impl<T: CellTransport> NodeRuntime<T> {
                 // `dag_tip_blue_score - note_backfill_cursor` — a DAG HEIGHT minus a NOTE CURSOR, two
                 // different coordinate spaces. It is not, and never was, a count of missing records. A
                 // probe that prints a difference between incompatible units invites exactly this fix.
-                let missing = self.node.blocks_missing_ledger_records(16);
+                let mut next_missing_cursor = self.missing_record_cursor;
+                let missing = self.node.blocks_missing_ledger_records(16, &mut next_missing_cursor);
                 if !missing.is_empty() {
                     // DIGITAL-CASH-PRIVACY-REVIEWED: block ids only — already public chain structure, the same
                     // identifiers gossip carries. Never a note, amount, key or owner.
@@ -11523,8 +14690,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                     // paced cell ask below ALSO fires (dual-path — see `bulk_last_ok_by_kind_ms`), so a
                     // mixed-version mesh keeps converging at yesterday's rate, never below it.
                     // ⭐ DB-434: ONE outstanding kind-1 ask, ended visibly by its tagged answer (`ask_block_records`).
-                    self.ask_block_records(&missing, now_ms);
+                    // A busy lane has not offered this page to a peer. Keep it pending.
+                    if self.ask_block_records(&missing, now_ms) {
+                        self.missing_record_cursor = next_missing_cursor;
+                    }
                 } else {
+                    self.missing_record_cursor = next_missing_cursor;
                     // ⛔ THE ADOPT GAP. `blocks_missing_ledger_records` is DAG-DERIVED: it can only name blocks
                     // this node HAS. A certified #29 adopt installs a heavier TIP and leaps the blue score
                     // forward WITHOUT the blocks in between, so the DAG has nothing to report missing while the
@@ -11621,12 +14792,13 @@ impl<T: CellTransport> NodeRuntime<T> {
                         {
                             // BULK lane first (un-paced, off the cover channel); the paced cell path is the
                             // fallback when no bulk lane / no peer / not bootstrapped — degrade, never break.
-                            if let Some(want) = self.range_ask_bound(applied, 256) {
-                                if !self.channel.bulk_notes_request(applied, want) && !self.channel.has_bulk_lane() {
-                                    let cell_want = self.range_ask_bound(applied, 4096).unwrap_or(want);
+                            if let Some((start, want)) = self.range_follow_ask(applied, 256, now_ms) {
+                                if !self.channel.bulk_notes_request(start, want) && !self.channel.has_bulk_lane() {
+                                    let cell_want = self.range_ask_bound(start, 4096).unwrap_or(want);
+                                    self.range_pending = Some((start, cell_want));
                                     let mut req = Vec::with_capacity(13);
                                     req.push(8u8); // kind-8 range ask — same self-describing shape as the bulk lane's
-                                    req.extend_from_slice(&applied.to_le_bytes());
+                                    req.extend_from_slice(&start.to_le_bytes());
                                     req.extend_from_slice(&cell_want.to_le_bytes());
                                     let _ = self.channel.queue_message(&WireMsg::NotesReq(req));
                                 }
@@ -11809,11 +14981,11 @@ impl<T: CellTransport> NodeRuntime<T> {
         const DRAIN_BUDGET_MS: u128 = 200;
         let drain_start = crate::budget_clock::Stamp::now(); // PERF TIER step 1: the budget clock
         // Resume the parked PAGE first — bounded batch against this tick's budget.
-        self.pump_parked_page(drain_start, DRAIN_BUDGET_MS / 2, report);
+        self.pump_parked_page(drain_start, DRAIN_BUDGET_MS / 2, now_ms, report);
         // Then a raw response parked by the previous tick — only once the page slot is free.
         if self.parked_page.is_none() {
             if let Some(parked) = self.parked_notes_resp.take() {
-                self.on_notes_resp(parked, report);
+                self.on_notes_resp(parked, now_ms, report);
             }
         }
         let mut drained_this_tick: u32 = 0;
@@ -11929,6 +15101,13 @@ impl<T: CellTransport> NodeRuntime<T> {
                 WireMsg::XmrSweep(_) => "XmrSweep",
                 WireMsg::XmrPayoutRound(_) => "XmrPayoutRound",
                 WireMsg::EthPayout(_) => "EthPayout",
+                WireMsg::CoinKeyGen(_) => "CoinKeyGen",
+                WireMsg::SolRound(_) => "SolRound",
+                WireMsg::ZecRound(_) => "ZecRound",
+                WireMsg::ZecDest(_) => "ZecDest",
+                WireMsg::EthHandover(_) => "EthHandover",
+                WireMsg::TicketKey(_) => "TicketKey",
+                WireMsg::MixService(_) => "MixService",
                 WireMsg::BandInv(_) => "BandInv",
                 WireMsg::BandReq(_) => "BandReq",
                 WireMsg::NfAsk(_) => "NfAsk",
@@ -11947,6 +15126,31 @@ impl<T: CellTransport> NodeRuntime<T> {
             #[cfg(test)]
             crate::test_census::sim_coverage::note("wire", msg_kind); // the simulator's coverage census
             match msg {
+                // ⭐ A-F224 — a custody message whose state is the VAULT's (its context on the node, or its lanes here): read as
+                // this custodian's seated vault, then as the twin it serves (nothing when it serves none), and relayed once. The
+                // signature books of key, rebalance, merge, cost and release statements are not here: they are keyed by vault on
+                // the node and read once.
+                m @ (WireMsg::PegAttestReq(_)
+                | WireMsg::PegAttestResp(_)
+                | WireMsg::PegOutAttestReq(_)
+                | WireMsg::PegOutAttestResp(_)
+                | WireMsg::OpeningShare(_)
+                | WireMsg::CoinShare(_)
+                | WireMsg::LegShare(_)
+                | WireMsg::PayoutProposal(_)
+                | WireMsg::PayoutSig(_)
+                | WireMsg::EpochRelease(_)
+                | WireMsg::SolRound(_)
+                | WireMsg::ZecRound(_)
+                | WireMsg::ZecDest(_)
+                | WireMsg::CoinKeyGen(_)
+                | WireMsg::EthPayout(_)
+                | WireMsg::EthHandover(_)
+                | WireMsg::TicketKey(_)) => {
+                    let mut relayed = false;
+                    self.on_vault_msg(&m, now_ms, &mut relayed);
+                    self.as_twin(|rt| rt.on_vault_msg(&m, now_ms, &mut relayed));
+                }
                 // ⭐⭐ DB-454 door A — a band step INVENTORY: the ids join the bounded offer ring with the announcing link;
                 // the bodies this door wants are pulled by id over the bulk lane (door B, `on_band_step_page`).
                 WireMsg::NfAsk(bytes) => {
@@ -12229,8 +15433,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                     }
                 }
                 WireMsg::NotesReq(req) => {
-                    // CELL lane: ~36KB pages survive the paced channel (300KB measured to wedge it).
-                    let out = self.serve_notes_req_bytes(&req, 36_000);
+                    let out = self.serve_cell_notes_req(&req);
                     if !out.is_empty() {
                         let _ = self.channel.queue_message(&WireMsg::NotesResp(out));
                     }
@@ -12241,8 +15444,8 @@ impl<T: CellTransport> NodeRuntime<T> {
                     // the root THIS NODE derived when it started the sample. An answer for a record we
                     // are not sampling, at an index we did not ask for, or failing its proof, changes
                     // nothing — and is not passed on to the page reader either.
-                    if self.take_da_chunk_answer(&resp) {
-                        continue;
+                    if self.take_da_chunk_answer(&resp) || self.node.apply_da_rows_resp(&resp) || self.node.apply_part_answer(&resp) || self.node.take_oli_forward_answer(&resp) {
+                        continue; // B6 piece 4: a rows answer is its own frame too; ⭐ SC8 g5: so is a part answer
                     }
                     // ⭐ BUDGET-AWARE: a page apply is a ~100-1500ms batch of fold+persist steps —
                     // MEASURED 2026-08-20 ([tick-slow] cell-poll 1497ms): applied inline it blew the
@@ -12256,7 +15459,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                     {
                         self.parked_notes_resp = Some(resp);
                     } else if self.parked_page.is_none() {
-                        self.on_notes_resp(resp, report);
+                        self.on_notes_resp(resp, now_ms, report);
                     }
                     // (with both slots full the lane's own queue backpressures — nothing dropped)
                 }
@@ -12364,13 +15567,16 @@ impl<T: CellTransport> NodeRuntime<T> {
                             }
                             continue; // already held — the relay's Duplicate outcome, decided early
                         }
-                        // ⛔ A-F142 / SOL-RAM-1 (ported from lane speed5-b4 d5831403) — AN ECHO OF A BLOCK ALREADY IN FLIGHT BUYS NOTHING
-                        // EITHER. The early drop above sees only the DAG, so every copy that arrived while the first was still being
-                        // verified was handed again: one more whole frame in the unbounded verifier channel and one more full verify
-                        // (MEASURED under Solstice: ~1 GB a minute a node in frame-sized regions). BORROWED: Bitcoin Core's
-                        // `mapBlocksInFlight`. A copy is taken again once SYNC_SAME_ASK_REARM_MS has passed (a failed first copy waits
-                        // at most that: NOTHING HALTS), and gossip keeps the backlog bound every page door keeps; the pull lanes
-                        // deliver a dropped block again by id. SCALE: the channel holds at most the backlog bound of frames.
+                        // ⛔ SOL-RAM-1 — AN ECHO OF A BLOCK ALREADY IN FLIGHT BUYS NOTHING EITHER. The early drop above sees only the DAG,
+                        // so every copy that arrives while the first one is still being verified was handed again: one more whole
+                        // frame in the (unbounded) verifier channel and one more full verify. Under Solstice a verify takes seconds
+                        // (the block root, the ledger tree), so the window is wide. MEASURED (m23 at 8c0016c2, two real nodes): each
+                        // node grew ~1 GB a minute in ~765 KB regions, the size of one Solstice frame (706-710 KB), about 176 a
+                        // block. BORROWED: Bitcoin Core's `mapBlocksInFlight` (a block in flight is not asked for or taken twice).
+                        // A copy is taken again once SYNC_SAME_ASK_REARM_MS has passed, so a first copy that failed for a transient
+                        // reason never waits longer than that (NOTHING HALTS); and while the verifier holds its backlog bound
+                        // (BLOCK_BATCH_INFLIGHT_MAX, the one every page door keeps) gossip waits too — the pull lanes deliver the
+                        // block again by id. SCALE: the channel holds at most the backlog bound of frames, a constant.
                         // AI RESISTANT: (b) code — dropping a copy changes no verdict; the copy that is taken passes every gate.
                         let now_ms = self.now_unix_ms();
                         if self.handed_to_verifier(&hdr.id().0, now_ms) {
@@ -12554,11 +15760,42 @@ impl<T: CellTransport> NodeRuntime<T> {
                     // loop reading `known_peers`), so the mesh re-forms among survivors. A stale / duplicate /
                     // bad-signature record is NOT re-sent → dedup, no gossip loop. Never gates block flow (peer
                     // records are optional directory state, like a site/name).
-                    if let Some(g) = crate::peer_directory::PeerGossip::from_wire(&bytes) {
-                        if self.node.adopt_peer(&g) == crate::peer_directory::PeerOutcome::Adopted {
-                            report.peers_ingested += 1;
-                            let _ = self.channel.queue_message(&WireMsg::Peer(bytes));
+                    // ⛔ LOCK-ASK-REACH (lane o1, 2026-12-01): every gossiped record's outcome, counted. MEASURED why (run 26's pad-real
+                    // rig, /get_peers at 19:38-19:44): node 1 held node 0's record, refreshed every 301 s, while node 0's directory
+                    // stayed EMPTY although node 1 holds its own signed record (/peer_record) and both pumps queue `Peer` cells —
+                    // so fin-lock's payer had no member to ask. Which step drops node 1's record (never delivered, undecodable,
+                    // refused, unchanged) was not in any log. [undecodable, adopted, unchanged, refused]; printed when the counts
+                    // change, at most once a minute. DIGITAL-CASH-PRIVACY-REVIEWED: counts of public relay records; no address or key.
+                    static PEER_ADOPT: std::sync::Mutex<([u64; 4], u64, [u64; 4])> = std::sync::Mutex::new(([0; 4], 0, [0; 4]));
+                    let outcome = match crate::peer_directory::PeerGossip::from_wire(&bytes) {
+                        Some(g) => {
+                            let o = self.node.adopt_peer(&g);
+                            if o == crate::peer_directory::PeerOutcome::Adopted {
+                                report.peers_ingested += 1;
+                                let _ = self.channel.queue_message(&WireMsg::Peer(bytes));
+                            }
+                            match o {
+                                crate::peer_directory::PeerOutcome::Adopted => 1,
+                                crate::peer_directory::PeerOutcome::Unchanged => 2,
+                                crate::peer_directory::PeerOutcome::BadSig => 3,
+                            }
                         }
+                        None => 0,
+                    };
+                    let now = self.now_unix_ms();
+                    let mut pa = PEER_ADOPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pa.0[outcome] += 1;
+                    if pa.0 != pa.2 && now.saturating_sub(pa.1) >= 60_000 {
+                        eprintln!(
+                            "[peer-adopt] gossiped peer records since boot: {} adopted, {} unchanged, {} refused (signature or address), {} undecodable; directory {} peer(s)",
+                            pa.0[1],
+                            pa.0[2],
+                            pa.0[3],
+                            pa.0[0],
+                            self.node.known_peers().len()
+                        );
+                        pa.1 = now;
+                        pa.2 = pa.0;
                     }
                 }
                 WireMsg::SyncResponse(_) => {
@@ -12986,30 +16223,6 @@ impl<T: CellTransport> NodeRuntime<T> {
                         }
                     }
                 }
-                WireMsg::PegAttestReq(bytes) => {
-                    // ⭐ A PEG-IN ATTESTATION REQUEST. Every node records the proposal (so it can verify
-                    // the signatures that follow) and re-gossips it ONLY on first sight (dedup per deposit
-                    // + statement); a bonded custodian additionally answers with its own attestation.
-                    // Nothing here reads an amount: the delta is sealed per custodian.
-                    if let Some(p) = crate::peg_attest::PegInProposal::decode(&bytes) {
-                        let now = self.now_unix_ms();
-                        let fresh = self.node.peg_attest_note_proposal(p.clone(), None, false, now);
-                        if fresh {
-                            let _ = self.channel.queue_message(&WireMsg::PegAttestReq(bytes));
-                        }
-                        self.answer_peg_attest_request(&p, now);
-                    }
-                }
-                WireMsg::PegAttestResp(bytes) => {
-                    // ⭐ ONE custodian's attestation — counted against a proposal this node holds, from a
-                    // bonded key, with the signature verified over that proposal's statement; re-gossiped
-                    // only when fresh (the finality-vote shape: dedup on the signer).
-                    if let Some(a) = crate::peg_attest::PegInAttestation::decode(&bytes) {
-                        if self.node.peg_attest_ingest(&a, &crate::pqauth::MlDsaVerifier) {
-                            let _ = self.channel.queue_message(&WireMsg::PegAttestResp(bytes));
-                        }
-                    }
-                }
                 WireMsg::DecoySig(bytes) => {
                     // ⭐ §BR-8 B8-a — one custodian's decoy-lane signature, gathered against this node's own state
                     if let Some(s) = crate::decoy_tx::DecoySig::decode(&bytes) {
@@ -13073,46 +16286,6 @@ impl<T: CellTransport> NodeRuntime<T> {
                         }
                     }
                 }
-                WireMsg::OpeningShare(bytes) => {
-                    // ⭐ A-F19 — an ask is answered when this node's opening opens exactly the commitments it names (at most once per
-                    // asker and opening per GIVE_EVERY_MS); a give is taken only when it is addressed here and reproduces the chain's
-                    // commitments. A-F30: only a message a bonded custodian signed is read or relayed (once), a bounded
-                    // count per signer (`share_in`), and an ask must be its signer's own.
-                    use crate::node::opening_share::{OpeningShare, GIVE_EVERY_MS, LANE_OPENING, SHARE_BODY_MAX_OPENING};
-                    let id = *blake3::hash(&bytes).as_bytes();
-                    if !self.opening_share_seen.contains(&id) {
-                        let opened = self.share_in(LANE_OPENING, &bytes, SHARE_BODY_MAX_OPENING, now_ms).and_then(|(body, sender)| {
-                            OpeningShare::decode(&body).filter(|m| !matches!(m, OpeningShare::Ask { from, .. } if *from != sender))
-                        });
-                        if let Some(m) = opened {
-                            self.opening_share_seen.push_back(id);
-                            let mut relay = true;
-                            match &m {
-                                OpeningShare::Ask { kind, key, from, .. } => {
-                                    let due = self.opening_share_gave.get(&(*from, *kind, *key)).is_none_or(|t| now_ms >= t.saturating_add(GIVE_EVERY_MS));
-                                    if due {
-                                        if let Some(give) = self.node.opening_share_answer(&m).and_then(|g| self.share_out(LANE_OPENING, g.encode())) {
-                                            self.opening_share_gave.insert((*from, *kind, *key), now_ms);
-                                            self.opening_share_seen.push_back(*blake3::hash(&give).as_bytes());
-                                            let _ = self.channel.queue_message(&WireMsg::OpeningShare(give));
-                                        }
-                                    }
-                                }
-                                OpeningShare::Give { .. } => {
-                                    if self.node.opening_share_take(&m) {
-                                        relay = false;
-                                    }
-                                }
-                            }
-                            while self.opening_share_seen.len() > OPENING_SHARE_SEEN_MAX {
-                                self.opening_share_seen.pop_front();
-                            }
-                            if relay {
-                                let _ = self.channel.queue_message(&WireMsg::OpeningShare(bytes));
-                            }
-                        }
-                    }
-                }
                 WireMsg::VaultKeySig(bytes) => {
                     // ⭐ SAFE AT SCALE, stage three — ONE custodian's signature over a key statement of its own vault:
                     // gathered against this node's OWN seats and key record (the message is formed here, never read
@@ -13158,46 +16331,6 @@ impl<T: CellTransport> NodeRuntime<T> {
                         }
                     }
                 }
-                WireMsg::CoinShare(bytes) => {
-                    // ⭐ SAFE AT SCALE, stage three — the coin list of a custody vault: an ask from a custodian that
-                    // cannot see its vault's coins, or an answer sealed to one. Relayed once (the seen ring); the
-                    // lane answers an ask of its own vault and books an answer's entries only on its own check
-                    // (`PayoutLane::on_coin_share`). A-F30: read and relayed only under a bonded custodian's signature,
-                    // a bounded count per signer (`share_in`); bounded at the decode.
-                    let h = *blake3::hash(&bytes).as_bytes();
-                    if !self.coin_share_seen.contains(&h) {
-                        use crate::node::opening_share::{LANE_COIN, SHARE_BODY_MAX_COIN};
-                        let now = self.now_unix_ms();
-                        if let Some((body, sender)) = self.share_in(LANE_COIN, &bytes, SHARE_BODY_MAX_COIN, now) {
-                            let (ok, out) = self.payout_lane.on_coin_share(&body, sender, &self.node, now);
-                            if ok {
-                                self.coin_share_seen.push_back(h);
-                                let _ = self.channel.queue_message(&WireMsg::CoinShare(bytes));
-                                self.queue_lane_out(out);
-                            }
-                        }
-                    }
-                }
-                WireMsg::LegShare(bytes) => {
-                    // ⭐ OWED, the hand-over — a cash-out leg asked for by, or handed to, a custodian that adopted after
-                    // its block left every body window. Read and relayed only under a bonded custodian's signature, a
-                    // bounded count per signer (`share_in`, A-F30), once (the hand-over lanes' shared seen ring). A leg
-                    // is booked only if the custody quorum signed exactly the handed parts
-                    // (`Node::recover_peg_out_leg_signed`).
-                    let h = *blake3::hash(&bytes).as_bytes();
-                    if !self.coin_share_seen.contains(&h) {
-                        use crate::node::opening_share::{LANE_LEG, SHARE_BODY_MAX_LEG};
-                        let now = self.now_unix_ms();
-                        if let Some((body, sender)) = self.share_in(LANE_LEG, &bytes, SHARE_BODY_MAX_LEG, now) {
-                            let (ok, out) = self.payout_lane.on_leg_share(&body, sender, &mut self.node, now);
-                            if ok {
-                                self.coin_share_seen.push_back(h);
-                                let _ = self.channel.queue_message(&WireMsg::LegShare(bytes));
-                                self.queue_lane_out(out);
-                            }
-                        }
-                    }
-                }
                 WireMsg::LiquidationSig(bytes) => {
                     // ⭐ LIQUIDATION §10.2 (4) — ONE bonded custodian's signature over a due liquidation: gathered against
                     // this node's OWN state and bonded set (the message is formed here, never read from the wire),
@@ -13217,25 +16350,6 @@ impl<T: CellTransport> NodeRuntime<T> {
                         if self.node.price_quote_ingest(&q, &crate::pqauth::MlDsaVerifier) {
                             let _ = self.channel.queue_message(&WireMsg::PriceQuote(bytes));
                             let _ = self.node.publish_price_marks_if_quorum(&crate::pqauth::MlDsaVerifier);
-                        }
-                    }
-                }
-                WireMsg::PegOutAttestReq(bytes) => {
-                    // ⭐ The peg-out lane's request: relayed when fresh, answered by every bonded
-                    // custodian that can open its envelope, verify the burn and re-derive the commits.
-                    if let Some(p) = crate::peg_attest::PegOutProposal::decode(&bytes) {
-                        let now = self.now_unix_ms();
-                        let fresh = self.node.peg_out_attest_note_proposal(p.clone(), None, false, now);
-                        if fresh {
-                            let _ = self.channel.queue_message(&WireMsg::PegOutAttestReq(bytes));
-                        }
-                        self.answer_peg_out_attest_request(&p, now);
-                    }
-                }
-                WireMsg::PegOutAttestResp(bytes) => {
-                    if let Some(a) = crate::peg_attest::PegOutAttestation::decode(&bytes) {
-                        if self.node.peg_out_attest_ingest(&a, &crate::pqauth::MlDsaVerifier) {
-                            let _ = self.channel.queue_message(&WireMsg::PegOutAttestResp(bytes));
                         }
                     }
                 }
@@ -13264,19 +16378,6 @@ impl<T: CellTransport> NodeRuntime<T> {
                         }
                     }
                 }
-                WireMsg::PayoutProposal(bytes) => {
-                    // ⭐ DB-121 — a Bitcoin PAYOUT PROPOSAL. Every node relays it once; a bonded custodian judges
-                    // it against its OWN book, source and chain and answers with its own signatures. No
-                    // destination rides in it (DB-110); nothing here moves MonerousD state.
-                    let now = self.now_unix_ms();
-                    let (fresh, out) = self.payout_lane.on_proposal(&bytes, &self.node, now);
-                    if fresh {
-                        let _ = self.channel.queue_message(&WireMsg::PayoutProposal(bytes));
-                    }
-                    for m in out {
-                        let _ = self.channel.queue_message(&m);
-                    }
-                }
                 WireMsg::MixRound(bytes) => {
                     // ⭐ §BR-6 — a round's public view: kept and relayed once when it is the epoch's designated coordinator's
                     self.on_mix_view(bytes);
@@ -13302,30 +16403,6 @@ impl<T: CellTransport> NodeRuntime<T> {
                     // ⭐ SPEED — a peer announces a large lane message by id: pulled once, from its announcer (`sealed_body`)
                     let link = self.channel.last_message_link();
                     self.on_sealed_inv(&bytes, link);
-                }
-                WireMsg::EpochRelease(bytes) => {
-                    // ⭐ §BR-9a step (c) — a custodian's epoch release: every node relays it once; a custodian opens the
-                    // bundle sealed to it and, at two thirds, the epoch's key and its tickets; a dealer the bundles convict
-                    // is published with its fraud proof. Nothing is readable by a relaying node.
-                    let (relay, faults) = self.payout_lane.on_epoch_release(&bytes, &self.node);
-                    for p in faults {
-                        let _ = self.node.publish_epoch_fraud(&p);
-                    }
-                    if relay {
-                        let _ = self.channel.queue_message(&WireMsg::EpochRelease(bytes));
-                    }
-                }
-                WireMsg::PayoutSig(bytes) => {
-                    // DB-121 — one custodian's signatures over a proposal this node holds; counted only if each
-                    // verifies over the input it signs (the finality-vote shape), relayed only when fresh.
-                    let now = self.now_unix_ms();
-                    let (fresh, out) = self.payout_lane.on_sig(&bytes, &self.node, now);
-                    if fresh {
-                        let _ = self.channel.queue_message(&WireMsg::PayoutSig(bytes));
-                    }
-                    for m in out {
-                        let _ = self.channel.queue_message(&m);
-                    }
                 }
                 WireMsg::XmrCustodyKex(bytes) => {
                     // DB-121x — a member's Monero key-exchange round; a member's own wallet consumes it, every node
@@ -13356,13 +16433,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                         let _ = self.channel.queue_message(&WireMsg::XmrPayoutSync(bytes));
                     }
                 }
-                WireMsg::EthPayout(bytes) => {
-                    // B3-E4 — an ether payout round: judged on this node's own book, chain and Ethereum source, co-signed when it
-                    // agrees, relayed while its signatures grow. No destination rides in it (DB-110).
-                    let (grew, out) = self.eth_payout.on_round(&bytes, &self.node);
-                    if grew {
-                        for m in out {
-                            let _ = self.channel.queue_message(&m);
+                WireMsg::MixService(bytes) => {
+                    // ⭐⭐ LF-6 — a node's signed hidden service on our own network: adopted (its KEM key and intros filed for the mix
+                    // leg) and re-gossiped only when new, exactly as a `Peer` record (`PeerDirectory::adopt_mix`)
+                    if let Some(g) = crate::peer_directory::MixServiceGossip::from_wire(&bytes) {
+                        if self.node.adopt_mix_service(&g) == crate::peer_directory::PeerOutcome::Adopted {
+                            let _ = self.channel.queue_message(&WireMsg::MixService(bytes));
                         }
                     }
                 }
@@ -13551,11 +16627,14 @@ impl<T: CellTransport> NodeRuntime<T> {
             if batch.is_empty() {
                 break; // the queue is empty — nothing more has arrived
             }
-            // ⭐ DB-166: BYTES ARRIVED, SO THE ASK IS NOT STALLED. The bundle is ~1.13 MB against a
-            // ~10 KB/s paced lane — 113 s — and the old latch expired at 60 s, so a node abandoned an
-            // answer that was still streaming in and re-asked for another megabyte. Progress resets the
-            // clock; only SILENCE re-asks.
-            if self.sync_ask_inflight_ms != 0 {
+            // DB-166: preserve a slow active transfer. After a partition
+            // unrelated pages must not refresh a request no transport owns.
+            // Arti's connect and 60 s read guards can span more than one
+            // silence interval. Stop renewing from other pages at that boundary.
+            if self.sync_ask_inflight_ms != 0
+                && (!self.channel.has_bulk_lane() || (self.channel.sync_bundle_in_flight()
+                    && self.now_unix_ms().saturating_sub(self.sync_ask_started_ms) < SYNC_ASK_SILENCE_MS))
+            {
                 self.sync_ask_inflight_ms = self.now_unix_ms();
             }
             for page in batch {
@@ -13582,8 +16661,26 @@ impl<T: CellTransport> NodeRuntime<T> {
                     }
                     continue;
                 };
-                if self.take_da_chunk_answer(&page) {
-                    continue; // G1g-x: a chunk answer is not a page — never parked, never shed, never parsed as one
+                // G1g-x: a chunk (or B6 rows, or ⭐ SC8 g5 part, or an OLI forward) answer is not a page — never parked, never
+                // shed, never parsed as one. A-F213 HOLD ATTRIBUTION: each is named and timed like every other handler (the
+                // `continue` here skipped the slowest-handler line, so a sample or row verify under the lock went unnamed).
+                let answered = if self.take_da_chunk_answer(&page) {
+                    Some("da-chunk-answer")
+                } else if self.node.apply_da_rows_resp(&page) {
+                    Some("da-rows-answer")
+                } else if self.node.apply_part_answer(&page) {
+                    Some("part-answer")
+                } else if self.node.take_oli_forward_answer(&page) {
+                    Some("oli-forward-answer")
+                } else {
+                    None
+                };
+                if let Some(answer) = answered {
+                    let ms = t0.elapsed().as_millis();
+                    if ms > slowest_bulk.1 {
+                        slowest_bulk = (answer, ms);
+                    }
+                    continue;
                 }
                 if page.len() >= 32 {
                     // A RECORD page can park (bounded incremental apply). While one is already
@@ -13606,7 +16703,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                             }
                         }
                     } else {
-                        self.on_notes_resp(page, report);
+                        self.on_notes_resp(page, now_ms, report);
                     }
                 }
                 let ms = t0.elapsed().as_millis();
@@ -13615,10 +16712,9 @@ impl<T: CellTransport> NodeRuntime<T> {
                 }
             }
         }
-        // ⭐ PUBLISH THE LIVENESS SNAPSHOT WHILE WE STILL HOLD THE LOCK — three atomic stores, once per
-        // tick. This is what lets `/get_info` answer with a real height on its FIRST poll instead of
-        // `busy:true` for 103 s while the drain owns the mutex (see `rpc_http::publish_live_status`).
-        crate::rpc_http::publish_live_status(
+        // Readers can observe this tick as one coherent value while the drain holds the runtime.
+        self.live_rpc.answer_canon_reads(&self.node);
+        self.live_rpc.publish_status(
             self.node.tip_height(),
             self.node.served_block_count(),
             self.mesh_joined(),
@@ -13628,7 +16724,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // …and the confidential solvency answer, so `/get_solvency` (the reserves page) never waits on a block apply.
         {
             let peg = self.node.peg();
-            crate::rpc_http::publish_live_solvency(peg.reserve_commit(), peg.minted_commit(), peg.ratio_bps());
+            self.live_rpc.solvency.publish(peg.reserve_commit(), peg.minted_commit(), peg.ratio_bps());
         }
         let ms_total = hold_t0.elapsed().as_millis();
         TICK_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -13669,17 +16765,56 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// cursor-advance) — the exact "five encoders in lockstep" failure the page codec comment names.
     /// Apply a bounded slice of the parked record page, then run the page's tail steps at
     /// completion. `deadline_ms` bounds THIS call's lock time; the remainder resumes next tick.
+    /// TEST BUILDS ONLY (A-F213I) — a page door test's driver: pump the parked page with no deadline, polling its off-lock root warm
+    /// until that has ended (at most 300 s of wall), as successive relay ticks would; the page's verify loop and tail then run whole.
+    #[cfg(test)]
+    fn pump_parked_page_to_end_for_test(&mut self, report: &mut TickReport) {
+        let t0 = std::time::Instant::now();
+        loop {
+            self.pump_parked_page(crate::budget_clock::Stamp::now(), u128::MAX, 0, report);
+            if !self.parked_page.as_ref().is_some_and(|p| p.root_warm.is_some()) {
+                return;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(300), "the parked page's off-lock root warm did not end in 300 s");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// ⛔ A-F213I — `now_ms` is the node's clock: while the page's off-lock root warm runs, this call returns at once (the lock is
+    /// released between ticks) and the verify loop starts once the warm has a result, was lost, or ran past
+    /// `RECORD_ROOT_WARM_EXPIRY_MS`. S-WAIT: each of those three ends the wait, and the expiry does the work (the loop computes a
+    /// root the warm did not, under the lock, as before).
     fn pump_parked_page(
         &mut self,
         t0: crate::budget_clock::Stamp,
         deadline_ms: u128,
+        now_ms: u64,
         report: &mut TickReport,
     ) {
         let Some(mut pp) = self.parked_page.take() else {
             return;
         };
+        if let Some(job) = pp.root_warm.as_mut() {
+            let took = now_ms.saturating_sub(job.spawned_ms());
+            let ended = match job.poll(now_ms) {
+                crate::budget_clock::JobPoll::Ready(()) => Some("computed"),
+                crate::budget_clock::JobPoll::Lost => Some("NOT computed (its thread died): the verify loop computes them under the lock,"),
+                crate::budget_clock::JobPoll::Pending if took >= Self::RECORD_ROOT_WARM_EXPIRY_MS => {
+                    Some("NOT computed (past its expiry): the verify loop computes them under the lock,")
+                }
+                crate::budget_clock::JobPoll::Pending => None,
+            };
+            let Some(how) = ended else {
+                self.parked_page = Some(pp); // the job still runs: nothing of the page is judged this tick
+                return;
+            };
+            // DIGITAL-CASH-PRIVACY-REVIEWED: this node's own duration and a fixed string; no record, note or key.
+            eprintln!("[record-root-warm] a parked page's DA roots {how} off the lock in {took} ms");
+            pp.root_warm = None;
+        }
         while pp.idx < pp.entries.len() && t0.elapsed_ms() < deadline_ms {
             let e = &pp.entries[pp.idx];
+            self.node.stage_page_refused(e.rid, e.refused()); // B6 piece 1: judged with the slots the page carried
             match self.node.accept_fetched_record_judged(e.rid, &e.notes, e.key()) {
                 Ok(()) => pp.verified += 1,
                 Err(why) => pp.refused[why.idx()] += 1,
@@ -13862,37 +16997,47 @@ impl<T: CellTransport> NodeRuntime<T> {
         let mut lb = [0u8; 4];
         lb.copy_from_slice(&body[..4]);
         let len = u32::from_le_bytes(lb) as usize;
-        if len == 0 || 4 + len > body.len() || len > crate::arti_transport::BULK_FRAME_MAX {
+        let Some(bytes) = body[4..].get(..len) else { return };
+        self.on_pulled_tip_bytes(std::borrow::Cow::Borrowed(bytes));
+    }
+
+    /// A joined reply already owns the exact envelope. Only a borrowed full reply
+    /// needs a copy at handoff. No decoded body or identity survives this call
+    /// outside the existing verifier queue and its bounded accounting.
+    fn on_pulled_tip_bytes(&mut self, bytes: std::borrow::Cow<'_, [u8]>) {
+        let len = bytes.len();
+        if len == 0 || len > crate::arti_transport::BULK_FRAME_MAX {
             return;
         }
-        let bytes = &body[4..4 + len];
-        let Some(block) = crate::block::gossip_decode(bytes) else { // §22: the envelope (wire form ‖ cover key)
+        let Some(block) = crate::block::gossip_decode(bytes.as_ref()) else { // §22: the envelope (wire form ‖ cover key)
             return;
         };
         if block.pow_proof.is_empty() {
             eprintln!("[block-lane] a pulled tip carried no witness — refused");
             return;
         }
-        if self.node.dag().get(&block.id()).is_some() && !self.node.holds_only_a_shell(&block.id()) {
+        let id = block.id();
+        drop(block);
+        if self.node.dag().get(&id).is_some() && !self.node.holds_only_a_shell(&id) {
             return; // already held whole: the pull was a no-op
         }
-        if self.node.relay_parked(&block.id()) {
+        if self.node.relay_parked(&id) {
             return; // already parked: the pull was a no-op
         }
         // DB-280: a page copy of this block already reached the verifier — this by-id copy is the duplicate.
         let handed_at = self.now_unix_ms();
-        if self.handed_to_verifier(&block.id().0, handed_at) {
+        if self.handed_to_verifier(&id.0, handed_at) {
             return;
         }
-        self.note_handed(block.id().0, handed_at);
+        self.note_handed(id.0, handed_at);
         // Held as a SHELL, or not held: the body walks the off-lock verifier like any gossiped block; the
         // apply half fills the shell or grafts it.
         self.last_peer_block_in_ms = self.now_unix_ms();
-        self.hand_to_verifier(bytes.to_vec());
+        self.hand_to_verifier(bytes.into_owned());
         eprintln!(
             "[block-lane] pulled the peer's tip {:?} ({} byte(s)) — verifying off-lock; its missing parent \
              becomes the descent's want",
-            block.id(),
+            id,
             len
         );
     }
@@ -14086,16 +17231,14 @@ impl<T: CellTransport> NodeRuntime<T> {
         if crate::protocol::decode_da_chunk_resp(resp).is_none() {
             return false;
         }
-        if !self.node.apply_da_chunk_resp(resp) {
-            eprintln!(
-                "[da-sample] ⛔ refused a chunk answer: unsolicited, at an index this \
-                 node did not ask for, or failing its inclusion proof"
-            ); // DIGITAL-CASH-PRIVACY-REVIEWED: a branch name only; no address or index.
+        let verdict = self.node.judge_da_chunk_resp(resp);
+        if verdict != crate::node::DaAnswer::Verified {
+            eprintln!("[da-sample] ⛔ refused a chunk answer: {}", verdict.reason()); // DIGITAL-CASH-PRIVACY-REVIEWED: a branch name only; no address or index.
         }
         true
     }
 
-    fn on_notes_resp(&mut self, resp: Vec<u8>, report: &mut TickReport) {
+    fn on_notes_resp(&mut self, resp: Vec<u8>, now_ms: u64, report: &mut TickReport) {
         // The 7u8 block lane's page can arrive over the CELL path too (`WireMsg::NotesResp`, when
         // the bulk lane is unproven) — route it to the ONE block-page door before the ledger-page
         // header parse below misreads its magic as a responder id.
@@ -14112,6 +17255,12 @@ impl<T: CellTransport> NodeRuntime<T> {
         if self.take_da_chunk_answer(&resp) {
             return;
         }
+        if self.node.apply_da_rows_resp(&resp) {
+            return; // B6 piece 4: a page of codeword rows for a reconstruction in flight
+        }
+        if self.node.apply_part_answer(&resp) || self.node.take_oli_forward_answer(&resp) {
+            return; // ⭐ SC8 g5: a part of a block waiting for its custodied parts; ⭐ restore: a locator forward's answer
+        }
         // ⭐ DID THE ANSWER EVEN ARRIVE? `[fetched-record] ACCEPTED/REFUSED` already names the
         // verify outcome, but it fired ZERO times across a full send while the copath refused 8
         // times on a healthy link (peers 1/1, live 3/3) — leaving "B never answered", "the reply
@@ -14127,7 +17276,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         let mut rb = [0u8; 8];
         rb.copy_from_slice(&resp[..8]);
         let _responder = u64::from_le_bytes(rb);
-        let _me: u64 = std::env::var("MONEROUSD_RPC_PORT")
+        let _me: u64 = crate::penv::var("MONEROUSD_RPC_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -14175,6 +17324,10 @@ impl<T: CellTransport> NodeRuntime<T> {
         // ⭐ DB-433: the by-record-id ask this page answers (0 = none). Naming nothing, it is that peer's `notfound`: the
         // ask ends here and nothing is parked — the wants stay owed and the next drain asks again.
         let ask_tag = answered_record_ask(&resp);
+        if ask_tag == 0 {
+            // A page beyond a gap can prompt another fetch. Its coverage is still zero.
+            self.range_reply_hint(page_from, claimed_upto, page.len(), page.last().map(|entry| entry.rid));
+        }
         if page.is_empty() && ask_tag != 0 {
             self.end_record_ask(ask_tag);
             // DIGITAL-CASH-PRIVACY-REVIEWED: a count of this node's own asks; no record id, note, amount, key or owner.
@@ -14258,8 +17411,26 @@ impl<T: CellTransport> NodeRuntime<T> {
         let _ = verified;
         let mut pp = ParkedPage::new(page, fresh, covered_upto);
         pp.ask_tag = ask_tag;
+        // ⛔ A-F213I (lane eco, 2026-12-07) — THE ROOTS THIS PAGE'S ADMISSION HASHES ARE COMPUTED OFF THE LOCK. An entry with no
+        // ordinal row whose held block names a notes root is judged by the header-root arm, which computes that block's WHIR
+        // root; MEASURED 4,652 ms of runtime lock on one such entry (lap 18m n1). Those entries' roots are computed on one worker
+        // thread now (`node::warm_fetched_record_root`, the arm's own derivation), and the verify loop waits for it (see
+        // `pump_parked_page`). SCALE: one job a parked page (one page parked at a time), its inputs a copy of those entries' bytes.
+        let warm: Vec<(u64, Vec<u8>, Option<crate::cover::CoverKey>)> = pp
+            .entries
+            .iter()
+            .filter(|e| self.node.da_record_ordinal(e.rid).is_none() && self.node.unplaced_record_header_root(e.rid).is_some())
+            .map(|e| (e.rid, e.notes.clone(), e.key()))
+            .collect();
+        if !warm.is_empty() {
+            pp.root_warm = crate::budget_clock::OffLockJob::spawn("record-root-warm", now_ms, move || {
+                for (seq, bytes, key) in &warm {
+                    crate::node::warm_fetched_record_root(*seq, bytes, *key);
+                }
+            });
+        }
         self.parked_page = Some(pp);
-        self.pump_parked_page(crate::budget_clock::Stamp::now(), 100, report);
+        self.pump_parked_page(crate::budget_clock::Stamp::now(), 100, now_ms, report);
         return;
         // ⛔⛔⛔ THE TARGETS RODE ALONG AND WERE THROWN AWAY. The serve ships `(rid, notes, targets)`
         // for exactly this reason — "keep them with the record: the backfill serves this so a peer
@@ -14296,6 +17467,11 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// lane (same vouch rule, same sidecars, same codec). Extracted so a lane can never serve a page shape
     /// the other lane's reader does not decode.
     pub fn serve_notes_range_bytes(&mut self, from: u64, want: u64, byte_budget: usize) -> Vec<u8> {
+        self.serve_notes_range_page(from, want, NotesPageBudget::Strict(byte_budget))
+    }
+
+    fn serve_notes_range_page(&mut self, from: u64, want: u64, lane: NotesPageBudget) -> Vec<u8> {
+        let byte_budget = lane.batch_bytes();
         // ⭐ BYTE-BUDGETED SPAN with HONEST COVERAGE — see `notes_page_budgeted`: the vouch
         // uses the walk's own `covered_to`, so a byte-truncated dense stretch is resumed by
         // the requester's next ask instead of silently skipped (the pre-existing bug the
@@ -14305,7 +17481,14 @@ impl<T: CellTransport> NodeRuntime<T> {
         // measured to wedge it); the un-paced bulk lane carries 1MB inside the ≤1.8MB pillar.
         // cons: a dense stretch answers a smaller span per round-trip than asked — bounded by
         // the lane budget, nothing skipped; page wire size is bounded by that same budget.
-        let (mut page, walk_covered_to) = self.node.notes_page_budgeted(from, want, byte_budget);
+        let (mut page, mut walk_covered_to) = self.node.ledger_page_budgeted(from, want, byte_budget);
+        // Before trying the newest records, give a blocked first ordinal its own
+        // bounded NotesResp. queue_message splits it into fixed-size cells. Reuse
+        // the same walk, including its refusal to vouch for missing history.
+        // No extra cursor or state survives a restart or change of chain.
+        if matches!(lane, NotesPageBudget::PacedCells) && want > 0 && walk_covered_to == from && page.is_empty() {
+            (page, walk_covered_to) = self.node.ledger_page_budgeted(from, 1, CELL_SINGLE_RECORD_BYTES);
+        }
         // ⭐ WORKING-SET FALLBACK — MEASURED 2026-08-14 blocking the user's LIVE BLE result:
         // the phone's backfill asked ranges 2841..3099 and this origin served "0 entr(ies)"
         // every time (per-node dense-ordinal spaces do not align across restarts — the
@@ -14322,7 +17505,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         if page.is_empty() {
             if let Some(top) = self.node.da_highest_record_ordinal() {
                 let start = top.saturating_sub(16);
-                let (recent, _cov) = self.node.notes_page_budgeted(start, 16, byte_budget);
+                let (recent, _cov) = self.node.ledger_page_budgeted(start, 16, byte_budget);
                 if !recent.is_empty() {
                     page = recent;
                 }
@@ -14342,7 +17525,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // stretch is the NORMAL case — and a server that stayed silent through it left the
         // requester's cursor pinned at the start forever, never reaching the block that actually
         // held the payment. The range header is what lets the walk step over empty ground.
-        let me: u64 = std::env::var("MONEROUSD_RPC_PORT")
+        let me: u64 = crate::penv::var("MONEROUSD_RPC_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -14388,24 +17571,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // buckets; P4'b adds the locator + nullifier tags for the same reason one layer on —
         // a record served without its tag leaves the fetching node unable to INDEX it, so its
         // owner can never find the note from their seed.
-        let entries: Vec<crate::protocol::LedgerRecord> = page
-            .iter()
-            .map(|(seq, notes, targets)| {
-                let tags = self.node.da_tags_wire(*seq);
-                crate::protocol::LedgerRecord::assemble(
-                    *seq,
-                    (
-                        notes.clone(),
-                        targets.clone(),
-                        tags,
-                        Vec::new(),
-                        self.node.da_letters_wire(*seq),
-                    ),
-                    self.node.da_cover_key(*seq),
-                )
-            })
-            .collect();
-        out.extend_from_slice(&crate::protocol::encode_ledger_page(&entries));
+        out.extend_from_slice(&crate::protocol::encode_ledger_page(&page));
         out
     }
 
@@ -14413,6 +17579,14 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// answer has ended it yet.
     fn record_ask_outstanding(&self, slot: usize, now_ms: u64) -> bool {
         self.record_ask_out[slot].is_some_and(|(_, at)| now_ms.saturating_sub(at) < BATCH_PAGE_OUTSTANDING_MS)
+    }
+
+    /// ⭐ A-F318 — the wanted record ordinals to ask by range NOW: the node's want list less every ordinal already asked within
+    /// BATCH_PAGE_OUTSTANDING_MS (the one decider: [`crate::record_ask_ledger::AskLedger::due`]). A record in flight is never
+    /// asked again on the next tick; one whose answer was lost is asked again after the interval, so no want is abandoned.
+    fn range_asks_due(&mut self, now_ms: u64) -> Vec<u64> {
+        let wanted = self.node.wanted_record_ordinals();
+        self.record_range_asks.due(&wanted, now_ms, BATCH_PAGE_OUTSTANDING_MS)
     }
 
     /// DB-433 / DB-434 — THE ONE END of a by-id ask: an answer echoing `tag` cleared the verified-fetch door, arrived as a
@@ -14433,7 +17607,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// ⭐⭐ DB-434 — THE BY-BLOCK-ID ASK (kind 1) RIDES ONE OUTSTANDING ASK, AND EVERY ASK ENDS VISIBLY — DB-433's shape for
     /// the lane DB-433 left alone (Bitcoin `getdata` → `block` | `notfound`, with Bitcoin Core's `mapBlocksInFlight`). Both
     /// kind-1 askers pass here: the backfill (`blocks_missing_ledger_records`, every relay tick) and the payload-hole heal
-    /// (`payload_gap_ids`, 2 s). The backfill re-sent the same block ids every tick while the first answer was in flight
+    /// (`payload_gap_ids`, 2 s per id). The backfill re-sent the same block ids every tick while the first answer was in flight
     /// or parked in the verified-fetch door. MEASURED (link 41, five P14 low legs on DB-433, night/link41-pair-verdicts.txt):
     /// 571–1,071 by-id answers per 1 k leg arrived `0/3 … already-held=3` — every one a kind-1 answer, ~935 KB each.
     /// The serve now always answers with the ask's tag (`notfound` = the header alone), so the ask's end is an answer the
@@ -14443,9 +17617,16 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// re-asking every tick — the owed records arrive with that same answer.
     /// DIGITAL-CASH-PRIVACY-REVIEWED: block ids only — already public chain structure, the same identifiers gossip
     /// carries; the backstop line is a duration and a count. Never a note, amount, key or owner.
-    fn ask_block_records(&mut self, ids: &[crate::hash::Hash32], now_ms: u64) {
+    fn ask_block_records(&mut self, ids: &[crate::hash::Hash32], now_ms: u64) -> bool {
         if ids.is_empty() || self.record_ask_outstanding(BY_BLOCK_ID, now_ms) {
-            return;
+            return false;
+        }
+        // A busy link or a full cell queue did not send a request. Commit the
+        // retry times together with the tag only on successful submission.
+        let mut scheduled = self.block_record_asks.clone();
+        let ids = scheduled.due(ids, now_ms, 2_000);
+        if ids.is_empty() {
+            return false;
         }
         if let Some((_, at)) = self.record_ask_out[BY_BLOCK_ID] {
             crate::arti_transport::ilog(&format!(
@@ -14464,14 +17645,15 @@ impl<T: CellTransport> NodeRuntime<T> {
         let bulk = self.channel.bulk_raw_request(&req);
         // DB-295: the transport's own verdict for THIS ask, taken before any other bulk ask on this thread.
         let verdict = crate::arti_transport::take_last_bulk_verdict();
-        let on_cells = !bulk && !self.channel.has_bulk_lane();
-        if on_cells {
-            let _ = self.channel.queue_message(&WireMsg::NotesReq(req));
-        }
+        let on_cells = !bulk && !self.channel.has_bulk_lane()
+            && self.channel.queue_message(&WireMsg::NotesReq(req)).is_ok();
         // outstanding only when it LEFT (DB-308b): a capacity refusal sent nothing, so the next tick asks again
         if bulk || on_cells || matches!(verdict, Some(Ok(()))) {
+            self.block_record_asks = scheduled;
             self.record_ask_out[BY_BLOCK_ID] = Some((tag, now_ms));
+            return true;
         }
+        false
     }
 
     /// The ONE by-id page encoder — answers a by-block-id record ask identically for the CELL path and the
@@ -14507,12 +17689,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         byte_budget: usize,
         rec: crate::protocol::LedgerRecord,
     ) -> bool {
-        let sz = 32
-            + rec.notes.len()
-            + rec.targets.len()
-            + rec.oli_tags.len()
-            + rec.nf_tags.len()
-            + rec.letters().len();
+        let sz = rec.encoded_len();
         if used_bytes.saturating_add(sz) > byte_budget {
             return false;
         }
@@ -14640,7 +17817,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// ms-class half and stays here), `Building` while the off-lock prove for a moved acc runs, and
     /// `Unavailable` pre-genesis / on a failed prove.
     fn build_sync_response(&mut self) -> DsyncServe {
-        match self.node.serve_join_bundle() {
+        match self.node.serve_join_bundle_at(self.now_unix_ms()) {
             Some(wire) if wire.len() <= crate::arti_transport::BULK_FRAME_MAX => DsyncServe::Ready(crate::protocol::WireMsg::SyncResponse(wire)),
             _ => DsyncServe::Building,
         }
@@ -14812,15 +17989,16 @@ impl<T: CellTransport> NodeRuntime<T> {
         // the measured build time and still above the serve's own `BULK_BUNDLE_SERVE_MIN_MS` floor, so
         // this asks for nothing the server cannot yet give. Nothing is weakened: a bundle that LANDS still
         // buys the full 30-second rest, which is what that constant is for.
-        let empty_or_undecodable = match msg {
-            WireMsg::SyncResponse(bytes) => crate::sync::SyncBundle::from_wire(bytes).is_none(),
-            _ => true,
+        let decoded = match msg {
+            WireMsg::SyncResponse(bytes) => crate::sync::SyncBundle::from_wire(bytes),
+            _ => None,
         };
-        if !empty_or_undecodable {
+        if decoded.is_some() {
             self.last_sync_resp_ms = self.now_unix_ms();
         }
+        let asked = self.sync_ask_inflight_ms != 0;
         self.sync_ask_inflight_ms = 0;
-        if empty_or_undecodable {
+        let Some(bundle) = decoded else {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a branch name only — no tag, note, amount, key, owner or
             // peer address. Sampled so a server that is building for a while cannot flood a log.
             static EMPTY_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -14830,15 +18008,14 @@ impl<T: CellTransport> NodeRuntime<T> {
                 );
             }
             return;
-        }
+        };
         // MEASURED run 64 (2026-09-18): the "unreachable onion" poll answered a JOINED node with a bundle
         // only tens of blocks ahead of it, and the node jumped — the origin twice (2.9 s lock holds, held
         // blocks re-folded, its seat re-pooled). A joined node inside LIVE_CATCH_UP_DEPTH of a served tip
         // closes the gap on the block lanes like a Bitcoin node; the jump is the joiner's and the
         // partition's door. The bundle still tells us a heavier tip exists, so it re-arms the batch lane.
         if self.mesh_joined {
-            if let WireMsg::SyncResponse(bytes) = msg {
-                if let Some(b) = crate::sync::SyncBundle::from_wire(bytes) {
+                    let b = &bundle;
                     let our_score = self
                         .node
                         .dag()
@@ -14846,8 +18023,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                         .and_then(|t| self.node.dag().get(&t))
                         .map(|n| n.blue_score)
                         .unwrap_or(0);
-                    let gap = b.decider.blue_score.saturating_sub(our_score);
                     let now_ms = self.now_unix_ms();
+                    let advancing = self.peer_score_moved_ms <= now_ms && self.peer_chain_advancing(now_ms, FORK_ASK_MS);
+                    let gap = bundle_lane_gap(
+                        our_score, b.decider.blue_score, self.best_work_score, advancing,
+                        || b.chain_work() > self.our_tip_blue_work(),
+                    );
                     // ⭐ A STALE SPINE TAKES THE BUNDLE IT ASKED FOR (2026-09-21): the stale-spine re-anchor ask
                     // exists for a node level with its peers, and its answer was declined right here as
                     // "inside the depth, no jump" — the ask fired every throttle, the reply was thrown away,
@@ -14906,12 +18087,13 @@ impl<T: CellTransport> NodeRuntime<T> {
                         // (`on_lighter_fork`: heavier tips this DAG never holds, FORK_ASK_MS long) reads as the deep fork it is; the
                         // bundle must still carry more chain work, and the adopt door weighs it by certified work as before.
                         let deep_fork = b.chain_work() > self.our_tip_blue_work()
-                            && (self.deep_fork_recent(now_ms) || self.on_lighter_fork(now_ms));
+                            && (self.deep_fork_recent(now_ms) || self.on_lighter_fork(now_ms)
+                                || trailing_branch_offer(asked, self.joining, our_score, b.decider.blue_score,
+                                    || self.node.dag().separate_anchor_branch(&b.anchor_block.header.id())));
                         if deep_fork {
-                            crate::arti_transport::ilog(&format!(
-                                "[dsync] a fork deeper than the body window and a certified bundle {gap} block(s) ahead is at hand — \
-                                 taking the jump (blocks alone cannot join a fork that deep)"
-                            ));
+                            crate::arti_transport::ilog(
+                                "[dsync] heavier fork response routed to certified verification"
+                            );
                         }
                         let stalled = stale
                             || band_far
@@ -14973,11 +18155,13 @@ impl<T: CellTransport> NodeRuntime<T> {
                     } else {
                         self.catch_up_gap_samples.clear();
                     }
-                }
-            }
         }
                     let tip_before_adopt = self.node.selected_tip(); // J4: read before the adopt can move it
-                    let ao = self.node.handle_sync_response(&msg);
+                    // Save only bounded download hints. The same decoded bundle
+                    // goes through the normal adoption door, including verify_join.
+                    let suffix = bundle.join.suffix.iter().take(crate::join_proof::MAX_SUFFIX)
+                        .map(|h| h.id().0).collect::<Vec<_>>();
+                    let ao = Some(self.node.derive_adopted(bundle));
                     crate::arti_transport::ilog(&format!(
                         "[dsync] <- got SyncResponse -> adopt outcome: {ao:?}"
                     ));
@@ -15003,6 +18187,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                         }
                     }
                     if let Some(AdoptOutcome::Adopted(st)) = &ao {
+                        self.bundle_probe_used = false;
                         // De-island join condition: a #29 DSYNC adopt installed a peer-served tip +
                         // state, so production un-gates (join-mesh-or-nothing; a node that has not yet
                         // adopted from any peer stays gated and idles instead of islanding).
@@ -15073,15 +18258,28 @@ impl<T: CellTransport> NodeRuntime<T> {
                         // gate Q8 (n2): a ~115-block pre-anchor chain cycled park -> expire -> re-park at least 3 times
                         // (~3.3 MB of by-id pulls each), and the buffer sat at its 32 cap all run.
                         // J4: on a forward adopt the parked orphans and the answers in flight are this chain's catch-up — kept
+                        // DB-297 can evict a live suffix body whose earlier parent
+                        // has not arrived. Only an actual eviction of a named
+                        // descendant cancels its old request and verifier timers.
+                        let released_candidates = suffix.iter().copied()
+                            .filter(|id| !forward && self.node.relay_parked(&crate::hash::Hash32(*id)))
+                            .collect::<Vec<_>>();
                         let dropped = if forward { 0 } else { self.node.relay_drop_orphans_the_dag_cannot_attach() };
+                        if dropped != 0 && !released_candidates.is_empty() {
+                            let released: std::collections::HashSet<_> = released_candidates.into_iter()
+                                .filter(|id| !self.node.relay_parked(&crate::hash::Hash32(*id)))
+                                .collect();
+                            self.recent_block_pulls.retain(|(id, _)| !released.contains(id));
+                            self.verifier_handed.retain(|(id, _)| !released.contains(id));
+                        }
                         self.pre_adopt_answers = if forward {
                             Default::default()
                         } else {
-                            self.page_bodies_in_verify
-                                .iter()
-                                .copied()
-                                .chain(self.recent_block_pulls.iter().map(|(id, _)| *id))
-                                .collect()
+                            stale_join_requests(
+                                self.page_bodies_in_verify.iter().copied()
+                                    .chain(self.recent_block_pulls.iter().map(|(id, _)| *id)),
+                                &suffix,
+                            )
                         };
                         if dropped > 0 || !self.pre_adopt_answers.is_empty() {
                             // DIGITAL-CASH-PRIVACY-REVIEWED: two COUNTS of public block ids, nothing about any note or owner.
@@ -15101,11 +18299,26 @@ impl<T: CellTransport> NodeRuntime<T> {
                         // re-asked under the adopted state, never left waiting for the backstop.
                         self.record_ask_out = [None; 2];
                         self.roots_ask_out = None; // DB-436: the same rule for the roots-run ask
+                        self.range_pending = None;
+                        self.range_ahead = None;
                         if self.parked_page.take().is_some() {
                             crate::arti_transport::ilog(
                                 "[dsync] DB-301: the adopt dropped a record page parked against the DAG it replaced — its \
                                  range is fetched again under the adopted state",
                             );
+                        }
+                        // In the split at eddf99bd, score 59 was available with
+                        // every parent present for two successive observations,
+                        // while later children were waiting behind other parents.
+                        // The relay rechecks each name when the page is issued.
+                        let now = self.now_unix_ms();
+                        let missing: Vec<_> = suffix.into_iter().filter(|id| {
+                            !self.getdata_named.contains(id) && self.inv_id_lacked(id, now)
+                        }).collect();
+                        if !missing.is_empty() {
+                            prioritize_join_bodies(&mut self.inv_queue, missing);
+                            self.batch_lane_flowing = true;
+                            self.last_batch_pull_ms = 0;
                         }
                         // ⭐ RE-ARM THE PARKED CHILDREN. The adopt installed `st.tip` as a DAG anchor
                         // OUT-OF-BAND (`add_anchor` bypasses `receive`), so blocks parked waiting on
@@ -15135,6 +18348,10 @@ impl<T: CellTransport> NodeRuntime<T> {
                     }
     }
 
+    fn serve_cell_notes_req(&mut self, req: &[u8]) -> Vec<u8> {
+        self.serve_bulk_bytes_at(req, crate::transport::BulkServeTurn::Arrival, NotesPageBudget::PacedCells, None)
+    }
+
     pub fn serve_notes_req_bytes(&mut self, req: &[u8], byte_budget: usize) -> Vec<u8> {
         self.serve_bulk_bytes(req, crate::transport::BulkServeTurn::Arrival, byte_budget)
     }
@@ -15142,8 +18359,146 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// The bulk lane's ONE answerer ([`crate::transport::BulkServeFn`]): every ask kind, and for a held follow (kind 20)
     /// the turn of its build — the first build on `Arrival`, a rebuild after this node's own production on `FollowWake`
     /// (DB-445: the rebuild carries this node's own new blocks only). Any other kind ignores the turn.
+    /// ⭐⭐ FIN-ASK-PREP — the wallet names its next spends' tag shards (each its note's key word's shard, `canon_chain::shard_of_tag`'s
+    /// lane-0 rule), at most [`LOCK_PREP_SHARDS`]; the next prepare tick re-aims at once. PRIVACY: told to this node only (its own
+    /// wallet's local route), and a shard is the bucket the spend's public tag states anyway at the tap.
+    pub fn set_lock_prep_shards(&mut self, shards: Vec<u32>) {
+        let mut s = shards;
+        s.sort_unstable();
+        s.dedup();
+        s.truncate(LOCK_PREP_SHARDS);
+        if s != self.lock_prep_shards {
+            self.lock_prep_shards = s;
+            self.last_lock_prep_ms = 0;
+        }
+    }
+
     pub fn serve_bulk_bytes(&mut self, req: &[u8], turn: crate::transport::BulkServeTurn, byte_budget: usize) -> Vec<u8> {
+        self.serve_bulk_bytes_at(req, turn, NotesPageBudget::Strict(byte_budget), None)
+    }
+
+    /// ⭐ A-F213J — [`Self::serve_bulk_bytes`] for an ask whose pushed send was decided with the runtime lock released
+    /// ([`push_body`], [`Self::push_gather`], [`decide_push`]): the same dispatch, the decision handed to the push door.
+    pub fn serve_bulk_bytes_decided(
+        &mut self,
+        req: &[u8],
+        turn: crate::transport::BulkServeTurn,
+        byte_budget: usize,
+        decided: PushDecided,
+    ) -> Vec<u8> {
+        self.serve_bulk_bytes_at(req, turn, NotesPageBudget::Strict(byte_budget), Some(decided))
+    }
+
+    fn serve_bulk_bytes_at(
+        &mut self,
+        req: &[u8],
+        turn: crate::transport::BulkServeTurn,
+        lane: NotesPageBudget,
+        decided: Option<PushDecided>,
+    ) -> Vec<u8> {
+        let byte_budget = lane.batch_bytes();
         let req = req.to_vec();
+        // ⭐⭐ FIN-ASK-PREP — KIND 41, A PREPARED LOCK STREAM'S KEEPALIVE: silence, the stream kept (`spend_lock::is_lock_keep`)
+        if crate::spend_lock::is_lock_keep(&req) {
+            return Vec::new();
+        }
+        // ⭐⭐ SC8 g5 — KIND 37, ONE PART OF A WIDE BLOCK: exactly 37 bytes `[37][id 32][part u32]` (`node::part_fetch::parse_ask`),
+        // answered from a held body that carries the part (silence otherwise). Told from kind 23's 37-byte release ask by its byte.
+        if let Some(out) = self.node.serve_part_body(&req) {
+            return out;
+        }
+        // ⭐ SC8 g5b — KIND 38, A PRODUCER'S PUSH of one part (`[38] ‖ PARTBDY1 answer`): held for its block, answered with silence
+        if self.node.take_part_push(&req) {
+            return Vec::new();
+        }
+        // ⭐ SC8-restore-by-part — KIND 39, A LOCATOR FORWARD (`[39][route][json]`): this node's own index parameters or one shard's
+        // whole table, the bytes its local `/oli_params` / `/oli_table` answer (silence while it holds no built index)
+        if let Some((route, body)) = crate::node::part_fetch::parse_oli_fwd_ask(&req) {
+            // ⭐⭐ U1e-i (c) — ROUTE 3, A KEEPER'S VIEW ASK `{epoch, shard}`: this node's view of that epoch's combined close naming the
+            // shard and the epoch's start, when it holds the closes; silence otherwise. DIGITAL-CASH-PRIVACY-REVIEWED: chain-derived
+            // roots only; the ask names a shard the asker custodies (public by its onion) and nothing of any note.
+            if route == 3 {
+                let v = std::str::from_utf8(body).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+                let (Some(e), Some(s)) = (v.as_ref().and_then(|v| v.get("epoch")?.as_u64()), v.as_ref().and_then(|v| v.get("shard")?.as_u64())) else {
+                    return Vec::new();
+                };
+                let Some((view, start)) = self.node.combined_view(e, s) else { return Vec::new() };
+                let Ok(vb) = postcard::to_allocvec(&(view, start)) else { return Vec::new() };
+                return crate::node::part_fetch::encode_oli_fwd_answer(&req, &format!("{{\"status\":\"OK\",\"view\":\"{}\"}}", crate::rpc_http::hex_encode(&vb)));
+            }
+            // ⭐⭐ U1e-d3b — ROUTE 4, A CUSTODY TAKER'S ASK `{span, shard}`: this merger's log₂ k siblings of that shard in G at the span's
+            // start (`SpanMerger::state_siblings_at`); silence when it did not gather the span. DIGITAL-CASH-PRIVACY-REVIEWED: chain
+            // digests only; the ask names a shard the asker is to custody (public by its onion).
+            if route == 4 {
+                let v = std::str::from_utf8(body).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+                let (Some(span), Some(s)) = (v.as_ref().and_then(|v| v.get("span")?.as_u64()), v.as_ref().and_then(|v| v.get("shard")?.as_u64())) else {
+                    return Vec::new();
+                };
+                let Some(sib) = usize::try_from(s).ok().and_then(|j| self.node.span_merger.state_siblings_at(span, j)) else { return Vec::new() };
+                let Ok(sb) = postcard::to_allocvec(&sib) else { return Vec::new() };
+                return crate::node::part_fetch::encode_oli_fwd_answer(&req, &format!("{{\"status\":\"OK\",\"siblings\":\"{}\"}}", crate::rpc_http::hex_encode(&sb)));
+            }
+            // ⭐⭐ U1e-d3b — ROUTES 5 AND 6, A CUSTODY TAKER'S ASKS `{shard, span}` of a custodian: its take ring's core of that shard
+            // BEFORE that span (5), or the span-proof object it adopted there (6); silence when the ring does not hold the span.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: chain values and a chain object; nothing of any note.
+            if route == 5 || route == 6 {
+                let v = std::str::from_utf8(body).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+                let (Some(span), Some(s)) = (v.as_ref().and_then(|v| v.get("span")?.as_u64()), v.as_ref().and_then(|v| v.get("shard")?.as_u64())) else {
+                    return Vec::new();
+                };
+                let Some(entry) = usize::try_from(s).ok().and_then(|j| self.node.take_ring.get(j)).and_then(|r| r.iter().find(|(c, _)| c.next_span == span)) else {
+                    return Vec::new();
+                };
+                let bytes = if route == 5 { postcard::to_allocvec(&entry.0).unwrap_or_default() } else { entry.1.clone() };
+                if bytes.is_empty() {
+                    return Vec::new();
+                }
+                return crate::node::part_fetch::encode_oli_fwd_answer(&req, &format!("{{\"status\":\"OK\",\"bytes\":\"{}\"}}", crate::rpc_http::hex_encode(&bytes)));
+            }
+            // ⭐⭐ U1e-h (piece 3) — ROUTE 7, A PARENT'S ASK `{span, a, g}` of the subnet of shard a: the span-merge member over shards
+            // [a, a + g) this node holds, in its wire form; a member it can prove (shard a in its custody run) but does not hold is
+            // marked wanted and proven on the next pass; silence meanwhile. DIGITAL-CASH-PRIVACY-REVIEWED: a proof over chain
+            // digests; the ask names a span and a shard range, nothing of any note.
+            if route == 7 {
+                let v = std::str::from_utf8(body).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+                let get = |f: &str| v.as_ref().and_then(|v| v.get(f)?.as_u64());
+                let (Some(span), Some(a), Some(g)) = (get("span"), get("a").and_then(|x| usize::try_from(x).ok()), get("g").and_then(|x| usize::try_from(x).ok())) else {
+                    return Vec::new();
+                };
+                if g == 0 || !g.is_power_of_two() {
+                    return Vec::new();
+                }
+                let may = self.node.subnet_merge_may_prove(span, a, g);
+                let Some(mb) = self.node.subnet_merge.member_wire(span, a, g, may) else { return Vec::new() };
+                return crate::node::part_fetch::encode_oli_fwd_answer(&req, &format!("{{\"status\":\"OK\",\"member\":\"{}\"}}", crate::rpc_http::hex_encode(&mb)));
+            }
+            let cell = self.node.oli_serve_cache();
+            let built = cell.state.lock().unwrap_or_else(|e| e.into_inner()).built.clone();
+            let Some((epoch_end, idx)) = built else { return Vec::new() };
+            let json = if route == 1 {
+                format!(
+                    "{{\"status\":\"OK\",\"shard_bits\":{},\"epoch_seed\":\"{}\",\"epoch_blocks\":{},\"shard_buckets\":{},\"s_rows\":{},\"n_lwe\":{},\"bucket_slots\":{},\"wave_shards\":{}}}",
+                    idx.shard_bits,
+                    crate::rpc_http::hex_encode(&idx.epoch_seed),
+                    epoch_end,
+                    crate::oli::SHARD_BUCKETS,
+                    crate::oli::S_ROWS,
+                    crate::oli::N_LWE,
+                    crate::oli::BUCKET_SLOTS,
+                    crate::oli::WAVE_SHARDS,
+                )
+            } else {
+                let Some(sid) = std::str::from_utf8(body).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()).and_then(|v| v.get("shard")?.as_u64()) else {
+                    return Vec::new();
+                };
+                format!(
+                    "{{\"status\":\"OK\",\"shard\":{sid},\"shard_bits\":{},\"table_hex\":\"{}\"}}",
+                    idx.shard_bits,
+                    crate::rpc_http::hex_encode(&idx.shard_table(sid))
+                )
+            };
+            return crate::node::part_fetch::encode_oli_fwd_answer(&req, &json);
+        }
         // ── LEGACY RANGE DOOR — EXACT-LENGTH DISPATCH, FIRST. The pre-marker cursor-range ask is
         // EXACTLY 12 bytes — `[from u64 LE][want u32 LE]`, no marker byte — so its first byte is
         // the LOW BYTE OF `from`. Dispatched AFTER the marker arms (the trailing else-if it used
@@ -15167,7 +18522,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // ⭐ KIND 26, A TX PUSH: someone's transaction, from nobody this node can name. It is judged by the same door as any
         // relayed body, and announced from here as this node's own.
         if crate::arti_transport::is_tx_push_ask(&req) {
-            return self.serve_tx_push(&req);
+            return self.serve_tx_push_at(&req, decided);
         }
         // ⭐ §14 KINDS 31 AND 32, THE BUNDLE TAKE: a producer leases one of this node's bundles, then pulls its members.
         if crate::arti_transport::is_bundle_take_ask(&req) {
@@ -15187,6 +18542,46 @@ impl<T: CellTransport> NodeRuntime<T> {
         if crate::canon_chain::parse_canon_page_ask(&req).is_some() {
             return self.node.canon_page_serve(&req);
         }
+        // ⭐⭐ FIN-ASK-HUB — KIND 45, A COLLECT at this node as a committee's hub: the stripe's held locks and whether the quorum is held
+        // (`Node::lock_collect_serve`); the transport streams it (`arti_transport` collect stream)
+        if crate::spend_lock::parse_lock_collect(&req).is_some() {
+            return self.node.lock_collect_serve(&req);
+        }
+        // ⭐⭐ LF-6 — KIND 46, A LOCK ASK OVER OUR OWN NETWORK: the kind-40 ask's bytes under kind 46, handled exactly as kind 40 (the
+        // member signs on the ask, the hub forwards) and answered with THIS node's own lock only, so the answer fits the one reply
+        // block it comes back on (`pqmix` SERVICE_PAGE_MAX; one ML-DSA lock is ≈ 5.3 KB). The payer asks every member anyway.
+        let own_only = crate::spend_lock::parse_lock_ask_own(&req).is_some();
+        let req: Vec<u8> = if own_only { crate::spend_lock::lock_ask_from_own(&req) } else { req };
+        let req: &[u8] = &req;
+        // ⭐⭐ FIN-CERT-DIRECT D2 — KIND 40, A LOCK ASK: exactly 33 bytes `[40][statement]`, answered with this node's locks on it
+        if let Some(st) = crate::spend_lock::parse_lock_ask(req) {
+            let own_id = self.lock_signer.as_ref().map(|s| crate::pqauth::pubkey_id(&s.pk));
+            // ⭐⭐ FIN-STAGE S3: a member signs the named payment ON the ask when it may lock it now (no tick, no payer poll)
+            if let Some(mut s) = self.lock_signer.take() {
+                let me = crate::pqauth::pubkey_id(&s.pk);
+                // ⭐⭐ FIN-ASK-HUB: this node as the hub of the ask's committee forwards it ONCE to every other member, over its kept
+                // hub streams (each carries every payer's asks, so none links two payments of one payer); their locks come back as
+                // lock pages and wait here for the payer's collects
+                if !self.hub_forwarded.contains(&st.statement()) {
+                    let to = self.node.lock_hub_forwards(&st, &me);
+                    if !to.is_empty() {
+                        self.hub_forwarded.push_back(st.statement());
+                        while self.hub_forwarded.len() > HUB_FORWARDED_MAX {
+                            self.hub_forwarded.pop_front();
+                        }
+                        for host in to {
+                            let _ = self.channel.hub_forward(&host, &req);
+                        }
+                    }
+                }
+                let _ = self.lock_sign_with(&mut s, Some(st));
+                self.lock_signer = Some(s);
+            }
+            if own_only {
+                return own_id.map_or_else(|| crate::spend_lock::LOCK_PAGE_TAG.to_vec(), |me| self.node.lock_ask_serve_own(req, &me));
+            }
+            return self.node.lock_ask_serve(req);
+        }
         // ⭐⭐ DB-454 — KIND 22, ONE BAND STEP BY ID: exactly 33 bytes `[22][id]` (`arti_transport::is_band_step_ask`).
         if crate::arti_transport::is_band_step_ask(&req) {
             return self.serve_band_step(&req);
@@ -15195,6 +18590,11 @@ impl<T: CellTransport> NodeRuntime<T> {
         // node's relay buffer alone — a body it announced; `SEALBODY ‖ id` alone when it no longer holds it.
         if crate::sealed_body::is_ask(&req) {
             return self.sealed.serve(&req);
+        }
+        // ⭐⭐ A-F120 K3 — KIND 52, ONE KEEPER REPAIR ASK (`keeper::is_ask`: op 0 a note's list, op 2 a hand-off pull), served by the
+        // keeper's pure function over its own book (`keeper::serve`; its §9.6 there).
+        if crate::keeper::is_ask(&req) {
+            return crate::keeper::serve(&req);
         }
         // ⭐⭐ §BR-6 — KIND 24, ONE ENTRY-MIX REGISTRATION (`entry_mix::MixRequest`, exact length, every width bounded): only
         // the round this node coordinates answers; every other node answers that it holds no such round.
@@ -15222,7 +18622,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             // records/sec production rate by a wide margin, and 256/round-trip does.
             // Span cap is generous — the REAL cap is the byte budget in `serve_notes_range_bytes`.
             let want = (u32::from_le_bytes(c) as u64).min(8192);
-            return self.serve_notes_range_bytes(from, want, byte_budget);
+            return self.serve_notes_range_page(from, want, lane);
         }
         // ── KIND 8: the RANGE ask in its SELF-DESCRIBING marker shape — `[8][from u64 LE]
         // [want u32 LE]` (13 bytes), built by `bulk_notes_request` (transport.rs) and the
@@ -15241,7 +18641,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             let mut c = [0u8; 4];
             c.copy_from_slice(&req[9..13]);
             let want = (u32::from_le_bytes(c) as u64).min(8192);
-            return self.serve_notes_range_bytes(from, want, byte_budget);
+            return self.serve_notes_range_page(from, want, lane);
         }
         // ── KIND 10: THE DATA-AVAILABILITY CHUNK ASK — `[10][addr u64 LE][index u32 LE]` (13 bytes) ‖
         // answer `DACHUNK` ‖ `[addr u64][index u32][chunk_len u32][chunk][n_proof u16][proof: n×32]`.
@@ -15259,6 +18659,14 @@ impl<T: CellTransport> NodeRuntime<T> {
         // DIGITAL-CASH-PRIVACY-REVIEWED: the asker's indices are COORDINATE-derived from its own private
         // seed (`Node::da_sample_plan`), never derived from which note it wants, so answering reveals
         // nothing about the asker's interest and the answer reveals nothing but a committed chunk.
+        if let Some((addr, from, count)) = crate::protocol::decode_da_rows_req(&req[..]) {
+            // B6 piece 3: a page of a record's codeword rows, from the payload or this node's custody (silence if none)
+            let rows = self.node.da_rows(addr, from as usize, count as usize);
+            if rows.is_empty() {
+                return Vec::new();
+            }
+            return crate::protocol::encode_da_rows_resp(addr, self.node.da_rows_key(addr), &rows);
+        }
         if let Some((addr, index)) = crate::protocol::decode_da_chunk_req(&req[..]) {
             let Some((chunk, proof)) = self.node.da_chunk_with_proof(addr, index as usize) else {
                 return Vec::new(); // this node cannot answer for that piece — silence, never a guess
@@ -15442,14 +18850,15 @@ impl<T: CellTransport> NodeRuntime<T> {
                 let mut served = 0usize;
                 let bytes_max = BLOCK_BATCH_BYTES_MAX.min(byte_budget.max(crate::arti_transport::BULK_FRAME_MAX));
                 // DB-65: parents-first over the WHOLE plan — several anchors share ancestry, and the reversed
-                // per-anchor runs put a shallow run's deepest block before the deep run it hangs on. The
-                // receive counter is a valid topological order on this node, so the page's first body is
-                // the deepest of everything planned and each later one lands on a parent already sent.
+                // per-anchor runs put a shallow run's deepest block before the deep run it hangs on. Blue work
+                // orders ancestors below descendants wherever the blocks carry their GHOSTDAG data, so the page's first
+                // body is the deepest of everything planned and each later one lands on a parent already sent (a misordered
+                // body waits for its parent at the receiver, as any early body does: an order hint, never a refusal).
+                // ⛔ A-F181: it sorted by the RECEIVE counter, which a parent healed as a shell after its child breaks.
                 let mut ordered: Vec<crate::hash::Hash32> = plan.clone();
-                ordered.sort_by_key(|id| self.node.dag().get(id).map(|n| n.topo_order).unwrap_or(u64::MAX));
+                ordered.sort_by_key(|id| self.node.dag().get(id).map_or(u128::MAX, |n| n.blue_work));
                 for id in ordered.iter() {
-                    let Some(block) = self.node.servable_block_by_id(id) else { continue }; // A-F87: never a shell
-                    let bytes = crate::block::gossip_encode(&block); // §22: the envelope carries the cover key to peers
+                    let Some(bytes) = self.node.with_servable_block(id, crate::block::gossip_encode) else { continue };
                     // DB-72b, the one page-cut rule: a first body larger than a page rides alone (it broke here before and
                     // served an empty descent page for every 1.2 MB block that came first)
                     if !crate::node::page_admits(used_bytes, 4 + bytes.len(), served, bytes_max) || served >= BLOCK_BATCH_MAX {
@@ -15542,8 +18951,11 @@ impl<T: CellTransport> NodeRuntime<T> {
                 .collect();
             let bytes_max = BLOCK_BATCH_BYTES_MAX.min(byte_budget.max(crate::arti_transport::BULK_FRAME_MAX));
             let serve_t0 = self.now_unix_ms();
-            let blocks = self.node.whole_blocks_by_ids(&ids, bytes_max);
-            let (out, n) = batch_page_frame(&crate::hash::Hash32([0u8; 32]), &blocks);
+            let blocks = self.node.encoded_blocks_by_ids(&ids, bytes_max);
+            // The encoded lengths are already known. Reserve this page once
+            // without retaining a size estimate across requests or a restart.
+            let payload_bytes = blocks.iter().map(Vec::len).sum();
+            let (out, n) = encoded_batch_page_frame(&crate::hash::Hash32([0u8; 32]), blocks.into_iter(), payload_bytes);
             crate::arti_transport::ilog(&format!(
                 "[block-lane] serving {n} of {} named whole block(s) ({} byte(s)) — DB-275 getdata",
                 ids.len(),
@@ -15786,8 +19198,8 @@ impl<T: CellTransport> NodeRuntime<T> {
         if let Some((id, part, compact)) = crate::block_part::parse_ask_any(&req[..]) {
             // ⭐ R4: one part of a by-id pull — the same source the kind-12 arm below serves, cut to the part's range.
             // C1: a compact ask (kind 29) is cut from the same block's compact envelope (each carried spend named by id).
-            let bytes = self.node.servable_block_by_id(&crate::hash::Hash32(id)).map(|b| { // A-F87: never a shell
-                if compact { crate::block::gossip_encode_compact(&b) } else { crate::block::gossip_encode(&b) }
+            let bytes = self.node.with_servable_block(&crate::hash::Hash32(id), |b| {
+                if compact { crate::block::gossip_encode_compact(b) } else { crate::block::gossip_encode(b) }
             });
             if bytes.is_none() {
                 // MEASURED 2026-11-11 (lane vaults, xmr_bridge on two real nodes): 233 of 372 part asks from a node that
@@ -15808,11 +19220,10 @@ impl<T: CellTransport> NodeRuntime<T> {
         if req.first() == Some(&BULK_REQ_KIND_BLOCK_BY_ID) && req.len() == 33 {
             let mut idb = [0u8; 32];
             idb.copy_from_slice(&req[1..33]);
-            let Some(block) = self.node.servable_block_by_id(&crate::hash::Hash32(idb)) else { // A-F87: never a shell
+            let Some(bytes) = self.node.with_servable_block(&crate::hash::Hash32(idb), crate::block::gossip_encode) else {
                 crate::arti_transport::ilog("[block-lane] by-id pull for a block outside the live window — empty frame");
                 return Vec::new();
             };
-            let bytes = crate::block::gossip_encode(&block); // §22: a node-to-node frame carries the cover key
             if 13 + bytes.len() > byte_budget.max(crate::arti_transport::BULK_FRAME_MAX) {
                 return Vec::new();
             }
@@ -16156,7 +19567,8 @@ impl<T: CellTransport> NodeRuntime<T> {
                             self.node.da_letters_wire(rid),
                         ),
                         self.node.da_cover_key(rid),
-                    );
+                    )
+                    .with_refused(self.node.da_refused(rid));
                     if !Self::bounded_page_push(&mut page, &mut used_bytes, byte_budget, rec) {
                         break; // full at a whole-record boundary; the asker re-asks
                     }
@@ -16274,8 +19686,10 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.payout_lane_tick(now_ms);
         self.maybe_emit_beacon(now_ms);
         self.maybe_ask_finality_certs(now_ms);
-        // Payment locks (spec §11 stage 1): early locks whose payment arrived are counted; the book follows the pool.
-        self.node.lock_book_tick();
+        // Payment locks (spec §11 stage 1): early locks whose payment arrived are counted; the book follows the pool. LF-2: this node's own
+        // lock on a payment that left the pool is kept until it expires, for a payee that asks after the payment was laid.
+        let me = self.lock_signer.as_ref().map(|s| crate::pqauth::pubkey_id(&s.pk));
+        self.node.lock_book_tick(me);
     }
 
     pub fn tick_relay(&mut self, now_ms: u64) -> TickReport {
@@ -16429,6 +19843,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         // real-node run, 2026-11-11). Each lane's proving job is still polled every loop; everything else runs once per
         // `PAYOUT_POLL_MS`, the cadence every other custody lane keeps, and a lost signature is recovered by the next
         // announce.
+        // Start a lost-publication delay only after the pool admits the
+        // object. On refusal the next regular custody tick rechecks the
+        // current ledger before doing more work, including on the twin.
         let custody_due = now_ms.saturating_sub(self.custody_lanes_ms) >= crate::btc_payout::PAYOUT_POLL_MS;
         if custody_due {
             self.custody_lanes_ms = now_ms;
@@ -16438,29 +19855,49 @@ impl<T: CellTransport> NodeRuntime<T> {
         self.release_tick();
         self.vault_merge_tick(now_ms, custody_due);
         self.rebalance_tick(now_ms, custody_due);
+        self.cover_tick(now_ms, custody_due);
+        // ⭐ A-F224 — THE TWIN'S PASS: the same vault lanes once more, as the twin this custodian serves (nothing when it serves
+        // none). The merge lane is not here: the fold-back of a twin whose parent lost its heavy member is the seated pass's
+        // (`vault_merge_due` names it first, and a custodian of both opens both sides).
+        self.as_twin(|rt| {
+            rt.peg_lane_tick(now_ms);
+            rt.payout_lane_tick(now_ms);
+            rt.opening_share_tick(now_ms);
+            if custody_due {
+                rt.vault_key_tick();
+            }
+            rt.reserve_cost_tick(now_ms, custody_due);
+            rt.release_tick();
+            rt.rebalance_tick(now_ms, custody_due);
+            rt.cover_tick(now_ms, custody_due);
+        });
         // ⭐ §BR-3 17.5 layer 1 — a pot fill this custodian holds ≥2/3 for is framed (its retire leg is one cheap carrier)
-        if let Some(t) = self.node.pot_fill_ready_to_frame(&crate::pqauth::MlDsaVerifier) {
-            if !self.pot_fills_framed.contains(&t.nullifier) {
-                match self.node.publish_pot_fill(&t) {
-                    Ok(_) => eprintln!("[pot-fill] framed — its block sells the pot's SAT and retires the USDm on every node"),
-                    Err(e) => eprintln!("[pot-fill] ⛔ the pool refused the framed fill: {e}"),
-                }
-                self.pot_fills_framed.push(t.nullifier);
-                if self.pot_fills_framed.len() > 64 {
-                    self.pot_fills_framed.remove(0);
+        if self.node.has_pot_fill_requests() {
+            if let Some(t) = self.node.pot_fill_ready_to_frame(&crate::pqauth::MlDsaVerifier) {
+                if !self.pot_fills_framed.contains(&t.nullifier) {
+                    match self.node.publish_pot_fill(&t) {
+                        Ok(_) => eprintln!("[pot-fill] framed — its block sells the pot's SAT and retires the USDm on every node"),
+                        Err(e) => eprintln!("[pot-fill] ⛔ the pool refused the framed fill: {e}"),
+                    }
+                    self.pot_fills_framed.push(t.nullifier);
+                    if self.pot_fills_framed.len() > 64 {
+                        self.pot_fills_framed.remove(0);
+                    }
                 }
             }
         }
         // ⭐ §BR-4 B4-3 — a unit close this custodian holds ≥2/3 for is framed (two cheap transition carriers)
-        if let Some(t) = self.node.unit_close_ready_to_frame(&crate::pqauth::MlDsaVerifier) {
-            if !self.unit_closes_framed.contains(&t.unit_nullifier) {
-                match self.node.publish_unit_close(&t) {
-                    Ok(_) => eprintln!("[unit-close] framed — its block closes the unit and books its collateral's release on every node"),
-                    Err(e) => eprintln!("[unit-close] ⛔ the pool refused the framed close: {e}"),
-                }
-                self.unit_closes_framed.push(t.unit_nullifier);
-                if self.unit_closes_framed.len() > 64 {
-                    self.unit_closes_framed.remove(0);
+        if self.node.has_unit_close_requests() {
+            if let Some(t) = self.node.unit_close_ready_to_frame(&crate::pqauth::MlDsaVerifier) {
+                if !self.unit_closes_framed.contains(&t.unit_nullifier) {
+                    match self.node.publish_unit_close(&t) {
+                        Ok(_) => eprintln!("[unit-close] framed — its block closes the unit and books its collateral's release on every node"),
+                        Err(e) => eprintln!("[unit-close] ⛔ the pool refused the framed close: {e}"),
+                    }
+                    self.unit_closes_framed.push(t.unit_nullifier);
+                    if self.unit_closes_framed.len() > 64 {
+                        self.unit_closes_framed.remove(0);
+                    }
                 }
             }
         }
@@ -16603,6 +20040,66 @@ impl<T: CellTransport> NodeRuntime<T> {
         // ⭐ A-F114 U2 — a joiner pulling its canonical window asks for the next run every 2 s until it is whole. The transport
         // picks the host (`bulk_ask_left(_, None)`), so a host that cannot answer is passed over at the next round; an answer
         // is checked link by link against the vouched end (`canon_page_take`). Bounded: one 11-byte ask, ≤ 64 records back.
+        // ⭐⭐ FIN-CERT-DIRECT D2 — this node's own payments ask their lock committees directly, every 500 ms until each is
+        // certified: one aimed ask a member, at most LOCK_ASKS_A_TICK a tick (the payer's link carries them; nobody else's)
+        const LOCK_ASKS_A_TICK: usize = 2 * crate::validator::FIN_COMMITTEE_C;
+        // ⭐⭐ FIN-ASK-PREP: every 10 s, the prepared lock streams re-aimed at the current committees of the shards the wallet named
+        // (a new epoch's committee, a member that left, a stream an ask used): the tap's ask then rides an open circuit
+        if now_ms.saturating_sub(self.last_lock_prep_ms) >= 10_000 {
+            self.last_lock_prep_ms = now_ms;
+            let hosts = if self.lock_prep_shards.is_empty() { Vec::new() } else { self.node.lock_prep_hosts(&self.lock_prep_shards) };
+            self.channel.lock_prepare(&hosts);
+        }
+        if now_ms.saturating_sub(self.last_lock_ask_ms) >= 500 {
+            self.last_lock_ask_ms = now_ms;
+            // ⭐⭐ FIN-ASK-HUB: each own payment asks its committee's HUB first (the ask, then a collect on every stripe), and only
+            // past HUB_FALLBACK_MS with no certificate does it ask the members directly, as before: finality never waits on one node
+            for (statement, ask, hub) in self.node.lock_wants_with_hub() {
+                if self.hub_asked.iter().any(|(s, _)| *s == statement) {
+                    continue;
+                }
+                if let Some(h) = hub {
+                    let collects: Vec<Vec<u8>> = (0..crate::spend_lock::HUB_STRIPES).map(|i| crate::spend_lock::lock_collect(&ask, i)).collect();
+                    if self.channel.hub_collect(&h, &crate::spend_lock::lock_ask(&ask), &collects) {
+                        self.hub_asked.push_back((statement, now_ms));
+                        while self.hub_asked.len() > HUB_FORWARDED_MAX {
+                            self.hub_asked.pop_front();
+                        }
+                    }
+                }
+            }
+            let hub_asked = self.hub_asked.clone();
+            let inside = move |s: &[u8; 32]| hub_asked.iter().any(|(x, at)| x == s && now_ms.saturating_sub(*at) < HUB_FALLBACK_MS);
+            let due = self.node.lock_asks_due_except(LOCK_ASKS_A_TICK, &inside);
+            let (n_due, mut n_left) = (due.len(), 0usize);
+            for (onion, req) in due {
+                if self.channel.mix_request_to(&onion, &req) {
+                    n_left += 1;
+                }
+            }
+            // ⛔ LOCK-DIAG (lane o1, 2026-12-01): an own payment's asks, counted (A-F179's proof needs to see them leave)
+            // DIGITAL-CASH-PRIVACY-REVIEWED: counts only.
+            let wants = self.node.lock_wants_with_hub();
+            if !wants.is_empty() {
+                let hubs = wants.iter().filter(|(_, _, h)| h.is_some()).count();
+                // LOCK-ASK-REACH: the first want's committee size, its members the directory can address, the directory's size
+                let (c_n, c_addr, dir_n) = wants.first().map_or((0, 0, 0), |(_, a, _)| self.node.lock_ask_reach(&a.tags[0]));
+                // LOCK-ASK-IDS: which ids those are (four bytes each), and this node's own
+                let (c_ids, d_ids) = wants.first().map_or((Vec::new(), Vec::new()), |(_, a, _)| self.node.lock_ask_ids(&a.tags[0]));
+                let me = self
+                    .bridge_signer
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |(pk, _)| crate::pqauth::pubkey_id(pk)[..4].iter().map(|b| format!("{b:02x}")).collect());
+                Self::lock_diag(format!(
+                    "asks: {} own payment(s) want locks, {hubs} with a hub onion known, {} asked at the hub; {n_due} member ask(s) due, {n_left} left; \
+                     committee {c_n} member(s), {c_addr} addressed, directory {dir_n} peer(s); ids: committee [{}], directory [{}], this node {me}",
+                    wants.len(),
+                    self.hub_asked.len(),
+                    c_ids.join(" "),
+                    d_ids.join(" ")
+                ));
+            }
+        }
         if now_ms.saturating_sub(self.last_canon_ask_ms) >= 2_000 {
             if let Some(req) = self.node.canon_fill_ask() {
                 self.last_canon_ask_ms = now_ms;
@@ -16812,11 +20309,7 @@ impl<T: CellTransport> NodeRuntime<T> {
     /// cons: under backpressure a block waits for its turn-holder's next production slot (≤ one fair-share spacing) instead
     /// of the first node to see the step; no state, O(provers) hashes per verdict.
     pub(crate) fn p7_turn_is_mine(pointer: Option<u64>, provers: &[String], me: Option<&str>) -> bool {
-        let (Some(p), Some(me)) = (pointer, me) else { return true };
-        if provers.len() <= 1 {
-            return true;
-        }
-        crate::nf_sparse::band_step_owner(p, provers, provers.len()).map_or(true, |o| o == me)
+        p7_turn_is_mine(pointer, provers, me) // the rule itself is the core's (node_runtime_base.rs): one source
     }
 
     /// The band's LEASE: twice its service time — `2 × max(this node's last proof, the reference, the band's measured per-step
@@ -16904,10 +20397,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         frontier_root: Hash32,
         miner_commitment: Hash32,
     ) -> Option<ProduceJob> {
-        self.repace_on_new_tip(now_ms); // A-F60
-        self.repace_on_stall(now_ms); // PACE-RUNAWAY
+        self.pre_template_step(now_ms); // ⛔ S-PRODUCE-PATHS: the one pre-template step both production paths run
         if !self.production_due(now_ms) {
-            return None;
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         }
         // ⛔⛔⛔ STALL-FLOOR (lane livediag, 2026-11-27; user: "stalling should be impossible … remove any possibility of stalls"):
         // THE ONE LIVENESS FLOOR. When this node's selected tip has not moved for one DAA window, every WAITING rule below (behind its
@@ -16921,7 +20413,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // SCALE: one comparison a slot; nothing stored beyond the tip clock the pace already keeps.
         let floor = self.liveness_floor_due(now_ms);
         if !floor && self.behind_defers(now_ms) {
-            return None; // A-F60 (scale): behind its peers — a fresh gap is drawn, bounded by one DAA window
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None }; // A-F60 (scale): behind its peers — a fresh gap is drawn, bounded by one DAA window
         }
         self.schedule_next_production(now_ms);
         self.park_spends_off_the_ring();
@@ -16956,7 +20448,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                         }
                     ));
                 }
-                return None;
+                return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
             }
             P7Verdict::Escape { budget } => {
                 // DIGITAL-CASH-PRIVACY-REVIEWED: durations only.
@@ -16991,19 +20483,8 @@ impl<T: CellTransport> NodeRuntime<T> {
         // answered `{"recorded":true}` and never reached a block, because `pending_credit_notes` only
         // drains into a block that gets produced.
         //
-        // THE DISCRIMINATOR IS PROGRESS, NOT TIME. Deferring while the orphan set is SHRINKING is the
-        // healthy case the gate was written for — the parent asks are working and this node is about to
-        // catch up. Deferring while it does NOT shrink means the parents are not coming, and continuing to
-        // defer trades a fork risk the DAG can merge for a halt it cannot. GHOSTDAG exists precisely so two
-        // nodes building on different tips reconcile: the mergeset orders both, which is why a wider DAG is
-        // recoverable and a stopped chain is not.
-        //
-        // cons: after `STALLED_DEFERRALS_BEFORE_PRODUCE` consecutive non-shrinking deferrals this node may
-        // extend its own tip while a peer's blocks are still unplaced — the gate-45 shape, bounded to that
-        // fixed count instead of unbounded, and the orphans still merge when their parents land. Nothing is
-        // refused for age and no history bound is introduced: the comparison is against the PREVIOUS
-        // observation only.
-        const STALLED_DEFERRALS_BEFORE_PRODUCE: u64 = 8;
+        // The grind now has no gap after startup. Eight polls may finish before even one
+        // reply. Measure progress over a relay round before building past missing parents.
         // ⛔⛔⛔ THE QUESTION IS "IS A LIVE PEER AHEAD OF ME?", NOT "HAVE I STOPPED CATCHING UP?".
         //
         // My first version of this used progress alone: defer while the orphan set shrinks, produce after
@@ -17025,10 +20506,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         //     nobody ahead             => produce, even holding orphans (nobody else will)
         //     ahead but the link is DEAD => the stalled escape below still fires, so a peer that dies at a
         //                                   high beacon can never freeze this node forever.
-        // A peer within one DAG width is CONCURRENT, not ahead — that is what a width-32 DAG means, so the
-        // margin is the protocol's own width rather than a number chosen here.
-        let dag_width = self.node.params().dag_width.max(1) as u64;
-        let peer_ahead = self.best_peer_blue_score > self.node.tip_height().saturating_add(dag_width);
+        // A-F77. At 535 against 560 the joiner used to resume production
+        // while still missing a finalized portion of its peers' chain.
+        let peer_ahead = self.behind_by_a_width();
         let link_live = self.live_peer_contacts_delta > 0;
         let orphans = self.node.relay_buffered_len();
         // ⛔⛔⛔ DB-145 (2026-09-22 01:10, ecosystem gate runs 2 and 4; the Sim rolling-restart red): A NODE MATERIALLY
@@ -17102,9 +20582,11 @@ impl<T: CellTransport> NodeRuntime<T> {
         // ⭐⭐ SH5b — a node whose release does not implement an upgrade in force at its next height builds nothing (the fold stops
         // there too, `fold.rs`): its blocks would be judged by rules it does not run. Ended by the operator's upgrade, never a peer.
         let next_h = self.node.tip_height().saturating_add(1);
-        if self.node.peg().deployments().halted_at(next_h, self.node.params().reward_epoch_blocks).is_some() {
+        if let Some(up) = self.node.peg().deployments().halted_at(next_h, crate::deployment::normal_window_len(self.node.params().reward_epoch_blocks)) {
             self.produce_deferrals = self.produce_deferrals.saturating_add(1); // horizon: the operator's upgrade (SH5b)
-            return None;
+            // STAGED UPGRADES (deployment.rs): the halt is noted, so the shutdown watcher hands over to a release the owner staged.
+            crate::deployment::note_halt(up, next_h);
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         }
         let reanchor_hold = self.node.spine_is_stale() && peer_recent && self.best_peer_blue_score > self.node.tip_height();
         if !reanchor_hold {
@@ -17133,7 +20615,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                 ));
             }
             self.produce_deferrals = self.produce_deferrals.saturating_add(1);
-            return None;
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         }
         // ⭐⭐ A-F77 (lane af57, 2026-11-16) — A JOINER BUILDS NO BLOCK UNTIL IT HAS CAUGHT UP. MEASURED (join-no-seed, main
         // 3cc49818, three real nodes on our own network, scratchpad/net/evidence-af77-20261116/): a fresh node adopted the
@@ -17141,7 +20623,7 @@ impl<T: CellTransport> NodeRuntime<T> {
         // bandwidth signal (`behind_peers`) — PRODUCED 36 blocks of its own while it caught up. Its own blocks made its chain's
         // blue work heavier than every servable #29 state (NotHeavier), its fork fell below the body window its peers serve
         // ("ancestry absent"), and it stood at 222 against 242 for good: a chain nobody can join.
-        // The rule: from a #29 adopt until its tip first comes within one DAG width of its best peer, the node is JOINING, and
+        // From an adopt until first reaching the catch-up margin the node is JOINING, and
         // while it is, any corroborated gap defers it (not only one of 48). Corroborated as DB-292 reads it: peer chain data
         // is flowing (a peer block grafted inside LIVE_CATCH_UP_STALL_MS) and that data is OLD — the newest graft is older
         // than half the claimed gap in chain time — which honest catch-up makes true and a liar can only make true by feeding
@@ -17151,16 +20633,9 @@ impl<T: CellTransport> NodeRuntime<T> {
         // ends a wait (the NO-HALTS cardinal: a stalled catch-up never freezes production).
         // AI resistance: (b) code and economics — holding it costs a liar a real certified adopt and a stream of real blocks.
         // Scale: two scalars per node; nothing grows with the mesh, the items in flight or height.
-        // cons: a joiner produces nothing until it is within one DAG width of its best peer (a few seconds to minutes of its
+        // A joiner can spend the catch-up interval waiting to earn its
         // own block reward, and none of the mesh's); its own payments still go by push.
-        let adopts = self.node.dsync_adopts;
-        if adopts != self.seen_dsync_adopts {
-            self.seen_dsync_adopts = adopts;
-            self.joining = true;
-        }
-        if self.joining && !peer_ahead {
-            self.joining = false;
-        }
+        self.note_join_progress(gap_to_peer, peer_ahead);
         let joining_corroborated = now_ms.saturating_sub(graft_ref_ms) <= LIVE_CATCH_UP_STALL_MS
             && data_age_ms > gap_to_peer.saturating_mul(self.spacing_ms) / 2;
         // ⛔⛔ HOLD-NEEDS-PROGRESS (2026-11-27) — A HOLD ON A PEER'S CLAIM STANDS ONLY WHILE THIS NODE'S TIP TAKES PEER BLOCKS.
@@ -17206,17 +20681,17 @@ impl<T: CellTransport> NodeRuntime<T> {
                 LIVE_CATCH_UP_STALL_MS
             ));
         }
-        if self.joining && peer_ahead && peer_recent && joining_corroborated && gap_low_recent && !floor {
+        if self.join_catchup && peer_ahead && peer_recent && joining_corroborated && gap_low_recent && !floor {
             if self.gate_log_due(line!(), now_ms) {
                 // DIGITAL-CASH-PRIVACY-REVIEWED: public chain heights and ages only.
                 crate::arti_transport::ilog(&format!(
                     "[produce] A-F77: JOINING — {gap_to_peer} block(s) behind a live peer since the last certified adopt, and \
                      this node's own chain data agrees (the latest peer graft's stamp is {data_age_ms} ms behind this node's \
-                     clock) — building no block on a lighter chain until it is within one DAG width"
+                     clock) — building no block on a lighter chain until it reaches the catch-up margin"
                 ));
             }
             self.produce_deferrals = self.produce_deferrals.saturating_add(1);
-            return None;
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         }
         // ⛔ DB292-GAP-NOT-SHRINKING (lane livewedge, 2026-11-26) — BEHIND MEANS CATCHING UP, AND CATCHING UP MEANS THE GAP SHRINKS.
         // `claim_corroborated` reads only that a peer's block grafted lately and that its data is old, so a peer serving old blocks
@@ -17263,7 +20738,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                 ));
             }
             self.produce_deferrals = self.produce_deferrals.saturating_add(1);
-            return None;
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         }
         // DB-69 (run 80): a node 148 blocks behind with ONE parked orphan and pages flowing at 32 bodies a round
         // trip logged "the deferral is NOT catching up: 1 orphan(s)" 46 times and extended its own branch the
@@ -17272,18 +20747,20 @@ impl<T: CellTransport> NodeRuntime<T> {
         // chain does not mine on a stale tip): such a node defers for up to DEFER_MAX_FLOWING_MS. Pages whose
         // bodies park (a gap past the ring — the run-34 shape) grow nothing and keep the 30 s bound; a node
         // that is not behind never defers on this account.
-        let held_now = self.node.dag().block_ids().len();
+        let held_now = self.node.dag().len();
         let catching_up_by_pages = peer_ahead && self.batch_lane_flowing && held_now > self.last_deferral_held;
         self.last_deferral_held = held_now;
         if orphans == 0 && !catching_up_by_pages {
             self.deferral_started_ms = 0;
         }
         if orphans > 0 || catching_up_by_pages {
-            if orphans < self.last_orphan_count || catching_up_by_pages {
-                self.stalled_deferrals = 0; // catching up — this is the healthy deferral
-            } else {
-                self.stalled_deferrals = self.stalled_deferrals.saturating_add(1);
-            }
+            let round_ms = self.production_floor_ms();
+            let pending = orphan_relay_pending(
+                &mut self.orphan_retry_ms,
+                now_ms,
+                round_ms,
+                orphans < self.last_orphan_count || catching_up_by_pages,
+            );
             self.last_orphan_count = orphans;
             // THE DEFERRAL IS BOUNDED IN TIME (run 34, 2026-09-18): "peer ahead and the link live" deferred
             // production for EIGHT MINUTES on a node 900 blocks behind whose catch-up could not complete (the
@@ -17300,7 +20777,7 @@ impl<T: CellTransport> NodeRuntime<T> {
             let deferred_too_long = now_ms.saturating_sub(self.deferral_started_ms) > max_ms;
             if !floor
                 && !deferred_too_long
-                && ((peer_ahead && link_live) || self.stalled_deferrals < STALLED_DEFERRALS_BEFORE_PRODUCE)
+                && ((peer_ahead && link_live) || pending)
             {
                 if self.produce_deferrals % 64 == 0 {
                     eprintln!(
@@ -17309,17 +20786,21 @@ impl<T: CellTransport> NodeRuntime<T> {
                     );
                 }
                 self.produce_deferrals = self.produce_deferrals.saturating_add(1);
-                return None;
+                return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
             }
-            eprintln!(
-                "[produce] ⛔ the deferral is NOT catching up: {orphans} orphan(s) after \
-                 {STALLED_DEFERRALS_BEFORE_PRODUCE} consecutive deferrals with no reduction. Extending the \
-                 chain anyway — a wider DAG merges by mergeset, a stopped chain does not recover."
-            );
-            self.stalled_deferrals = 0;
+            eprintln!("[produce] resuming with {orphans} orphan(s) after bounded parent recovery");
+            // The expired wait releases this attempt. A verified peer advance in
+            // the last relay round lets the NEXT attempt wait for missing parents
+            // again. With no advance a parked orphan cannot delay an isolated node.
+            if deferred_too_long && parent_recovery_renewed(
+                self.deferral_started_ms, self.peer_graft_ms, now_ms, round_ms,
+            ) {
+                self.deferral_started_ms = 0;
+            }
+            self.orphan_retry_ms = None;
         } else {
             self.last_orphan_count = 0;
-            self.stalled_deferrals = 0;
+            self.orphan_retry_ms = None;
         }
         // ⛔⛔⛔ NO CHAIN HALTS, NO TRUSTED PARTY: A NODE HOLDING A CHAIN ENDS ITS OWN WAIT (2026-11-04). A resumed node whose tip is older than the live bound
         // stayed gated until an operator set `MONEROUSD_MESH_BOOTSTRAP` on a network that stopped as a whole: a chain that restarts only on one person's
@@ -17381,7 +20862,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                      intend to originate a new network.",
                 );
             }
-            return None;
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         }
         // ⭐ KASPA'S `isNearlySynced` FOR A RUNNING NODE (2026-09-21 21:30, MEASURED on the fresh live pair): a
         // joined node whose selected tip is older than the live lanes' reach is BEHIND — its peers' chain moved
@@ -17435,7 +20916,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                                 live_bound_ms / 1000
                             ));
                         }
-                        return None;
+                        return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
                     }
                     if age > live_bound_ms && self.gate_log_due(line!(), now_ms) {
                         crate::arti_transport::ilog(&format!(
@@ -17513,11 +20994,12 @@ impl<T: CellTransport> NodeRuntime<T> {
                         crate::net::FIRST_CONTACT_BUDGET_SECS
                     ));
                 }
-                return None;
+                return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
             }
         }
         BEGIN_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.node.prune_agg_held(); // lane agg: held payments whose block grafted, or that left the pool, leave the hold
+        let pool_only = !self.node.has_staged_template_inputs();
         let tmpl_t0 = std::time::Instant::now();
         // DB-105: the template is cut here; its note transition is proved by the producer thread OFF this lock
         let tmpl = self
@@ -17527,9 +21009,9 @@ impl<T: CellTransport> NodeRuntime<T> {
             tmpl_t0.elapsed().as_millis() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let Some((block, cover_ids, tmpl_tx_ids, tmpl_output_notes, pending_transition)) = tmpl else {
+        let Some((mut block, cover_ids, tmpl_tx_ids, tmpl_output_notes, pending_transition)) = tmpl else {
             BEGIN_TEMPLATE_NONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
+            return { BEGIN_GATE_LINE.store(line!() as u64, std::sync::atomic::Ordering::Relaxed); None };
         };
         BEGIN_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // §18 (2026-10-28): the cover transition is RETIRED — a stated spend's 32 tags ride its own 16 ledger rows, chained
@@ -17539,16 +21021,25 @@ impl<T: CellTransport> NodeRuntime<T> {
         let _ = crate::node::Node::pending_cover_for; // kept for the pins that measure the retired class's door
         let pending_bond = self.node.pending_bond_for(&tmpl_tx_ids);
         let block_bodies = block.tx_bodies.clone();
+        let pending_tree = self.node.pending_tree_for(&block_bodies);
+        // ⭐ SC3p: the header states the part counts its root is proven along (empty at k = 1)
+        if let Some((ids, _)) = pending_tree.as_ref() {
+            block.header.solstice_part_counts = self.node.part_counts_of(ids);
+            self.node.lay_padding(&mut block, ids); // ⭐ SC9: slots in the header, the real counts in the body
+        }
         Some(ProduceJob {
             block,
             cover_ids,
             tmpl_tx_ids,
             tmpl_output_notes,
+            pool_only,
             now_ms,
+            winner_ready_ms: 0,
             pending_transition,
             pending_cover,
             pending_bond,
-            pending_tree: self.node.pending_tree_for(&block_bodies),
+            pending_tree,
+            tie_lane: self.node.pending_tie_lane.take(),
             da_cover_key: self.node.da_secret_value(),
             #[cfg(test)]
             template_double: self.node.template_double(),
@@ -17579,7 +21070,34 @@ impl<T: CellTransport> NodeRuntime<T> {
         let _ = self.node.attach_votes_at_proof_finish(&mut job.block, &job.da_cover_key, &mut job.tmpl_tx_ids);
     }
 
-    pub fn finish_produce(&mut self, job: ProduceJob, mined: Block) -> bool {
+    pub fn finish_produce(&mut self, mut job: ProduceJob, mined: Block) -> bool {
+        job.block = mined;
+        self.finish_mined_job(job)
+    }
+
+    /// The daemon supplies a separate mined block. A simulated producer
+    /// already owns it in its job. Both enter the same admission path here.
+    pub(crate) fn finish_mined_job(&mut self, job: ProduceJob) -> bool {
+        // Charge work already spent even if this template is later refused.
+        self.winner_ready_ms = self.winner_ready_ms.max(job.winner_ready_ms);
+        let mined = job.block;
+        // ⛔⛔ TIE-COUNT (lane o1, 2026-11-30): a block every peer's ledger door refuses is REFUSED here, before this node adopts or
+        // publishes it (`node::ledger_digest_refusal`, the peers' own predicate). MEASURED why (Solstice run 9): node 1 adopted blocks
+        // node 0 refused on the root tie, and the two nodes split for good at height 74. Fail-closed on the block only: nothing it
+        // carried leaves the pool, and the next slot lays them again. The refusal names its census (`ledger_root_refusal`'s lines).
+        // ⛔ TIE-OWN-REFUSE-2: judged as peers receive it (any ledger form), not only once its ledgers are in digest form
+        if let Some(why) = crate::node::own_block_tie_refusal(&mined) {
+            // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed reason string of a public block's shape.
+            eprintln!("[produce] ⛔ TIE-COUNT: this node's own block is REFUSED before it is published, as every peer's ledger door refuses it ({why}); its payments stay pooled");
+            return false;
+        }
+        // ⛔ A-F213H: every producer (the daemon's loop, `serve`, the simulator) runs `complete_produce_job`, which warms this block's
+        // root off the lock (`warm_block_root`; the grind changes neither its tables nor its stated root): the fold's root-warm gate
+        // lets its step through
+        if job.pool_only && self.node.retire_carried_template(&job.tmpl_tx_ids, &job.cover_ids) {
+            return false;
+        }
+        self.node.note_root_warmed(mined.id());
         let graft_t0 = std::time::Instant::now();
         // ⭐ ITEM-6: the produce-side graft carries the same 200 ms rt-lock apply budget as the
         // ingest lane — a cascade of parked peer blocks behind our own mined block pages through
@@ -17613,6 +21131,22 @@ impl<T: CellTransport> NodeRuntime<T> {
                 //
                 // DIGITAL-CASH-PRIVACY-REVIEWED: byte lengths only — never a cm, bucket, key, amount or owner.
                 let bytes = crate::block::gossip_encode(&block); // §22: the envelope carries the cover key to peers
+                // ⛔ ROOT-TIE-REASON (2026-11-30): MEASURED on the r10 rig, every peer refused this node's blocks "the block carries
+                // no one aggregate table" with all 31-32 statements present. Does the block THIS function gossips carry it, as
+                // the peer will parse it? DIGITAL-CASH-PRIVACY-REVIEWED: counts only.
+                // Both observations read one immutable envelope. Keep only counts, so the
+                // decoded body is gone before queueing the announcement. No cache across blocks.
+                let check_targets = !block.account_targets.is_empty() || !block.output_notes.is_empty();
+                let counts = if check_targets || !block.tx_bodies.is_empty() {
+                    crate::block::gossip_decode(&bytes)
+                        .map(|b| (b.agg_tables.len(), b.tx_bodies.len(), b.account_targets.len()))
+                } else {
+                    None
+                };
+                if !block.tx_bodies.is_empty() {
+                    let parsed = counts.map(|(tables, bodies, _)| (tables, bodies));
+                    eprintln!("[gossip-tables] own block: {} tx bod(ies), {} aggregate table(s) held; the peer parses {:?} (tables, bodies)", block.tx_bodies.len(), block.agg_tables.len(), parsed);
+                }
                 if !block.account_targets.is_empty() {
                     // ⭐ NAME THE BLOCK. Size proved nothing — 6-cell blocks are 22,907 bytes (carriers), while
                     // a target-bearing block is ~4KB, so "multi-cell" and "carries targets" are DIFFERENT sets
@@ -17674,7 +21208,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                     self.pending_target_blocks
                         .push_back((block.id(), bytes.clone(), 0u32));
                 }
-                if !block.account_targets.is_empty() || !block.output_notes.is_empty() {
+                if check_targets {
                     // ⛔⛔⛔ THIS BODY WAS EMPTY — THE ROUND-TRIP ANSWER WAS COMPUTED AND THROWN AWAY.
                     //
                     // `round_trip` is exactly the measurement that decides whether a payment can ever reach a
@@ -17693,9 +21227,7 @@ impl<T: CellTransport> NodeRuntime<T> {
                     // and empty output notes, so this never touches the per-block path.
                     // DIGITAL-CASH-PRIVACY-REVIEWED: three byte/element COUNTS of this node's own outbound
                     // block. Never a note, amount, key, owner, bucket or commitment.
-                    let round_trip = crate::block::gossip_decode(&bytes)
-                        .map(|b| b.account_targets.len())
-                        .unwrap_or(usize::MAX);
+                    let round_trip = counts.map(|(_, _, targets)| targets).unwrap_or(usize::MAX);
                     eprintln!(
                         "[wire-roundtrip] block HOLDS {} account-target byte(s); {} SURVIVE a postcard \
                          round-trip; the wire frame is {} byte(s). Unequal counts mean the encoding drops the \
@@ -17717,7 +21249,16 @@ impl<T: CellTransport> NodeRuntime<T> {
                 // logged "BLOCK NOT SENT" when the lane refused it — now a block cannot fail to go out,
                 // because nothing but a cell goes out.
                 self.announce_tip_now();
+                self.winner_ready_ms = post_merge_ready_ms(
+                    self.node.dag(), &block.header.parents,
+                    self.now_unix_ms(), self.winner_ready_ms,
+                );
                 // ⭐ DB-445: what a woken follow may carry — this node's own production, bounded by one page.
+                // ⭐⭐ SC8 g5b: this block's parts j ≥ 1 pushed to their subnets (each member then serves its subnet); the common
+                // gossip below carries part 0 (`block::parts_off_the_wire`)
+                for (host, frame) in self.node.part_pushes(&block) {
+                    let _ = self.channel.mix_request_to(&host, &frame);
+                }
                 self.own_produced.push_back(block.id());
                 while self.own_produced.len() > BLOCK_BATCH_MAX {
                     self.own_produced.pop_front();
@@ -17752,6 +21293,33 @@ impl<T: CellTransport> NodeRuntime<T> {
 
 #[cfg(all(test, feature = "pins-node"))]
 mod db412_memoryless_production {
+    #[test]
+    fn parent_recovery_ignores_stale_or_unobserved_progress() {
+        use super::parent_recovery_renewed as renew;
+        assert!(!renew(100, 0, 30_101, 2_250));
+        assert!(!renew(100, 27_850, 30_101, 2_250));
+        assert!(renew(100, 27_851, 30_101, 2_250));
+        assert!(renew(100, 30_101, 30_101, 2_250));
+        assert!(!renew(30_101, 30_101, 30_102, 2_250));
+        assert!(!renew(100, 30_102, 30_101, 2_250));
+    }
+
+    #[test]
+    fn missing_parents_retry_on_the_same_round_at_every_poll_rate() {
+        for stride in [1, 50, 250, 2_250] {
+            let mut retry = None;
+            for now in (100..2_350).step_by(stride) {
+                assert!(super::orphan_relay_pending(&mut retry, now, 2_250, false));
+            }
+            assert!(!super::orphan_relay_pending(&mut retry, 2_350, 6_490, false));
+            assert_eq!(retry, None);
+            assert!(super::orphan_relay_pending(&mut retry, 2_351, 2_250, false));
+            assert!(super::orphan_relay_pending(&mut retry, 4_600, 2_250, true));
+            assert!(super::orphan_relay_pending(&mut retry, 4_601, 2_250, false));
+            assert!(!super::orphan_relay_pending(&mut retry, 6_850, 2_250, false));
+        }
+    }
+
     /// ⭐ DB-412 — THE PRODUCTION GAP IS EXPONENTIAL WITH THE FAIR-SHARE MEAN: over 200,000 draws of one node's own keyed
     /// uniform stream, the mean is the fair share within 1 %, a gap exceeds the mean e^(−1) ≈ 36.8 % of the time and five
     /// means e^(−5) ≈ 0.67 % (each within a tolerance six binomial σ wide), and two nodes with different miner seeds draw
@@ -18175,11 +21743,33 @@ pub(crate) fn by_id_pull_of(req: &[u8]) -> Option<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        pub(super) static FROZEN_RECEIVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static VERDICT_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_frozen_empty_verifier_does_not_park_between_steps() {
+        let (t, _peer) = crate::transport::LoopbackTransport::pair();
+        let mut rt = NodeRuntime::new(Node::new(genesis()).expect("a genesis node"), t);
+        crate::budget_clock::freeze_this_thread(true);
+        FROZEN_RECEIVES.with(|n| n.set(0));
+        VERDICT_POLLS.with(|n| n.set(0));
+        let mut report = TickReport::default();
+        for _ in 0..1024 {
+            assert!(rt.take_verdict(std::time::Duration::ZERO).is_none());
+            rt.apply_preverified_blocks(0, &mut report);
+        }
+        crate::budget_clock::freeze_this_thread(false);
+        assert_eq!(FROZEN_RECEIVES.with(|n| n.get()), 0);
+        assert_eq!(VERDICT_POLLS.with(|n| n.get()), 0);
+    }
+
     fn grind_tx(blob: &[u8], weight: u32, nfs: Vec<Hash32>, need: u32) -> PqTx {
         let id = PqTx::content_id(blob);
         let mut s = 0u64;
         loop {
-            let tx = PqTx {
+            let tx = PqTx { fee_cm: [0u8; 32],
                 clock_ms: 0,
                 note_clues: Vec::new(),
                 account_targets: Vec::new(),
@@ -18200,6 +21790,7 @@ mod tests {
                 spend_or_decoy: Vec::new(),
                 member_carrier: Vec::new(),
                 member_tuple: Vec::new(),
+                pair_notes: Vec::new(),
             };
             if tx.stamp_work() >= need {
                 return tx;
@@ -18213,6 +21804,9 @@ mod tests {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
             header: BlockHeader {
             note_commitments_root: crate::hash::Hash32::hash(&[]),
@@ -18226,6 +21820,23 @@ mod tests {
                 transitions_root: crate::block::empty_transitions_root(),
                 cover_seed_commit: crate::hash::Hash32::ZERO,
                 member_ring_commit: crate::hash::Hash32::ZERO,
+                solstice_root: crate::hash::Hash32::ZERO,
+                solstice_pay: 0,
+                solstice_objects: crate::hash::Hash32::ZERO,
+                solstice_ledger_bind: 0,
+                pair_notes_root: crate::hash::Hash32::ZERO,
+                solstice_part_ios: Vec::new(),
+                solstice_part_ledger_ios: Vec::new(),
+                solstice_parts_root: Hash32::ZERO,
+                solstice_sidecars_root: Hash32::ZERO,
+                solstice_parts: 0,
+                solstice_ledger_tree_io: Hash32::ZERO,
+                solstice_part_da_roots: Vec::new(),
+                solstice_part_bodies: Vec::new(),
+                solstice_spacing_ms: 0,
+                solstice_part_sidecars: Vec::new(),
+                solstice_part_counts: Vec::new(),
+                solstice_held: 0,
                 account_targets_root: crate::block::da_sidecar_root_of(&[]),
                 bond_set_root: crate::block::da_sidecar_root_of(&[]),
                 dir_set_root: crate::block::da_sidecar_root_of(&[]),
@@ -18261,12 +21872,36 @@ mod tests {
             cover_transition: None,
             member_transition: None,
             nullifier_proof: crate::block::NfBlockProof::default(),
+            da_bundle: Vec::new(),
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
+            solstice_ledgers: Vec::new(),
         }
     }
     /// DB-99: the pure stall test — a gap that did not shrink over the stall horizon is a stall; a shrinking
     /// gap, or one observed for less than the horizon, is not.
     /// T1.6 join class: the lanes' own unanswered heavier asks are a stall whatever the gap's size — below DB-99's floor
     /// (c18: gap 7, three asks, bodies outside every peer's window) the door must jump; under the count it must not.
+    #[test]
+    fn a_frozen_partial_advance_across_a_live_window_still_reaches_verification() {
+        let offer = |at, peer, fresh, heavier| super::bundle_lane_gap(178, at, peer, fresh, || heavier);
+        assert_eq!(offer(193, 312, true, true), 134);
+        assert_eq!(offer(178, 312, true, true), 0);
+        assert_eq!(offer(193, 312, false, true), 15);
+        assert_eq!(offer(193, 312, true, false), 15);
+        assert_eq!(offer(193, 178 + LIVE_CATCH_UP_DEPTH, true, true), 15);
+        assert_eq!(offer(312, 193, false, false), 134);
+        let route = |asked, joining, at, separate| super::trailing_branch_offer(asked, joining, 134, at, || separate);
+        assert!(route(true, false, 56, true));
+        assert!(route(true, false, 72, true));
+        assert!(!route(false, false, 56, true));
+        assert!(!route(true, false, 56, false));
+        assert!(!route(true, true, 56, true));
+        assert!(!route(true, false, 134, true));
+    }
+
     #[test]
     fn the_lanes_own_unanswered_asks_are_a_stall_whatever_the_gap() {
         for asks in 0..LIVE_CATCH_UP_UNANSWERED_ASKS {
@@ -18469,8 +22104,8 @@ mod tests {
             a
         };
         let mut report = TickReport::default();
-        node_b.on_notes_resp(node_a.serve_notes_req_bytes(&ask(0), 1_048_576), &mut report);
-        node_b.pump_parked_page(crate::budget_clock::Stamp::now(), u128::MAX, &mut report);
+        node_b.on_notes_resp(node_a.serve_notes_req_bytes(&ask(0), 1_048_576), 0, &mut report);
+        node_b.pump_parked_page_to_end_for_test(&mut report);
         for rid in crate::protocol::decode_ledger_page(&node_a.serve_notes_req_bytes(&ask(0), 1_048_576)[32..]).iter().map(|r| r.rid) {
             assert!(node_b.node.da_record_held(rid), "setup: node_b holds every record node_a serves (rid {rid})");
         }
@@ -18561,8 +22196,8 @@ mod tests {
             // bundle bytes) can never move the asker's walk — this is the cross-party effect the
             // live incident starved (5,462 inbound NotesResp, zero records applied).
             let mut report = TickReport::default();
-            node_b.on_notes_resp(out.clone(), &mut report);
-            node_b.pump_parked_page(crate::budget_clock::Stamp::now(), u128::MAX, &mut report);
+            node_b.on_notes_resp(out.clone(), 0, &mut report);
+            node_b.pump_parked_page_to_end_for_test(&mut report);
             let cursor = node_b.node.note_backfill_cursor();
             assert!(
                 cursor >= covered_to,
@@ -18602,6 +22237,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_joiner_can_repair_a_fork_before_it_resumes_producing() {
+        let mut rt = NodeRuntime::new(Node::new_folding_at_tip_for_test(genesis()).unwrap(), MultiTransport::new(vec![]));
+        let now = 10_000_000u64;
+        rt.last_peer_beacon_ms = now - 1_000;
+        rt.peer_fork_since_ms = now - FORK_ASK_MS;
+        rt.peer_fork_gap0 = 40;
+        rt.peer_score_moved_ms = now - 1_000;
+        rt.best_peer_blue_work = rt.our_tip_blue_work() + 1;
+        rt.deep_fork_seen_ms = now - 1_000;
+        for gap in 5..=32 {
+            rt.node.dsync_adopts += 1;
+            rt.best_peer_blue_score = rt.node.tip_height() + gap;
+            let behind = rt.behind_by_a_width();
+            rt.note_join_progress(gap, behind);
+            assert!(behind && rt.join_catchup && rt.on_lighter_fork(now));
+            assert!(trailing_branch_offer(true, rt.joining, 500, 464, || true));
+            assert!(!trailing_branch_offer(false, rt.joining, 500, 464, || true));
+        }
+        rt.node.dsync_adopts += 1;
+        rt.best_peer_blue_score = rt.node.tip_height() + 40;
+        rt.note_join_progress(40, true);
+        assert!(!rt.on_lighter_fork(now));
+    }
+
     /// ⭐ A node whose fold is stopped awaiting a certified re-anchor asks for the bundle even when its DAG is inside the
     /// catch-up depth (MEASURED live 23:47: it never asked, and its fold stayed 850 records behind).
     #[test]
@@ -18614,10 +22274,66 @@ mod tests {
         rt.last_sync_req_ms = 0;
         let (due_before, why_before) = rt.active_sync_ask_verdict(now);
         assert!(!due_before && why_before == "inside-depth-and-lanes-not-declared-stalled", "calibration: a caught-up node does not ask ({why_before})");
+        rt.peer_fork_since_ms = now - FORK_ASK_MS;
+        rt.peer_fork_gap0 = 9;
+        rt.peer_score_moved_ms = now - 1000;
+        rt.best_peer_blue_work = rt.our_tip_blue_work() + 1;
+        rt.deep_fork_seen_ms = now - 1000;
+        rt.sync_ask_started_ms = now - FORK_ASK_MS;
+        rt.sync_ask_inflight_ms = now - 10;
+        assert!(!rt.fork_ask_overrides_inflight(now));
+        rt.sync_ask_inflight_ms = rt.sync_ask_started_ms;
+        assert!(rt.fork_ask_overrides_inflight(now));
+        rt.joining = true;
+        assert!(!rt.fork_ask_overrides_inflight(now));
+        rt.joining = false;
+        rt.peer_graft_ms = now;
+        assert!(!rt.fork_ask_overrides_inflight(now));
+        rt.sync_ask_inflight_ms = 0;
+        rt.peer_fork_since_ms = 0;
         rt.node.mark_spine_stale_for_test();
         let (due, why) = rt.active_sync_ask_verdict(now);
         assert_ne!(why, "inside-depth-and-lanes-not-declared-stalled", "⛔ a stale spine inside the depth was told not to ask");
         let _ = due;
+    }
+
+    #[test]
+    fn a_full_part_crosses_paced_cells_alone_before_the_range_resumes() {
+        let t = MultiTransport::new(vec![]);
+        let mut rt = NodeRuntime::new(Node::new_folding_at_tip_for_test(genesis()).unwrap(), t);
+        let notes = vec![7u8; crate::block::PART_PAYMENTS * crate::cover::PQ_NOTE_BYTES];
+        let mut ids = Vec::new();
+        for i in 1..=2u8 {
+            let id = crate::hash::Hash32([i; 32]);
+            let addr = rt.node.record_note_payload_for(Some(id), u64::from(i), &notes, Some(crate::cover::TEST_COVER_KEY));
+            rt.node.fold_record_now_for_test(addr);
+            ids.push(addr);
+        }
+        for (from, rid) in ids.into_iter().enumerate() {
+            let from = from as u64;
+            for mut req in [Vec::new(), vec![8u8]] {
+                req.extend_from_slice(&from.to_le_bytes());
+                req.extend_from_slice(&2u32.to_le_bytes());
+                let strict = rt.serve_notes_req_bytes(&req, super::CELL_PAGE_BYTES);
+                assert!(strict.len() <= super::CELL_PAGE_BYTES);
+                assert_eq!(&strict[16..24], &from.to_le_bytes());
+                let out = rt.serve_cell_notes_req(&req);
+                assert!(out.len() <= super::CELL_SINGLE_RECORD_BYTES);
+                assert_eq!(&out[16..24], &(from + 1).to_le_bytes());
+                let wire = crate::protocol::WireMsg::NotesResp(out).to_wire();
+                let mut rx = crate::net::Reassembler::new();
+                let cells = crate::net::chunk_payload(&wire).unwrap();
+                let frames: Vec<_> = cells.iter().filter_map(|cell| rx.accept(cell).unwrap()).collect();
+                assert_eq!(frames.len(), 1);
+                let Some(crate::protocol::WireMsg::NotesResp(page)) = crate::protocol::WireMsg::from_wire(&frames[0]) else {
+                    panic!("one whole page must survive cell reassembly");
+                };
+                let rows = crate::protocol::decode_ledger_page(&page[32..]);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].rid, rid);
+                assert_eq!(rows[0].notes, notes);
+            }
+        }
     }
 
     #[test]
@@ -18652,7 +22368,7 @@ mod tests {
         c.copy_from_slice(&out[16..24]);
         let covered_to = u64::from_le_bytes(c);
         let page = crate::protocol::decode_ledger_page(&out[32..]);
-        let page_bytes: usize = page.iter().map(|e| e.notes.len()).sum();
+        let page_bytes = out.len();
         assert!(
             page_bytes <= 1_048_576,
             "page must respect the 1MB byte budget (got {page_bytes})"
@@ -18685,12 +22401,12 @@ mod tests {
         let t2 = MultiTransport::new(vec![]);
         let mut peer = NodeRuntime::new(Node::new_folding_at_tip_for_test(genesis()).unwrap(), t2);
         let mut report = TickReport::default();
-        peer.on_notes_resp(out.clone(), &mut report);
+        peer.on_notes_resp(out.clone(), 0, &mut report);
         // Page application is INCREMENTAL now (bounded batch per tick) — pump to completion the way
         // successive relay ticks would, with an unbounded deadline since this is a test.
-        peer.pump_parked_page(crate::budget_clock::Stamp::now(), u128::MAX, &mut report);
-        peer.on_notes_resp(out2.clone(), &mut report);
-        peer.pump_parked_page(crate::budget_clock::Stamp::now(), u128::MAX, &mut report);
+        peer.pump_parked_page_to_end_for_test(&mut report);
+        peer.on_notes_resp(out2.clone(), 0, &mut report);
+        peer.pump_parked_page_to_end_for_test(&mut report);
         // RETENTION-AWARE (8/20): the peer VERIFIES and FOLDS every served record, then keeps bytes
         // only for referenced ones (targets/tags/dels — none in this fixture). The two-party
         // guarantees are (a) the pages verified against roots the peer derived from the same serve,
@@ -19262,6 +22978,21 @@ mod tests {
         rt.note_peer_beacon_claim(&mk(ours, far), now);
         assert_eq!(rt.best_peer_blue_score, far, "calibration: a same-network claim is recorded");
         assert_eq!(rt.last_peer_beacon_ms, now, "calibration: a same-network beacon is a live peer");
+        // A held tip from another peer cannot erase a still missing claim.
+        let mut known = mk(rt.node().params().genesis_parity_commit.clone(), 0);
+        known.tip = rt.node.selected_tip().expect("local genesis").0;
+        known.blue_work = rt.our_tip_blue_work();
+        rt.note_peer_beacon_claim(&known, now + 1);
+        assert_eq!(rt.peer_fork_since_ms, now);
+        rt.note_peer_beacon_claim(&known, now + FORK_ASK_MS);
+        assert_eq!(rt.peer_fork_since_ms, 0, "an unrelated peer cannot renew a stale claim");
+        let mut lower = mk(rt.node().params().genesis_parity_commit.clone(), far - 100);
+        rt.note_peer_beacon_claim(&lower, now + FORK_ASK_MS + 1);
+        assert_eq!(rt.peer_fork_gap0, far - rt.node.tip_height(), "measure both gaps against the same best score");
+        lower.tip = [8u8; 32];
+        lower.blue_score += 1;
+        rt.note_peer_beacon_claim(&lower, now + FORK_ASK_MS + 2);
+        assert_eq!(rt.peer_fork_since_ms, now + FORK_ASK_MS + 1);
     }
 
     /// ⭐⭐⭐ DB-172 — THE STALL DETECTOR MUST BE FED BY SOMETHING THAT ARRIVES.
@@ -21497,6 +25228,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unverified_beacon_cannot_steer_or_rearm_bundle_requests() {
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut a = NodeRuntime::new(crate::node::tests::dd_node(), AimLane { asks: asks.clone(), writers: 2 });
+        a.best_work_link = Some(4);
+        a.best_peer_blue_work = u128::MAX;
+        a.peer_score_moved_ms = a.now_unix_ms().max(1);
+        a.note_block_announcer([7; 32], Some(4));
+        a.sync_ask();
+        assert_eq!(asks.lock().unwrap()[0].1, None);
+        a.bundle_probe_used = true;
+        a.peer_score_moved_ms += 1;
+        assert_eq!(a.bundle_source(a.peer_score_moved_ms), None);
+    }
+
+    #[test]
+    fn the_record_lane_retries_only_the_missing_blocks_that_are_due() {
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut a = NodeRuntime::new(crate::node::tests::dd_node(), AimLane { asks: asks.clone(), writers: 1 });
+        let first = Hash32([1; 32]);
+        let next = Hash32([2; 32]);
+        assert!(a.ask_block_records(&[first], 1_000));
+        let first_tag = a.record_ask_out[BY_BLOCK_ID].unwrap().0;
+        assert!(!a.ask_block_records(&[next], 1_010));
+        assert_eq!(asks.lock().unwrap().len(), 1, "still waiting for the first answer");
+        a.end_record_ask(first_tag);
+        a.ask_block_records(&[first, next, next], 1_020);
+        {
+            let sent = asks.lock().unwrap();
+            assert_eq!(sent.len(), 2, "a fresh block can be requested immediately");
+            assert_eq!(sent[1].0, [&[1u8][..], next.as_bytes()].concat(), "do not re-request the old or duplicate record");
+        }
+        let tag = a.record_ask_out[BY_BLOCK_ID].unwrap().0;
+        a.end_record_ask(first_tag);
+        assert!(a.record_ask_outstanding(BY_BLOCK_ID, 1_030), "a stale answer cannot free the lane");
+        a.end_record_ask(tag);
+        a.ask_block_records(&[first, next], 2_999);
+        assert_eq!(asks.lock().unwrap().len(), 2, "a retry is still early");
+        a.ask_block_records(&[first, next], 3_000);
+        assert_eq!(asks.lock().unwrap()[2].0, [&[1u8][..], first.as_bytes()].concat());
+        a.ask_block_records(&[first], 3_000 + BATCH_PAGE_OUTSTANDING_MS);
+        assert_eq!(asks.lock().unwrap().len(), 4, "a lost response must not strand a record");
+    }
+
     /// THE RETIRED ASK/ANSWER PAIR UNDER HOSTILE INPUT (hole scanner T1, 2026-10-28): `WireMsg::TxReq` and
     /// `WireMsg::TxResp` are parse-only (DB-353 landing 2 / 2026-09-24 — a block folds from the tags it carries, so a
     /// served blob has nothing to complete; the variants stay so every later discriminant keeps its wire value). A peer
@@ -21585,7 +25360,9 @@ mod tests {
             let wire: crate::block::Block = postcard::from_bytes(&postcard::to_allocvec(blk).expect("serializes")).expect("deserializes");
             assert!(matches!(a.node_mut().ingest_block(wire, 9_000), crate::relay::RelayOutcome::Added(_)), "the node grafts the wire block");
             assert!(!a.node().da_record_held(*addr), "PRECONDITION: the record is owed");
-            a.node_mut().want_record_at_id(*addr);
+            // The graft just established local placement. Use the same held-block
+            // request as the fold, before an ordinal is assigned to the record.
+            a.node_mut().want_held_block_record(*addr);
         }
         a.note_block_announcer(blocks[0].0.id().0, Some(7));
         a.note_block_announcer(blocks[1].0.id().0, Some(9));
@@ -21612,6 +25389,73 @@ mod tests {
         assert!(a.record_asks_in_flight.iter().all(|(t, _, _, _)| *t != tag), "the answered lane ended by its tag");
     }
 
+    #[test]
+    fn joined_node_fetches_later_ranges_while_an_earlier_record_remains_owed() {
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut node = crate::node::tests::dd_node();
+        let rid = |ord: u64| 40_000 + ord * 4;
+        for ord in 513..=910 {
+            assert!(node.adopt_sidecar_row(ord, rid(ord)));
+        }
+        node.advance_note_backfill_cursor(513);
+        node.want_record_at_ordinal(513);
+        // An ordinal index entry satisfies the row request. The wallet asks for the
+        // actual bytes separately in /get_my_pq_notes. Only that miss owes bytes.
+        assert!(!node.owes_record_bytes());
+        let address = node.da_addr_at_ordinal(513).unwrap();
+        assert!(node.da_record_notes(address).is_none());
+        assert!(node.wanted_record_ids().contains(&address));
+        let mut a = NodeRuntime::new(node, AimLane { asks, writers: 4 });
+        assert_eq!(a.range_follow_ask(513, 256, 1_000), Some((513, 256)));
+        a.range_reply_hint(513, 570, 56, Some(rid(569)));
+        a.range_reply_hint(513, 570, 57, Some(rid(570)));
+        assert_eq!(a.range_follow_ask(513, 256, 1_500), None);
+        a.range_reply_hint(513, 570, 57, Some(rid(569)));
+        assert_eq!(a.range_follow_ask(513, 256, 2_000), Some((570, 256)));
+        assert_eq!(a.range_follow_ask(513, 256, 2_100), None);
+        a.range_reply_hint(570, 599, 29, Some(rid(598)));
+        assert_eq!(a.range_follow_ask(513, 256, 2_500), Some((599, 256)));
+        assert_eq!(a.range_follow_ask(513, 256, 1_000 + BATCH_PAGE_OUTSTANDING_MS), Some((513, 256)));
+        assert_eq!(a.node().backfill_cover_honest(599), 513);
+        assert_eq!(a.node().note_backfill_cursor(), 513);
+    }
+
+    /// ⭐ A-F318 — A RECORD IN FLIGHT IS ASKED ONCE. A node owes the bytes of three records whose rows it holds; its first drain
+    /// asks for them by range (kind 0). The next drains, while the answer is still crossing the link, ask for NONE of them
+    /// again; a newly owed record is asked at once; past BATCH_PAGE_OUTSTANDING_MS the unanswered ones are asked again (a
+    /// want is never abandoned). RED before A-F318: every drain re-asked all three (MEASURED netsim Earn, 0d66034aa: 942 MB
+    /// of kind-0 answers in ~35 simulated minutes, the run's largest inbound flow).
+    /// TWO-PARTY-REVIEWED: the second side is the peer, whose received asks the link records (what it would serve); the
+    /// two-node measurement of the same claim is the Earn quick proof's `[ui-rx-pages]` kind-0 bytes (netsim, two nodes).
+    #[test]
+    fn af318_a_record_in_flight_is_asked_once_until_its_ask_expires() {
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut node = crate::node::tests::dd_node();
+        node.owe_record_bytes_at_for_test(&[1, 2, 3]);
+        let mut a = NodeRuntime::new(node, AimLane { asks, writers: 4 });
+        // the kind-0 ask: `drain_inbound`'s want-records stage sends exactly `range_asks_due`'s ordinals
+        assert!(a.node().has_wanted_records(), "CALIBRATION: the node owes record bytes");
+        let first = a.range_asks_due(1_000);
+        assert!([1, 2, 3].iter().all(|o| first.contains(o)), "CALIBRATION: the owed records are due: {first:?}");
+        for k in 1..6u64 {
+            let again = a.range_asks_due(1_000 + k * 250);
+            assert!(again.is_empty(), "⛔ A-F318: a record still in flight was asked again on tick {k}: {again:?}");
+        }
+        a.node_mut().owe_record_bytes_at_for_test(&[4]);
+        assert_eq!(a.range_asks_due(3_000), vec![4], "a newly owed record is asked at once, and only it");
+        let later = a.range_asks_due(1_000 + BATCH_PAGE_OUTSTANDING_MS + 1);
+        assert!([1, 2, 3].iter().all(|o| later.contains(o)), "⛔ an unanswered ask is asked again once it expires: {later:?}");
+        // the kind-8 ask: every one of its three sites (parity watch, tip-follow, relay tick) asks through `range_follow_ask`
+        assert!(a.node().owes_record_bytes(), "CALIBRATION: an owing node's range ask is decided open");
+        assert!(a.range_follow_ask(1, 256, 10_000).is_some(), "CALIBRATION: the range from ordinal 1 is asked");
+        assert!(a.range_follow_ask(1, 4_096, 11_000).is_none(), "⛔ A-F318: a range in flight was asked again (any width)");
+        assert!(a.range_follow_ask(2, 256, 11_000).is_some(), "a moved cursor (the page landed) is asked at once");
+        assert!(
+            a.range_follow_ask(1, 256, 10_000 + BATCH_PAGE_OUTSTANDING_MS).is_some(),
+            "⛔ an unanswered range is asked again once its ask expires (a want is never abandoned)"
+        );
+    }
+
     /// ⭐⭐ B13 (lane funds 2026-10-27) — A BY-ID RECORD ASK IS AIMED AT THE LINK THAT ANNOUNCED THE BLOCK. A node holds a block
     /// from its wire bytes (the record owed, DB-276b), a beacon from link 7 named that tip, so the by-id ask leaves aimed at 7;
     /// a record whose block no link announced goes to the hashed host (`None`). TAMPER: an unnamed link notes nothing.
@@ -21627,7 +25471,8 @@ mod tests {
         let wire: crate::block::Block = postcard::from_bytes(&postcard::to_allocvec(&blk).expect("serializes")).expect("deserializes");
         assert!(matches!(a.node_mut().ingest_block(wire, 5_100), crate::relay::RelayOutcome::Added(_)), "the node grafts the wire block");
         assert!(!a.node().da_record_held(addr), "PRECONDITION: the record is owed");
-        a.node_mut().want_record_at_id(addr);
+        // The node holds this block. A public lookup by ordinal cannot name it yet.
+        a.node_mut().want_held_block_record(addr);
         assert!(a.node().wanted_record_ids().contains(&addr), "PRECONDITION: the by-id want names the record");
         a.note_block_announcer(blk.id().0, None); // TAMPER: an unnamed link notes nothing
         assert_eq!(a.record_ask_aim(&[addr]), None, "an unnamed link is no announcer");
@@ -22565,7 +26410,11 @@ mod txreq_tests {
         rt.set_mesh_bootstrap_origin();
         let step = rt.spacing_ms + 1;
         let mut now = 1_000_000u64;
-        assert!(rt.begin_produce(now.max(rt.next_production_at_ms()), fr, mc).is_some(), "CALIBRATION: a joined node with a current band opens a template");
+        assert!(
+            rt.begin_produce(now.max(rt.next_production_at_ms()), fr, mc).is_some(),
+            "CALIBRATION: a joined node with a current band opens a template (begin_produce refused at node_runtime.rs:{})",
+            BEGIN_GATE_LINE.load(std::sync::atomic::Ordering::Relaxed)
+        );
         for o in 0..34u64 {
             rt.node_mut().band_note_step_for_test(o, &[*Hash32::hash(&o.to_le_bytes()).as_bytes()]);
         }
@@ -23487,14 +27336,14 @@ mod sidecar_ask_tests {
         let mut one = fresh_rt();
         one.parked_page = Some(ParkedPage::verified_for_test(page(7), vec![true; 5], 9));
         let mut one_report = TickReport::default();
-        one.pump_parked_page(crate::budget_clock::Stamp::now(), 60_000, &mut one_report);
+        one.pump_parked_page(crate::budget_clock::Stamp::now(), 60_000, 0, &mut one_report);
         assert!(one.parked_page.is_none(), "calibration: a generous deadline finishes the page in one call");
         // SLICED: every call starts with its deadline already spent.
         let mut rt = fresh_rt();
         rt.parked_page = Some(ParkedPage::verified_for_test(page(7), vec![true; 5], 9));
         let mut report = TickReport::default();
         let expired = || crate::budget_clock::Stamp::ago_ms(5_000);
-        rt.pump_parked_page(expired(), 1, &mut report);
+        rt.pump_parked_page(expired(), 1, 0, &mut report);
         assert!(
             rt.parked_page.is_some(),
             "⛔ DB-301: one pump call with its deadline spent ran a 5-entry page's WHOLE tail (apply + drop + cursor) \
@@ -23503,7 +27352,7 @@ mod sidecar_ask_tests {
         let mut calls = 1usize;
         while rt.parked_page.is_some() {
             assert!(calls < 64, "⛔ DB-301: the sliced tail never finished (at least one entry per call must progress)");
-            rt.pump_parked_page(expired(), 1, &mut report);
+            rt.pump_parked_page(expired(), 1, 0, &mut report);
             calls += 1;
         }
         assert!(calls >= 5, "⛔ DB-301: {calls} call(s) finished a 5-entry tail — it was not sliced per entry");
@@ -23829,6 +27678,19 @@ mod sidecar_ask_tests {
             );
         }
         let far: Vec<[u8; 32]> = (0..10u8).map(|k| Hash32::hash(&[b'f', k]).0).collect();
+        // Serving the measured bytes must keep the full list, named order,
+        // tight first-body cutoff and frame exactly as the local reader sees them.
+        let ids: Vec<_> = mined.iter().map(|b| b.id()).collect();
+        for limit in [1, BLOCK_BATCH_BYTES_MAX, 1 << 22] {
+            let local = producer.whole_blocks_by_ids(&ids, limit);
+            assert!(!local.is_empty());
+            let encoded = producer.encoded_blocks_by_ids(&ids, limit);
+            let hint = Hash32([0u8; 32]);
+            let payload_bytes = encoded.iter().map(Vec::len).sum();
+            let framed = encoded_batch_page_frame(&hint, encoded.into_iter(), payload_bytes);
+            assert_eq!(framed, batch_page_frame(&hint, &local));
+            assert_eq!(framed.0.len(), 41 + framed.1 * 4 + payload_bytes);
+        }
         let listed: Vec<[u8; 32]> = mined.iter().map(|b| b.id().0).chain(far.iter().copied()).collect();
         let page = |bodies: &[crate::block::Block]| batch_page_frame(&Hash32([0u8; 32]), bodies).0[9..].to_vec();
         let fresh = || {
@@ -24382,6 +28244,27 @@ mod sidecar_ask_tests {
         assert!(bulk_answer_carries_nothing(&sealed_body::ask(&id), Some(&nothing)), "⛔ a notfound is not read as carrying nothing: the ask would never move to the next announcer");
     }
 
+    #[test]
+    fn negative_part_replies_do_not_cancel_verified_lag() {
+        use crate::block_part::{LIVE_JOINS, PARTS, encode_answer};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut rt = NodeRuntime::new(Node::new_folding_at_tip_for_test(genesis()).unwrap(), BulkLaneRecorder { reqs: seen });
+        let now = 1_000_000u64;
+        for k in 0..LIVE_JOINS {
+            assert!(rt.block_parts.open([k as u8; 32], now, SYNC_SAME_ASK_REARM_MS));
+            rt.fetch_proven.push_back((now - super::BEHIND_PROOF_CREDIT_MS, now));
+        }
+        assert!(rt.behind_peers(now));
+        for k in 0..LIVE_JOINS {
+            for p in 0..PARTS as u8 {
+                rt.on_block_part(&encode_answer(&[k as u8; 32], p, None)[8..], false);
+            }
+        }
+        assert!(rt.behind_peers(now));
+        assert_eq!(rt.block_parts.live(now, SYNC_SAME_ASK_REARM_MS), 0);
+        assert!(!rt.behind_peers(now + SYNC_SAME_ASK_REARM_MS));
+    }
+
     /// ⛔⛔ A-F75 — A PEER CANNOT STOP THIS NODE PRODUCING WITH BLOCK IDS THAT DO NOT EXIST. The attack as a peer performs
     /// it: `LIVE_JOINS` tip beacons naming invented ids take every by-id download slot (the calibration line is the whole
     /// signal main 768a0b1c read, and it says "behind"). The node must not defer, must not start a deferral window, and
@@ -24477,6 +28360,30 @@ mod sidecar_ask_tests {
     }
 
     #[test]
+    fn announced_parts_use_one_round_for_producer_local_padding() {
+        // The same announcement and the same empty receiver pool. Only the
+        // public protocol mode changes. Never select by local wallet activity.
+        for (live, compact) in [(true, false), (false, true)] {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut rt = NodeRuntime::new(
+                Node::new_folding_at_tip_for_test(genesis()).unwrap(),
+                BulkLaneRecorder { reqs: seen.clone() },
+            );
+            let id = [0x7A; 32];
+            crate::params::set_canon_live_for_test(Some(live));
+            let asked = rt.pull_announced_block_by_id(id, 1_000_000, "padded relay check");
+            let duplicate = rt.pull_announced_block_by_id(id, 1_000_001, "same announcement");
+            crate::params::set_canon_live_for_test(None);
+            assert!(asked && !duplicate);
+            let reqs = seen.lock().unwrap();
+            assert!(!reqs.is_empty());
+            assert_eq!(rt.block_parts.form(&id), Some(compact));
+            assert!(reqs.iter().all(|r| crate::block_part::parse_ask_any(r)
+                .is_some_and(|(got, _, form)| got == id && form == compact)));
+        }
+    }
+
+    #[test]
     fn db236_a_tip_already_pulled_by_id_gets_no_batch_page_and_a_refused_pull_still_does() {
         let count = |seen: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>, kind: u8| {
             seen.lock()
@@ -24525,7 +28432,7 @@ mod sidecar_ask_tests {
                 true
             }
             fn bulk_raw_request(&self, req: &[u8]) -> bool {
-                // a by-id ask in EITHER form: since C1 (dd8d6cf5) an announced tip is asked in the compact form (kind 29),
+                // A by-id ask in either form, including a compact ask (kind 29) when tied padding is off,
                 // which `parse_ask` (kind 25 only) does not name — this lane then took the ask it exists to refuse, the
                 // pull "succeeded", no page was owed, and the pin read 0 pages against 1 on every tree since (measured
                 // 2026-11-15 on four test binaries built from main between 14:41 and 21:14).
@@ -24917,6 +28824,12 @@ mod sidecar_ask_tests {
             }
         }
         assert_eq!(b.node.held_shell_ids_oldest(2), ids[..2].to_vec(), "oldest shells first, two at a time");
+        let locator = b.node.batch_locator_with_peer_tips(None, &ids);
+        let have = b.node.batch_have_ids(&ids, 128);
+        assert!(ids.iter().all(|id| b.node.block_body_owed(id) && !locator.contains(id) && !have.contains(id)));
+        let (offered, _) = a.node.whole_blocks_after_locator(&locator, 32, 1 << 22, &have, &[])
+            .expect("genesis is a common anchor");
+        assert!(ids.iter().all(|id| offered.iter().any(|block| block.id() == *id)), "the page must still offer the missing bodies");
         now += 300;
         let _ = b.tick(now, Hash32::hash(b"fr"), Hash32::hash(b"mc"));
         let asks = |seen: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>| -> Vec<Vec<u8>> { seen.lock().unwrap().clone() };
@@ -26656,18 +30569,6 @@ mod roots_run_tests {
     }
 }
 
-/// Wall-clock milliseconds since the Unix epoch (0 if the clock is before it) — shared by the runtime's
-/// peg-attest pacing and the RPC door that starts a gathering.
-pub fn unix_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-
-
-
-
-}
 
 #[cfg(all(test, feature = "pins-node"))]
 mod g1gx_chunk_answer_pins {
@@ -26690,8 +30591,8 @@ mod g1gx_chunk_answer_pins {
 
     fn ingest(rt: &mut NodeRuntime<MultiTransport>, frame: Vec<u8>) {
         let mut report = TickReport::default();
-        rt.on_notes_resp(frame, &mut report);
-        rt.pump_parked_page(crate::budget_clock::Stamp::now(), u128::MAX, &mut report);
+        rt.on_notes_resp(frame, 0, &mut report);
+        rt.pump_parked_page_to_end_for_test(&mut report);
     }
 
     /// ⛔ G1g-x (T2 restart census, `note_body_want_cursor`) — A DA CHUNK ANSWER IS NOT A LEDGER PAGE. The bulk lane handed
@@ -26715,7 +30616,7 @@ mod g1gx_chunk_answer_pins {
         let addr = holder.node.record_note_payload_for(Some(crate::hash::Hash32(idb)), 0, &payload, Some(crate::cover::TEST_COVER_KEY));
         holder.node.fold_record_now_for_test(addr);
         let held = holder.node.da_record_notes(addr).expect("setup: the holder holds the record it filed");
-        let n = crate::da::commit(&held).n_chunks();
+        let n = crate::node::Node::da_record_chunk_count(); // ⭐ B6: the codeword positions, a constant of the blob width
         assert!(sampler.node.begin_da_sample(addr, crate::block::da_notes_root_of(&held), n), "setup: the sample begins");
         let asks = sampler.node.da_sample_asks(1_000);
         assert!(!asks.is_empty(), "setup: the sample asks for pieces");
@@ -26942,7 +30843,7 @@ mod wire_adversary_tests {
         let mut r = rt();
         let blob = b"not a confidential spend".to_vec();
         let id = PqTx::content_id(&blob);
-        let tx = PqTx {
+        let tx = PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             note_clues: Vec::new(),
             account_targets: Vec::new(),
@@ -26963,6 +30864,7 @@ mod wire_adversary_tests {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         r.pool_relayed_tx(tx, "wire-adversary", None);
         assert!(!r.node.mempool().contains(&id), "⛔ a relayed tx with no proof and no stamp was pooled");

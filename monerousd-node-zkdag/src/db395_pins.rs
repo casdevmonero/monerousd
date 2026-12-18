@@ -236,7 +236,7 @@ fn db395_c3_a_relay_that_moves_an_output_under_a_valid_proof_is_refused() {
     let tag1 = usdm_decider::whir_rec_block::spend_tag1(&w);
     // THE RELAY'S MOVE: output 0 now names a note the relay chose; the proof bytes are untouched.
     let moved = usdm_decider::poseidon2_compress::lanes_of(&[0x0BAD, 0xC0DE, 3, 4]);
-    let verify = |o0| usdm_decider::verify_spend_validity_carrier_bytes(&blob, o0, out_cms[1], nf, lc, filing, tag1, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC);
+    let verify = |o0| usdm_decider::verify_spend_validity_carrier_bytes(&blob, o0, out_cms[1], nf, lc, filing, tag1, usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, usdm_decider::whir_rec_block::fee_commitment(usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, &w.lc_blind), 0);
     // (1) THE SUBMIT DOOR'S OWN VERIFY.
     assert!(verify(out_cms[0]), "CALIBRATION: the honest outputs verify at the submit door");
     assert!(!verify(moved), "⛔⛔ DB-395 C3: a valid proof verified under a MOVED output — a relay can redirect a payment");

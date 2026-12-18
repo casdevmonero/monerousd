@@ -159,7 +159,7 @@ pub fn as_pq_tx(
     stamp_bits: u32,
 ) -> crate::mempool::PqTx {
     let blob = wire(header, attestors);
-    let mut tx = crate::mempool::PqTx {
+    let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
         clock_ms: 0,
         id: crate::mempool::PqTx::content_id(&blob),
         weight: blob.len() as u32,
@@ -182,6 +182,7 @@ pub fn as_pq_tx(
         spend_or_decoy: Vec::new(),
         member_carrier: Vec::new(),
         member_tuple: Vec::new(),
+        pair_notes: Vec::new(),
     };
     // Grind the anti-spam stamp exactly as a real submit does, the same way
     // [`crate::bridge_credit_tx::BridgeCreditTx::as_pq_tx`] does and for the same measured reason: that

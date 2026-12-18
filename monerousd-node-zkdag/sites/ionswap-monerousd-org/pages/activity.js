@@ -71,10 +71,13 @@ async function symbolOf(token) {
   }
   return names.get(token);
 }
-const WAITING = 'A block carries it and the next one pays it, usually within a minute.';
+const WAITING = 'Waiting for a final wallet receipt for this order.';
 // The chip says what HAPPENED, never only that something arrived: an order handed back is not "paid".
-const CHIP = { wait: ['live', 'In flight'], paid: ['done', 'Paid'], back: ['', 'Handed back'], sent: ['live', 'Sent'] };
+const CHIP = { wait: ['live', 'In flight'], paid: ['done', 'Paid'], fallback: ['', 'USDm returned'], back: ['', 'Handed back'], sent: ['live', 'Sent'] };
 function poolRow(o, sym, hopSym) {
+  const delivered = o.final === true && o.settled === true && o.outcome === 'delivered';
+  const recovered = o.final === true && o.settled === false && o.outcome === 'refunded';
+  const fallback = o.final === true && o.settled === false && o.outcome === 'fallback';
   const got = (name) => (o.paid || []).filter((p) => p.asset === name).reduce((a, p) => a + pl.big(p.atomic), 0n);
   const [tok, usdm, share, hop] = [got('token'), got('usdm'), got('share'), got('hop_token')];
   // spec §14: shares paid locked until the order's new date, and locked shares handed back as they were
@@ -88,43 +91,42 @@ function poolRow(o, sym, hopSym) {
   const say = (state, words) => { chip = CHIP[state]; sub = words; };
   if (o.kind === 0) {
     title = 'Buy ' + sym + ' · ' + m(o.y);
-    if (o.settled && tok > 0n) say('paid', 'You received ' + u(tok) + ' ' + sym + '.');
-    else if (o.settled) say('back', moved + 'your ' + m(usdm) + ' is back in your wallet.');
+    if (delivered && tok > 0n) say('paid', 'You received ' + u(tok) + ' ' + sym + '.');
+    else if (recovered) say('back', moved + 'your ' + m(usdm) + ' is back in your wallet.');
   } else if (o.kind === 1 && o.hop) {
     title = 'Swap ' + u(o.x) + ' ' + sym + ' for ' + hopSym;
-    if (!o.settled) sub = 'Two pools, one block after the other: ' + sym + ' is sold first, then ' + hopSym + ' is bought with what it earned.';
-    else if (hop > 0n) say('paid', 'You received ' + u(hop) + ' ' + hopSym + '.');
-    else if (usdm > 0n) say('paid', 'The ' + hopSym + ' pool could not give the least you accept, so you received ' + m(usdm) + ' instead.');
-    else say('back', moved + 'your ' + u(tok) + ' ' + sym + ' is back in your wallet.');
+    if (delivered && hop > 0n) say('paid', 'You received ' + u(hop) + ' ' + hopSym + '.');
+    else if (fallback && usdm > 0n) say('fallback', 'The ' + hopSym + ' pool could not give the least you accept, so you received ' + m(usdm) + ' instead.');
+    else if (recovered && tok > 0n) say('back', moved + 'your ' + u(tok) + ' ' + sym + ' is back in your wallet.');
   } else if (o.kind === 1) {
     title = 'Sell ' + u(o.x) + ' ' + sym;
-    if (o.settled && usdm > 0n) say('paid', 'You received ' + m(usdm) + '.');
-    else if (o.settled) say('back', moved + 'your ' + u(tok) + ' ' + sym + ' is back in your wallet.');
+    if (delivered && usdm > 0n) say('paid', 'You received ' + m(usdm) + '.');
+    else if (recovered) say('back', moved + 'your ' + u(tok) + ' ' + sym + ' is back in your wallet.');
   } else if (o.kind === 2) {
     title = 'Add liquidity · ' + sym;
-    if (o.settled && share > 0n) say('paid', 'You hold your part of the pool as shares in your wallet, yours to remove at any time.' + (tok > 0n || usdm > 0n ? ' What did not fit the pool\'s ratio came back: ' + both(tok, usdm) + '.' : ''));
-    else if (o.settled) say('back', 'Your ' + both(tok, usdm) + ' came back whole: a launch curve takes no liquidity, and a first deposit must be more than dust.');
+    if (delivered && share > 0n) say('paid', 'You hold your part of the pool as shares in your wallet, yours to remove at any time.' + (tok > 0n || usdm > 0n ? ' What did not fit the pool\'s ratio came back: ' + both(tok, usdm) + '.' : ''));
+    else if (recovered) say('back', 'Your ' + both(tok, usdm) + ' came back whole: a launch curve takes no liquidity, and a first deposit must be more than dust.');
   } else if (o.kind === 3) {
     title = 'Remove liquidity · ' + sym + (fromDate ? ' (locked until ' + fromDate + ')' : '');
-    if (o.settled && lockedBack > 0n) say('back', 'These shares are locked until ' + fromDate + ': they cannot leave the pool before that day, and are still yours, locked, in your wallet.');
-    else if (o.settled && share > 0n) say('back', 'Those shares could not be taken out and are still yours, in your wallet.');
-    else if (o.settled) say('paid', 'You received ' + both(tok, usdm) + '.');
+    if (recovered && lockedBack > 0n) say('back', 'These shares are locked until ' + fromDate + ': they cannot leave the pool before that day, and are still yours, locked, in your wallet.');
+    else if (recovered && share > 0n) say('back', 'Those shares could not be taken out and are still yours, in your wallet.');
+    else if (delivered && tok > 0n && usdm > 0n) say('paid', 'You received ' + both(tok, usdm) + '.');
   } else if (o.kind === 6) {
     title = (o.lock_from ? 'Extend a lock · ' : 'Lock liquidity · ') + sym + ' until ' + untilDate;
-    if (o.settled && lockedNew > 0n) say('paid', 'Locked until ' + untilDate + '. The shares are in your wallet and keep earning; nobody can take that liquidity out before then.');
-    else if (o.settled) say('back', 'The lock was not taken (its date was not a Monday after this week and within four years, or the pool had changed): your shares came back as they were.');
+    if (delivered && lockedNew > 0n) say('paid', 'Locked until ' + untilDate + '. The shares are in your wallet and keep earning; nobody can take that liquidity out before then.');
+    else if (recovered) say('back', 'The lock was not taken (its date was not a Monday after this week and within four years, or the pool had changed): your shares came back as they were.');
   } else if (o.kind === 7) {
     title = 'Unlock liquidity · ' + sym + ' (locked until ' + fromDate + ')';
-    if (o.settled && share > 0n) say('paid', 'Unlocked: ordinary shares, yours to take out at any time.');
-    else if (o.settled) say('back', 'Not unlocked yet: these shares are locked until ' + fromDate + ' and are still yours, locked, in your wallet.');
+    if (delivered && share > 0n) say('paid', 'Unlocked: ordinary shares, yours to take out at any time.');
+    else if (recovered) say('back', 'Not unlocked yet: these shares are locked until ' + fromDate + ' and are still yours, locked, in your wallet.');
   } else if (o.kind === 4) {
     title = 'Launch ' + sym + ' on a curve';
     // a launch that opens the curve is paid nothing (the tokens are on the curve), so no note ever marks it paid
-    if (tok > 0n) say('back', 'This token already had a pool or a curve, so your ' + u(tok) + ' ' + sym + ' came back.');
+    if (recovered && tok > 0n) say('back', 'This token already had a pool or a curve, so your ' + u(tok) + ' ' + sym + ' came back.');
     else say('sent', 'On the curve once a block carries it. Your creator fees collect in the pool as people trade.');
   } else if (o.kind === 5) {
     title = 'Collect creator fees · ' + sym;
-    if (o.settled) say('paid', 'You collected ' + both(tok, usdm) + '.');
+    if (delivered) say('paid', 'You collected ' + both(tok, usdm) + '.');
   }
   return '<a class="item" href="#/pools?token=' + esc(o.token) + '">' + '<span class="coin">' + esc(String(sym).slice(0, 1).toUpperCase()) + '</span>' +
     // (the title wraps on a phone: "Swap 120 ORBIT for GLASS" cut to "Swap 120 ORBIT for …" hides the one word that matters)

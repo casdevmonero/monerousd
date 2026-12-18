@@ -13,7 +13,6 @@
 //! pass a false one.
 //! Scale: constant — nothing here grows with nodes, items or height.
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// One transform, all values raw (4-byte field words) and row-major `height × width`.
@@ -32,11 +31,21 @@ pub struct DftJob<'a> {
     pub added_bits: usize,
 }
 
-/// The two accelerated transforms; each returns the raw output (`height × width` words, or `(height << added_bits) ×
-/// width` for the LDE) or `None` to let the CPU transform run.
+/// The two accelerated transforms, each written INTO the caller's output buffer (⭐ A-F232, lane eco 2026-12-06: the
+/// accelerator once took a copy of its input, returned a fresh byte vector and the caller copied that into field values —
+/// five buffers of one coset alive at once, 1.0 GB of a 256 MB coset in the wallet's wrapper prove; now two, the input
+/// and the output the caller keeps).
+/// - `takes`: whether the accelerator will answer this job (its field, its size, its trust), asked BEFORE the output is
+///   allocated, so a job it refuses costs nothing.
+/// - `dft`: `out` arrives holding the INPUT (`height × width` raw words, a copy of `job.values`) and leaves holding the
+///   transform; `true` = done.
+/// - `lde`: `out` arrives holding the input in its first `height × width` words and ZEROS after (`(height << added_bits) ×
+///   width` in all) and leaves holding the extension; `true` = done.
+/// `false` from either lets the CPU transform run on the caller's untouched input (the caller drops `out`).
 pub struct DftAccel {
-    pub dft: fn(&DftJob<'_>) -> Option<Vec<u8>>,
-    pub lde: fn(&DftJob<'_>) -> Option<Vec<u8>>,
+    pub takes: fn(&DftJob<'_>) -> bool,
+    pub dft: fn(&DftJob<'_>, &mut [u8]) -> bool,
+    pub lde: fn(&DftJob<'_>, &mut [u8]) -> bool,
 }
 
 static ACCEL: AtomicUsize = AtomicUsize::new(0);
@@ -77,8 +86,15 @@ pub(crate) fn try_dft<F: p3_field::TwoAdicField>(mat: &p3_matrix::dense::RowMajo
         out_root: &[],
         added_bits: 0,
     };
-    let raw = (a.dft)(&job)?;
-    Some(p3_matrix::dense::RowMajorMatrix::new(values_from_bytes(&raw, h * w)?, w))
+    if !(a.takes)(&job) {
+        return None;
+    }
+    // the output starts as the input (the accelerator transforms it in place and spot-checks against `job.values`)
+    let mut out = mat.values.clone();
+    if !(a.dft)(&job, bytes_of_mut(&mut out)) {
+        return None;
+    }
+    Some(p3_matrix::dense::RowMajorMatrix::new(out, w))
 }
 
 /// The low-degree extension of `mat` (evaluations on the subgroup of order `height` in, evaluations on `shift` times
@@ -111,8 +127,16 @@ pub(crate) fn try_lde<F: p3_field::TwoAdicField>(
         out_root: bytes_of(&out_root),
         added_bits,
     };
-    let raw = (a.lde)(&job)?;
-    Some(p3_matrix::dense::RowMajorMatrix::new(values_from_bytes(&raw, (h << added_bits) * w)?, w))
+    if !(a.takes)(&job) {
+        return None;
+    }
+    // the output starts as the input followed by zeros (the accelerator extends it in place)
+    let mut out = alloc::vec![F::ZERO; (h << added_bits).checked_mul(w)?];
+    out[..h * w].copy_from_slice(&mat.values);
+    if !(a.lde)(&job, bytes_of_mut(&mut out)) {
+        return None;
+    }
+    Some(p3_matrix::dense::RowMajorMatrix::new(out, w))
 }
 
 /// `values` as raw bytes.
@@ -121,13 +145,81 @@ pub(crate) fn bytes_of<T>(values: &[T]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u8, core::mem::size_of_val(values)) }
 }
 
-/// `bytes` as `n` values of `T`; `None` when the length is not exact.
-pub(crate) fn values_from_bytes<T: Copy>(bytes: &[u8], n: usize) -> Option<Vec<T>> {
-    let sz = core::mem::size_of::<T>();
-    if bytes.len() != n * sz {
-        return None;
+/// `values` as raw bytes the accelerator writes. Only 4-byte field types reach it (checked by `try_dft`/`try_lde`), and the
+/// accelerator acts only on the field type it recognises by name, writing that field's own canonical words.
+fn bytes_of_mut<T>(values: &mut [T]) -> &mut [u8] {
+    // SAFETY: a slice of `T` is `len · size_of::<T>()` initialised bytes, borrowed mutably for the call.
+    unsafe { core::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, core::mem::size_of_val(values)) }
+}
+
+
+#[cfg(test)]
+mod tests {
+    //! ⭐ A-F232 PIN (lane eco, 2026-12-06) — THE ACCELERATOR'S BUFFER CONTRACT, from this crate's side: [`try_dft`] hands the
+    //! accelerator an output that holds the INPUT, [`try_lde`] one that holds the input then ZEROS, each returns exactly what the
+    //! accelerator wrote there, and a job `takes` refuses never reaches `dft`/`lde` (so a refused job allocates no output).
+    //! No accelerator installed, a height that is not a power of two: `None`, the CPU transform's turn.
+    //! TWO-PARTY-REVIEWED: the two parties are this crate and the accelerator it calls through `DftAccel`; both are here (a fake
+    //! accelerator that records what it was handed). The GPU accelerator's own side is pinned in `usdm-decider` `gpu_grind`.
+    use super::*;
+    use p3_baby_bear::BabyBear;
+    use p3_field::PrimeCharacteristicRing;
+    use p3_matrix::dense::RowMajorMatrix;
+
+    /// The fake takes only a matrix whose first value is this one (the accelerator is process-wide: every other test's
+    /// transform is refused by it and runs on the CPU as before).
+    const MAGIC: u32 = 0x0BAD_F00D;
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static INPUT_HELD: AtomicUsize = AtomicUsize::new(0);
+
+    fn fake_takes(job: &DftJob<'_>) -> bool {
+        job.values.get(..4) == Some(bytes_of(&[BabyBear::from_u32(MAGIC)]))
     }
-    // SAFETY: each read covers `sz` bytes inside `bytes`; the caller passes `T` only when the accelerator was handed and
-    // returned values of exactly this 4-byte field type (checked by name and size).
-    Some((0..n).map(|i| unsafe { core::ptr::read_unaligned(bytes.as_ptr().add(i * sz) as *const T) }).collect())
+    /// The fake "transform": swap the matrix's first two rows.
+    fn fake_dft(job: &DftJob<'_>, out: &mut [u8]) -> bool {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        if out == job.values {
+            INPUT_HELD.fetch_add(1, Ordering::SeqCst);
+        }
+        let n = job.width * 4;
+        let (a, b) = out.split_at_mut(n);
+        a.swap_with_slice(&mut b[..n]);
+        true
+    }
+    /// The fake "extension": leaves what it was handed.
+    fn fake_lde(job: &DftJob<'_>, out: &mut [u8]) -> bool {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let n = job.values.len();
+        if out.len() == n << job.added_bits && &out[..n] == job.values && out[n..].iter().all(|&b| b == 0) {
+            INPUT_HELD.fetch_add(1, Ordering::SeqCst);
+        }
+        true
+    }
+    static FAKE: DftAccel = DftAccel { takes: fake_takes, dft: fake_dft, lde: fake_lde };
+
+    #[test]
+    fn af232_the_accelerator_writes_into_the_output_it_is_handed() {
+        let w = 7;
+        let mut vals: alloc::vec::Vec<BabyBear> = (0..2 * w as u32).map(|i| BabyBear::from_u32(1000 + i)).collect();
+        vals[0] = BabyBear::from_u32(MAGIC);
+        let m = RowMajorMatrix::new(vals.clone(), w);
+        set_dft_accel(Some(&FAKE));
+        let (c0, h0) = (CALLS.load(Ordering::SeqCst), INPUT_HELD.load(Ordering::SeqCst));
+        let out = try_dft(&m).expect("the accelerator answers its job");
+        let mut swapped = vals[w..].to_vec();
+        swapped.extend_from_slice(&vals[..w]);
+        assert_eq!(out.values, swapped, "⛔ try_dft did not return what the accelerator wrote");
+        let ext = try_lde(&m, 1, BabyBear::ONE).expect("the accelerator answers its extension");
+        let mut held = vals.clone();
+        held.extend(core::iter::repeat_n(BabyBear::ZERO, 2 * w));
+        assert_eq!(ext.values, held, "⛔ try_lde did not return what the accelerator wrote");
+        assert_eq!(INPUT_HELD.load(Ordering::SeqCst) - h0, 2, "⛔ an output did not arrive holding the input (then zeros)");
+        let other = RowMajorMatrix::new((0..2 * w as u32).map(|i| BabyBear::from_u32(5 + i)).collect::<alloc::vec::Vec<_>>(), w);
+        assert!(try_dft(&other).is_none() && try_lde(&other, 1, BabyBear::ONE).is_none(), "a job the accelerator does not take");
+        let ragged = RowMajorMatrix::new(vals[..w].iter().chain(&vals).copied().collect::<alloc::vec::Vec<_>>(), w); // 3 rows
+        assert!(try_dft(&ragged).is_none(), "a height that is not a power of two");
+        assert_eq!(CALLS.load(Ordering::SeqCst) - c0, 2, "⛔ a refused job reached the accelerator's transform");
+        set_dft_accel(None);
+        assert!(try_dft(&m).is_none(), "no accelerator installed: the CPU transform's turn");
+    }
 }

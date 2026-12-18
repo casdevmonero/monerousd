@@ -169,7 +169,7 @@ impl SweepMsg {
     }
 
     /// Sign the message as `signer` (its `(public key, secret key)`), filling the two signature fields.
-    pub(crate) fn sign(mut self, signer: Option<(&[u8], &[u8])>) -> Option<Self> {
+    pub fn sign(mut self, signer: Option<(&[u8], &[u8])>) -> Option<Self> {
         let (pk, sk) = signer?;
         let made = crate::pqauth::ml_dsa_sign(&self.statement(), sk)?;
         match &mut self {
@@ -254,6 +254,13 @@ pub struct SweepLane {
     /// when each key's wallet is visited next: every poll while something is in flight, once a minute otherwise
     next_visit_ms: BTreeMap<[u8; 32], u64>,
     relayed: VecDeque<[u8; 32]>,
+    /// ⭐ XMR-DEPOSIT-BOOK: `(ledger, sweep transaction, deposits)` — the minted deposits a settled sweep moved out of an old
+    /// key's wallet, read from this node's own old wallet, for the runtime to name in this custodian's own
+    /// `Class::ReleaseConfirm` (`take_released`). Drained every tick, so it holds at most one settle's entries.
+    released: Vec<(u32, [u8; 32], Vec<[u8; 32]>)>,
+    /// ⛔ A-F356 v4: the rebalance fees this vault's ledger owes that the chain has not booked, as the runtime last handed them
+    /// in ([`Self::set_rebalance_fees`])
+    rebalance_fees: u64,
 }
 
 impl Default for SweepLane {
@@ -282,11 +289,11 @@ fn old_set<'a>(node: &'a Node, sid: &[u8; 32]) -> Option<(u32, &'a VaultKeyRow)>
 /// recorded address, or the key's own address).
 /// CACHE-ONLY: read from the chain's key record, seats and ledgers; it decides only what THIS custodian signs.
 fn sweep_target(node: &Node, vault: u32, row: &VaultKeyRow) -> Option<String> {
-    let to = match (row.replaced_tick, node.vault_merge_due()) {
-        (Some(_), _) => vault,
-        (None, Some((from, into))) if from == vault => into,
-        _ => return None,
-    };
+    // the receiving vault for a merging vault's current key (`Node::vault_coins_to`, the one target every coin lane reads)
+    let to = if row.replaced_tick.is_some() { vault } else { node.vault_coins_to(vault) };
+    if row.replaced_tick.is_none() && to == vault {
+        return None;
+    }
     target_address(node, to).filter(|t| t.as_bytes() != row.xmr_address.as_slice())
 }
 
@@ -310,7 +317,16 @@ impl SweepLane {
             absent: BTreeSet::new(),
             next_visit_ms: BTreeMap::new(),
             relayed: VecDeque::new(),
+            released: Vec::new(),
+            rebalance_fees: 0,
         }
+    }
+
+    /// ⭐ XMR-DEPOSIT-BOOK: the minted deposits the sweeps settled since the last call moved, `(ledger, sweep transaction,
+    /// deposits)`; the runtime queues each as this custodian's own release (`Node::queue_own_release`), as the payout
+    /// lane's deposit sweep does, so a deposit a key rotation moved leaves the minted book too (A-F114).
+    pub fn take_released(&mut self) -> Vec<(u32, [u8; 32], Vec<[u8; 32]>)> {
+        std::mem::take(&mut self.released)
     }
 
     /// Is the lane's next poll due at `now_ms`? Asked by the runtime before it reaches for a wallet-rpc; a `true`
@@ -426,7 +442,8 @@ impl SweepLane {
         // the custody and payout lanes find the wallet they left: the current set's, open
         match current_wallet {
             Some(name) => {
-                if let Err(e) = rpc.open_or_create(name, password) {
+                // A-F252: reopened, never made — a missing current wallet is the custody lane's to make, from this node's key
+                if let Err(e) = rpc.open_or_restore(name, password, None, || 0) {
                     eprintln!("[xmr-sweep] ⛔ the current set's wallet did not reopen after the visit: {e}");
                 }
             }
@@ -443,9 +460,17 @@ impl SweepLane {
     /// this node's proposer turn build the sweep. `true` while something is in flight (visit again next poll).
     #[allow(clippy::too_many_arguments)]
     fn visit(&mut self, node: &Node, rpc: &WalletRpc, password: &str, row: &VaultKeyRow, sid: &[u8; 32], target: Option<&str>, me: [u8; 32], signer: Option<(&[u8], &[u8])>, now_ms: u64, out: &mut Vec<WireMsg>) -> bool {
-        match rpc.open_or_create(&wallet_name(sid), password) {
-            Ok(false) => {}
-            Ok(true) => {
+        // ⭐ A-F252: a ONE-member key's wallet missing from this machine is made again from this node's own key
+        // (`custody_wallet_keys`, scanning Monero from its genesis). A multisig key's wallet is the members' exchange, which
+        // no one key makes again: a missing one is absent from here, and no file is made for it.
+        let keys = if row.members.len() == 1 {
+            crate::bridge::node_own_bridge_secret().map(|secret| crate::xmr_custody::custody_wallet_keys(&secret, sid, crate::bridge::xmr_net_byte()))
+        } else {
+            None
+        };
+        let made = match rpc.open_or_restore(&wallet_name(sid), password, keys.as_ref(), || 0) {
+            Ok(made) => made,
+            Err(e) if e.contains("is not in the wallet directory") => {
                 // this machine never held that set's wallet: nothing to read or sweep from here
                 eprintln!("[xmr-sweep] ⛔ this machine holds no wallet for a custody key that names this custodian — it takes no part in reading or sweeping it");
                 self.absent.insert(*sid);
@@ -453,6 +478,25 @@ impl SweepLane {
             }
             Err(e) => {
                 eprintln!("[xmr-sweep] the key's wallet did not open: {e}");
+                return false;
+            }
+        };
+        // ⛔ A-F252: a wallet file is the key's wallet only at the address the chain records for the key. A file at another
+        // address (a one-member key's random wallet from before custody wallets were derived, lost and made again; a random
+        // wallet an older build's reopen left under the key's name) holds none of the key's coins: absent from here.
+        match rpc.address() {
+            Ok(a) if a.as_bytes() == row.xmr_address.as_slice() => {
+                if made {
+                    eprintln!("[xmr-sweep] the wallet of a recorded one-member custody key was not on this machine: made again from this node's key, at the recorded address; it scans Monero from its genesis");
+                }
+            }
+            Ok(a) => {
+                eprintln!("[xmr-sweep] ⛔ this machine's wallet for a custody key that names this custodian is at {a}, not the key's recorded address — it takes no part in reading or sweeping that key");
+                self.absent.insert(*sid);
+                return false;
+            }
+            Err(e) => {
+                eprintln!("[xmr-sweep] the key's wallet did not answer its address: {e}");
                 return false;
             }
         }
@@ -470,6 +514,18 @@ impl SweepLane {
             eprintln!("[xmr-sweep] the key's wallet did not answer the deposit read: {e}");
         }
         let Some(target) = target else { return false }; // not replaced, or nowhere to go yet: read, never swept
+        // ⭐ XMR-DEPOSIT-BOOK (docs/XMR-DEPOSIT-BOOK-DEEP-AUDIT-20261208.md): the old wallet's freezes follow the one decider
+        // before its balance is read, so the sweep moves the reserve and the minted deposits and never an unminted deposit
+        // (Monero leaves a frozen output out of the balance, M6, and out of the build); the wallet is visited while it holds
+        // any, so a late deposit to the replaced key is still read, minted or reclaimed, and then moved. A wallet that cannot
+        // be judged is not swept this visit.
+        let held = match crate::xmr_payout::XmrPayoutLane::hold_unminted(node, rpc) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[xmr-sweep] the old key's deposit outputs were not judged this visit: {e}");
+                return true;
+            }
+        };
         let Ok((balance, unlocked, import_needed)) = rpc.balance() else { return false };
         let mut push = |m: SweepMsg| out.push(WireMsg::XmrSweep(m.encode()));
         // every sweep this node's own old wallet has shown confirmed is stated again, so a custodian that missed the
@@ -522,20 +578,40 @@ impl SweepLane {
                 }
                 // DIGITAL-CASH-PRIVACY-REVIEWED: custody's own sweep between its own wallets, public on Monero; no user's value.
                 eprintln!("[xmr-sweep] ⭐ SETTLED — this node's own old wallet shows the sweep {} confirmed", r.txids[0]);
+                // ⭐ XMR-DEPOSIT-BOOK: the minted deposits this sweep moved (all their outputs here now spent) leave the minted
+                // book by this custodian's own release, read from its own old wallet; at the new key they are reserve coins
+                // with no payment id, so no later read could name them.
+                if let (Some((vault, _)), Some(tb)) = (old_set(node, sid), txid_bytes(&r.txids[0])) {
+                    match crate::xmr_payout::XmrPayoutLane::swept_deposits(node, rpc) {
+                        Ok(swept) if !swept.is_empty() => {
+                            let ledger = crate::peg::vault_ledger(vault, crate::peg::ledger_asset(crate::peg::COIN_XMR_ASSET_ID));
+                            self.released.push((ledger, tb, swept));
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("[xmr-sweep] the settled sweep's deposits were not read from the old wallet: {e}"),
+                    }
+                }
             } else if !r.submitted {
                 if r.signers.len() < k && Self::next_signer(&row.members, &r.signers) == Some(me) {
                     // THIS NODE'S TURN: read the set on its own wallet — one recipient, the chain's address, a fee inside F7
                     let read = rpc.describe_multisig(&r.txset);
                     let ok = match &read {
-                        Ok((recipients, fee)) => recipients.len() == 1 && recipients[0].address == target && recipients[0].amount > 0 && crate::xmr_payout::XmrPayoutLane::fee_ok(*fee, &r.txset),
+                        Ok((recipients, fee)) => {
+                            recipients.len() == 1
+                                && recipients[0].address == target
+                                && recipients[0].amount > 0
+                                && crate::xmr_payout::XmrPayoutLane::fee_ok(*fee, &r.txset)
+                                && self.custody_move_funded(node, rpc, sid, *fee)
+                        }
                         Err(_) => false,
                     };
                     if !ok {
-                        eprintln!("[xmr-sweep] ⛔ not signing: the set does not pay exactly the address this node's chain records for the vault's current key, at a fee inside the ceiling");
+                        eprintln!("[xmr-sweep] ⛔ not signing: the set does not pay exactly the address this node's chain records for the vault's current key, at a fee inside the ceiling that a ledger carries without its notes");
                         self.rounds.remove(sid);
                         return true;
                     }
-                    match rpc.sign_multisig(&r.txset) {
+                    // ⭐ XMR-DEPOSIT-BOOK: the freezes follow the decider right before this wallet signs (M5)
+                    match crate::xmr_payout::XmrPayoutLane::hold_unminted(node, rpc).and_then(|_| rpc.sign_multisig(&r.txset)) {
                         Ok((set, hashes)) => {
                             r.txset = set;
                             r.signers.push(me);
@@ -577,7 +653,7 @@ impl SweepLane {
         // a proposer that is down; F1 moved btc_payout/xmr_payout and left this one (census S-CUSTODY-CLOCK, scratchpad/secure.py).
         let turn = (node.payout_final_time_ms() / crate::btc_payout::PROPOSER_SLOT_MS) as usize % n;
         if row.members[turn] != me || unlocked == 0 || import_needed {
-            return balance > 0;
+            return balance > 0 || held.frozen > 0;
         }
         let dest = [(target.to_string(), unlocked)];
         let mut r = Round { txset: String::new(), signers: vec![me], txids: Vec::new(), submitted: false, signer_pk: Vec::new(), sig: Vec::new(), seen_ms: now_ms, fee: None };
@@ -585,6 +661,10 @@ impl SweepLane {
             match rpc.transfer_multisig(&dest) {
                 Ok(set) => {
                     r.fee = rpc.describe_multisig(&set).ok().map(|(_, f)| f);
+                    if !r.fee.is_some_and(|f| self.custody_move_funded(node, rpc, sid, f)) {
+                        eprintln!("[xmr-sweep] not proposing: no ledger of the vault's Monero carries the sweep's fee without its notes");
+                        return true;
+                    }
                     // the builder is the set's first signer. Monero's `transfer` already carries the builder's
                     // signature (signing again is refused, and the built set stands); a wallet whose build is unsigned
                     // signs it here.
@@ -599,11 +679,22 @@ impl SweepLane {
                 }
             }
         } else {
-            // a one-custodian set is a plain wallet: it builds and relays the sweep itself
-            match rpc.transfer_relay(&dest) {
-                Ok(txid) => {
-                    r.txids = vec![txid];
-                    r.submitted = true;
+            // a one-custodian set is a plain wallet: it builds the sweep, judges its fee, and relays exactly what it built
+            match rpc.transfer_unrelayed(&dest) {
+                Ok((fee, built)) if self.custody_move_funded(node, rpc, sid, fee) => match rpc.relay_unrelayed(&built) {
+                    Ok(txid) => {
+                        r.txids = vec![txid];
+                        r.submitted = true;
+                        r.fee = Some(fee);
+                    }
+                    Err(e) => {
+                        eprintln!("[xmr-sweep] not sweeping: this node's wallet did not relay the sweep it built: {e}");
+                        return true;
+                    }
+                },
+                Ok(_) => {
+                    eprintln!("[xmr-sweep] not sweeping: no ledger of the vault's Monero carries the sweep's fee without its notes");
+                    return true;
                 }
                 Err(e) => {
                     eprintln!("[xmr-sweep] not sweeping: this node's wallet could not build the sweep: {e}");
@@ -669,6 +760,34 @@ impl SweepLane {
             fee == e.fee && confirmations >= XMR_SWEEP_CONFIRMATIONS
         };
         seen.then_some((crate::peg::XMR_PEG_ASSET_ID, e.fee, id))
+    }
+
+    /// ⛔ A-F356 v3 — WHETHER THIS MEMBER MAY SIGN OR BUILD the sweep of old set `sid` (custody's own move) at `fee`
+    /// ([`Node::custody_move_funded`]), counting every sweep held whose fee the chain has not booked ([`Self::fees_in_flight`])
+    /// and every other set's round still unsettled (one in both counts twice: the reading only errs toward not signing).
+    /// ⛔ A-F356 v4: and the rebalance fees this vault's wallet received that the chain has not booked
+    /// ([`Self::set_rebalance_fees`]). Every sweep's fee and every received rebalance's fee is booked on this vault's own Monero
+    /// ledger, so one count holds them all: a part taken in carries its own fee, never a sweep's.
+    /// ⛔ A-F356 v5: a member seated in ANOTHER vault opens no ledger of the swept key's vault (vaults are cut anew as custodians
+    /// join, and a re-cut is what makes a sweep due): it signs on the judgement of the members seated there, as a key holder no
+    /// longer seated does. Its own vault's ledger says nothing of this fee, and a new vault's stands at nothing, so reading it
+    /// refused every moved member and stalled the sweep below its threshold. Any threshold larger than the moved members still
+    /// holds a member seated in the swept key's vault, and that member checks.
+    fn custody_move_funded(&self, node: &Node, rpc: &WalletRpc, sid: &[u8; 32], fee: u64) -> bool {
+        if old_set(node, sid).is_some_and(|(vault, _)| vault != node.vault_here()) {
+            return fee > 0;
+        }
+        let signed = self.rounds.iter().filter(|(s, r)| *s != sid && !self.is_settled(s, r)).filter_map(|(_, r)| r.fee);
+        let held = self.fees_in_flight(node, rpc).saturating_add(self.rebalance_fees);
+        node.custody_move_funded(crate::peg::XMR_PEG_ASSET_ID, signed.fold(held, u64::saturating_add), fee)
+    }
+
+    /// ⛔ A-F356 v4 — the fees of rebalance moves into this vault that its wallet received and the chain has not booked
+    /// (`XmrPayoutLane::rebalance_fees_in_flight`), handed in by the runtime before each tick: the sweep's gate counts them on
+    /// the same ledger ([`Self::custody_move_funded`]).
+    /// CACHE-ONLY: this custodian's own wallet's reading; it decides only whether this member signs a sweep.
+    pub fn set_rebalance_fees(&mut self, atomic: u64) {
+        self.rebalance_fees = atomic;
     }
 
     /// The fees of sweeps this node's own wallet judges true and that the chain has not booked: counted back into

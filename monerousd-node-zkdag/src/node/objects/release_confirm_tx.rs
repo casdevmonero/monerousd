@@ -28,7 +28,8 @@ pub fn apply_chain_release_confirm(node: &mut crate::node::Node, blob: &[u8], ve
     let Some(t) = ReleaseConfirmTx::decode(payload) else { return ReleaseApply::Refused(crate::peg::PegOutcome::BadRequest) };
     let msg = t.statement();
     let atts = t.attestors();
-    match node.apply_release_confirm(t.ledger, &t.released, &t.swept, &msg, verifier, &atts) {
+    // ⭐ A-F224: the release is the vault's whose ledger it names (inside its twin on a member of a live twin)
+    match node.acting_as(crate::peg::ledger_vault(t.ledger), |node| node.apply_release_confirm(t.ledger, &t.released, &t.swept, &msg, verifier, &atts)) {
         crate::peg::PegOutcome::ConfidentialRedeemed => {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a ledger id and a count only; no nullifier, txid or amount.
             eprintln!("[release] a release folded: ledger {:#x}, {} owed burn(s) paid, {} deposit(s) swept", t.ledger, t.released.len(), t.swept.len());

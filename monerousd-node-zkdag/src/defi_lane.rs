@@ -62,6 +62,17 @@ use std::sync::mpsc::{Receiver, Sender};
 pub const PEER_WAIT_MS: u64 = 60_000;
 /// How often a custodian re-sends its handshake while it waits for the others' (a peer that restarted, or missed it).
 pub const HELLO_RESEND_MS: u64 = 5_000;
+/// ⛔ A-F313: the pool states a custodian keeps as undo (`CustodyFile::follow_book`): as many settlements as a fold reorg can take
+/// back — [`crate::dag::MERGEABLE_DEPTH`] fold steps over at least [`db::BATCH_STEPS`] steps a batch — plus the one it may re-fold.
+/// SCALE: a constant (13 states of one custodian of one pair), whatever the height, users or bonded nodes.
+const UNDO_KEEP: usize = (crate::dag::MERGEABLE_DEPTH / db::BATCH_STEPS) as usize + 1;
+
+/// ⛔ A-F313: the custodian's undo ring's sibling file, beside its custody file (`defi-custody-<port>-<pair>.bin` → `….undo`).
+fn undo_path(custody: &std::path::Path) -> std::path::PathBuf {
+    custody.with_extension("undo")
+}
+/// ⭐ A-F312: the door name the EarnEpoch lane says its wait under (`refusal_said::once`).
+const EPOCH_WAIT: &str = "the EarnEpoch raise waits";
 const TAG: usize = 16;
 /// The candidate keys kept per peer (a forger's handshakes beyond this are dropped; the peer's own re-sent handshake is a
 /// candidate already, so the real key survives any flood that arrives after it).
@@ -139,12 +150,24 @@ pub enum SlotFate {
 /// The lane's view of its node (the node, or a test's stand-in): the book, the fold's blue score, the events, the door.
 /// ⭐ A-F114 — what a cover's wrapper is proven over under the constant chain: the end of the record before a span of the
 /// window, that span's first index, and its `SPAN` records' tags and leaves (`canon_chain::CanonRecent`), handed to the
-/// slot builder's thread (it reads no node). A cover's leaf is an output of the span's first record.
+/// slot builder's thread (it reads no node). ⛔ DEFI-COVER-WINDOW (2026-12-08): after the closed epoch it carries the open epoch's
+/// settled records (at most EPOCH − 1, never a second close); a cover's leaf is any output of the whole window
+/// (`defi_custody::cover_leaf_of`). AFTER A YEAR: nothing is kept here (one transient copy of ring records per batch build); the
+/// window is read again from the ring each batch. SCALE: at most 2 × EPOCH − 1 records a read, whatever the height.
 #[derive(Clone, Debug)]
 pub struct CanonCoverWindow {
     pub start_end: crate::spend_frontier::Digest4,
     pub start_index: u64,
     pub recs: Vec<(Vec<[u8; 32]>, Vec<crate::spend_frontier::Digest4>)>,
+}
+
+impl CanonCoverWindow {
+    /// ⭐ B4 — the epoch a carrier over this window opens (its records are whole epochs from the chain's start), the one every
+    /// cover leg proven over it states.
+    #[must_use]
+    pub fn open_epoch(&self) -> u64 {
+        (self.start_index + self.recs.len() as u64) / crate::canon_carrier_core::EPOCH as u64
+    }
 }
 
 pub trait DefiHost {
@@ -160,6 +183,11 @@ pub trait DefiHost {
     }
     /// ⭐ A-F114 — the chain end of the wrapper a slot's holder relayed for nullifier `nf` (`None`: none held)
     fn slot_wrapper_end(&self, _nf: [u64; 8]) -> Option<crate::spend_frontier::Digest4> {
+        None
+    }
+    /// ⛔ A-F292 — the wrapper bytes a slot's holder relayed for nullifier `nf`, as held now (`None`: none held): what the
+    /// batch's builder captures at selection and holds again before the publication
+    fn slot_wrapper(&self, _nf: [u64; 8]) -> Option<Vec<u8>> {
         None
     }
     /// ⭐ A-F114 — keep the wrappers the slot builder proved (its covers'), by nullifier, for the slots' publication
@@ -184,21 +212,24 @@ pub trait DefiHost {
     /// `k` leaves this node holds, each with its gathered member book at the batch's epoch anchor (A-F26: every cover
     /// is proven at the same anchor as every real slot, so no partition by anchor tells them apart).
     fn cover_books(&self, k: usize, anchor_ordinal: u64, anchor_root: crate::spend_frontier::Digest4, anchor_frontier: &crate::spend_frontier::PoseidonSpendFrontier) -> Vec<([u8; 32], crate::member_witness::MemberWitnessBook)>;
-    /// whether a slot's member leg holds HERE and its nullifier is unspent (a slot that would sink the batch's slots is left out)
-    fn slot_live(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8]) -> bool;
+    /// whether a slot's member leg holds HERE and its nullifier is unspent (a slot that would sink the batch's slots is left out).
+    /// ⭐ B4: `tag_epoch` is the epoch the slot's own proof binds its tag to; a wrapper of another epoch is refused here, so a
+    /// slot whose two epochs disagree never rides a batch (it would lose the whole part at the fold)
+    fn slot_live(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> bool;
     /// whether a slot can never be carried: its nullifier spent or its leg refused. A leg still pending here only waits, so it is never dropped for that (its holder asks again next batch).
-    fn slot_dead(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8]) -> bool {
-        !self.slot_live(carrier, tuple, leaf_commit, nf)
+    fn slot_dead(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> bool {
+        !self.slot_live(carrier, tuple, leaf_commit, nf, tag_epoch)
     }
     /// a slot's fate in this custodian's intake — the branch, so a drop names its cause; never the slot itself
-    fn slot_fate(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8]) -> SlotFate {
-        if self.slot_dead(carrier, tuple, leaf_commit, nf) {
+    fn slot_fate(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> SlotFate {
+        if self.slot_dead(carrier, tuple, leaf_commit, nf, tag_epoch) {
             SlotFate::Dead
         } else {
             SlotFate::Carried
         }
     }
-    fn publish_slots(&mut self, t: &db::DefiSlotsTx) -> bool;
+    /// pool one part of a batch's slots ([`SlotsPooled`]: taken, refused for a stale or missing wrapper, or refused otherwise)
+    fn publish_slots(&mut self, t: &db::DefiSlotsTx) -> SlotsPooled;
     /// publish the expiry of a batch past its settlement window; `false` when it could not be pooled
     fn publish_expire(&mut self, _t: &db::DefiExpireTx) -> bool {
         false
@@ -253,13 +284,13 @@ impl DefiHost for NodeHost<'_> {
         self.payout.epoch_secret(epoch)
     }
     fn publish_settle(&mut self, t: &DefiSettleTx) -> bool {
-        self.node.publish_defi_settle(t).is_ok()
+        pooled(self.node.publish_defi_settle(t), "a DeFi batch's settlement is refused by this node's pool")
     }
     fn bonded_custody(&self) -> Vec<Vec<u8>> {
         crate::defi_handover::canonical_roster(&self.node.validators().bonded_custodian_eks())
     }
     fn publish_handover(&mut self, t: &crate::defi_handover::DefiHandoverTx) -> bool {
-        self.node.publish_defi_handover(t).is_ok()
+        pooled(self.node.publish_defi_handover(t), "a DeFi pool's custody handover is refused by this node's pool")
     }
     fn drain_intake(&mut self) -> Vec<(bool, Vec<u8>)> {
         self.node.drain_defi_intake(self.pair)
@@ -295,7 +326,8 @@ impl DefiHost for NodeHost<'_> {
         if !crate::canon_chain::canon_live() {
             return None;
         }
-        let span = crate::canon_carrier_core::SPAN;
+        // B1: a carrier's ends fall on EPOCH boundaries (its leaf proves one whole epoch), so the cover window aligns to them
+        let span = crate::canon_carrier_core::EPOCH;
         let oldest = self.node.canon_recent.oldest()?;
         let all = self.node.canon_recent.range(oldest, crate::canon_chain::CANON_RECENT_RECORDS);
         // a record that closes a global span, with a whole span and its predecessor in the window: the named end, or the newest
@@ -311,10 +343,16 @@ impl DefiHost for NodeHost<'_> {
         let closes = |j: usize| (all[j].0 + 1) % span as u64 == 0 && j + 1 >= span && before(j + 1 - span).is_some();
         let j = (0..all.len()).rev().find(|&j| closes(j) && end.is_none_or(|e| all[j].1 == e))?;
         let first = j + 1 - span;
+        // ⛔ DEFI-COVER-WINDOW (lane eco, 2026-12-08): and the open epoch's SETTLED records after that close (index below
+        // `canon_settled_next`, at most EPOCH − 1, so the window never closes a second epoch: one end a batch, A-F26). A real
+        // order's note is made in those records (B1b, the made tail), so a cover drawn from them states the shape real orders state;
+        // a closed epoch that carried no output (a quiet chain, a rig's fixture epoch) no longer leaves the batch with no cover.
+        let settled = self.node.canon_settled_next();
+        let tail = all[j + 1..].iter().take(span - 1).take_while(|(i, ..)| *i < settled);
         Some(CanonCoverWindow {
             start_end: before(first)?,
             start_index: all[first].0,
-            recs: all[first..=j].iter().map(|(_, _, t, l, _)| (t.as_ref().clone(), l.as_ref().clone())).collect(),
+            recs: all[first..=j].iter().chain(tail).map(|(_, _, t, l, _)| (t.as_ref().clone(), l.as_ref().clone())).collect(),
         })
     }
     fn slot_wrapper_end(&self, nf: [u64; 8]) -> Option<crate::spend_frontier::Digest4> {
@@ -323,35 +361,39 @@ impl DefiHost for NodeHost<'_> {
         let ws: Vec<crate::nf_sparse::CanonAbsence> = postcard::from_bytes(held).ok()?;
         ws.first().map(|w| w.end)
     }
+    fn slot_wrapper(&self, nf: [u64; 8]) -> Option<Vec<u8>> {
+        let k = crate::spend_frontier::leaf_to_cm_bytes(nf);
+        self.node.canon_held_wrappers.iter().find(|(x, _)| *x == k).map(|(_, w)| w.clone())
+    }
     fn hold_wrappers(&mut self, ws: Vec<([u8; 32], Vec<u8>)>) {
         for (nf, w) in ws {
             self.node.canon_hold_wrappers(nf, w);
         }
     }
-    fn slot_live(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8]) -> bool {
+    fn slot_live(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> bool {
         // ⭐ A-F114: under the constant chain a slot's leg is its relayed wrapper, judged by the canonical door
         if crate::canon_chain::canon_live() {
             return carrier.is_empty()
                 && tuple.is_empty()
-                && self.node.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &leaf_commit) == crate::canon_chain::CanonSlot::Live;
+                && self.node.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &leaf_commit, tag_epoch) == crate::canon_chain::CanonSlot::Live;
         }
         !self.slot_spent(nf) && self.node.defi_member_leg(carrier, tuple, leaf_commit, nf)
     }
-    fn slot_dead(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8]) -> bool {
+    fn slot_dead(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> bool {
         if crate::canon_chain::canon_live() {
             // a member leg under the constant chain is one encoding too many: it can never be carried
             return !carrier.is_empty()
                 || !tuple.is_empty()
                 || matches!(
-                    self.node.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &leaf_commit),
+                    self.node.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &leaf_commit, tag_epoch),
                     crate::canon_chain::CanonSlot::Spent | crate::canon_chain::CanonSlot::Refused
                 );
         }
         self.slot_spent(nf) || self.node.defi_member_leg_refused(carrier, tuple, leaf_commit, nf)
     }
-    fn slot_fate(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8]) -> SlotFate {
+    fn slot_fate(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> SlotFate {
         if crate::canon_chain::canon_live() {
-            return match self.node.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &leaf_commit) {
+            return match self.node.canon_slot_state(&crate::spend_frontier::leaf_to_cm_bytes(nf), &leaf_commit, tag_epoch) {
                 crate::canon_chain::CanonSlot::Spent => SlotFate::NullifierSpent,
                 crate::canon_chain::CanonSlot::Refused => SlotFate::LegRefused,
                 _ if !carrier.is_empty() || !tuple.is_empty() => SlotFate::LegRefused,
@@ -366,17 +408,105 @@ impl DefiHost for NodeHost<'_> {
             SlotFate::Carried
         }
     }
-    fn publish_slots(&mut self, t: &db::DefiSlotsTx) -> bool {
-        self.node.publish_defi_slots(t).is_ok()
+    fn publish_slots(&mut self, t: &db::DefiSlotsTx) -> SlotsPooled {
+        let r = self.node.publish_defi_slots(t);
+        let stale = matches!(r, Err(crate::mempool::MempoolError::NullifierWitnessRejected));
+        match (pooled(r, "a DeFi batch's slots part is refused by this node's pool"), stale) {
+            (true, _) => SlotsPooled::Taken,
+            (false, true) => SlotsPooled::StaleWrapper,
+            (false, false) => SlotsPooled::Refused,
+        }
     }
     fn publish_expire(&mut self, t: &db::DefiExpireTx) -> bool {
-        self.node.publish_defi_expire(t).is_ok()
+        pooled(self.node.publish_defi_expire(t), "a DeFi batch's expiry is refused by this node's pool")
     }
     fn books(&self) -> Vec<DefiBook> {
         (0..db::PAIRS).map(|p| self.node.peg().defi_book_of(p).cloned().unwrap_or_default()).collect()
     }
     fn publish_epoch(&mut self, t: &db::DefiEarnEpochTx) -> bool {
-        self.node.publish_defi_earn_epoch(t).is_ok()
+        pooled(self.node.publish_defi_earn_epoch(t), "a pool's EarnEpoch is refused by this node's pool")
+    }
+}
+
+/// The pool's answer to one slots part ([`DefiHost::publish_slots`]). `StaleWrapper`: a slot's absence wrapper is missing or no
+/// longer verifies (`MempoolError::NullifierWitnessRejected`, e.g. its spend epoch closed) — the one refusal a rebuild of the
+/// batch's slots with fresh wrappers answers (A-F308, [`DefiLane::keep_slots`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotsPooled {
+    Taken,
+    StaleWrapper,
+    Refused,
+}
+
+/// Pool again every kept part the book has not applied; `(taken, refused for a stale wrapper)`.
+fn pool_missing_parts<H: DefiHost>(host: &mut H, parts: &[db::DefiSlotsTx], book: &DefiBook) -> (usize, usize) {
+    parts.iter().filter(|t| book.slot_parts & (1u8 << (t.part & 7)) == 0).fold((0, 0), |(sent, stale), t| match host.publish_slots(t) {
+        SlotsPooled::Taken => (sent + 1, stale),
+        SlotsPooled::StaleWrapper => (sent, stale + 1),
+        SlotsPooled::Refused => (sent, stale),
+    })
+}
+
+/// ⛔ S-REASON-DROPPED (A-F148; A-F306, lane speed5-tests, 2026-12-10) — THE ONE WAY THE LANE HANDS ITS OWN OBJECT TO ITS POOL:
+/// `true` when pooled; a refusal says the pool's cause once per cause at `door` (`MempoolError::cause`, a fixed line: no slot,
+/// share, order or amount). MEASURED why: netsim ui-live-coin-swaps 17b67116c, pair 0's batch 3 stood slotted with its custody run
+/// finished from sim 420 s to the run's end at 2,160 s and "settlement out false", and nothing said why: the settlement, expiry,
+/// handover and EarnEpoch publishes each reduced the pool's reason to a boolean (only the slots publish said it).
+fn pooled<T>(r: Result<T, crate::mempool::MempoolError>, door: &'static str) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(e) => {
+            crate::refusal_said::once(door, e.cause());
+            false
+        }
+    }
+}
+
+/// ⭐ A-F303 — a batch's slot parts as this custodian pooled them: the batch, the fold step they were pooled at, the parts byte
+/// for byte and the wrappers their publication held. One batch's parts at most (≤ `SLOT_PARTS`), dropped when the batch moves.
+struct SlotsOut {
+    batch: u64,
+    at: u64,
+    parts: Vec<db::DefiSlotsTx>,
+    ws: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// ⭐ A-F303 — how many fold steps a batch's pooled slots may stay off the chain before they are pooled again (the settlement's
+/// and the expiry's interval: one constant for every rebroadcast of the lane).
+pub const SLOTS_RESEND_STEPS: u64 = EXPIRE_RESEND_STEPS;
+
+/// ⭐ A-F303 — whether slots pooled for `batch` at fold step `at` are due to go again: the book is still on that batch, its slots
+/// have not all applied, and `SLOTS_RESEND_STEPS` have passed since they were last pooled. Pure.
+#[must_use]
+pub fn slots_resend_due(batch: u64, at: u64, book: &DefiBook, score: u64) -> bool {
+    batch == book.batch && !book.slotted && score >= at.saturating_add(SLOTS_RESEND_STEPS)
+}
+
+/// ⭐ A PAIR'S LANE STANDING — what decides whether this custodian works the open batch, every field public or node-local:
+/// the book's batch, whether its slots applied (and which parts), whether this custodian's shares are the book's, whether it
+/// sent the batch's slots, whether a run stands and whether its settlement is out. Said once per change (`say_standing`), so a
+/// pair that stops says where (MEASURED netsim `ui-live-coin-swaps` c8d43db05: pair 0 stopped at batch 3 after a fold reorg and
+/// no line said which of three silent sit-outs held it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneStanding {
+    batch: u64,
+    slotted: bool,
+    slot_parts: u8,
+    shares_are_the_books: bool,
+    slots_sent: bool,
+    run: bool,
+    published: bool,
+}
+
+impl LaneStanding {
+    fn line(&self, pair: u8) -> String {
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a public batch number, the book's public slot bits and this node's own lane flags; no
+        // order, amount, share or key
+        format!(
+            "[defi-lane] pair {pair} standing: batch {} · slots applied {} (parts {:#06b}) · this custodian's shares are the book's {} · \
+             slots sent {} · run {} · settlement out {}",
+            self.batch, self.slotted, self.slot_parts, self.shares_are_the_books, self.slots_sent, self.run, self.published
+        )
     }
 }
 
@@ -461,12 +591,69 @@ struct CustodyFile {
     queued: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
     /// the state its run for a batch left, pending the chain's settlement
     next: Option<(u64, CustodianState)>,
+    /// ⭐ A-F296 — `me` as it stood before its last adoption (undo data, as Bitcoin Core's rev files keep a block's undo): a fold
+    /// reorg that takes the adopted settlement back off the chain moves the book back to the state this one commits to
+    #[serde(default)]
+    prev: Option<CustodianState>,
     /// ⭐ spec §18.11 — as a NEW custodian of an open handover: the sub-shares it captured (old custodian index, its state), and
     /// the pool state its acceptance commits to, pending the switch
     #[serde(default)]
     handover_subs: Vec<(u32, dcu::SubShare)>,
     #[serde(default)]
     handover_next: Option<CustodianState>,
+}
+
+impl CustodyFile {
+    /// ⭐ A-F296 — THE ONE DECIDER OF WHICH POOL SHARES A CUSTODIAN RUNS WITH: the chain's book is the source of truth and this file
+    /// its cache, so of the states the file holds — `me`, `prev` (before its last adoption) and `next` (its pending run's) — the one
+    /// the book commits to (`is_the_books`) becomes `me`, and the `me` it replaces becomes `prev`. A settlement folding moves the
+    /// book to `next`; a fold reorg that takes it back off the chain moves the book back to `prev`; the same settlement re-folding
+    /// moves it forward again — each is followed, in either direction. `false` when none is the book's: the custodian then holds
+    /// nothing the book names and its audit is refused, on this pool only (fail closed). Pure: pinned directly.
+    /// ⛔ A-F313 (lane speed5-tests, 2026-12-10) — REBUILT, not given a third branch: a fold reorg can take a pool back MORE than one
+    /// settlement (MEASURED netsim ui-live-coin-swaps 362719af7: pair 0's book went from batch 6 back to batch 4, and aab896f5c: both
+    /// pairs stood at batch 4 with "shares are the book's false" to the run's end, the hour's close never settled, no Earn raise).
+    /// With one undo state the custodian held nothing the book named and sat out every batch after, for good. Now every state
+    /// `me` gives up is kept in `undo` (Bitcoin Core keeps a block's undo data for every block a reorg can reach), newest last,
+    /// at most [`UNDO_KEEP`]: as deep as a fold reorg can reach in settlements. The book's state is found among `me`, `prev`, the
+    /// undo ring (newest first) and `next`, and adopted; the `me` it replaces becomes `prev` and joins the ring.
+    /// AFTER A YEAR of reorgs: one state, one undo state, one pending state and at most [`UNDO_KEEP`] undo states, never more.
+    fn follow_book(&mut self, undo: &mut Vec<CustodianState>, book: &DefiBook, i: usize) -> bool {
+        let the_books = |s: &CustodianState| s.is_the_books(book, i);
+        if self.me.as_ref().is_some_and(the_books) {
+            return true;
+        }
+        let found = if self.prev.as_ref().is_some_and(the_books) {
+            self.prev.take()
+        } else if let Some(k) = undo.iter().rposition(the_books) {
+            Some(undo.remove(k))
+        } else if self.next.as_ref().is_some_and(|(_, n)| the_books(n)) {
+            self.next.take().map(|(_, n)| n)
+        } else {
+            return false;
+        };
+        let Some(state) = found else { return false };
+        self.adopt(undo, state);
+        true
+    }
+
+    /// ⭐ A-F314 — THE ONE WRITE OF THE POOL SHARES A CUSTODIAN RUNS WITH (S-ONE-DECIDER "defi: the pool shares a custodian runs
+    /// with"): `state` becomes `me`, and the `me` it replaces becomes `prev` and the newest of the undo ring (at most
+    /// [`UNDO_KEEP`]), so a reorg can always give it back (`follow_book`). Every writer goes through here: a book-named state
+    /// (`follow_book`), the launch capture (`absorb`) and a custody handover's adoption (`handover_tick`). MEASURED why: the
+    /// handover adoption wrote `me` directly and kept no undo, so a reorg back across a handover left the custodian holding no
+    /// state the book names (the A-F313 stall, by a second writer).
+    fn adopt(&mut self, undo: &mut Vec<CustodianState>, state: CustodianState) {
+        undo.retain(|s| *s != state);
+        if let Some(old) = self.me.replace(state) {
+            undo.retain(|s| *s != old);
+            undo.push(old.clone());
+            if undo.len() > UNDO_KEEP {
+                undo.remove(0);
+            }
+            self.prev = Some(old);
+        }
+    }
 }
 
 /// A custodian's links for one run: the engine's sends leave through `out` (the lane encrypts and gossips them); each peer's
@@ -561,6 +748,9 @@ struct Run {
     eparts: BTreeMap<u32, db::EpochPart>,
     eagreed: Option<(u64, Vec<[u64; 4]>)>,
     published: bool,
+    /// ⭐ A-F300 — the door's verdict on this run's settlement, judged once before it is first published (`None` = not yet):
+    /// `Some(false)` is never published (the batch expires and refunds), as `defi_custody::run_batch` refuses it
+    door: Option<bool>,
     /// the settlement's non-closing chunks are out (spec §18.11); the closing one follows once the book holds them
     chunks_out: bool,
     /// the engine's stop: raised when this run is dropped (`Drop`), ending any wait it is in
@@ -676,6 +866,19 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// The lane's off-lock worker: `f` on its own thread, carrying THIS thread's simulator arm (`usdm_agg::tree_ssa::arm_sim_double`,
+/// the documented hand-off "a thread that spawns a worker reads this and arms the worker with it"). Outside a `sim-double` test build
+/// both calls do nothing, so a node spawns exactly as `std::thread::spawn` did. MEASURED why (netsim `ui-live-btc-exit`, 2a96ee493,
+/// 12-09): `slots_due`'s worker proved every cover leg's spend wrapper for real (`canon_cover_leg` → `CanonCarrier::spend_note` →
+/// `absence_u::prove_spend` → `ssa_door::prove_at`) on a simulated node whose step thread was armed; most of the test's sampled wall.
+fn spawn_worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    let armed = usdm_agg::tree_ssa::sim_double_armed();
+    std::thread::spawn(move || {
+        usdm_agg::tree_ssa::arm_sim_double(armed);
+        f()
+    })
+}
+
 impl Drop for Run {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -708,6 +911,11 @@ pub struct DefiLane {
     pub wrapper_relay: Vec<Vec<u8>>,
     path: Option<std::path::PathBuf>,
     file: CustodyFile,
+    /// ⛔ A-F313: the pool states this custodian gave up, newest last, at most [`UNDO_KEEP`] (`CustodyFile::follow_book`). Kept in
+    /// a SIBLING file beside the custody file ([`undo_path`]), so the custody file's one encoding is unchanged and an older build
+    /// reads its file as before; a lost undo file costs only reorgs deeper than one adoption, the custody file's `prev` remains.
+    /// CACHE-ONLY: the chain's book commitments decide which state is used (`is_the_books`); this ring only holds candidates.
+    undo: Vec<CustodianState>,
     /// this custodian's custody KEM pair (the key the book's roster names) and its index there
     kem: Option<(Vec<u8>, Vec<u8>)>,
     me_index: Option<u32>,
@@ -732,14 +940,30 @@ pub struct DefiLane {
     pending_claims: Vec<db::DefiClaimTx>,
     /// the batch whose slots this custodian published
     slots_sent: Option<u64>,
+    /// ⭐ A-F303 — the open batch's slot parts exactly as this custodian pooled them, with their wrappers and the fold step it
+    /// pooled them at ([`DefiLane::keep_slots`]); `None` once the batch moves on. CACHE-ONLY: the chain's book decides.
+    slots_out: Option<SlotsOut>,
     /// the batch whose slots are being built off the tick thread (covers' proofs and legs), and where they arrive
     slot_job: Option<(u64, std::sync::mpsc::Receiver<Option<(Vec<db::DefiSlotsTx>, Vec<([u8; 32], Vec<u8>)>)>>)>,
     /// the batch whose expiry this node last pooled, and the fold step it did so at
     expire_sent: Option<(u64, u64)>,
+    /// ⭐ A-F299 — the book the current batch run was begun over ([`DefiBook::run_inputs`]); the run is dropped when the book's
+    /// differs (a re-fold moved what its audit reads). CACHE-ONLY: the chain's book decides; `None` while no batch run stands.
+    run_inputs: Option<[u8; 32]>,
+    /// ⭐ A-F299 — the batch whose settlement this custodian last published, and the fold step it did so at
+    settle_sent: Option<(u64, u64)>,
+    /// the lane's standing as last said ([`LaneStanding`]): a line is written only when it changes, so a pair that stops moving
+    /// says where it stopped once (CACHE-ONLY: a log's memory, decides nothing)
+    said: Option<LaneStanding>,
     /// ⭐ Earn step 3 — this custodian's shares of EVERY pair's closed window `(lines, salt)` (pair order), handed in by the
     /// runtime before each tick from each pair's lane ([`DefiLane::close_lines`]): what pair 0's lane runs an EarnEpoch over.
     /// CACHE-ONLY: a copy of this custodian's own files' state, refreshed every tick; the book's close commitments decide.
     epoch_lines: Vec<Option<([Word; ba::CLOSE_LINES], [Fa4; 4])>>,
+    /// ⛔ A-F316 — an EarnEpoch run that STOPPED (its engine answered an error): `pump` raises it, `epoch_tick` drops the run and
+    /// begins the raise again from `epoch_retry_at` (a fold step). Before, the stopped run stayed with `epoch == due`, and the
+    /// raise number never changes until the raise lands, so no run ever began again: a wait with no end (S-WAIT).
+    epoch_run_stopped: bool,
+    epoch_retry_at: u64,
 }
 
 /// ⭐ THE BATCH'S SLOTS from its real orders and claims (oldest first) and covers to exactly `SLOTS` each, every cover's leg
@@ -748,27 +972,58 @@ pub struct DefiLane {
 /// the window span's first record (`i` picks which), the production carrier over the span, the wrapper for the cover's
 /// own `(nf, lc = P(P(leaf, nf), blind))` (the claim and order proofs' own cross-bind spelling). Returns the leg the cover
 /// proof takes (no member carrier, no tuple) and `(nf bytes, lc, held wrapper bytes)`.
-fn canon_cover_leg(w: &CanonCoverWindow, i: usize, nf: [u64; 8], blind: [u64; 8]) -> Option<(dcu::CoverLeg, ([u8; 32], crate::spend_frontier::Digest4, Vec<u8>))> {
-    let made = w.recs.first()?;
-    let leaf = *made.1.get(i % made.1.len().max(1))?;
+/// ⛔ A-F255: `word` is the cover's KEY WORD — its carrier entry is laid at it and its tag published under it: a cover order's
+/// drawn lane's word (`defi_custody::cover_order`, distributed as a real note's), a cover claim's 0 (every claim's word).
+/// ⛔ COVER-ANY-OUTPUT (2026-12-07): the leaf is the `i`-th output of the WHOLE window (`defi_custody::cover_leaf_of`), never of
+/// its first record alone: a window whose first record carried no output made no cover, so no batch was ever published. Each
+/// exit says why once (`defi_custody::COVER_UNMADE`). The wrapper states its own cross-bind `lc` (`CanonAbsence::lc`), as a
+/// wallet's does (SAT-PRIV step 4), so the slot door can tell a wrapper of another send of a slot from a refused one.
+/// `pub` as its siblings `build_cover_share` and `build_slots` are: the A-F263 pin that calls it compiles in `usdmd-node`, the crate
+/// above this one (the crate split), where a `pub(crate)` item is out of reach.
+pub fn canon_cover_leg(w: &CanonCoverWindow, i: usize, nf: [u64; 8], blind: [u64; 8], word: u64) -> Option<(dcu::CoverLeg, ([u8; 32], crate::spend_frontier::Digest4, Vec<u8>))> {
+    let say = |why: &'static str| {
+        crate::refusal_said::once(dcu::COVER_UNMADE, why);
+    };
+    let Some(leaf) = dcu::cover_leaf_of(&w.recs, i) else {
+        say("the cover window carries no output to make a cover's note at");
+        return None;
+    };
     let nf_b = crate::spend_frontier::leaf_to_cm_bytes(nf);
     let c = usdm_decider::poseidon2_compress::compress;
     let lc = c(&c(&leaf, &nf), &blind);
     let mut car = crate::canon_carrier_core::CanonCarrier::starting_at(crate::canon_chain::to_lanes(&w.start_end), w.start_index);
-    car.pending = vec![(crate::canon_chain::tag_lanes(&nf_b), crate::canon_chain::to_lanes(&leaf))];
+    let entry = (crate::canon_chain::tag_lanes(&nf_b), crate::canon_chain::to_lanes(&leaf), <Fa4 as p3_field::PrimeCharacteristicRing>::from_u64(word));
+    car.pending = vec![entry];
     for (k, (tags, leaves)) in w.recs.iter().enumerate() {
         let idx = w.start_index + k as u64;
-        car.absorb(idx, &crate::canon_chain::record(tags, leaves, idx)).ok()?;
+        if car.absorb(idx, &crate::canon_chain::record(tags, leaves, idx)).is_err() {
+            say("the cover's carrier refused a record of its window");
+            return None;
+        }
     }
-    let (proof, end) = car.spend(0, crate::canon_chain::to_lanes(&nf), crate::canon_chain::to_lanes(&blind)).ok()?;
-    let held = postcard::to_allocvec(&vec![crate::nf_sparse::CanonAbsence { proof, end: crate::canon_chain::of_lanes(&end) }]).ok()?;
-    Some(((leaf, Vec::new(), Vec::new(), lc), (nf_b, lc, held)))
+    // ⛔ DEFI-COVER-WINDOW: spent as a real slot is (`CanonCarrier::spend_note`): held when its leaf is in the closed epoch, the made
+    // tail when it is in the open records after it; `spend(0, …)` took only the first
+    let Ok((proof, end, now, r, epoch)) = car.spend_note(entry, crate::canon_chain::to_lanes(&blind), &crate::canon_carrier_core::WindowAnchor::default()) else {
+        say("the cover's absence wrapper did not prove over its window");
+        return None;
+    };
+    let ol = crate::canon_chain::of_lanes;
+    let Ok(held) = postcard::to_allocvec(&vec![crate::nf_sparse::CanonAbsence { proof, end: ol(&end), now: ol(&now), r: ol(&r), epoch, window_of: [0; 32], lc }]) else {
+        say("the cover's wrapper did not encode");
+        return None;
+    };
+    // ⭐ B4: the slot's tag is the cover note's epoch tag (its nullifier is the carrier's private entry)
+    let mut t0 = usdm_decider::whir_rec_block::epoch_tag(&nf, epoch);
+    t0[0] = word; // ⛔ A-F255: the word its entry was laid at (the wrapper door reads it, `canon_chain::tag_bucket`)
+    let tag = crate::spend_frontier::leaf_to_cm_bytes(t0);
+    let _ = nf_b;
+    Some(((leaf, Vec::new(), Vec::new(), lc), (tag, lc, held)))
 }
 
 /// ⭐ A-F114 — A COMMITTEE MEMBER'S SHARE OF A BATCH'S COVERS (audit 23:30): `k` covers (claims first, then orders) proven to
 /// the window span `w` under this member's own `key`, with their wrappers. Submitted to the batch's intake as ordinary slots
 /// (a cover is told from a real slot by nothing), so the builder proves only what the shares leave.
-pub(crate) fn build_cover_share(
+pub fn build_cover_share(
     book: &DefiBook,
     epoch: u64,
     pk: &crate::epoch_key::EpochPublicKey,
@@ -778,10 +1033,10 @@ pub(crate) fn build_cover_share(
 ) -> Option<(Vec<db::DefiClaimTx>, Vec<db::DefiOrderTx>, Vec<([u8; 32], crate::spend_frontier::Digest4, Vec<u8>)>)> {
     let next = std::cell::Cell::new(0usize);
     let out: std::cell::RefCell<Vec<([u8; 32], crate::spend_frontier::Digest4, Vec<u8>)>> = std::cell::RefCell::new(Vec::new());
-    let leg_for = |nf: [u64; 8], blind: [u64; 8]| -> Option<dcu::CoverLeg> {
+    let leg_for = |nf: [u64; 8], blind: [u64; 8], word: u64| -> Option<dcu::CoverLeg> {
         let i = next.get();
         next.set(i + 1);
-        let (leg, held) = canon_cover_leg(w, i, nf, blind)?;
+        let (leg, held) = canon_cover_leg(w, i, nf, blind, word)?;
         out.borrow_mut().push(held);
         Some(leg)
     };
@@ -789,9 +1044,9 @@ pub(crate) fn build_cover_share(
     for j in 0..k {
         let kk = *blake3::Hasher::new_keyed(key).update(b"share").update(&(j as u64).to_le_bytes()).finalize().as_bytes();
         if j < k.div_ceil(2) {
-            claims.push(dcu::cover_claim(book.pair, &leg_for, &kk)?);
+            claims.push(dcu::cover_claim(book.pair, &leg_for, &kk, w.open_epoch())?);
         } else {
-            orders.push(dcu::cover_order(book, epoch, pk, &leg_for, &kk)?);
+            orders.push(dcu::cover_order(book, epoch, pk, &leg_for, &kk, w.open_epoch())?);
         }
     }
     Some((claims, orders, out.into_inner()))
@@ -799,7 +1054,7 @@ pub(crate) fn build_cover_share(
 
 type CoverShare = (Vec<db::DefiClaimTx>, Vec<db::DefiOrderTx>, Vec<([u8; 32], crate::spend_frontier::Digest4, Vec<u8>)>);
 
-pub(crate) fn build_slots(
+pub fn build_slots(
     book: &DefiBook,
     epoch: u64,
     pk: &crate::epoch_key::EpochPublicKey,
@@ -811,7 +1066,8 @@ pub(crate) fn build_slots(
 ) -> Option<(Vec<db::DefiSlotsTx>, Vec<([u8; 32], Vec<u8>)>)> {
     let next = std::cell::Cell::new(0usize);
     let wrappers: std::cell::RefCell<Vec<([u8; 32], Vec<u8>)>> = std::cell::RefCell::new(Vec::new());
-    let leg_for = |nf: [u64; 8], blind: [u64; 8]| -> Option<dcu::CoverLeg> {
+    // ⛔ A-F255: `word` lays a canon cover's entry (a member leg names no word)
+    let leg_for = |nf: [u64; 8], blind: [u64; 8], word: u64| -> Option<dcu::CoverLeg> {
         let i = next.get();
         next.set(i + 1);
         // ⭐ A-F114 — UNDER THE CONSTANT CHAIN A COVER'S LEG IS ITS OWN WRAPPER, never a member leg: its leaf an output of
@@ -822,7 +1078,7 @@ pub(crate) fn build_slots(
         // gives no batch (the batch waits).
         // (decided by the window the tick thread passed, never this thread's switch: a test turns the switch on per thread)
         if let Some(w) = canon {
-            let (leg, (nf_b, _, held)) = canon_cover_leg(w, i, nf, blind)?;
+            let (leg, (nf_b, _, held)) = canon_cover_leg(w, i, nf, blind, word)?;
             wrappers.borrow_mut().push((nf_b, held));
             return Some(leg);
         }
@@ -834,11 +1090,11 @@ pub(crate) fn build_slots(
     };
     while orders.len() < db::SLOTS {
         let k = *blake3::Hasher::new_keyed(key).update(b"order").update(&(orders.len() as u64).to_le_bytes()).finalize().as_bytes();
-        orders.push(dcu::cover_order(book, epoch, pk, &leg_for, &k)?);
+        orders.push(dcu::cover_order(book, epoch, pk, &leg_for, &k, canon.map_or(0, CanonCoverWindow::open_epoch))?);
     }
     while claims.len() < db::SLOTS {
         let k = *blake3::Hasher::new_keyed(key).update(b"claim").update(&(claims.len() as u64).to_le_bytes()).finalize().as_bytes();
-        claims.push(dcu::cover_claim(book.pair, &leg_for, &k)?);
+        claims.push(dcu::cover_claim(book.pair, &leg_for, &k, canon.map_or(0, CanonCoverWindow::open_epoch))?);
     }
     let mut perm = blake3::Hasher::new_keyed(key).update(b"perm").finalize_xof();
     let mut shuffle = |len: usize| -> Vec<usize> {
@@ -852,14 +1108,121 @@ pub(crate) fn build_slots(
     };
     let po = shuffle(orders.len());
     let pc = shuffle(claims.len());
-    let parts = db::DefiSlotsTx::parts(book.pair, book.batch, po.into_iter().map(|i| orders[i].clone()).collect(), pc.into_iter().map(|i| claims[i].clone()).collect())?;
+    let Some(parts) = db::DefiSlotsTx::parts(book.pair, book.batch, po.into_iter().map(|i| orders[i].clone()).collect(), pc.into_iter().map(|i| claims[i].clone()).collect()) else {
+        crate::refusal_said::once(dcu::COVER_UNMADE, "the batch's slots did not split into its parts");
+        return None;
+    };
     Some((parts, wrappers.into_inner()))
+}
+
+/// A batch's slots as its build thread answers them: the parts, and every wrapper the publication must find held.
+type SlotBuild = Option<(Vec<db::DefiSlotsTx>, Vec<([u8; 32], Vec<u8>)>)>;
+
+/// ⭐ START A BATCH'S SLOT BUILD off the tick thread (covers take ≈ 1–2 s each, ~9 s each under the constant chain: a span and a
+/// wrapper), so the node keeps producing meanwhile; the receiver answers [`build_slots`]'s parts and wrappers.
+/// ⛔ A-F292 — THE BATCH CARRIES ITS CHOSEN SLOTS' WRAPPERS FROM THE MOMENT IT CHOSE THEM. A slot is chosen live on the wrapper its
+/// holder relayed (`slot_live`), but that wrapper sits in the node's held store (`Node::canon_held_wrappers`, a FIFO of
+/// `CANON_HELD_MAX` shared with every relayed spend), and the store moves on while the covers are proven; the publication then
+/// found no wrapper for a chosen slot (`publish_defi_slots`: `NullifierWitnessRejected`). MEASURED (netsim `ui-live-coin-swaps`,
+/// a569f794f, 2026-12-09): every part of every batch was refused so from the first batch on, and no order was ever batched. So
+/// each chosen slot's wrapper is captured here and answered with the covers', and the tick holds them all again just before the
+/// publication (`hold_wrappers`): the pair published is the pair chosen, a witness captured at the instant it was read (AGENTS.md
+/// §6). After a year of reorgs and restarts nothing accumulates: the capture lives for one build. SCALE: at most `2 × SLOTS`
+/// wrappers a batch, a constant. AI resistance (a): a held wrapper is still judged by the pool's door and the fold.
+#[allow(clippy::too_many_arguments)]
+fn start_slot_build<H: DefiHost>(
+    host: &H,
+    book: &DefiBook,
+    epoch: u64,
+    pk: crate::epoch_key::EpochPublicKey,
+    orders: Vec<db::DefiOrderTx>,
+    claims: Vec<db::DefiClaimTx>,
+    books: Vec<([u8; 32], crate::member_witness::MemberWitnessBook)>,
+    key: [u8; 32],
+    canon: Option<CanonCoverWindow>,
+) -> std::sync::mpsc::Receiver<SlotBuild> {
+    let chosen: Vec<([u8; 32], Vec<u8>)> = orders
+        .iter()
+        .map(|o| o.nullifier)
+        .chain(claims.iter().map(|c| c.nullifier))
+        .filter_map(|nf| host.slot_wrapper(nf).map(|w| (crate::spend_frontier::leaf_to_cm_bytes(nf), w)))
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let book = book.clone();
+    let real: Vec<[u64; 8]> = orders.iter().map(|o| o.nullifier).chain(claims.iter().map(|c| c.nullifier)).collect();
+    spawn_worker(move || {
+        let built = build_slots(&book, epoch, &pk, orders, claims, &books, &key, canon.as_ref()).map(|(parts, mut ws)| {
+            ws.extend(chosen);
+            say_unwrapped_slots(&parts, &ws, &real);
+            (parts, ws)
+        });
+        // the tick may have dropped the receiver for another batch: nothing is owed then
+        tx.send(built).ok();
+    });
+    rx
+}
+
+/// ⛔ S-REASON-DROPPED (lane speed5-tests, 2026-12-09) — A BUILT SLOT WITH NO WRAPPER IN ITS BUILD'S SET says which kind once
+/// (fixed text: an order or a claim, a real slot or a cover; never a tag): the publication refuses such a batch
+/// (`Node::publish_defi_slots`), so the build that made it is the one to name. Returns how many slots lack one.
+fn say_unwrapped_slots(parts: &[db::DefiSlotsTx], ws: &[([u8; 32], Vec<u8>)], real: &[[u64; 8]]) -> usize {
+    let mut missing = 0;
+    for t in parts {
+        let slots = t.orders.iter().map(|o| (o.nullifier, true)).chain(t.claims.iter().map(|c| (c.nullifier, false)));
+        for (nf, is_order) in slots {
+            let k = crate::spend_frontier::leaf_to_cm_bytes(nf);
+            if ws.iter().any(|(x, _)| *x == k) {
+                continue;
+            }
+            missing += 1;
+            crate::refusal_said::once(
+                "a batch's slot build leaves a slot without its wrapper",
+                match (is_order, real.contains(&nf)) {
+                    (true, true) => "a real order's wrapper was not captured at selection",
+                    (true, false) => "a cover order's wrapper is keyed apart from its published tag",
+                    (false, true) => "a real claim's wrapper was not captured at selection",
+                    (false, false) => "a cover claim's wrapper is keyed apart from its published tag",
+                },
+            );
+        }
+    }
+    missing
 }
 
 /// How many fold steps past a batch's close every custodian (not only its publisher) publishes the slots.
 pub const SLOTS_FALLBACK_STEPS: u64 = 6;
+// ⛔ A-F243: a launch batch no slots reached may expire only after every custodian had its window to publish them
+const _: () = assert!(db::LAUNCH_UNSLOTTED_STEPS > SLOTS_FALLBACK_STEPS, "a launch batch must outlast the fallback publisher's window");
 /// Fold steps before a node pools an unlanded expiry again.
 pub const EXPIRE_RESEND_STEPS: u64 = 8;
+/// ⭐ A-F299 — fold steps before a custodian pools its unlanded settlement again (the expiry's own interval).
+pub const SETTLE_RESEND_STEPS: u64 = EXPIRE_RESEND_STEPS;
+
+/// ⭐ A-F299 (lane speed5-tests, 2026-12-10) — IS A CUSTODY RUN STALE? It is when the book has moved to another batch, or when
+/// the book of the same batch is no longer the one the run was begun over (`DefiBook::run_inputs`). BORROWED: a miner's block
+/// template is rebuilt when the tip it was built on changes (Bitcoin Core `getblocktemplate`), never published over the old one.
+/// MEASURED (netsim `ui-live-coin-swaps`, 55881c2e2, 2026-12-10): fold reorgs re-folded the BTC pool's book under runs of
+/// batches 6 and 9 (one re-fold left batch 6 with no slots applied); the runs, kept by batch number alone, published audits of
+/// the old book, every node refused them ("a custodian's audit does not verify"), and the pool held until its expiry while the
+/// person's SAT never came. The run begun again over the new book is the run every node's door judges.
+#[must_use]
+pub fn run_stale(run_batch: u64, run_inputs: Option<[u8; 32]>, book: &DefiBook) -> bool {
+    run_batch != book.batch || run_inputs != Some(book.run_inputs())
+}
+
+/// ⭐ A-F299 — IS A PUBLISHED SETTLEMENT DUE AGAIN at fold step `score`? When the book still stands at the batch it settles
+/// `SETTLE_RESEND_STEPS` after it was pooled: a settlement refused at its fold (a reorg ordered it before its slots) or lost from
+/// every pool never lands by waiting. BORROWED: a wallet rebroadcasts its unconfirmed transaction (Bitcoin Core
+/// `ResendWalletTransactions`); the expiry beside it does the same (`EXPIRE_RESEND_STEPS`). A copy still pooled is refused as
+/// known by the pool, so the rule costs one lookup an interval. AI RESISTANT: (a) — every copy meets the same door.
+#[must_use]
+pub fn settle_resend_due(sent: Option<(u64, u64)>, batch: u64, score: u64) -> bool {
+    sent.is_some_and(|(b, at)| b == batch && score >= at.saturating_add(SETTLE_RESEND_STEPS))
+}
+/// ⛔ A-F243 (lane eco, 2026-12-07): the door name under which the slot publisher says, ONCE a process per cause, why it sits a
+/// batch out (`refusal_said::once`, fixed text only). MEASURED why: a SAT/BTC pool sat on its batch for 31 minutes on real nodes
+/// (lap12_b) with not one `[defi-lane]` line on any node, because every wait of `slots_due` returned in silence.
+const SITS_OUT: &str = "the pool's slot publisher sits a batch out";
 
 /// The most wallet slots a node holds for its custody lane before refusing more (a few batches' worth).
 pub const DEFI_INTAKE_MAX: usize = 4 * db::SLOTS;
@@ -940,10 +1303,21 @@ impl DefiLane {
             },
             _ => CustodyFile::default(),
         };
+        // ⛔ A-F313: the undo ring from its sibling file (an unreadable or absent one is an empty ring: the `prev` stays)
+        let undo = path
+            .as_ref()
+            .and_then(|p| crate::keystore::read_key_file(&undo_path(p)).ok())
+            .and_then(|b| crate::chain_object::decode_exact::<Vec<CustodianState>>(&b))
+            .map(|mut u| {
+                u.truncate(UNDO_KEEP);
+                u
+            })
+            .unwrap_or_default();
         DefiLane {
             pair: 0,
             path,
             file,
+            undo,
             kem,
             me_index: None,
             run: None,
@@ -957,12 +1331,18 @@ impl DefiLane {
             pending_orders: Vec::new(),
             pending_claims: Vec::new(),
             slots_sent: None,
+            slots_out: None,
             slot_job: None,
             share_job: None,
             share_sent: None,
             wrapper_relay: Vec::new(),
             expire_sent: None,
+            run_inputs: None,
+            settle_sent: None,
+            said: None,
             epoch_lines: Vec::new(),
+            epoch_run_stopped: false,
+            epoch_retry_at: 0,
         }
     }
     /// ⭐ Earn step 3 — this custodian's shares of its pair's closed window and their salt (`None` until it holds state).
@@ -993,7 +1373,7 @@ impl DefiLane {
     }
     /// Test builds: a lane holding `me` already (a launch's captured state).
     #[cfg(test)]
-    pub(crate) fn with_state(kem: (Vec<u8>, Vec<u8>), me: CustodianState) -> Self {
+    pub fn with_state(kem: (Vec<u8>, Vec<u8>), me: CustodianState) -> Self {
         let mut l = Self::new(None, Some(kem));
         l.file.me = Some(me);
         l
@@ -1008,6 +1388,15 @@ impl DefiLane {
             }
             Err(e) => eprintln!("[defi-lane] ⛔ the custodian's file did not encode: {e}"),
         }
+        // ⛔ A-F313: and its undo ring, in its sibling file (written with the same key-file protection: it holds pool shares)
+        match postcard::to_allocvec(&self.undo) {
+            Ok(bytes) => {
+                if let Err(e) = crate::keystore::write_key_file(&undo_path(p), &bytes) {
+                    eprintln!("[defi-lane] ⛔ the custodian's undo file did not persist: {e}");
+                }
+            }
+            Err(e) => eprintln!("[defi-lane] ⛔ the custodian's undo file did not encode: {e}"),
+        }
     }
 
     /// ⭐ THE HANDOVER ROLE (spec §18.11), every tick before the batch's: open a handover when the bonded custody set differs
@@ -1019,7 +1408,9 @@ impl DefiLane {
         // adopt: the chain switched to a roster holding this custodian's acceptance
         if let (Some(i), Some(next)) = (me_old, self.file.handover_next.as_ref()) {
             if book.handover.is_none() && next.is_the_books(book, i) {
-                self.file.me = self.file.handover_next.take();
+                if let Some(next) = self.file.handover_next.take() {
+                    self.file.adopt(&mut self.undo, next);
+                }
                 self.file.handover_subs.clear();
                 self.save();
             }
@@ -1099,19 +1490,32 @@ impl DefiLane {
             gossip.push(m);
         }
         if book.frozen() {
+            // ⛔ A-F243: every wait of the slot publisher says once why it sits a batch out (fixed text: no order, amount or owner)
+            crate::refusal_said::once(SITS_OUT, "the pool is frozen for a custody handover");
             return gossip;
         }
         if let Some((parts, ws)) = self.slots_due(host, &book) {
             // A-F114: the covers' wrappers are held first, so the slots' publication finds every slot's (`publish_defi_slots`)
-            host.hold_wrappers(ws);
+            host.hold_wrappers(ws.clone());
             // every part, each its own transaction (spec §18.12); the batch is this custodian's once all of them pooled
-            if parts.iter().fold(true, |ok, t| host.publish_slots(t) && ok) {
+            if parts.iter().fold(true, |ok, t| host.publish_slots(t) == SlotsPooled::Taken && ok) {
                 self.slots_sent = Some(book.batch);
+                self.slots_out = Some(SlotsOut { batch: book.batch, at: host.score(), parts, ws });
+            } else {
+                crate::refusal_said::once(SITS_OUT, "a slots part was not taken by this node's pool (published again next tick)");
             }
         }
+        self.keep_slots(host, &book);
         let ek = self.kem.as_ref().map(|k| k.0.clone());
+        let have_kem = ek.is_some();
         self.me_index = ek.and_then(|ek| book.eks.iter().position(|k| *k == ek)).and_then(|i| u32::try_from(i).ok()).filter(|_| book.is_open());
         let Some(me) = self.me_index else {
+            if book.is_open() {
+                crate::refusal_said::once(
+                    SITS_OUT,
+                    if have_kem { "this node's custody key is not among the book's custodians" } else { "this node holds no custody key" },
+                );
+            }
             return gossip;
         };
         if crate::canon_chain::canon_live() {
@@ -1119,18 +1523,13 @@ impl DefiLane {
         }
         self.absorb(events, &book, me);
         let mut out = gossip;
+        self.say_standing(&book, me);
         let Some(state) = self.file.me.clone() else { return out };
         if !state.is_the_books(&book, me as usize) {
             // this custodian's shares are not the chain's (its pending state not yet applied, or lost): it sits out
             return out;
         }
-        if self.run.as_ref().is_some_and(|r| r.batch != book.batch) {
-            self.run = None;
-        }
-        // the run starts once the batch's slots have applied (spec §18.12: the slots ARE the batch's orders)
-        if self.run.is_none() && book.slotted {
-            self.begin(&book, me);
-        }
+        self.keep_run(&book, me, host.score());
         if !self.drive(host, &book, me, Some(state), now_ms, &mut out) {
             return out;
         }
@@ -1230,11 +1629,30 @@ impl DefiLane {
         if self.run.as_ref().is_some_and(|r| r.epoch != due) {
             self.run = None;
         }
+        // ⛔ A-F316: a stopped run is dropped, and the raise begins again no sooner than one resend interval later
+        if std::mem::take(&mut self.epoch_run_stopped) {
+            self.run = None;
+            self.epoch_retry_at = host.score().saturating_add(EXPIRE_RESEND_STEPS);
+        }
+        if self.run.is_none() && host.score() < self.epoch_retry_at {
+            return out;
+        }
         let lines_held = self.epoch_lines.len() == books.len() && self.epoch_lines.iter().all(Option::is_some);
         if self.run.is_none() {
             match due {
                 Some(raise) if lines_held => self.begin_epoch(&b0, me, raise),
-                _ => return out,
+                // ⭐ A-F312: a raise that does not start names what it waits on, once per cause (fixed text: a pair number and
+                // a public counter's name). DIGITAL-CASH-PRIVACY-REVIEWED: public book counters only; no order, amount or owner.
+                Some(_) => {
+                    crate::refusal_said::once(EPOCH_WAIT, "this custodian does not hold every pair's closed-window lines");
+                    return out;
+                }
+                None => {
+                    if let Some(why) = db::epoch_wait_reason(&books) {
+                        crate::refusal_said::once(EPOCH_WAIT, why);
+                    }
+                    return out;
+                }
             }
         }
         // the engine takes no batch state: the closed lines ride `epoch_lines`
@@ -1311,15 +1729,26 @@ impl DefiLane {
             self.file.batch = book.batch;
             self.file.orders.clear();
             self.file.queued.clear();
+            self.file.follow_book(&mut self.undo, book, me as usize);
             self.file.next = None;
             dirty = true;
         }
         if self.file.me.is_none() {
             // the genesis launch: this custodian's pool shares, sealed to its key in the canonical bytes
             let launch = crate::defi_launch::canonical_bytes().and_then(|b| crate::defi_launch::DefiLaunch::decode(&b));
-            if let (Some(l), Some((_, dk))) = (launch, self.kem.as_ref()) {
-                self.file.me = l.capture(dk, self.pair, me as usize);
-                dirty |= self.file.me.is_some();
+            if self.pair >= crate::defi_launch::LAUNCH_PAIRS && self.pair < db::PAIRS {
+                // B3-POOL: a pair that opened EMPTY holds this custodian's share as the public zero under its public salt, taken
+                // only when the chain's book commits to exactly that (a book a provider or a settlement has moved is not empty)
+                let st = crate::defi_custody::CustodianState::empty_pool(self.pair, me as usize);
+                if book.pool_commits.get(me as usize) == Some(&st.commit()) {
+                    self.file.adopt(&mut self.undo, st);
+                    dirty = true;
+                }
+            } else if let (Some(l), Some((_, dk))) = (launch, self.kem.as_ref()) {
+                if let Some(st) = l.capture(dk, self.pair, me as usize) {
+                    self.file.adopt(&mut self.undo, st);
+                    dirty = true;
+                }
             }
         }
         for ev in events {
@@ -1354,11 +1783,8 @@ impl DefiLane {
                         // a replay of a close this file already applied: its orders were moved on then
                         continue;
                     }
-                    if let Some((b, st)) = self.file.next.take() {
-                        if b == batch && st.is_the_books(book, me as usize) {
-                            self.file.me = Some(st);
-                        }
-                    }
+                    self.file.follow_book(&mut self.undo, book, me as usize);
+                    self.file.next = None;
                     if batch == self.file.batch {
                         self.file.orders = std::mem::take(&mut self.file.queued);
                     } else {
@@ -1371,13 +1797,116 @@ impl DefiLane {
                 }
             }
         }
+        // ⭐ A-F301 (lane speed5-tests, 2026-12-10): THE BOOK DECIDES EVERY TICK, NOT ONLY AT A NEW CLOSE. A re-fold can bring the
+        // same batch's close with ANOTHER settlement (a reorg in one tick: the replayed close is skipped above), so whenever the
+        // shares this custodian holds are not the book's, the one decider (`follow_book`) is asked again over the states the file
+        // holds. MEASURED netsim `ui-live-coin-swaps` 8b5620433: run A settled batch 8, run B of batch 8 finished after the close
+        // (next = B), a reorg re-folded batch 8 with B's settlement, and both pairs sat out every batch from 9 on, silently.
+        if self.file.me.as_ref().is_some_and(|s| !s.is_the_books(book, me as usize)) && self.file.follow_book(&mut self.undo, book, me as usize) {
+            dirty = true;
+        }
         if dirty {
             self.save();
         }
     }
 
+    /// ⭐ A-F303 (lane speed5-tests, 2026-12-10) — THE OPEN BATCH'S SLOTS STAY POOLED UNTIL THE BOOK HOLDS THEM. A fold re-order can
+    /// take a batch's applied slots back off the chain, and no pool returns them (the block that carried them was judged applied
+    /// and left the held set), while `slots_sent` keeps this publisher from building them again. MEASURED netsim
+    /// `ui-live-coin-swaps` 0ece17170: batch 9 of both pairs slotted, a reorg of 42 records left slot parts 0b0000, and the pairs
+    /// stood there for the rest of the run, the BTC→SAT claim waiting on a 45-minute expiry. BORROWED: Bitcoin Core's wallet
+    /// rebroadcast (`ResendWalletTransactions`), the lane's own A-F299 settlement resend: every part the book has not applied
+    /// `SLOTS_RESEND_STEPS` after it was pooled is pooled again, BYTE FOR BYTE (the same ids, so two builds' parts never mix in one
+    /// batch; a part still pooled is the pool's `AlreadyKnown`, one the chain applied is not sent).
+    /// §9.6: (1)–(2) a re-pooled part is the same object every node's slots door judges again; (3) it creates nothing (its
+    /// nullifiers are refused by the spent set if the first copy applied); (4) replay: the book's part bits and the spent set;
+    /// (5) bounded: one batch's parts, at most once per `SLOTS_RESEND_STEPS`, until the batch moves (at worst its expiry);
+    /// (6) parity with the settlement's and the expiry's resend; (7) constant in the bonded set and height; (8) (b) code.
+    /// After a year of reorgs and restarts: one batch's parts held at most; a restart forgets them (`slots_due` builds anew).
+    fn keep_slots<H: DefiHost>(&mut self, host: &mut H, book: &DefiBook) {
+        let score = host.score();
+        // only a book PAST the kept batch drops its parts: a re-fold that rewinds the book to an earlier batch returns to this one
+        // (MEASURED netsim 0e2679660: batch 8 → 7 → 8, its parts dropped at the rewind, nothing sent them again)
+        if self.slots_out.as_ref().is_some_and(|o| o.batch < book.batch) {
+            self.slots_out = None;
+        }
+        let Some(o) = self.slots_out.as_mut().filter(|o| slots_resend_due(o.batch, o.at, book, score)) else { return };
+        host.hold_wrappers(o.ws.clone());
+        let (sent, stale) = pool_missing_parts(host, &o.parts, book);
+        o.at = score;
+        let batch = o.batch;
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a public batch number and counts; no order, claim, nullifier or amount
+        eprintln!(
+            "[defi-lane] batch {batch}: its slots are not all on the chain {SLOTS_RESEND_STEPS} fold steps after they were pooled (a re-fold \
+             took them off): {sent} part(s) pooled again"
+        );
+        self.drop_stale_build(book, batch, stale);
+    }
+
+    /// ⛔ A-F308 (lane speed5-tests, 2026-12-10) — A KEPT BUILD WHOSE WRAPPERS WENT STALE IS BUILT AGAIN. The kept parts carry the
+    /// absence wrappers proven when the batch opened; once their spend epoch closes (a re-fold held them off past it) the pool
+    /// refuses every resend, and `slots_sent` kept `slots_due` from building the batch again: the pool stood on that batch for
+    /// good (MEASURED netsim ui-live-coin-swaps 34ffd2171: pair 0's Earn batch 7, "0 part(s) pooled again" ×48 to the run's end).
+    /// BORROWED: a transaction whose anchor went stale is rebuilt by its maker (Zcash). Only a batch the book has applied NO part
+    /// of is rebuilt, so two builds' parts never mix in one batch; a part-applied batch keeps the byte-for-byte rule (at worst its
+    /// expiry refunds it). The stale parts are in no pool (refused there), so the rebuild's slots meet no pooled copy.
+    /// After a year of reorgs and restarts: nothing is kept; one rebuild per `SLOTS_RESEND_STEPS` at most, until the batch moves.
+    fn drop_stale_build(&mut self, book: &DefiBook, batch: u64, stale: usize) {
+        if stale == 0 || book.batch != batch || book.slot_parts != 0 {
+            return;
+        }
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a public batch number; no order, claim, nullifier or amount
+        eprintln!("[defi-lane] batch {batch}: its kept slots' wrappers are stale and no part applied — the slots are built again with fresh wrappers");
+        self.slots_out = None;
+        if self.slots_sent == Some(batch) {
+            self.slots_sent = None;
+        }
+    }
+
+    /// This custodian's standing on the open batch, said once each time it changes; returns it.
+    fn say_standing(&mut self, book: &DefiBook, me: u32) -> LaneStanding {
+        let now = LaneStanding {
+            batch: book.batch,
+            slotted: book.slotted,
+            slot_parts: book.slot_parts,
+            shares_are_the_books: self.file.me.as_ref().is_some_and(|s| s.is_the_books(book, me as usize)),
+            slots_sent: self.slots_sent == Some(book.batch),
+            run: self.run.as_ref().is_some_and(|r| r.epoch.is_none()),
+            published: self.run.as_ref().is_some_and(|r| r.published),
+        };
+        if self.said != Some(now) {
+            eprintln!("{}", now.line(self.pair));
+            self.said = Some(now);
+        }
+        now
+    }
+
     fn begin(&mut self, book: &DefiBook, me: u32) {
         self.begin_run(book, me, book.batch, None);
+    }
+
+    /// ⭐ A-F299 — THE BATCH RUN THIS CUSTODIAN KEEPS, decided here alone each tick (`score` = the fold step): a run over a book
+    /// the chain no longer holds is dropped ([`run_stale`]); a run starts once the open batch's slots have applied (spec §18.12:
+    /// the slots ARE the batch's orders) and remembers the book it was begun over; a published settlement the book still waits
+    /// on is pooled again ([`settle_resend_due`]), only its closing chunk when the book already holds a part of it.
+    /// After a year of reorgs and restarts: at most one run and two stamps; nothing accumulates, and the book decides.
+    fn keep_run(&mut self, book: &DefiBook, me: u32, score: u64) {
+        if self.run.as_ref().is_some_and(|r| run_stale(r.batch, self.run_inputs, book)) {
+            self.run = None;
+            self.run_inputs = None;
+        }
+        if self.run.is_none() && book.slotted {
+            self.begin(book, me);
+            self.run_inputs = Some(book.run_inputs());
+        }
+        let Some(r) = self.run.as_mut().filter(|r| r.published) else { return };
+        if self.settle_sent.is_none_or(|(b, _)| b != r.batch) {
+            self.settle_sent = Some((r.batch, score));
+        } else if settle_resend_due(self.settle_sent, r.batch, score) {
+            r.published = false;
+            r.chunks_out = book.pending.iter().any(Option::is_some);
+            self.settle_sent = None;
+        }
     }
 
     /// ⭐ Earn step 3 — pair 0's lane begins the EarnEpoch completing raise `raise` (run id [`epoch_run_id`]): the same
@@ -1426,6 +1955,7 @@ impl DefiLane {
             eparts: BTreeMap::new(),
             eagreed: None,
             published: false,
+            door: None,
             chunks_out: false,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             started_ms: 0,
@@ -1476,7 +2006,7 @@ impl DefiLane {
             let comm = Self::link(run, me, n);
             run.started = true;
             run.started_ms = unix_ms();
-            run.result = Some(std::thread::spawn(move || {
+            run.result = Some(spawn_worker(move || {
                 let mut p = Party::new(comm, &key);
                 dcu::run_epoch_party(&mut p, &books, &lines, raise, &dcu::AUDIT_GATE).map(RunOut::Epoch)
             }));
@@ -1527,7 +2057,7 @@ impl DefiLane {
         let book = book.clone();
         run.started = true;
         run.started_ms = unix_ms();
-        run.result = Some(std::thread::spawn(move || {
+        run.result = Some(spawn_worker(move || {
             let mut p = Party::new(comm, &key);
             dcu::run_party(&mut p, &book, &state, &mine, &dcu::AUDIT_GATE).map(RunOut::Batch)
         }));
@@ -1565,6 +2095,7 @@ impl DefiLane {
         // waited 20-40 s behind this node's own backlog was sent again before its first copy left, and every copy (new bytes:
         // its `copy` number) was relayed again by every node. The timer starts when a copy leaves, if it is not running.
         // (Resolved BEFORE this pump sends anything: a copy it hands over gets its mark from the runtime after this tick.)
+        let mut stopped_epoch = false;
         let mut left_now: Option<u64> = None;
         for s in run.unacked.values_mut().chain(run.my_part.as_mut()) {
             if let Some(t) = s.resolve(departed, now_ms) {
@@ -1677,10 +2208,15 @@ impl DefiLane {
                     }
                     run.eparts.insert(me, eo.part);
                 }
-                Some(Err(why)) => eprintln!("[defi-lane] this custodian's run of batch {} stopped: {why} (the batch expires and refunds)", run.batch),
+                Some(Err(why)) => {
+                    eprintln!("[defi-lane] this custodian's run of batch {} stopped: {why} (the batch expires and refunds)", run.batch);
+                    stopped_epoch = run.epoch.is_some();
+                }
                 None => {}
             }
         }
+        // ⛔ A-F316: a stopped EarnEpoch run is dropped by `epoch_tick` and begun again (a pair batch's run ends with its batch)
+        self.epoch_run_stopped |= stopped_epoch;
         out
     }
 
@@ -1699,9 +2235,16 @@ impl DefiLane {
 
     /// The settlement, once every custodian's part is here (every custodian builds the same bytes).
     /// CHAIN-OBJECT: the `DefiSettleTx` this run publishes; an EarnEpoch run publishes none.
-    fn settlement(&self, book: &DefiBook) -> Option<DefiSettleTx> {
-        let run = self.run.as_ref()?;
-        if run.epoch.is_some() {
+    /// ⭐ A-F300 (lane speed5-tests, 2026-12-10): judged ONCE by the door every node runs before it is first published, as
+    /// `defi_custody::run_batch` judges its own (BORROWED: a miner tests its block's validity before it submits it, Bitcoin Core
+    /// `TestBlockValidity`); one the door refuses is never published — the batch expires and refunds. MEASURED netsim
+    /// `ui-live-coin-swaps` 9320199cc: the empty pools 2–4 (no clearing tick) published batch-0 settlements every node refused
+    /// ("a statement's weighted sum does not open to zero"), and A-F299's resend sent them again every interval, each one a full
+    /// audit verify on every node. The judgment is made while the book holds no part of this settlement (a held chunk would make
+    /// the whole object's verdict refuse it for that alone), costs one audit verify a run, and is kept on the run.
+    fn settlement(&mut self, book: &DefiBook) -> Option<DefiSettleTx> {
+        let run = self.run.as_mut()?;
+        if run.epoch.is_some() || run.door == Some(false) {
             return None;
         }
         let (tick, sells, j_min, excluded, phase1) = run.agreed.clone()?;
@@ -1710,7 +2253,17 @@ impl DefiLane {
         }
         // CHAIN-OBJECT: the leaves of the DefiSettleTx built here, which every node re-derives at its fold
         let leaves = db::settle_leaves(book, tick, j_min, sells, &excluded);
-        Some(DefiSettleTx { pair: book.pair, batch: run.batch, tick, sells, j_min, excluded, phase1, first: 0, parts: run.parts.values().cloned().collect(), leaves })
+        let t = DefiSettleTx { pair: book.pair, batch: run.batch, tick, sells, j_min, excluded, phase1, first: 0, parts: run.parts.values().cloned().collect(), leaves };
+        if run.door.is_none() && book.pending.iter().all(Option::is_none) {
+            let verdict = t.verdict(book);
+            run.door = Some(verdict.is_ok());
+            if let Err(why) = verdict {
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a public batch number and the door's fixed sentence; no order, amount or share
+                eprintln!("[defi-lane] ⛔ batch {}: this run's settlement is refused by the door every node runs ({why}): it is not published, and the batch expires and refunds", t.batch);
+                return None;
+            }
+        }
+        Some(t)
     }
 
     /// ⭐ A LANE MESSAGE FROM THE WIRE: placed if it is for this custodian; `true` when it is new here (relay it once).
@@ -1840,7 +2393,7 @@ impl DefiLane {
         let k = (2 * db::SLOTS).div_ceil(n as usize);
         let (tx, rx) = std::sync::mpsc::channel();
         let book2 = book.clone();
-        std::thread::spawn(move || {
+        spawn_worker(move || {
             let _ = tx.send(build_cover_share(&book2, epoch, &pk, k, &key, &w));
         });
         self.share_job = Some((book.batch, rx));
@@ -1894,11 +2447,15 @@ impl DefiLane {
                 return match rx.try_recv() {
                     Ok(t) => {
                         self.slot_job = None;
+                        if t.is_none() {
+                            crate::refusal_said::once(SITS_OUT, "the batch's slot build produced no slots (built again next tick)");
+                        }
                         t
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.slot_job = None;
+                        crate::refusal_said::once(SITS_OUT, "the batch's slot build ended without an answer (built again next tick)");
                         None
                     }
                 };
@@ -1910,7 +2467,7 @@ impl DefiLane {
         // be carried", which named neither the slot's kind nor which dead branch it took)
         let mut dropped: std::collections::BTreeMap<(&'static str, SlotFate), usize> = std::collections::BTreeMap::new();
         self.pending_orders.retain(|o| {
-            let fate = host.slot_fate(&o.member_carrier, &o.member_tuple, o.leaf_commit, o.nullifier);
+            let fate = host.slot_fate(&o.member_carrier, &o.member_tuple, o.leaf_commit, o.nullifier, o.tag_epoch);
             // ⭐ EARN STEP 3 — an order made for a batch that opened at another income index is never carried (the slots door
             // refuses it, and the index only rises): it leaves the intake here, so it can never hold a batch's slots back (its
             // note was never spent; its wallet places it again at the open batch's index)
@@ -1922,7 +2479,7 @@ impl DefiLane {
             true
         });
         self.pending_claims.retain(|c| {
-            let fate = host.slot_fate(&c.member_carrier, &c.member_tuple, c.leaf_commit, c.nullifier);
+            let fate = host.slot_fate(&c.member_carrier, &c.member_tuple, c.leaf_commit, c.nullifier, c.tag_epoch);
             if fate != SlotFate::Carried {
                 *dropped.entry(("claim", fate)).or_default() += 1;
                 return false;
@@ -1934,18 +2491,27 @@ impl DefiLane {
             // DIGITAL-CASH-PRIVACY-REVIEWED: COUNTS by kind and fixed fate only; no order, amount, nullifier or owner.
             eprintln!("[defi-lane] {} slot(s) can never be carried and left this custodian's intake: {dropped:?}", held - left);
         }
-        let (epoch, pk) = host.seal_epoch()?;
-        let key = dcu::custody_entropy()?;
+        let Some((epoch, pk)) = host.seal_epoch() else {
+            crate::refusal_said::once(SITS_OUT, "no released epoch key to seal the batch's slots to");
+            return None;
+        };
+        let Some(key) = dcu::custody_entropy() else {
+            crate::refusal_said::once(SITS_OUT, "this custodian has no custody entropy");
+            return None;
+        };
         // a slot whose leg is still pending here waits for a later batch: the chain would refuse it now
         let orders: Vec<db::DefiOrderTx> = self
             .pending_orders
             .iter()
-            .filter(|o| o.share_commits.len() == book.roster.len() && host.slot_live(&o.member_carrier, &o.member_tuple, o.leaf_commit, o.nullifier))
+            .filter(|o| o.share_commits.len() == book.roster.len() && host.slot_live(&o.member_carrier, &o.member_tuple, o.leaf_commit, o.nullifier, o.tag_epoch))
             .take(db::SLOTS)
             .cloned()
             .collect();
         let claims: Vec<db::DefiClaimTx> =
-            self.pending_claims.iter().filter(|c| host.slot_live(&c.member_carrier, &c.member_tuple, c.leaf_commit, c.nullifier)).take(db::SLOTS).cloned().collect();
+            self.pending_claims.iter().filter(|c| host.slot_live(&c.member_carrier, &c.member_tuple, c.leaf_commit, c.nullifier, c.tag_epoch)).take(db::SLOTS).cloned().collect();
+        if orders.len() < self.pending_orders.len().min(db::SLOTS) || claims.len() < self.pending_claims.len().min(db::SLOTS) {
+            crate::refusal_said::once(SITS_OUT, "a slot in the intake is not live here yet (its leg wrapper not held, or its shares made for another roster): it waits for a later batch");
+        }
         // ⭐ A-F114: under the constant chain a cover's leg is its wrapper over a window span (no member book, no anchor); a
         // window too short to hold a span gives no batch yet (it waits). ONE END A BATCH (A-F26's class): the batch carries
         // only the real slots whose wrappers name the end most of them name, and its covers are proven to that end; a slot
@@ -1964,7 +2530,11 @@ impl DefiLane {
             let at = |nf: [u64; 8]| common.is_some_and(|e| host.slot_wrapper_end(nf) == Some(e));
             let orders: Vec<db::DefiOrderTx> = orders.into_iter().filter(|o| at(o.nullifier)).collect();
             let claims: Vec<db::DefiClaimTx> = claims.into_iter().filter(|c| at(c.nullifier)).collect();
-            (orders, claims, Some(host.canon_cover_window_at(common)?))
+            let Some(window) = host.canon_cover_window_at(common) else {
+                crate::refusal_said::once(SITS_OUT, "no canon record closes a whole epoch at the batch's end, so no cover can be proven yet");
+                return None;
+            };
+            (orders, claims, Some(window))
         } else {
             (orders, claims, None)
         };
@@ -1972,21 +2542,18 @@ impl DefiLane {
             Vec::new()
         } else {
             // A-F26: every cover is proven at the batch's epoch anchor so no partition by anchor tells real from cover
-            let (anchor_ordinal, anchor_root, anchor_frontier) = host.epoch_anchor_info()?;
+            let Some((anchor_ordinal, anchor_root, anchor_frontier)) = host.epoch_anchor_info() else {
+                crate::refusal_said::once(SITS_OUT, "no epoch anchor to prove the batch's covers at");
+                return None;
+            };
             let b = host.cover_books(2 * db::SLOTS - orders.len() - claims.len(), anchor_ordinal, anchor_root, &anchor_frontier);
             if b.is_empty() {
+                crate::refusal_said::once(SITS_OUT, "no member book to draw the batch's covers from");
                 return None;
             }
             b
         };
-        // ⭐ the covers' legs and proofs are built OFF the tick thread (≈ 1–2 s each; ~9 s each under the constant chain, a
-        // span and a wrapper): the node keeps producing meanwhile
-        let (tx, rx) = std::sync::mpsc::channel();
-        let book2 = book.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(build_slots(&book2, epoch, &pk, orders, claims, &books, &key, canon.as_ref()));
-        });
-        self.slot_job = Some((book.batch, rx));
+        self.slot_job = Some((book.batch, start_slot_build(host, &book, epoch, pk, orders, claims, books, key, canon)));
         None
     }
 
@@ -2137,6 +2704,9 @@ mod tests {
         epoch: (crate::epoch_key::EpochPublicKey, crate::epoch_key::EpochSecretKey),
         published: Vec<DefiSettleTx>,
         expires: Vec<db::DefiExpireTx>,
+        slots: Vec<db::DefiSlotsTx>,
+        /// A-F308 pins: the pool refuses every slots part for a stale wrapper
+        stale_slots: bool,
         at: u64,
         at_ms: u64,
     }
@@ -2178,11 +2748,15 @@ mod tests {
         fn cover_books(&self, _k: usize, _ao: u64, _ar: crate::spend_frontier::Digest4, _af: &crate::spend_frontier::PoseidonSpendFrontier) -> Vec<([u8; 32], crate::member_witness::MemberWitnessBook)> {
             Vec::new()
         }
-        fn slot_live(&self, _carrier: &[u8], _tuple: &[u8], _leaf_commit: [u64; 8], _nf: [u64; 8]) -> bool {
+        fn slot_live(&self, _carrier: &[u8], _tuple: &[u8], _leaf_commit: [u64; 8], _nf: [u64; 8], _tag_epoch: u64) -> bool {
             true
         }
-        fn publish_slots(&mut self, _t: &db::DefiSlotsTx) -> bool {
-            false
+        fn publish_slots(&mut self, t: &db::DefiSlotsTx) -> SlotsPooled {
+            if self.stale_slots {
+                return SlotsPooled::StaleWrapper;
+            }
+            self.slots.push(t.clone());
+            SlotsPooled::Taken
         }
         fn publish_expire(&mut self, t: &db::DefiExpireTx) -> bool {
             self.expires.push(t.clone());
@@ -2190,7 +2764,289 @@ mod tests {
         }
     }
 
+    /// ⛔ A-F303 (MEASURED netsim `ui-live-coin-swaps`, 0ece17170, 2026-12-10, the standing line): batch 9's slots applied on both
+    /// pairs, a fold reorg took them back off (slot parts 0b0000), and with `slots_sent` set nothing pooled them again for the rest
+    /// of the run. Here, through `keep_slots` as the tick calls it: within the interval nothing goes; past it, exactly the parts
+    /// the book has not applied go again, byte for byte, once per interval; a slotted book or another batch sends nothing.
+    /// RED on the code before: no part was ever pooled again.
+    /// TWO-PARTY-REVIEWED: this custodian's pooled parts (the lane's cache) against the chain's book (the source) on one node, as
+    /// A-F299's pin; every node's slots door judges a re-pooled part as the first (`DefiSlotsTx::verdict`), the whole flow is the
+    /// netsim coin-swaps proof.
+    #[test]
+    fn af303_slots_a_re_fold_took_off_the_chain_are_pooled_again_byte_for_byte_and_only_the_missing_parts() {
+        let part = |p: u8| db::DefiSlotsTx { pair: 0, batch: 9, part: p, orders: Vec::new(), claims: Vec::new() };
+        let parts: Vec<db::DefiSlotsTx> = (0..4u8).map(part).collect();
+        let book = DefiBook { batch: 9, slot_parts: 0b0000, slotted: false, ..DefiBook::default() };
+        let mut host = TestHost {
+            book: book.clone(),
+            events: Vec::new(),
+            epoch: crate::epoch_release::test_epoch_keypair(),
+            published: Vec::new(),
+            expires: Vec::new(),
+            slots: Vec::new(),
+            stale_slots: false,
+            at: 100,
+            at_ms: 0,
+        };
+        let (mut lane, _tx) = running_lane([7u8; 32]);
+        lane.slots_out = Some(SlotsOut { batch: 9, at: 100, parts: parts.clone(), ws: Vec::new() });
+        host.at = 100 + SLOTS_RESEND_STEPS - 1;
+        lane.keep_slots(&mut host, &book);
+        assert!(host.slots.is_empty(), "within the interval nothing is pooled again");
+        host.at = 100 + SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &book);
+        assert_eq!(host.slots, parts, "⛔ A-F303: slots a re-fold took off the chain were never pooled again");
+        // two parts applied since: only the other two go, at the next interval
+        host.slots.clear();
+        let half = DefiBook { slot_parts: 0b0101, ..book.clone() };
+        host.at += 1;
+        lane.keep_slots(&mut host, &half);
+        assert!(host.slots.is_empty(), "once per interval, not every tick");
+        host.at += SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &half);
+        assert_eq!(host.slots, vec![part(1), part(3)], "only the parts the book has not applied go again");
+        // a slotted book, and then another batch, send nothing; the other batch drops what was held
+        host.slots.clear();
+        host.at += SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &DefiBook { slot_parts: 0b1111, slotted: true, ..book.clone() });
+        assert!(host.slots.is_empty(), "a slotted book needs nothing again");
+        // a re-fold that rewinds the book to an earlier batch keeps the parts (MEASURED netsim 0e2679660: batch 8 → 7 → 8), and
+        // the batch's return pools them again once due
+        lane.keep_slots(&mut host, &DefiBook { batch: 8, slot_parts: 0b1111, slotted: true, ..book.clone() });
+        assert!(host.slots.is_empty() && lane.slots_out.is_some(), "⛔ A-F303: a rewind to an earlier batch dropped the kept parts");
+        host.at += SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &book);
+        assert_eq!(host.slots, parts, "the batch's return pools its parts again");
+        host.slots.clear();
+        host.at += SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &DefiBook { batch: 10, ..book.clone() });
+        assert!(host.slots.is_empty() && lane.slots_out.is_none(), "a later batch drops the held parts");
+        assert!(!slots_resend_due(9, 0, &DefiBook { batch: 9, slotted: true, ..DefiBook::default() }, u64::MAX));
+    }
+
+    /// ⛔ A-F308 (MEASURED netsim `ui-live-coin-swaps`, 34ffd2171, 2026-12-10): pair 0's Earn batch 7 kept parts whose absence
+    /// wrappers went stale (their spend epoch closed while a re-fold held them off the chain); every resend was refused at the
+    /// pool and `slots_sent` kept the batch from being built again, so the pool stood on batch 7 to the run's end. Here, through
+    /// `keep_slots` as the tick calls it: a batch NO part of which applied drops its stale build and clears `slots_sent` (so
+    /// `slots_due` builds it again with fresh wrappers); a part-applied batch keeps its build byte for byte (two builds never
+    /// mix); a fresh build is kept. RED on the code before: the stale build was kept for ever.
+    /// TWO-PARTY-REVIEWED: this custodian's kept build (the lane's cache) against the pool's answer and the chain's book; the
+    /// rebuild and the slots door on every node are the netsim coin-swaps proof.
+    #[test]
+    fn af308_a_kept_build_whose_wrappers_went_stale_is_built_again_only_when_no_part_applied() {
+        let part = |p: u8| db::DefiSlotsTx { pair: 0, batch: 7, part: p, orders: Vec::new(), claims: Vec::new() };
+        let parts: Vec<db::DefiSlotsTx> = (0..4u8).map(part).collect();
+        let book = DefiBook { batch: 7, slot_parts: 0b0000, slotted: false, ..DefiBook::default() };
+        let mut host = TestHost {
+            book: book.clone(),
+            events: Vec::new(),
+            epoch: crate::epoch_release::test_epoch_keypair(),
+            published: Vec::new(),
+            expires: Vec::new(),
+            slots: Vec::new(),
+            stale_slots: true,
+            at: 100 + SLOTS_RESEND_STEPS,
+            at_ms: 0,
+        };
+        let (mut lane, _tx) = running_lane([7u8; 32]);
+        // a part applied: the build stays byte for byte even though the pool calls it stale
+        lane.slots_sent = Some(7);
+        lane.slots_out = Some(SlotsOut { batch: 7, at: 100, parts: parts.clone(), ws: Vec::new() });
+        lane.keep_slots(&mut host, &DefiBook { slot_parts: 0b0001, ..book.clone() });
+        assert!(lane.slots_out.is_some() && lane.slots_sent == Some(7), "a part-applied batch keeps its one build");
+        // no part applied, the pool refuses the kept parts for stale wrappers: the build is dropped and the batch built again
+        host.at += SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &book);
+        assert!(lane.slots_out.is_none(), "⛔ A-F308: a stale build no part of which applied was kept for ever");
+        assert_eq!(lane.slots_sent, None, "⛔ A-F308: slots_sent still kept slots_due from building the batch again");
+        // CALIBRATION: a build the pool still takes is kept and pooled again
+        host.stale_slots = false;
+        lane.slots_sent = Some(7);
+        lane.slots_out = Some(SlotsOut { batch: 7, at: 100, parts: parts.clone(), ws: Vec::new() });
+        host.at += SLOTS_RESEND_STEPS;
+        lane.keep_slots(&mut host, &book);
+        assert!(lane.slots_out.is_some() && lane.slots_sent == Some(7) && host.slots == parts, "a fresh build is pooled again and kept");
+    }
+
+    /// ⛔ A-F306 S-REASON-DROPPED (lane speed5-tests, 2026-12-10): the lane's one way to hand its own object to its pool says the
+    /// pool's refusal, once per cause, at the publish's own door — the settlement's as the slots' always did. RED before: the
+    /// settlement, expiry, handover and EarnEpoch publishes were `.is_ok()` and no line named a refusal (netsim 17b67116c: batch 3
+    /// slotted and run from sim 420 s to 2,160 s with "settlement out false" and nothing said why).
+    #[test]
+    fn af306_a_refused_publish_says_the_pools_cause_at_its_own_door() {
+        const DOOR: &str = "af306 pin door: a DeFi batch's settlement is refused by this node's pool";
+        assert!(pooled(Ok::<(), crate::mempool::MempoolError>(()), DOOR), "a pooled object is pooled");
+        assert!(!pooled(Err::<(), _>(crate::mempool::MempoolError::InvalidProof), DOOR), "a refused object is not pooled");
+        // the refusal was said at this door with the pool's own cause: saying it again is no first time
+        assert!(!crate::refusal_said::once(DOOR, crate::mempool::MempoolError::InvalidProof.cause()), "⛔ A-F306: the pool's refusal was not said at its door");
+        assert!(crate::refusal_said::once(DOOR, "another cause"), "a different cause at the same door is still news");
+    }
+
+    /// ⛔ S-REASON-DROPPED (lane speed5-tests, 2026-12-09): a built batch's slot whose wrapper is not in the build's set is counted
+    /// (and said once), and a batch whose every slot has one counts none — the publication refuses the first kind, so the build
+    /// names it. Keys are the slots' published tags as bytes (`leaf_to_cm_bytes`), the key `publish_defi_slots` looks up.
+    #[test]
+    fn a_built_slot_with_no_wrapper_in_its_build_set_is_counted_and_a_wrapped_batch_counts_none() {
+        let order = |nf: [u64; 8]| db::DefiOrderTx {
+            pair: 0,
+            amount_commit: [0; 8],
+            limit_commit: [0; 8],
+            share_commits: Vec::new(),
+            epoch: 0,
+            epoch_ct: Vec::new(),
+            sealed: Vec::new(),
+            share_proof: Vec::new(),
+            nullifier: nf,
+            leaf_commit: [0; 8],
+            member_carrier: Vec::new(),
+            member_tuple: Vec::new(),
+            index: 0,
+            tag_epoch: 0,
+            change_note: Vec::new(),
+            change_clue: Vec::new(),
+        };
+        let (real, cover) = ([0x11; 8], [0x22; 8]);
+        let part = db::DefiSlotsTx { pair: 0, batch: 1, part: 0, orders: vec![order(real), order(cover)], claims: Vec::new() };
+        let key = crate::spend_frontier::leaf_to_cm_bytes;
+        let only_real = vec![(key(real), vec![1u8])];
+        assert_eq!(say_unwrapped_slots(std::slice::from_ref(&part), &only_real, &[real]), 1, "⛔ the cover's missing wrapper was not counted");
+        let both = vec![(key(real), vec![1u8]), (key(cover), vec![2u8])];
+        assert_eq!(say_unwrapped_slots(std::slice::from_ref(&part), &both, &[real]), 0, "a batch whose every slot is wrapped counts none");
+        assert_eq!(say_unwrapped_slots(std::slice::from_ref(&part), &[], &[real]), 2, "an empty set leaves both slots unwrapped");
+    }
+
+    /// ⭐ PILLAR 11 (lane eco, 2026-12-07; the landing gate counted `slots_due` untested on fd10/fd11): a closed batch is slotted by
+    /// ITS publisher (`batch % roster`); another custodian leaves that batch's intake untouched until the late rule (no part applied
+    /// past `BATCH_STEPS + SLOTS_FALLBACK_STEPS`), then judges it itself — and a batch some part of which already applied is never
+    /// taken over (two publishers' parts never mix). The intake's judgment is what is observed: an order made at another income
+    /// index can never be carried (the slots door refuses it), so it leaves the intake the pass this custodian judges the batch.
+    /// SAFE-FALLBACK: the late-publisher rule is a no-halt rule — a stalled batch is slotted by another custodian through the same
+    /// slots door and the same verdict, so it checks exactly as much as the batch's own publisher and costs only the wait.
+    #[test]
+    fn slots_due_waits_for_the_batchs_own_publisher_and_takes_over_only_past_the_late_rule_with_no_part_applied() {
+        let book = DefiBook {
+            roster: vec![[7u8; 32], [8u8; 32]],
+            eks: vec![vec![1u8; 4], vec![2u8; 4]],
+            pool_commits: vec![Default::default(); 2],
+            fee_commits: db::launch_fee_commits(0, 2),
+            close_commits: db::launch_close_commits(0, 2),
+            t: 0,
+            batch: 1, // 1 % 2 = member 1's batch; this lane is member 0
+            opened_at: 0,
+            slotted: false,
+            slot_parts: 0,
+            batch_index: 0,
+            ..DefiBook::default()
+        };
+        assert!(book.is_open(), "the fixture's pool is open");
+        let stale_order = db::DefiOrderTx {
+            pair: 0,
+            amount_commit: [0; 8],
+            limit_commit: [0; 8],
+            share_commits: vec![[0; 4]; 2],
+            epoch: 0,
+            epoch_ct: Vec::new(),
+            sealed: Vec::new(),
+            share_proof: Vec::new(),
+            nullifier: [0x5A; 8],
+            leaf_commit: [0x5B; 8],
+            member_carrier: Vec::new(),
+            member_tuple: Vec::new(),
+            index: 99, // another income index: never carried
+            tag_epoch: 0,
+            // TWO-PARTY-REVIEWED: NW1-SPLIT's change fields, well formed (the fuzz fixture's shape), so the order differs from a
+            // carried one by its index alone
+            change_note: vec![7u8; crate::cover::PQ_NOTE_BYTES],
+            change_clue: vec![8u8; crate::peg_in_tx::OWNER_CLUE_MAX],
+        };
+        let (pk, sk) = crate::epoch_release::test_epoch_keypair();
+        let closed = db::BATCH_STEPS;
+        let mut host = TestHost { book: book.clone(), events: Vec::new(), epoch: (pk, sk), published: Vec::new(), expires: Vec::new(), slots: Vec::new(), stale_slots: false, at: closed, at_ms: 0 };
+        let mut lane = DefiLane::new(None, None);
+        lane.me_index = Some(0);
+        lane.pending_orders.push(stale_order.clone());
+
+        assert!(lane.slots_due(&host, &book).is_none(), "member 1's batch is not slotted by member 0");
+        assert_eq!(lane.pending_orders.len(), 1, "⛔ another custodian's batch was judged by this one before the late rule");
+
+        host.at = closed + SLOTS_FALLBACK_STEPS - 1;
+        assert!(lane.slots_due(&host, &book).is_none());
+        assert_eq!(lane.pending_orders.len(), 1, "⛔ one step before the late rule this custodian took over the batch");
+
+        let applied = DefiBook { slot_parts: 1, ..book.clone() };
+        host.at = closed + SLOTS_FALLBACK_STEPS;
+        assert!(lane.slots_due(&host, &applied).is_none());
+        assert_eq!(lane.pending_orders.len(), 1, "⛔ a batch some part of which applied was taken over: two publishers' parts would mix");
+
+        // past the late rule, no part applied: this custodian judges the batch's intake itself (no epoch key here, so no slots)
+        assert!(lane.slots_due(&host, &book).is_none(), "the test host releases no epoch key: no slots are built");
+        assert!(lane.pending_orders.is_empty(), "⛔ past the late rule this custodian never judged the stalled batch's intake");
+
+        // CALIBRATION: on its OWN batch, member 0 judges the intake at once, with no wait
+        let own = DefiBook { batch: 2, ..book.clone() };
+        lane.pending_orders.push(stale_order);
+        host.at = closed;
+        assert!(lane.slots_due(&host, &own).is_none());
+        assert!(lane.pending_orders.is_empty(), "the batch's own publisher judges its intake the pass the batch closes");
+    }
+
     /// ⭐ A STOPPED BATCH CANNOT HOLD A POOL: past its window any node publishes the expiry, the expiry passes the door's own verdict, and it goes again if it did not land; within the window nothing is published.
+    /// ⭐ A-F114 — A COMMITTEE MEMBER'S COVER SHARE, ITS RULES: the batch's own builder (`batch mod n`) proves no share; a member
+    /// proves one share a batch, and only while the batch takes slots; a finished share is submitted as ordinary slots and marks
+    /// the batch's share sent; a job left from another batch, or one whose worker is gone, is dropped (the builder proves what
+    /// it lacks); a member with no cover window starts nothing.
+    /// TWO-PARTY-REVIEWED: this member's lane against the chain's book (the host double); the covers' crossing to every custodian
+    /// is the netsim coin-swaps proof.
+    #[test]
+    fn a_members_cover_share_is_one_a_batch_from_a_non_builder_while_the_batch_takes_slots() {
+        let book = DefiBook {
+            batch: 1,
+            roster: vec![[7u8; 32], [8u8; 32]],
+            eks: vec![vec![1u8; 4], vec![2u8; 4]],
+            pool_commits: vec![Default::default(); 2],
+            fee_commits: db::launch_fee_commits(0, 2),
+            close_commits: db::launch_close_commits(0, 2),
+            opened_at: 10,
+            ..DefiBook::default()
+        };
+        assert!(book.is_open(), "CALIBRATION: the fixture's pool is open");
+        let (pk, sk) = crate::epoch_release::test_epoch_keypair();
+        let mut host = TestHost { book: book.clone(), events: Vec::new(), epoch: (pk, sk), published: Vec::new(), expires: Vec::new(), slots: Vec::new(), stale_slots: false, at: 10, at_ms: 1_000 };
+        let mut lane = DefiLane::new(None, None);
+        let mut out = Vec::new();
+        // a finished share of THIS batch: submitted, and the batch's share is marked sent (member 0 is not batch 1's builder: 1 mod 2)
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some((Vec::new(), Vec::new(), Vec::new()))).expect("the worker's answer");
+        lane.share_job = Some((1, rx));
+        lane.cover_share_tick(&mut host, &book, 0, &mut out);
+        assert_eq!((lane.share_job.is_none(), lane.share_sent), (true, Some(1)), "a finished share marks the batch's share sent");
+        lane.cover_share_tick(&mut host, &book, 0, &mut out);
+        assert!(lane.share_job.is_none(), "⛔ a second share was started for a batch whose share was sent");
+        // a job left from another batch is dropped; a member with no cover window starts nothing
+        let (_tx, rx) = std::sync::mpsc::channel::<Option<CoverShare>>();
+        let next = DefiBook { batch: 3, ..book.clone() };
+        lane.share_job = Some((1, rx));
+        lane.cover_share_tick(&mut host, &next, 0, &mut out);
+        assert!(lane.share_job.is_none(), "⛔ a job from another batch was kept");
+        // a job whose worker is gone is dropped
+        let (tx, rx) = std::sync::mpsc::channel::<Option<CoverShare>>();
+        drop(tx);
+        lane.share_job = Some((3, rx));
+        lane.cover_share_tick(&mut host, &next, 0, &mut out);
+        assert!(lane.share_job.is_none(), "⛔ a job whose worker is gone was kept");
+        // the builder proves no share; a closed batch takes none
+        let (_tx, rx) = std::sync::mpsc::channel::<Option<CoverShare>>();
+        lane.share_job = Some((3, rx));
+        lane.cover_share_tick(&mut host, &next, 1, &mut out);
+        assert!(lane.share_job.is_some(), "the batch's builder (3 mod 2 = 1) leaves the lane's job alone: it proves no share");
+        host.at = 10 + db::BATCH_STEPS;
+        lane.share_job = None;
+        lane.share_sent = None;
+        lane.cover_share_tick(&mut host, &book, 0, &mut out);
+        assert!(lane.share_job.is_none() && lane.share_sent.is_none(), "⛔ a share was started for a batch closed to slots");
+        assert!(out.is_empty(), "an empty share submits nothing");
+    }
+
     #[test]
     fn a_batch_past_its_window_is_expired_by_any_node_and_one_within_it_is_not() {
         let book = DefiBook {
@@ -2198,6 +3054,11 @@ mod tests {
             eks: vec![vec![1u8; 4]],
             pool_commits: vec![Default::default()],
             fee_commits: db::launch_fee_commits(0, 1),
+            // FIXTURE-DEFECT (lane eco, 2026-12-07): an open book carries one close commit a custodian (DefiBook::is_open, since
+            // 61d3483d1 on 11-15); the launch fills them (defi_launch.rs: db::launch_close_commits), this fixture never did, so its
+            // book was never open and the pin stood red from 11-15 (pins11-keep.log: "the fixture's pool is open").
+            // TWO-PARTY-REVIEWED: the book now matches what the launch builds; the expiry rule and every assertion are unchanged.
+            close_commits: db::launch_close_commits(0, 1),
             t: 0,
             slotted: true,
             opened_ms: 1_000,
@@ -2207,7 +3068,7 @@ mod tests {
         let closed = db::BATCH_STEPS;
         let end_ms = 1_000 + db::EXPIRE_MS;
         let (pk, sk) = crate::epoch_release::test_epoch_keypair();
-        let mut host = TestHost { book: book.clone(), events: Vec::new(), epoch: (pk, sk), published: Vec::new(), expires: Vec::new(), at: closed, at_ms: end_ms - 1 };
+        let mut host = TestHost { book: book.clone(), events: Vec::new(), epoch: (pk, sk), published: Vec::new(), expires: Vec::new(), slots: Vec::new(), stale_slots: false, at: closed, at_ms: end_ms - 1 };
         let mut lane = DefiLane::new(None, None);
         lane.tick(&mut host, 0);
         assert!(host.expires.is_empty(), "one millisecond inside the window nothing is published");
@@ -2244,6 +3105,10 @@ mod tests {
             t: 1,
             pool_commits: states.iter().map(CustodianState::commit).collect(),
             fee_commits: states.iter().map(CustodianState::fee_commit).collect(),
+            // FIXTURE-DEFECT (lane eco, 2026-12-07): the custodians' close commits, as defi_custody.rs and defi_acceptance_tests.rs
+            // fixtures build them; without them DefiBook::is_open is false, no lane takes its seat (defi_lane.rs me_index), and the
+            // pin waited its 900 s and failed (pins11-keep.log). TWO-PARTY-REVIEWED: every assertion below is unchanged.
+            close_commits: states.iter().map(CustodianState::close_commit).collect(),
             // the batch's slots applied (the events below are what they carried)
             slotted: true,
             ..DefiBook::default()
@@ -2251,13 +3116,13 @@ mod tests {
         let mut events = Vec::new();
         for (k, a) in [25_000u64, 7_777].iter().enumerate() {
             let no_max = usdm_decider::br15_audit::ORDER_BUCKETS - 1;
-            let (d, commits, epoch_ct, sealed, _proof) =
+            let (d, commits, epoch_ct, sealed, _proof, _change_note, _change_clue) =
                 dcu::order_parts(0, false, &eks, 1, 0, &pk, *a, no_max, [0x0D, k as u64, 7, 7, 7, 7, 7, 7], [[k as u64 + 1; 8], [2; 8], [3; 8]], [4; 8], 0, &[72 + k as u8; 32]).expect("deals");
             book.orders.push(BookOrder { amount_commit: d.amount_commit(), limit_commit: d.limit_commit(), share_commits: commits });
             events.push(DefiEvent::Order { batch: 0, index: k as u32, epoch: 0, epoch_ct, sealed });
         }
         let mut hosts: Vec<TestHost> =
-            (0..n).map(|_| TestHost { book: book.clone(), events: events.clone(), epoch: crate::epoch_release::test_epoch_keypair(), published: Vec::new(), expires: Vec::new(), at: db::BATCH_STEPS + 1, at_ms: 0 }).collect();
+            (0..n).map(|_| TestHost { book: book.clone(), events: events.clone(), epoch: crate::epoch_release::test_epoch_keypair(), published: Vec::new(), expires: Vec::new(), slots: Vec::new(), stale_slots: false, at: db::BATCH_STEPS + 1, at_ms: 0 }).collect();
         let _ = &hosts[0].epoch;
         let mut lanes: Vec<DefiLane> = (0..n).map(|i| DefiLane::with_state(kems[i].clone(), states[i].clone())).collect();
         // the forger: its own keys, speaking as custodian 2
@@ -2296,6 +3161,199 @@ mod tests {
         eprintln!("[br15-lane] four custodian lanes settled batch 0 over gossip in {:.1} s (tick {})", t0.elapsed().as_secs_f64(), first.tick);
     }
 
+    /// An EarnEpoch test host: every pair's book and the EarnEpoch chunks a lane publishes, over [`TestHost`]'s seams.
+    struct EpochHost {
+        inner: TestHost,
+        books: Vec<DefiBook>,
+        epochs: Vec<db::DefiEarnEpochTx>,
+    }
+    impl DefiHost for EpochHost {
+        fn book(&self) -> DefiBook {
+            self.books[0].clone()
+        }
+        fn books(&self) -> Vec<DefiBook> {
+            self.books.clone()
+        }
+        fn publish_epoch(&mut self, t: &db::DefiEarnEpochTx) -> bool {
+            self.epochs.push(t.clone());
+            true
+        }
+        fn score(&self) -> u64 {
+            self.inner.score()
+        }
+        fn chain_ms(&self) -> u64 {
+            self.inner.chain_ms()
+        }
+        fn drain_defi_events(&mut self) -> Vec<DefiEvent> {
+            Vec::new()
+        }
+        fn epoch_keys(&self, epoch: u64) -> Option<(crate::epoch_key::EpochPublicKey, crate::epoch_key::EpochSecretKey)> {
+            self.inner.epoch_keys(epoch)
+        }
+        fn publish_settle(&mut self, t: &DefiSettleTx) -> bool {
+            self.inner.publish_settle(t)
+        }
+        fn bonded_custody(&self) -> Vec<Vec<u8>> {
+            self.books[0].eks.clone()
+        }
+        fn publish_handover(&mut self, t: &crate::defi_handover::DefiHandoverTx) -> bool {
+            self.inner.publish_handover(t)
+        }
+        fn drain_intake(&mut self) -> Vec<(bool, Vec<u8>)> {
+            Vec::new()
+        }
+        fn seal_epoch(&self) -> Option<(u64, crate::epoch_key::EpochPublicKey)> {
+            None
+        }
+        fn epoch_anchor_info(&self) -> Option<(u64, crate::spend_frontier::Digest4, crate::spend_frontier::PoseidonSpendFrontier)> {
+            None
+        }
+        fn cover_books(&self, k: usize, ao: u64, ar: crate::spend_frontier::Digest4, af: &crate::spend_frontier::PoseidonSpendFrontier) -> Vec<([u8; 32], crate::member_witness::MemberWitnessBook)> {
+            self.inner.cover_books(k, ao, ar, af)
+        }
+        fn slot_live(&self, carrier: &[u8], tuple: &[u8], leaf_commit: [u64; 8], nf: [u64; 8], tag_epoch: u64) -> bool {
+            self.inner.slot_live(carrier, tuple, leaf_commit, nf, tag_epoch)
+        }
+        fn publish_slots(&mut self, t: &db::DefiSlotsTx) -> SlotsPooled {
+            self.inner.publish_slots(t)
+        }
+    }
+
+    /// ⛔ A-F316 (MEASURED netsim `ui-live-coin-swaps`, 959deb86b, 2026-12-10): pair 0 closed its income window, the EarnEpoch
+    /// was due, and every custodian's run stopped at once — "this custodian's closed lines are not the book's window awaiting its
+    /// raise" — because `run_epoch_party` spelled "this pair's window awaits the raise" a second way (`closed == raise + 1`) and
+    /// an EMPTY pair (A-F306, `closed == raise`) fails that spelling while `epoch_due` and the fold's door count it closed. The
+    /// stopped run then stayed on the lane with the due raise's number, so no run began again: no raise, no deposit batch, no
+    /// Earn for the rest of the run. Here four custodian EarnEpoch lanes over gossip, over a closed pair and an empty pair:
+    /// (1) lines the books do not commit to stop every run (CALIBRATION: the refusal is real); (2) inside the resend interval no
+    /// run begins again; (3) with the true lines, past it, every lane begins again and publishes ONE EarnEpoch every node's
+    /// verdict closes. RED on the code before at (1)→(3) (the stopped run is never dropped) and, with the restart alone, at (3)
+    /// (the empty pair refuses its own raise).
+    #[test]
+    fn af316_an_earn_epoch_run_that_stopped_begins_again_and_raises_a_closed_pair_beside_an_empty_one() {
+        let n = 4usize;
+        let kems: Vec<(Vec<u8>, Vec<u8>)> = (0..n).map(|_| crate::pqkem::keypair()).collect();
+        let eks: Vec<Vec<u8>> = kems.iter().map(|k| k.0.clone()).collect();
+        let states = dcu::deal_pool([3_000_000, 1_000_000, 0, 0], n, 1, &[73; 32]);
+        let mut b0 = DefiBook {
+            roster: eks.iter().map(|k| crate::defi_launch::custody_id(k)).collect(),
+            eks: eks.clone(),
+            t: 1,
+            pool_commits: states.iter().map(CustodianState::commit).collect(),
+            fee_commits: states.iter().map(CustodianState::fee_commit).collect(),
+            // the launch hour's window: closed with nothing in it (every closed line the public zero)
+            close_commits: db::launch_close_commits(0, n),
+            ..DefiBook::default()
+        };
+        b0.raised = 0;
+        // the empty pairs open beside pair 0 before it closes its window, and never close one (A-F306: closed == raise)
+        let mut books: Vec<DefiBook> = (0..db::PAIRS).map(|p| if p == 0 { b0.clone() } else { db::empty_book(p, &b0, 0) }).collect();
+        books[0].closed = 1; // pair 0 closes its window by its settlement
+        let b0 = books[0].clone();
+        assert!(books[0].is_open() && books[1..].iter().all(|b| b.zero_lines && b.closed == 0), "PRECONDITION: a closed funded pair beside empty ones at closed == raise");
+        assert_eq!(db::epoch_due(&books), Some(0), "PRECONDITION: the raise is due (one rule: closed_for_raise)");
+        let lines_of = |i: usize, wrong: bool| -> Vec<Option<([Word; ba::CLOSE_LINES], [Fa4; 4])>> {
+            (0..db::PAIRS)
+                .map(|p| {
+                    let mut l = [[0u64; 4]; ba::CLOSE_LINES];
+                    if wrong {
+                        l[0][0] = 1;
+                    }
+                    Some((l, ba::launch_close_salt(p, i)))
+                })
+                .collect()
+        };
+        let base = TestHost {
+            book: b0.clone(),
+            events: Vec::new(),
+            epoch: crate::epoch_release::test_epoch_keypair(),
+            published: Vec::new(),
+            expires: Vec::new(),
+            slots: Vec::new(),
+            stale_slots: false,
+            at: 0,
+            at_ms: 0,
+        };
+        let mut hosts: Vec<EpochHost> = (0..n)
+            .map(|_| EpochHost {
+                inner: TestHost { epoch: crate::epoch_release::test_epoch_keypair(), events: Vec::new(), published: Vec::new(), expires: Vec::new(), slots: Vec::new(), book: base.book.clone(), ..base },
+                books: books.clone(),
+                epochs: Vec::new(),
+            })
+            .collect();
+        let mut lanes: Vec<DefiLane> = (0..n)
+            .map(|i| {
+                let mut l = DefiLane::new(None, Some(kems[i].clone()));
+                l.pair = db::PAIRS;
+                l.set_epoch_lines(lines_of(i, true));
+                l
+            })
+            .collect();
+        let gossip = |lanes: &mut Vec<DefiLane>, hosts: &mut Vec<EpochHost>, now: u64| {
+            let mut wire = Vec::new();
+            for (lane, host) in lanes.iter_mut().zip(hosts.iter_mut()) {
+                wire.extend(lane.tick(host, now));
+            }
+            for m in &wire {
+                let m = DefiMpcMsg::decode(&m.encode().expect("encodes")).expect("one canonical encoding");
+                for lane in lanes.iter_mut() {
+                    lane.on_msg(&m);
+                }
+            }
+        };
+        // (1) lines the books do not commit to: every custodian's run stops, and the lane drops it
+        let t0 = std::time::Instant::now();
+        let mut now = 1u64;
+        while lanes.iter().any(|l| l.epoch_retry_at == 0) && t0.elapsed() < std::time::Duration::from_secs(60) {
+            gossip(&mut lanes, &mut hosts, now);
+            now += 50;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            lanes.iter().all(|l| l.epoch_retry_at == EXPIRE_RESEND_STEPS && l.run.is_none()),
+            "⛔ A-F316: an EarnEpoch run that stopped stays on the lane (its raise number never changes), so no run begins again"
+        );
+        assert!(hosts.iter().all(|h| h.epochs.is_empty()), "CALIBRATION: lines the books do not commit to raise nothing");
+        // (2) inside the resend interval nothing begins
+        for lane in &mut lanes {
+            lane.set_epoch_lines(lines_of(lanes_index(lane, &kems), false));
+        }
+        for h in &mut hosts {
+            h.inner.at = EXPIRE_RESEND_STEPS - 1;
+        }
+        gossip(&mut lanes, &mut hosts, now);
+        assert!(lanes.iter().all(|l| l.run.is_none()), "a stopped raise waits one resend interval before it begins again");
+        // (3) past it, with the true lines: every lane begins again and the raise is published
+        for h in &mut hosts {
+            h.inner.at = EXPIRE_RESEND_STEPS;
+        }
+        while hosts.iter().any(|h| h.epochs.is_empty()) && t0.elapsed() < std::time::Duration::from_secs(80) {
+            gossip(&mut lanes, &mut hosts, now);
+            now += 50;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            hosts.iter().all(|h| !h.epochs.is_empty()),
+            "⛔ A-F316: no EarnEpoch over a closed pair beside an empty one (the run refused the empty pair's raise, or never began again)"
+        );
+        let last = hosts[0].epochs.last().expect("published").clone();
+        assert!(hosts.iter().all(|h| h.epochs.last() == Some(&last)), "every custodian builds the same EarnEpoch");
+        // the chunks one lane published, in order of their first part, make the whole EarnEpoch
+        let mut by_first = BTreeMap::new();
+        for c in hosts[0].epochs.iter().filter(|c| c.raise == last.raise) {
+            by_first.insert(c.first, c.parts.clone());
+        }
+        let whole = db::DefiEarnEpochTx { parts: by_first.into_values().flatten().collect(), first: 0, ..last.clone() };
+        assert!(whole.closes(), "the published chunks carry every custodian's part");
+        assert_eq!(whole.raise, 0, "the raise the books await");
+        assert_eq!(whole.verdict(&books), Ok(true), "⛔ the EarnEpoch the lanes published fails every node's verdict");
+        eprintln!("[af316] four EarnEpoch lanes stopped, began again and raised a closed and an empty pair in {:.1} s", t0.elapsed().as_secs_f64());
+    }
+
+    fn lanes_index(lane: &DefiLane, kems: &[(Vec<u8>, Vec<u8>)]) -> usize {
+        kems.iter().position(|k| lane.kem.as_ref().is_some_and(|m| m.0 == k.0)).expect("a lane of the roster")
+    }
+
     /// A custodian whose confirmation was lost after its own engine started answers the peer's repeated handshake with it
     /// again, so the peer starts too and both publish the batch's settlement (TCP's shape: a repeated SYN gets the SYN-ACK
     /// again).
@@ -2317,13 +3375,16 @@ mod tests {
             t: 0,
             pool_commits: states.iter().map(CustodianState::commit).collect(),
             fee_commits: states.iter().map(CustodianState::fee_commit).collect(),
+            // FIXTURE-DEFECT (lane eco, 2026-12-07): the custodians' close commits (see the four-lane pin above); without them the
+            // book was never open and neither engine started ("the peer never started", pins11-keep.log). TWO-PARTY-REVIEWED.
+            close_commits: states.iter().map(CustodianState::close_commit).collect(),
             slotted: true,
             ..DefiBook::default()
         };
         // runs the two lanes; `lost(m, started0)` drops a message before it reaches anyone
         let run = |lost: &dyn Fn(&DefiMpcMsg, bool) -> bool, iters: usize| -> bool {
             let mut hosts: Vec<TestHost> = (0..n)
-                .map(|_| TestHost { book: book.clone(), events: Vec::new(), epoch: crate::epoch_release::test_epoch_keypair(), published: Vec::new(), expires: Vec::new(), at: db::BATCH_STEPS + 1, at_ms: 0 })
+                .map(|_| TestHost { book: book.clone(), events: Vec::new(), epoch: crate::epoch_release::test_epoch_keypair(), published: Vec::new(), expires: Vec::new(), slots: Vec::new(), stale_slots: false, at: db::BATCH_STEPS + 1, at_ms: 0 })
                 .collect();
             let mut lanes: Vec<DefiLane> = (0..n).map(|i| DefiLane::with_state(kems[i].clone(), states[i].clone())).collect();
             let mut now = 1u64;
@@ -2454,6 +3515,226 @@ mod tests {
         assert_eq!(lane.file.batch, 44, "a close after the reset opens the next batch");
     }
 
+    /// ⭐ A-F296 (MEASURED netsim `ui-live-coin-swaps`, 71c16cf9b, 2026-12-10): a fold reorg took pair 0's batch-5 settlement back
+    /// off the chain (22 records left the spine); the custodian's file, already at batch 6 with the shares that settlement left,
+    /// was reset to the book's batch 5 but KEPT those shares, so every audit it made of that pool was refused ("a custodian's
+    /// audit does not verify") and the BTC→SAT swap never paid. Here, through `absorb` as the lane runs it: the settlement folds
+    /// (the custodian adopts its run's state), the reorg moves the book back (the custodian takes back the state the book commits
+    /// to), the same settlement folds again (it moves forward again). RED before the fix: after the reorg it held the undone state.
+    /// TWO-PARTY-REVIEWED: the two sides are this custodian's FILE (a cache) and the CHAIN'S BOOK (the source) on one node, as in
+    /// the S1c pin above; the peer's refusal of an audit made over the wrong shares is pinned by `chunk_verdict`'s audit door
+    /// (`br15_a_settlement_that_misprices_or_inflates_is_refused_on_every_node`) and the whole flow by the netsim coin-swaps proof.
+    #[test]
+    fn af296_a_reorg_that_undoes_a_settlement_gives_the_custodian_back_the_shares_the_book_commits_to() {
+        let s0 = dcu::deal_pool([1_000_000, 2_000_000, 0, 0], 1, 0, &[0x96; 32]).remove(0);
+        let s1 = dcu::deal_pool([1_000_100, 1_999_800, 0, 0], 1, 0, &[0x97; 32]).remove(0);
+        let book_at = |s: &CustodianState, batch: u64| DefiBook {
+            batch,
+            pool_commits: vec![s.commit()],
+            fee_commits: vec![s.fee_commit()],
+            close_commits: vec![s.close_commit()],
+            ..DefiBook::default()
+        };
+        let mut lane = DefiLane::new(None, None);
+        lane.file.me = Some(s0.clone());
+        lane.file.batch = 5;
+        lane.file.next = Some((5, s1.clone())); // this custodian's run for batch 5 left s1
+        lane.absorb(vec![DefiEvent::Closed { batch: 5 }], &book_at(&s1, 6), 0);
+        assert_eq!((lane.file.batch, lane.file.me.as_ref()), (6, Some(&s1)), "the folded settlement is adopted");
+        // the reorg: batch 5's settlement leaves the chain, the book is back at batch 5 committing to s0
+        lane.absorb(Vec::new(), &book_at(&s0, 5), 0);
+        assert_eq!(lane.file.batch, 5, "the file follows the book's batch");
+        assert_eq!(lane.file.me.as_ref(), Some(&s0), "⛔ A-F296: after the reorg the custodian holds shares the book does not commit to");
+        // the same settlement folds again on the new branch: the book commits to s1 again
+        lane.absorb(vec![DefiEvent::Closed { batch: 5 }], &book_at(&s1, 6), 0);
+        assert_eq!((lane.file.batch, lane.file.me.as_ref()), (6, Some(&s1)), "⛔ the re-folded settlement's state was not taken again");
+        // a batch that EXPIRES (the book's commitments unchanged) keeps the state the book names
+        lane.absorb(vec![DefiEvent::Closed { batch: 6 }], &book_at(&s1, 7), 0);
+        assert_eq!((lane.file.batch, lane.file.me.as_ref()), (7, Some(&s1)), "an expiry keeps the book's state");
+        // the one decider, read directly: the undo state comes back when the book commits to it, and goes forward again
+        assert_eq!(lane.file.prev.as_ref(), Some(&s0), "CALIBRATION: the state before the last adoption is kept as undo");
+        assert!(lane.file.follow_book(&mut lane.undo, &book_at(&s0, 7), 0), "the book committing to the undo state is followed");
+        assert_eq!((lane.file.me.as_ref(), lane.file.prev.as_ref()), (Some(&s0), Some(&s1)), "the undo state is taken back, and kept as undo");
+        assert!(lane.file.follow_book(&mut lane.undo, &book_at(&s1, 7), 0), "and forward again");
+        assert_eq!(lane.file.me.as_ref(), Some(&s1));
+        let stranger = dcu::deal_pool([5, 5, 0, 0], 1, 0, &[0x98; 32]).remove(0);
+        assert!(!lane.file.follow_book(&mut lane.undo, &book_at(&stranger, 7), 0), "⛔ a book committing to no state this custodian holds was followed");
+        assert_eq!((lane.file.me.as_ref(), lane.file.prev.as_ref()), (Some(&s1), Some(&s0)), "⛔ a book naming none moved the custodian's states");
+    }
+
+    /// ⛔ A-F313 (MEASURED netsim ui-live-coin-swaps 362719af7 and aab896f5c, 2026-12-10): a fold reorg took a pool's book back TWO
+    /// settlements (batch 6 → 4), and with one undo state the custodian held nothing the book named and sat out every batch after.
+    /// Three settlements are adopted (s0 → s1 → s2 → s3); a reorg back to s1 (two deep) and then to s0 (three deep) is followed,
+    /// and forward again to s3; a book naming none moves nothing; the ring stays within `UNDO_KEEP` after many adoptions.
+    /// TWO-PARTY-REVIEWED: the chain's book (what every node folds) against this custodian's cache of its states; the two-node
+    /// proof is the netsim quick proof ui-live-coin-swaps (both custodians settle the hour's closing batch after the reorg).
+    #[test]
+    fn af313_a_reorg_several_settlements_deep_gives_the_custodian_back_the_shares_the_book_commits_to() {
+        let st = |k: u8| dcu::deal_pool([1_000_000 + u64::from(k), 2_000_000, 0, 0], 1, 0, &[0xA0u8.wrapping_add(k); 32]).remove(0);
+        let book_at = |s: &CustodianState| DefiBook {
+            pool_commits: vec![s.commit()],
+            fee_commits: vec![s.fee_commit()],
+            close_commits: vec![s.close_commit()],
+            ..DefiBook::default()
+        };
+        let (s0, s1, s2, s3) = (st(0), st(1), st(2), st(3));
+        let mut lane = DefiLane::new(None, None);
+        lane.file.me = Some(s0.clone());
+        for (k, s) in [&s1, &s2, &s3].into_iter().enumerate() {
+            lane.file.next = Some((k as u64, s.clone()));
+            assert!(lane.file.follow_book(&mut lane.undo, &book_at(s), 0), "CONTROL: a folded settlement's state is adopted");
+        }
+        assert_eq!(lane.file.me.as_ref(), Some(&s3));
+        assert!(lane.file.follow_book(&mut lane.undo, &book_at(&s1), 0), "⛔ A-F313: a reorg two settlements deep left the custodian with nothing the book names");
+        assert_eq!(lane.file.me.as_ref(), Some(&s1));
+        assert!(lane.file.follow_book(&mut lane.undo, &book_at(&s0), 0), "⛔ A-F313: a reorg three settlements deep left the custodian with nothing the book names");
+        assert!(lane.file.follow_book(&mut lane.undo, &book_at(&s3), 0), "⛔ A-F313: the re-folded branch's newest state was lost on the way back");
+        assert_eq!(lane.file.me.as_ref(), Some(&s3));
+        let stranger = st(99);
+        assert!(!lane.file.follow_book(&mut lane.undo, &book_at(&stranger), 0), "⛔ a book naming no held state was followed");
+        assert_eq!(lane.file.me.as_ref(), Some(&s3), "⛔ a book naming none moved the custodian's state");
+        for k in 10..(10 + 2 * UNDO_KEEP as u8) {
+            lane.file.next = Some((u64::from(k), st(k)));
+            assert!(lane.file.follow_book(&mut lane.undo, &book_at(&st(k)), 0));
+        }
+        assert!(lane.undo.len() <= UNDO_KEEP, "⛔ the undo ring grew past its bound: {}", lane.undo.len());
+    }
+
+    /// ⛔ A-F301 (MEASURED netsim `ui-live-coin-swaps`, 8b5620433, 2026-12-10, the standing line): run A settled batch 8 (the
+    /// custodian adopted A's state), run B of the same batch finished after the close (next = B), and a fold reorg re-folded batch
+    /// 8 with B's settlement in one tick; the replayed close was skipped, so the custodian kept A's shares while the book
+    /// committed to B's, and both pairs sat out every batch from 9 on. Here, through `absorb` as the lane runs it.
+    /// RED before the fix: after the replayed close the custodian still held A's shares.
+    /// TWO-PARTY-REVIEWED: this custodian's FILE (a cache) and the CHAIN'S BOOK (the source) on one node, as in A-F296's pin; the
+    /// peer's refusal of an audit over the wrong shares is `chunk_verdict`'s audit door, the whole flow the netsim coin-swaps proof.
+    #[test]
+    fn af301_a_batch_re_folded_with_another_settlement_moves_the_custodian_to_the_shares_the_book_commits_to() {
+        let s0 = dcu::deal_pool([1_000_000, 2_000_000, 0, 0], 1, 0, &[0x96; 32]).remove(0);
+        let a = dcu::deal_pool([1_000_100, 1_999_800, 0, 0], 1, 0, &[0x97; 32]).remove(0);
+        let b = dcu::deal_pool([1_000_100, 1_999_800, 0, 0], 1, 0, &[0x98; 32]).remove(0);
+        assert_ne!(a.commit(), b.commit(), "CALIBRATION: two runs of one batch leave different shares (their own salts)");
+        let book_at = |s: &CustodianState, batch: u64| DefiBook {
+            batch,
+            pool_commits: vec![s.commit()],
+            fee_commits: vec![s.fee_commit()],
+            close_commits: vec![s.close_commit()],
+            ..DefiBook::default()
+        };
+        let mut lane = DefiLane::new(None, None);
+        lane.file.me = Some(s0.clone());
+        lane.file.batch = 8;
+        lane.file.next = Some((8, a.clone()));
+        lane.absorb(vec![DefiEvent::Closed { batch: 8 }], &book_at(&a, 9), 0);
+        assert_eq!((lane.file.batch, lane.file.me.as_ref()), (9, Some(&a)), "run A's settlement is adopted");
+        lane.file.next = Some((8, b.clone())); // run B of batch 8 finished after the close
+        // one tick: the reorg re-folded batch 8 with run B's settlement — the close arrives again, and the book commits to B
+        lane.absorb(vec![DefiEvent::Closed { batch: 8 }], &book_at(&b, 9), 0);
+        assert_eq!(lane.file.me.as_ref(), Some(&b), "⛔ A-F301: the custodian kept shares the book does not commit to");
+        assert_eq!(lane.file.batch, 9, "the file stays at the book's open batch");
+        assert!(lane.file.me.as_ref().is_some_and(|s| s.is_the_books(&book_at(&b, 9), 0)));
+        // and with nothing to adopt (no held state is the book's) it holds what it has: the audit is refused on this pool only
+        lane.absorb(Vec::new(), &book_at(&s0, 9), 0);
+        assert!(lane.file.me.is_some(), "a book no held state matches leaves the file's shares in place");
+    }
+
+    /// ⛔ A-F299 (MEASURED netsim `ui-live-coin-swaps`, 55881c2e2, 2026-12-10): fold reorgs re-folded the BTC pool's book under
+    /// the custodian's runs of batches 6 and 9 (batch 6's re-fold left no slot applied); the runs, kept by batch number alone,
+    /// published audits of the old book, every node refused them, and nothing was sent again, so the pool held until expiry and
+    /// the person's SAT never came. Here, through `keep_run` as the tick calls it: a run over the book it began on stands; a
+    /// re-fold that moves what its audit reads drops it (an unslotted book begins none); a published settlement the book still
+    /// waits on goes again `SETTLE_RESEND_STEPS` after it was pooled, and once, not every tick.
+    /// RED on the rule before: the run outlived the re-fold (same batch number) and a published settlement never went again.
+    /// TWO-PARTY-REVIEWED: the two sides are this custodian's run (a cache) and the chain's book (the source) on one node, as in
+    /// A-F296's pin above; every node's door over the re-folded book is `chunk_verdict`, and the whole flow the netsim coin-swaps
+    /// proof.
+    #[test]
+    fn af299_a_run_stands_only_over_the_book_it_began_on_and_an_unlanded_settlement_goes_again() {
+        let book = DefiBook { batch: 5, slotted: true, slot_parts: 0b1111, pool_commits: vec![[1, 2, 3, 4]], opened_ms: 10, ..DefiBook::default() };
+        let (mut lane, _tx) = running_lane([7u8; 32]);
+        lane.run_inputs = Some(book.run_inputs());
+        lane.keep_run(&book, 0, 100);
+        assert_eq!(lane.run.as_ref().map(|r| r.batch), Some(5), "a run over the book it began on stands");
+        // CALIBRATION: where and when the batch opened move under a re-fold without changing what the audit reads
+        lane.keep_run(&DefiBook { opened_ms: 99, opened_at: 7, ..book.clone() }, 0, 101);
+        assert!(lane.run.is_some(), "⛔ a re-fold that moved only the batch's opening stamps dropped the run");
+        // the published settlement: stamped the tick it is seen published, due again SETTLE_RESEND_STEPS later, once
+        lane.run.as_mut().expect("the run").published = true;
+        lane.keep_run(&book, 0, 200);
+        lane.keep_run(&book, 0, 200 + SETTLE_RESEND_STEPS - 1);
+        assert!(lane.run.as_ref().expect("the run").published, "no copy goes again before the interval");
+        lane.keep_run(&book, 0, 200 + SETTLE_RESEND_STEPS);
+        assert!(!lane.run.as_ref().expect("the run").published, "⛔ A-F299: a settlement the book still waits on was never pooled again");
+        assert!(!lane.run.as_ref().expect("the run").chunks_out, "a settlement none of whose parts the book holds goes whole");
+        // the re-fold: the same batch, its slots not applied on the new branch (batch 6 in the run), and another pool commitment
+        lane.keep_run(&DefiBook { slotted: false, slot_parts: 0, pool_commits: vec![[9, 9, 9, 9]], ..book.clone() }, 0, 300);
+        assert!(lane.run.is_none(), "⛔ A-F299: a run outlived the re-fold of its book (its audit is refused at every node)");
+        assert!(lane.run_inputs.is_none(), "the dropped run's book is forgotten with it");
+        // another batch drops a run as before
+        let (mut other, _tx2) = running_lane([7u8; 32]);
+        other.run_inputs = Some(book.run_inputs());
+        other.keep_run(&DefiBook { batch: 6, slotted: false, ..book.clone() }, 0, 400);
+        assert!(other.run.is_none(), "a run of another batch is dropped");
+    }
+
+    /// ⛔ A-F300 (MEASURED netsim `ui-live-coin-swaps`, 9320199cc, 2026-12-10): the empty pools' custody runs published batch-0
+    /// settlements the door refuses (an empty pool has no clearing tick: `defi_acceptance_tests::af300_…`), every node verified and
+    /// refused each one, and A-F299's resend sent them again every interval. Here, through `settlement` as the tick reads it: a run
+    /// whose agreed settlement the door refuses yields nothing to publish, now and on every later tick, and is judged once.
+    /// RED on the code before: the refused settlement was handed to the publisher.
+    /// TWO-PARTY-REVIEWED: the custodian's run (this lane) is one side, the door every node runs (`DefiSettleTx::verdict`, called
+    /// here as the fold calls it) the other; the whole flow is the netsim coin-swaps proof.
+    #[test]
+    fn af300_a_settlement_the_door_refuses_is_never_handed_to_the_publisher() {
+        let w: Word = [0; 4];
+        let published = vec![(w, vec![w; ba::AUDIT_REPS], vec![w; ba::AUDIT_REPS]); ba::AUDIT_STATEMENTS];
+        let part = CustodianPart { published, new_pool: [0; 4], new_fee: [0; 4], new_close: [0; 4], audit: Vec::new() };
+        let book = DefiBook {
+            batch: 5,
+            roster: vec![[7u8; 32]],
+            eks: vec![vec![1u8; 4]],
+            pool_commits: vec![[1, 2, 3, 4]],
+            fee_commits: db::launch_fee_commits(0, 1),
+            close_commits: db::launch_close_commits(0, 1),
+            slotted: true,
+            slot_parts: 0b1111,
+            ..DefiBook::default()
+        };
+        assert!(book.is_open(), "CALIBRATION: the fixture's pool is open");
+        let (mut lane, _tx) = running_lane([7u8; 32]);
+        let run = lane.run.as_mut().expect("the run");
+        run.agreed = Some((0, false, 0, Vec::new(), vec![[0; 4]]));
+        run.parts.insert(0, part);
+        let t = lane.settlement(&book);
+        assert!(t.is_none(), "⛔ A-F300: a settlement the door refuses was handed to the publisher");
+        assert_eq!(lane.run.as_ref().and_then(|r| r.door), Some(false), "the door's refusal is kept on the run");
+        assert!(lane.settlement(&book).is_none(), "⛔ a refused settlement came back on a later tick");
+        // CALIBRATION: a settlement the door took is handed on (the judgment refuses only what the door refuses)
+        let (mut later, _tx3) = running_lane([7u8; 32]);
+        let run = later.run.as_mut().expect("the run");
+        run.agreed = Some((0, false, 0, Vec::new(), vec![[0; 4]]));
+        run.parts.insert(0, lane.run.as_ref().expect("the run").parts[&0].clone());
+        run.door = Some(true);
+        assert!(later.settlement(&book).is_some(), "a settlement the door took is handed to the publisher");
+    }
+
+    /// The lane's standing is said once per change: the same book twice says nothing new; a book whose slots applied is a new
+    /// standing, kept as said.
+    /// TWO-PARTY-REVIEWED: the book (the chain's side) against this custodian's own flags (the lane's side); a log line only.
+    #[test]
+    fn a_lanes_standing_is_said_once_each_time_it_changes() {
+        let (mut lane, _tx) = running_lane([7u8; 32]);
+        let book = DefiBook { batch: 3, roster: vec![[7u8; 32]], ..DefiBook::default() };
+        let first = lane.say_standing(&book, 0);
+        assert_eq!((first.batch, first.slotted, first.run, first.published), (3, false, true, false));
+        assert_eq!(lane.said, Some(first), "the standing said is kept");
+        assert_eq!(lane.say_standing(&book, 0), first, "the same book is the same standing");
+        let slotted = DefiBook { slotted: true, slot_parts: 0b1111, ..book };
+        let now = lane.say_standing(&slotted, 0);
+        assert!(now.slotted && now.slot_parts == 0b1111 && now != first, "a book whose slots applied is a new standing");
+        assert_eq!(lane.said, Some(now));
+        assert!(now.line(0).contains("pair 0 standing: batch 3 · slots applied true"), "the line names the pair, batch and slots");
+    }
+
     /// A lane whose run is past its handshake with custodian 1 (pair key `k`), and its engine's outbox — the send path alone.
     fn running_lane(k: [u8; 32]) -> (DefiLane, std::sync::mpsc::Sender<(usize, Vec<F255>)>) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2486,6 +3767,7 @@ mod tests {
             eparts: BTreeMap::new(),
             eagreed: None,
             published: false,
+            door: None,
             chunks_out: false,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             started_ms: 0,
@@ -2560,4 +3842,63 @@ mod tests {
         assert!(data(&refused.pump(0, 1_100)).is_empty(), "the refused copy's timer starts at the next look");
         assert_eq!(data(&refused.pump(0, 1_100 + HELLO_RESEND_MS)).len(), 1, "⛔ a copy the channel refused was never sent again");
     }
+}
+
+#[cfg(test)]
+mod cover_window_tests {
+
+// TWO-PARTY-REVIEWED: a pure function of one window's records (the cover leg a custodian proves, and the door's own verify over the
+// values the door computes from the same records); the second party, a peer's door over its own ring, is the real-node check
+// ui-live-native-swaps, where a batch's covers meet every custodian's door.
+/// ⛔ DEFI-COVER-WINDOW (lane eco, 2026-12-08; docs/DEFI-COVER-WINDOW-DEEP-AUDIT-20261208.md) — A COVER IS MADE WHEN ITS CLOSED
+/// EPOCH CARRIED NO OUTPUT, FROM THE OPEN EPOCH'S RECORDS AFTER ITS END, AS A FRESH REAL NOTE IS (B1b, the made tail). MEASURED (rigs
+/// nsw25 and cs29, fd29 03210c26d): a real order's wrapper names the newest closed epoch's end (`CanonCarrier::spend_note`: `end` is
+/// the carrier's last close, its note made in the open epoch after it); the batch's covers were proven over that closed epoch alone,
+/// which on a rig is the fixture's idle epoch 0 with no output, so "the cover window carries no output to make a cover's note at"
+/// ×1,814 and no batch was ever published (`ui-live-native-swaps` +22 on the board, `ui-live-coin-swaps`, `ui-live-pot-buy`,
+/// `defi`). Asserted on a window of one empty closed epoch and two open records, the second carrying the only output: the cover leg
+/// builds; its wrapper names the closed epoch's end and opens epoch 1; it states the made tail (`now` past `end`) and the root `R*`
+/// the door computes over the same open records; and the door's own verify (`AbsenceGather::refusal`) holds it. CONTROL: the same
+/// wrapper under another leaf commitment is refused. RED on fd29 (`car.spend(0, …)` took only a note held made in the closed epoch:
+/// "the cover's absence wrapper did not prove over its window"), green after.
+#[test]
+fn defi_cover_a_cover_is_made_from_the_open_tail_when_its_closed_epoch_carried_no_output() {
+    let span = crate::canon_carrier_core::EPOCH;
+    let leaf: [u64; 8] = [101, 102, 103, 104, 105, 106, 107, 108];
+    let mut recs: Vec<(Vec<[u8; 32]>, Vec<[u64; 8]>)> = vec![(Vec::new(), Vec::new()); span];
+    recs.push((Vec::new(), Vec::new()));
+    recs.push((Vec::new(), vec![leaf]));
+    let w = crate::defi_lane::CanonCoverWindow { start_end: crate::canon_chain::genesis(), start_index: 0, recs };
+    assert_eq!(w.open_epoch(), 1, "⛔ a window of one closed epoch and two open records opens epoch 1");
+    let nf: [u64; 8] = [21, 22, 23, 24, 25, 26, 27, 28];
+    let word = usdm_decider::whir_rec_block::key_word_of(0x0123_4567);
+    let (_, (tag, lc, held)) = crate::defi_lane::canon_cover_leg(&w, 0, nf, [3; 8], word)
+        .expect("⛔ DEFI-COVER-WINDOW: no cover was made though the open records after the closed epoch carry an output");
+    let ws: Vec<crate::nf_sparse::CanonAbsence> = postcard::from_bytes(&held).expect("the cover's wrapper decodes");
+    let x = ws.first().expect("the cover's wrapper is one absence object");
+    let mut closed = crate::canon_carrier_core::CanonCarrier::starting_at(crate::canon_chain::to_lanes(&crate::canon_chain::genesis()), 0);
+    for (k, (t, l)) in w.recs[..span].iter().enumerate() {
+        closed.absorb(k as u64, &crate::canon_chain::record(t, l, k as u64)).expect("the closed epoch absorbs");
+    }
+    assert_eq!(x.end, crate::canon_chain::of_lanes(&closed.end), "⛔ the cover's wrapper names another end than the closed epoch's close");
+    assert_eq!(x.epoch, 1, "⛔ the cover's wrapper states another epoch than the one its end opens");
+    assert_ne!(x.now, x.end, "⛔ a cover made in the open records states no made tail");
+    let roots: Vec<usdm_agg::absence_ssa::Lanes> = w.recs[span..]
+        .iter()
+        .enumerate()
+        .map(|(k, (t, l))| usdm_agg::span_chain::leaves_root(&crate::canon_chain::record(t, l, (span + k) as u64).leaves).expect("a record's leaf root"))
+        .collect();
+    let empty = crate::canon_carrier_core::WindowAnchor::default().w().expect("the empty window's root");
+    let r_star = usdm_agg::span_chain::tail_root_star(&usdm_agg::span_chain::window_root(&roots).expect("the open window's root"), &empty);
+    assert_eq!(x.r, crate::canon_chain::of_lanes(&r_star), "⛔ the cover states another root than the door computes over the same open records");
+    let beta = crate::canon_chain::tag_bucket(&tag).expect("the cover's tag is in a bucket's form");
+    let at = |leaf_commit: [u64; 8]| crate::canon_chain::AbsenceGather::Verify {
+        leaf: crate::canon_chain::to_lanes(&leaf_commit),
+        end: crate::canon_chain::to_lanes(&x.end),
+        r: crate::canon_chain::to_lanes(&x.r),
+        beta,
+    };
+    assert_eq!(at(lc).refusal(&x.proof), None, "⛔ the door's verify refuses the cover's own wrapper");
+    assert!(at([9; 8]).refusal(&x.proof).is_some(), "⛔ CONTROL: the door's verify held the cover's wrapper under another leaf commitment");
+}
 }

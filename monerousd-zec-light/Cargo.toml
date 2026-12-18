@@ -36,3 +36,10 @@ rusqlite = "0.37"
 pasta_curves = "0.6"  # CLASSICAL-CRYPTO-EXEMPT: Zcash's own primitives on Zcash's own chain (a foreign chain's work, the stated carve-out); never MonerousD's cash layer
 ff = "0.14"
 pczt = { version = "0.10", features = ["orchard", "prover", "signer", "tx-extractor"] }
+
+# A-F250 pins (lane eco, 2026-12-07): real PCZTs built by Zcash's own builder, creator and IO finalizer in the tests (every crate
+# already in the lockfile, at the versions the release links)
+[dev-dependencies]
+pczt = { version = "0.10", features = ["io-finalizer"] }
+incrementalmerkletree = "0.9"
+zcash_transparent = "0.11"

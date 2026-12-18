@@ -424,6 +424,25 @@ impl Watch {
         }
     }
 
+    /// Registering an address only schedules a scan. Until the script has
+    /// been checked through this snapshot's header tip, absence is unknown.
+    /// A new script or a reorg resets filtered until the next successful sweep.
+    pub(crate) fn observed_coins(&self, address: &str, script: &[u8]) -> Option<Vec<crate::btc_watch::ReserveCoin>> {
+        let (height, hash, _) = self.filtered?;
+        let tip = self.follower.tip();
+        if height != tip.height || hash != tip.hash || self.scripts.get(script)?.as_str() != address {
+            return None;
+        }
+        Some(self.reserve_coins(address))
+    }
+
+    /// A previously observed transaction extends address discovery even
+    /// after its output has been spent. Reorgs can only extend a search.
+    /// An empty history here says nothing about blocks before the ring.
+    pub(crate) fn activity_seen(&self, address: &str) -> bool {
+        self.txs.get(address).is_some_and(|entries| !entries.is_empty())
+    }
+
     /// The coins at `address` with their confirmations, in the deposit watcher's shape.
     #[must_use]
     pub fn reserve_coins(&self, address: &str) -> Vec<crate::btc_watch::ReserveCoin> {
@@ -546,7 +565,7 @@ pub fn sweep(watch: &mut Watch, peers: &mut Vec<Peer>) -> Result<usize, String> 
         return Ok(0); // fewer than three filter peers: nothing counts yet (fail closed — no deposit is confirmed)
     }
     // 1. headers, by Bitcoin's rules, from the first peer that answers
-    let locator = vec![watch.follower.tip().hash];
+    let locator = watch.follower.locator(); // BTC-LOCATOR: the fork point is found inside the ring after a reorg
     let headers = peers[0].ask("getheaders", &p2p::getheaders_payload(&locator, &[0u8; 32]), "headers", 64)?;
     let headers = p2p::parse_headers(&headers).ok_or("an unreadable headers message")?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
@@ -718,7 +737,7 @@ pub fn start(net: crate::btc_tx::BtcNet) {
         let mut peers: Vec<Peer> = Vec::new();
         let mut next_seed = 0usize;
         loop {
-            if let Ok(proxy) = std::env::var("MONEROUSD_TOR_SOCKS") {
+            if let Ok(proxy) = crate::penv::var("MONEROUSD_TOR_SOCKS") {
                 let mut tries = 0;
                 while peers.len() < PEERS_KEPT && tries < seeds.len() {
                     let seed = seeds[next_seed % seeds.len()];
@@ -762,7 +781,7 @@ pub fn start(net: crate::btc_tx::BtcNet) {
                     }
                 }
             }
-            std::thread::sleep(SWEEP_PAUSE);
+            crate::process_ctx::nap(SWEEP_PAUSE);
         }
     });
 }
@@ -785,6 +804,36 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_activity_extends_discovery_without_creating_a_coin() {
+        let mut w = Watch::new(crate::btc_filter::MAINNET, CHECKPOINT_MAINNET);
+        w.watch("past", vec![1, 2]);
+        assert!(!w.activity_seen("past"));
+        w.txs.entry("past".into()).or_default().insert([3; 32], (7, [4; 32]));
+        assert!(w.activity_seen("past") && w.reserve_coins("past").is_empty());
+        assert!(!w.activity_seen("other"));
+        w.unwatch("past");
+        assert!(!w.activity_seen("past"));
+    }
+
+    #[test]
+    fn an_unscanned_address_is_not_an_empty_balance() {
+        let mut w = Watch::new(crate::btc_filter::MAINNET, CHECKPOINT_MAINNET);
+        let script = vec![1, 2];
+        w.watch("first", script.clone());
+        assert!(w.observed_coins("first", &script).is_none());
+        let tip = w.follower.tip();
+        w.filtered = Some((tip.height, [0; 32], [1; 32]));
+        assert!(w.observed_coins("first", &script).is_none());
+        w.filtered = Some((tip.height, tip.hash, [1; 32]));
+        assert!(w.observed_coins("first", &script).is_some_and(|rows| rows.is_empty()));
+        assert!(w.observed_coins("other", &script).is_none());
+        w.watch("next", vec![3]);
+        assert!(w.observed_coins("next", &[3]).is_none());
+        w.unwatch("first");
+        assert!(w.observed_coins("first", &script).is_none());
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()

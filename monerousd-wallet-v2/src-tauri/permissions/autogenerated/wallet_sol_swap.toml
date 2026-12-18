@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-sol-swap"
+description = "Enables the wallet_sol_swap command without any pre-configured scope."
+commands.allow = ["wallet_sol_swap"]
+
+[[permission]]
+identifier = "deny-wallet-sol-swap"
+description = "Denies the wallet_sol_swap command without any pre-configured scope."
+commands.deny = ["wallet_sol_swap"]

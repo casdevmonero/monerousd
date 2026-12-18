@@ -85,7 +85,7 @@ impl Node {
     /// (ladder roots first, a record's own derive only where the ladder has none) runs when every row is held.
     /// BORROWED: Kaspa's IBD completes the pruning-point UTXO set, then holds what an archival peer holds above it.
     /// cons: none — the rows a replayer holds for the same span; one derive pass per adopt.
-    pub(crate) fn complete_adopted_prefix(&mut self) {
+    pub fn complete_adopted_prefix(&mut self) {
         let base = self.certified_prefix_len;
         if base <= 1 {
             return;
@@ -209,7 +209,7 @@ impl Node {
 
 /// The writer ledger: the guard's own regex over the whole non-test source, counted per function.
 #[cfg(test)]
-pub(crate) mod ledger {
+pub mod ledger {
     use std::collections::BTreeMap;
 
     /// Writes of a manifest-ChainDerived field outside this module, as measured at the spec's date (2026-10-27,
@@ -219,7 +219,7 @@ pub(crate) mod ledger {
     /// writes had entered outside this module since (`da_tags_replace`, two, 2026-11-09; the restore's coordinate rows,
     /// three) while two fields leaving the ChainDerived class (`dsol_registry`, `served_fold_count`) took four away.
     /// The five are moved into this module verbatim; 173 is 177 less the four, measured on the lane.
-    pub(crate) const WRITERS_OUTSIDE_REPLAY_LEDGER: usize = 173;
+    pub const WRITERS_OUTSIDE_REPLAY_LEDGER: usize = 173;
 
     const METHODS: &[&str] = &[
         "insert", "push", "push_back", "remove", "clear", "extend", "retain", "truncate", "drain", "pop", "append", "swap",
@@ -251,7 +251,7 @@ pub(crate) mod ledger {
     }
 
     /// The ChainDerived fields, read off the manifest SOURCE (the guard reads the same text; no type dependency).
-    pub(crate) fn chain_derived_fields() -> Vec<String> {
+    pub fn chain_derived_fields() -> Vec<String> {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/harness/fuzz/authority.rs"))
             .expect("the authority manifest is readable");
         let mut out: Vec<String> = src
@@ -270,7 +270,7 @@ pub(crate) mod ledger {
     }
 
     /// The writes of a ChainDerived field on one line of code (comments already stripped): the guard's regex.
-    pub(crate) fn writes_in_line(code: &str, fields: &[String]) -> Vec<String> {
+    pub fn writes_in_line(code: &str, fields: &[String]) -> Vec<String> {
         let b = code.as_bytes();
         let mut out = Vec::new();
         let mut i = 0;
@@ -346,7 +346,7 @@ pub(crate) mod ledger {
     }
 
     /// Every write of a ChainDerived field outside `src/node/replay.rs`, per `file:function`, and the total.
-    pub(crate) fn writers_outside_replay() -> (usize, BTreeMap<String, usize>) {
+    pub fn writers_outside_replay() -> (usize, BTreeMap<String, usize>) {
         let fields = chain_derived_fields();
         assert!(fields.len() >= 30, "CALIBRATION: the manifest names the ChainDerived fields ({})", fields.len());
         let mut files = Vec::new();

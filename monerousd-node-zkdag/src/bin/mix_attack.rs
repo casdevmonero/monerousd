@@ -84,6 +84,7 @@ async fn main() {
                 seq: now_ms() / 1000,
                 pow_nonce: id.pow_nonce,
                 epoch_nonce: record::mine_epoch_work(&id.dsa_pk, epoch),
+                prove: 0,
             };
             let mut raw = record::encode_signed(&r, &id.dsa_sk).expect("signs");
             let last = raw.len() - 1;

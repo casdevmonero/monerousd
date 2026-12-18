@@ -168,7 +168,7 @@ impl DsolDeployTx {
             return None;
         }
         let f = &d.fee;
-        if f.carrier.is_empty() || f.membership_carrier.is_empty() || f.membership_tip.is_empty() {
+        if !f.carriers_present() {
             return None;
         }
         if f.change_clue.is_empty() || f.change_clue.len() > crate::peg_in_tx::OWNER_CLUE_MAX {
@@ -282,7 +282,7 @@ impl DsolDeployTx {
             nf,
             price,
             lc,
-            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC,
+            usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, f.tag_epoch
         )
     }
 

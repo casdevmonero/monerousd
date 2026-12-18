@@ -75,6 +75,9 @@ pub struct UnitCloseTx {
     pub release_leg: Vec<u8>,
     /// O1-FOOTPRINT-REVIEWED: bounded by `MAX_UNIT_CLOSE_ATTESTORS` — the bonded custodians' signatures (empty on a request).
     pub attestors: Vec<(Vec<u8>, Vec<u8>)>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
 }
 
 pub const MAX_UNIT_CLOSE_ATTESTORS: usize = crate::params::DAG_WIDTH_CEILING;
@@ -108,6 +111,24 @@ pub fn piece_key(unit_nullifier: &[u8; 32], i: usize) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// ⭐ A-F348 — the clue a wallet's unit close seals in its ticket request where a cash-out seals its change note's (a close has no
+/// change). The wallet's own node reads it to know the ticket key it keeps is a close's, owed while any of its pieces is.
+pub const UNIT_CLOSE_CLUE: &[u8] = b"unit-close";
+
+/// ⭐ A-F348 — how many ladder pieces a close's ticket opens into, from its ticket request on the wallet's own node: the burn amount
+/// is the unit's collateral, split exactly as `release_pieces` splits it. 0 for a cash-out's request (any other clue) or an amount
+/// that is not an exact sum of ladder pieces.
+#[must_use]
+pub fn ticket_pieces(owner_clue: &[u8], burn_amount: u64) -> u32 {
+    if owner_clue != UNIT_CLOSE_CLUE {
+        return 0;
+    }
+    match crate::peg_pool::split_to_denoms(burn_amount) {
+        (pieces, 0) => u32::try_from(pieces.len()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// The pieces a unit's collateral pays out in (largest first). `None` when the collateral is not an exact sum of ladder
 /// pieces — which `debt_units::collateral_sats` rules out by construction.
 #[must_use]
@@ -134,9 +155,14 @@ impl UnitCloseTx {
         let max = crate::solvency::SolvencyProof::MAX_PROOF_BYTES;
         let clue = crate::peg_in_tx::OWNER_CLUE_MAX;
         let carriers = [&t.unit_burn_carrier, &t.unit_membership_carrier, &t.debt_burn_carrier, &t.debt_membership_carrier];
+        // NAMES-CANON-REST (2026-11-29): under the constant chain the two member legs are empty by construction (the wrapper is the proof)
+        let legs_ok = crate::params::canon_live() || (!t.unit_membership_carrier.is_empty() && !t.debt_membership_carrier.is_empty());
         let ok = t.terms.unit_atomic().is_some()
             && t.debt_atomic > 0
-            && carriers.iter().all(|c| !c.is_empty() && c.len() <= max)
+            && !t.unit_burn_carrier.is_empty()
+            && !t.debt_burn_carrier.is_empty()
+            && legs_ok
+            && carriers.iter().all(|c| c.len() <= max)
             && t.unit_membership_tip.len() <= max
             && t.debt_membership_tip.len() <= max
             && t.retire_leg.len() <= max
@@ -187,7 +213,7 @@ impl UnitCloseTx {
         let unit_out0 = wr::asset_note_cm(u, tag, opening);
         let unit_out1 = wr::asset_note_cm(0, tag, opening);
         let debt_out0 = wr::asset_note_cm(self.debt_atomic, wr::USDM_ASSET_TAG, debt_burn_opening(&self.terms, &self.redeem_commit, &self.unit_nullifier));
-        wr::verify_asset_bond_validity_carrier_bytes(&self.unit_burn_carrier, unit_out0, unit_out1, unf, ulc, u, tag)
+        wr::verify_asset_bond_validity_carrier_bytes(&self.unit_burn_carrier, unit_out0, unit_out1, unf, ulc, u, tag, self.tag_epoch)
             && usdm_decider::verify_bond_validity_carrier_with_commit_bytes(
                 &self.debt_burn_carrier,
                 debt_out0,
@@ -195,8 +221,58 @@ impl UnitCloseTx {
                 dnf,
                 self.debt_atomic,
                 dlc,
-                wr::PROTOCOL_FEE_ATOMIC,
+                wr::PROTOCOL_FEE_ATOMIC, self.tag_epoch
             )
+    }
+    #[must_use]
+    pub fn attestors_list(&self) -> Vec<crate::psm::MintAttestor> {
+        self.attestors.iter().map(|(pubkey, sig)| crate::psm::MintAttestor { pubkey: pubkey.clone(), sig: sig.clone() }).collect()
+    }
+}
+
+/// ⭐ A-F346 — OWED, THE HAND-OVER of a unit close: the parts a vault mate keeps beside its book until the close's release is paid,
+/// so a custodian that adopted past the close's block can check the very signatures the fold checked and open its release ticket.
+/// The request (the owner's half, its four carriers included: the digest custody signed is over its whole encoding), the two
+/// transitions custody signed, each from the ledger commitment it was signed against, and the signatures. A close carries no
+/// sealed leg: its release and pieces follow from its public terms.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitLegProof {
+    /// O1-FOOTPRINT-REVIEWED: one encoded request (`UnitCloseTx::request`), bounded by `UnitCloseTx::decode`; the whole proof is
+    /// kept only when it fits `btc_payout::LEG_SHARE_PROOF_MAX`, and leaves the book with the release.
+    pub request: Vec<u8>,
+    pub minted_before: Digest4,
+    pub new_minted_commit: Digest4,
+    pub reserve_before: Digest4,
+    pub new_reserve_commit: Digest4,
+    /// O1-FOOTPRINT-REVIEWED: bounded by `MAX_UNIT_CLOSE_ATTESTORS` in `decode`.
+    pub attestors: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl UnitLegProof {
+    /// The parts of the applied close `t`, signed against the ledger commitments `minted_before` and `reserve_before`.
+    #[must_use]
+    pub fn of(t: &UnitCloseTx, minted_before: Digest4, reserve_before: Digest4) -> Option<Self> {
+        Some(UnitLegProof {
+            request: t.request().encode()?,
+            minted_before,
+            new_minted_commit: t.new_minted_commit,
+            reserve_before,
+            new_reserve_commit: t.new_reserve_commit,
+            attestors: t.attestors.clone(),
+        })
+    }
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).unwrap_or_default()
+    }
+    /// The parts and their request, or `None` for anything that is not one canonical, bounded hand-over of a close.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<(Self, UnitCloseTx)> {
+        let p: Self = decode_exact(bytes)?;
+        let request = UnitCloseTx::decode(&p.request)?;
+        let fields = crate::liquidation_tx::LIQUIDATION_SIG_FIELD_MAX;
+        let ok = p.attestors.len() <= MAX_UNIT_CLOSE_ATTESTORS && p.attestors.iter().all(|(pk, sig)| pk.len() <= fields && sig.len() <= fields);
+        ok.then_some((p, request))
     }
     #[must_use]
     pub fn attestors_list(&self) -> Vec<crate::psm::MintAttestor> {

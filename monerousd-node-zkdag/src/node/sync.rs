@@ -7,12 +7,15 @@ use super::*;
 
 impl Node {
     /// A block carrying only its header and tx ids (an ancestor placeholder on the wire and on disk).
-    pub(crate) fn header_shell(header: crate::block::BlockHeader, tx_ids: Vec<Hash32>) -> Block {
+    pub fn header_shell(header: crate::block::BlockHeader, tx_ids: Vec<Hash32>) -> Block {
         Block {
             cover_key: None,
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(), // a header shell carries no body
             header,
             tx_ids,
@@ -28,8 +31,14 @@ impl Node {
             dir_set: Vec::new(),
             letter_set: Vec::new(),
             tag_evidence: Vec::new(),
+            da_bundle: Vec::new(), // ⭐ B6: the producer sets it after sealing the root (`produce.rs`); a rebuilt body carries none
+            da_fronts: Vec::new(),
+            held_parts: Vec::new(),
+            part_paths: Vec::new(),
+            part_ties: Vec::new(),
             cover_transition: None,
             member_transition: None,
+            solstice_ledgers: Vec::new(),
         }
     }
 
@@ -119,7 +128,7 @@ impl Node {
     /// MUST-STAY-GREEN: the #29 DSYNC adopt suite, the rolling-restart pins, and `restore_snapshot`
     /// — a datadir resume re-admits its own genesis by that exact id, and every other snapshot tip
     /// it re-admits is a block this node itself mined.
-    pub(crate) fn header_grind_admits(&self, header: &crate::block::BlockHeader) -> bool {
+    pub fn header_grind_admits(&self, header: &crate::block::BlockHeader) -> bool {
         if header.is_genesis() && self.relay.dag().genesis() == Some(header.id()) {
             return true; // THIS node's own genesis, by id — constructed locally, never fetched
         }
@@ -152,7 +161,7 @@ impl Node {
     /// pin is RED by design and is the real fix for this surface. Closing it is what lets this parameter
     /// become a constant `Required`, and until then every `NotServable` below is a piece of the join
     /// door that is still open.
-    pub(crate) fn header_door_admits_witnessed(
+    pub fn header_door_admits_witnessed(
         &self,
         block: &crate::block::Block,
         now_ts: Option<u64>,
@@ -325,7 +334,7 @@ impl Node {
 
     /// WHY the header door refuses a bundle, named (run 28, 2026-09-18: eighteen refusals read only
     /// "grind or header structure"). `None` = admitted.
-    pub(crate) fn bundle_blocks_refusal(&self, bundle: &SyncBundle) -> Option<String> {
+    pub fn bundle_blocks_refusal(&self, bundle: &SyncBundle) -> Option<String> {
         // ⭐ DB-135b (2026-09-21): a tip or anchor THIS DAG ALREADY HOLDS was admitted through a door once —
         // the gossip door with its witness, or this node's own checkpoint — so its witness is not demanded
         // again. Re-demanding it refused honest bundles from a resumed peer whose anchor was OURS already
@@ -372,7 +381,7 @@ impl Node {
     /// AI RESISTANT (b): the term reads only the block's own parents in this DAG; nothing a peer claims moves it, and a block that
     /// merges too deep for its own score is still refused here and by the DAG. BORROWED: Kaspa's merge-depth rule is a property of
     /// the block (its merge-depth root), and chains are chosen by work. SCALE: at most `dag_width` lookups; nothing stored.
-    pub(crate) fn header_door_refusal(
+    pub fn header_door_refusal(
         &self,
         block: &crate::block::Block,
         now_ts: Option<u64>,
@@ -446,6 +455,35 @@ impl Node {
     /// `FinalityTracker::finalized_height` can never disagree. The DAG treats a floor it does not hold as
     /// no floor at all, so this is safe to call unconditionally — see [`Dag::selected_tip`].
     pub(super) fn sync_finality_floor_into_dag(&mut self) {
+        // ⭐⭐ A-F158 (lane last20, 2026-11-29) — A FLOOR A HELD CHAIN OUT-WORKED IS RELEASED, AND THE NODE REJOINS. The floor is
+        // this node's own tip minus FINAL_DEPTH steps; a node cut off for that long set it on its own branch, and from then on
+        // it held every block of the heavier chain and selected none (MEASURED in netsim, `Dag::floor_out_worked_by`'s doc;
+        // net/findings.tsv A-F158). When a held, available chain that left the floor carries FLOOR_RELEASE_STEPS steps more
+        // work than the head, both figures are dropped and re-derived from the head the DAG then selects: exactly what this
+        // node's own restart does (`floor_final` and `work_final` are never persisted, node/persist.rs). What follows is the
+        // fold's existing reorg: this runs at the top of every fold pass, the pass sees the selected chain below its root and
+        // rewinds to the fork point (`rewind_fold_to_common`), and past its journals the certified re-anchor settles it.
+        // WHAT A USER WAS SHOWN: `user_final_height` drops to the fork point and rises with the re-fold. A node cut off from
+        // every peer received no payment from any of them in that span; what it showed final there was its own blocks only.
+        // PROTECTED BY: (b) arithmetic over public work, the same rule on every node. NOTHING HALTS: no wait is added.
+        // cons: the out-worked node re-folds the blocks above the fork point once; nothing on any other node.
+        if let Some(heavier) = self.relay.dag().floor_out_worked_by(FLOOR_RELEASE_STEPS) {
+            let dag = self.relay.dag();
+            let score = |id: &BlockId| dag.get(id).map_or(0, |n| n.blue_score);
+            // DIGITAL-CASH-PRIVACY-REVIEWED: public block ids (8 hex) and public chain heights only.
+            eprintln!(
+                "[floor-release] A-F158: a held chain that left this node's no-reorg floor out-worked its head — floor {} (score {}), \
+                 head score {}, the heavier tip {} (score {}); the floor is released and the fold re-seats on the heavier chain",
+                self.floor_final.map_or_else(|| "none".to_string(), |(b, _)| b.to_hex()[..8].to_string()),
+                self.floor_final.map_or(0, |(_, h)| h),
+                dag.selected_tip().map_or(0, |t| score(&t)),
+                &heavier.to_hex()[..8],
+                score(&heavier)
+            );
+            self.floor_final = None;
+            self.work_final = None;
+            self.relay.dag_mut().set_finality_floor(None);
+        }
         // ⭐⭐⭐ FINALITY BY WORK: the floor is the work-final block, refreshed here from the selected chain (no vote moves it)
         self.refresh_work_final();
         // ⭐⭐⭐ figure 2: the fork choice floors at the DEEP final block, never the fast one users read
@@ -521,6 +559,12 @@ impl Node {
             // Strictly-lighter and self-same bundles are the level-peer steady state, refused quietly
             // (NotHeavier), never an alarm. Fail-closed on the stale bundle only — never a halt; a node
             // with no tip of its own (nothing to regress) adopts anything verified, as before.
+            // The verifier has checked the suffix and the genesis. Freeze this
+            // decision before installing any part of the bundle. A held sibling
+            // outside our past competes by verified branch work at BOTH doors.
+            // Our own past keeps the original tip and anchor weights separately.
+            let branch_work = self.relay.dag().separate_anchor_branch(&bundle.anchor_block.header.id())
+                .then(|| bundle.chain_work());
             {
                 // A node that holds gossiped blocks it cannot place (the peer's blocks whose parents it
                 // lacks) knows the peer's DAG contains blocks its own does not: its own tip's weight is
@@ -569,12 +613,7 @@ impl Node {
                     };
                     against.and_then(|t| dag.get(&t).map(|n| (n.blue_work, *t.as_bytes(), n.blue_score)))
                 };
-                // A bundle anchored on a fork this node does not hold is weighed by its chain (`chain_work`): its anchor alone sits
-                // tens of blocks below its tip and always reads lighter than our tip, so a deeper fork was never adopted (MEASURED
-                // 2026-11-07, heal.py). A bundle on this node's own chain keeps the anchor's work: its suffix is blocks this node
-                // already weighs, and counting them again would take an older anchor over a live tip.
-                let other_fork = self.relay.dag().get(&bundle.anchor_block.header.id()).is_none();
-                let served_work = if other_fork { bundle.chain_work() } else { bundle.blue_work };
+                let served_work = branch_work.unwrap_or(bundle.blue_work);
                 if let Some((our_work, our_tip, our_score)) = ours {
                     if (served_work, *bundle.decider.tip.as_bytes()) <= (our_work, our_tip)
                         && !(reanchor && bundle.blue_work >= our_work)
@@ -729,11 +768,13 @@ impl Node {
                     state.departed_custody_seats.clone(),
                     state.departed_finality_seats.clone(),
                 );
+                self.validators.import_voted_epochs(state.finality_voted_epochs.clone()); // FIN-JAIL: certified beside the seats
                 // §BR-3 17.3: each seat's delegated part, certified beside the seats (the weights already include it)
                 self.validators.import_seat_words(state.seat_words.clone());
                 // …and the custodian encapsulation keys certified beside them, so this jumped node can
                 // seal a peg-in delta to the quorum (`crate::peg_attest`).
                 self.validators.import_kem_eks(state.validator_kem_eks.clone());
+                self.validators.import_vote_keys(state.validator_vote_keys.clone()); // RL1: certified with the seats
                 // SAFE AT SCALE: each custodian's custody seat, certified beside the seats (the adopter's vaults are the
                 // chain's, not a re-derivation of them)
                 self.validators.import_custody_seats(state.custody_seat_numbers.clone());
@@ -1375,10 +1416,11 @@ impl Node {
                     // DB-351: the tip's own filed tags, header-bound, which its transition's filing digests bind.
                     &bundle.tip_block.oli_tags,
                 );
-                let rec_addr = self.record_note_payload_for(
+                let rec_addr = self.record_graft_payload(
                     Some(bundle.tip_block.header.id()),
                     state.blue_score,
-                    &admitted,
+                    &adopted_notes,
+                    Self::refused_slots(&adopted_notes, &admitted),
                     tip_key,
                 );
                 let tip_id = bundle.tip_block.header.id();
@@ -1387,7 +1429,7 @@ impl Node {
                         let _ = self.file_tags_at_fixed_slots(rec_addr, carried);
                     }
                 }
-                self.note_backfill_cursor = self.note_backfill_cursor.saturating_add(1);
+                self.note_local_record_applied();
             }
             // v31: the DAG anchors at the peer's FOLD ROOT (the carried spine ends there); the blocks between it
             // and the certified tip arrive by gossip and parent backfill and fold canonically here too.
@@ -1401,8 +1443,7 @@ impl Node {
             // MEASURED: db321's CALIBRATION "K jumps from J" refused at K's header door. The bundle's own door verified this
             // witness above, so keeping it moves nothing a peer did not prove. cons: one 32-byte copy per adopt.
             let anchor_witness = bundle.anchor_block.pow_proof.clone();
-            // The same weight the door weighed this bundle by: a fork this node does not hold by its chain, its own chain by the anchor.
-            let anchor_chain_work = if self.relay.dag().get(&anchor_id).is_none() { bundle.chain_work() } else { bundle.anchor_blue_work };
+            let anchor_chain_work = branch_work.unwrap_or(bundle.anchor_blue_work);
             let anchor_blue_work = bundle.anchor_blue_work;
             let anchor_blue_score = bundle.anchor_blue_score;
             // A-F80 (lane af58, 2026-11-16): the door's verdict was dropped here. The adopt goes on either way (its state is
@@ -1410,7 +1451,8 @@ impl Node {
             // own head, and the fold then reads "the selected chain moved below this node's adopted floor". Named so one run
             // tells which. Public chain structure only. DIGITAL-CASH-PRIVACY-REVIEWED.
             let anchor_held_before = self.relay.dag().get(&anchor_id).is_some();
-            if !self.admit_anchor_block_weighed(bundle.anchor_block, anchor_blue_work, anchor_chain_work, anchor_blue_score) {
+            let admitted = self.admit_anchor_block_weighed(bundle.anchor_block, anchor_blue_work, anchor_chain_work, anchor_blue_score);
+            if !admitted {
                 let head = self.relay.dag().selected_tip();
                 eprintln!(
                     "[dsync] ⚠ A-F80: the DAG did not take the bundle's anchor {} as its floor ({}; chain work {anchor_chain_work}) — \
@@ -1524,6 +1566,27 @@ impl Node {
             // the chain blocks at blue scores 40-47 read "not on the selected chain" on the joiner and "on it" on both seeds.
             // cons: one pass over the held span per adopt (bounded by the DAG window); none per block.
             self.relay.dag_mut().rebuild_selected_chain_index();
+            // A-F158: a certified branch switch replaces the base the cached
+            // observations refer to. An old higher score would exclude every
+            // new final block until the abandoned score was exceeded. Only an
+            // installed anchor can replace that base. Compare after grafting
+            // its past, keep either side of the same lineage, and let normal
+            // depth and fold rules earn new figures. Ordinary reorgs never
+            // enter here. Two bounded walks per figure, no persisted state.
+            if admitted && branch_work.is_some() {
+                let dag = self.relay.dag();
+                if dag.selected_tip().is_some_and(|tip| dag.selected_chain_through(&tip, &anchor_id)) {
+                    let compatible = |(id, _): &(BlockId, u64)| {
+                        dag.selected_chain_through(&anchor_id, id) || dag.selected_chain_through(id, &anchor_id)
+                    };
+                    self.work_final = self.work_final.filter(compatible);
+                    let old_floor = self.floor_final;
+                    self.floor_final = old_floor.filter(compatible);
+                    if old_floor != self.floor_final {
+                        self.relay.dag_mut().set_finality_floor(None);
+                    }
+                }
+            }
         }
             let new_tip: crate::block::BlockId = bundle.decider.tip; // `fold_carry` was moved out; `decider` was not
             // DB-249: the held blocks D-36 re-folds below, read again after the certified peg / validator install.
@@ -1689,7 +1752,7 @@ impl Node {
                         b.nullifier_proof.post_root.0,
                         &g_conf,
                         &b.nullifier_proof.fold,
-                        &b.nullifier_proof.padded_tags,
+                        &crate::block::fold_lane(&b), // ⭐ SC8 g3: the accumulators' lane
                     );
                     // A_tip (`nf_unspent_acc`, the order-free SUM every committed root projects) advances at
                     // block ACCEPT, not in the sparse fold above — and the inherit replaced it too. Re-add this
@@ -1699,7 +1762,7 @@ impl Node {
                     self.fold_atip_at_accept(
                         id.0,
                         b.header.nullifier_root.0,
-                        &b.nullifier_proof.padded_tags,
+                        &crate::block::fold_lane(&b), // ⭐ SC8 g3: the accumulators' lane
                         &b.nullifier_proof.fold,
                     );
                     // ⛔ D-49 (2026-09-11) — THE LETTER SUM IS RE-FOLDED BY THE SAME RULE. `letter_acc` is a
@@ -1775,6 +1838,12 @@ impl Node {
                 self.peg.adopt_certified_br(&state.peg_br);
                 // ⭐ A-F114 U2: and the canonical chain the state stands on, its window pulled before the fold passes the anchor
                 self.adopt_certified_canon(state.canon);
+                self.adopt_certified_canon_shards(&state.canon, &state.canon_shards); // ⭐ SC3b
+                self.succinct = state.succinct.clone(); // ⭐ SOLSTICE V2-i
+                // ⭐ SH5-CARRY (A-F169): and the bridge's end and the carried set the state vouches, so this node judges every carry
+                // as a node that migrated did (a chain born under Solstice vouches none: no carry door)
+                self.pre_solstice_end = state.pre_solstice_end.filter(|e| *e != [0u64; 8]);
+                self.carried_nfs = state.carried.iter().copied().collect();
                 // IonSwap pools: the ledger just took a contract-state root (and a pool count) this node's own fold did
                 // not produce. Its pools cache describes the chain it stood on BEFORE the jump: a leaf it holds may
                 // have moved since, and the refill's rule "a leaf held is the newer word" would keep the stale one for

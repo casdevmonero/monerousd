@@ -206,6 +206,32 @@ pub fn unbond_clue_for_test(bucket: &[u8; 32], ek: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
+mod a_f191_pins {
+    use super::*;
+
+    /// ⛔ A-F191 (lane o1, 2026-12-01): under the constant chain every tag an unbond retires has a role the pool and the fold judge —
+    /// its one-shot right is a `OneTime` (the window inside, the release's live-bonding check past it), never `Unknown`, which the pool
+    /// refuses ("a lane tag of the object has no known role"); and a separate asset mint's issue right stays `Unknown` (refused): it
+    /// retires a planted NOTE, the same tag for every mint of the asset, so the window alone would let a second mint pass. RED before
+    /// the fix: `object_tag_roles` named neither class, so the unbond's right was `Unknown` (Solstice btc-bridge lap, 7e05aabfb: the
+    /// A-F81 retirement refused 87 times a node).
+    /// TWO-PARTY-REVIEWED: a pure function of the object's bytes, the one table the submitting node's pool and every folding node
+    /// read alike; the two-node proof is the A-F81 retirement landing on a rig (`[seat] A-F81: … unbonded`, one seat a node).
+    #[test]
+    fn a_f191_an_unbonds_right_is_a_one_time_id_the_constant_chain_judges() {
+        let (pk, sk) = crate::pqauth::ml_dsa_keypair();
+        let clue = unbond_clue_for_test(&[1u8; 32], b"owner");
+        let h = UnbondHeader { owner_clue_digest: crate::oli::owner_clue_digest(&clue), bond_instance: [9u8; 32], nonce: [5u8; 32] };
+        let msg = crate::pqauth::validator_unbond_msg(&validator_id(&pk), &h.bond_instance, &h.owner_clue_digest, &h.nonce);
+        let sig = crate::pqauth::ml_dsa_sign(&msg, &sk).expect("the validator signs");
+        let blob = wire(&h, &pk, &sig, &clue).expect("frames");
+        let roles = crate::chain_object::object_tag_roles(&blob).expect("an authorised unbond has roles");
+        assert_eq!(roles, vec![(unbond_right_nf(&validator_id(&pk), &h), crate::chain_object::TagRole::OneTime)], "⛔ A-F191: the unbond's right has no role the constant chain judges");
+        assert!(crate::spend_frontier::cm_bytes_to_root(&roles[0].0).is_some(), "the right is a canonical digest (the pool's tag law)");
+    }
+}
+
 #[cfg(all(test, feature = "pins-core"))]
 mod tests {
     use super::*;

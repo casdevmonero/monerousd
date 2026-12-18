@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-coin-max"
+description = "Enables the wallet_coin_max command without any pre-configured scope."
+commands.allow = ["wallet_coin_max"]
+
+[[permission]]
+identifier = "deny-wallet-coin-max"
+description = "Denies the wallet_coin_max command without any pre-configured scope."
+commands.deny = ["wallet_coin_max"]

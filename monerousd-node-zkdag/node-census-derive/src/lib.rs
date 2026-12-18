@@ -35,10 +35,10 @@ pub fn node_field_census(input: TokenStream) -> TokenStream {
     quote! {
         impl #name {
             /// DB-402 R2: every field of this struct, in declaration order (derived; never a hand-written list).
-            pub(crate) const NODE_FIELD_NAMES: &'static [&'static str] = &[#(#names),*];
+            pub const NODE_FIELD_NAMES: &'static [&'static str] = &[#(#names),*];
 
             /// DB-402 R2: every field's canonical digest, `None` for a field named in `skip` or whose type is not `Debug`.
-            pub(crate) fn node_field_census(&self, skip: &[&str]) -> Vec<(&'static str, Option<(u64, usize)>)> {
+            pub fn node_field_census(&self, skip: &[&str]) -> Vec<(&'static str, Option<(u64, usize)>)> {
                 #[allow(unused_imports)]
                 use crate::node::restart_census_fields::{DigestUnprintable as _, DigestViaDebug as _, Probe};
                 vec![#((#names, if skip.contains(&#names) { None } else { (&Probe(&self.#idents)).census_digest() })),*]
@@ -46,7 +46,7 @@ pub fn node_field_census(input: TokenStream) -> TokenStream {
 
             /// DB-402 R1 triage: stream one field's `{:?}` into `out` (the first-difference instrument); `false` when no field
             /// has that name or its type is not `Debug`.
-            pub(crate) fn node_field_render(&self, name: &str, out: &mut dyn std::fmt::Write) -> bool {
+            pub fn node_field_render(&self, name: &str, out: &mut dyn std::fmt::Write) -> bool {
                 #[allow(unused_imports)]
                 use crate::node::restart_census_fields::{Probe, RenderUnprintable as _, RenderViaDebug as _};
                 match name {

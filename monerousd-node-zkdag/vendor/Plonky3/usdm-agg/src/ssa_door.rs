@@ -86,13 +86,26 @@ fn leaf_claims(xs: &[Ea4], slot_at_x: &[Ea4], fixed_at_x: &[Ea4], rho: Ea4, beta
 /// PROVE a laid program from its committed columns. `None` on any shape no door admits.
 #[must_use]
 pub fn prove(prog: &Program, committed: Vec<Vec<Fa4>>) -> Option<Vec<u8>> {
+    prove_at(prog, committed, PARAMS)
+}
+
+/// ⭐ SOLSTICE V8-c (a) — [`prove`] under `params` (a tree node's kind names its own, `tree_ssa::kind_params`; every verifier of
+/// it — this door's [`verify_at`] and the parent's in-circuit child, `ssa_inner::ChildShape::at` — derives the same from the kind,
+/// so the parameters are a function of consensus data, never of the prover's choice).
+#[must_use]
+pub fn prove_at(prog: &Program, committed: Vec<Vec<Fa4>>, params: CarrierParams) -> Option<Vec<u8>> {
     let nvars = prog.nvars;
     let t = 1usize << nvars;
-    if committed.len() != NCOMMIT || committed.iter().any(|c| c.len() != t) || prog.fixed.len() != NFIXED {
+    // ⭐ PHONE-RAM: the prover's dense columns (a freshly laid program holds them; a cached one lays them here)
+    let fixed = prog.fixed();
+    if committed.len() != NCOMMIT || committed.iter().any(|c| c.len() != t) || fixed.len() != NFIXED {
         return None;
     }
-    let (stacked, _) = door_whir_config((nvars, NCOMMIT), PARAMS)?;
-    let pcs = door_pcs(stacked, PARAMS);
+    if usdm_decider::sim_double::armed() {
+        return ssa_double_prove(prog, &committed, &fixed[..], params);
+    }
+    let (stacked, _) = door_whir_config((nvars, NCOMMIT), params)?;
+    let pcs = door_pcs(stacked, params);
     let progress = std::env::var("MONEROUSD_PROVE_PROGRESS").is_ok();
     let t0 = std::time::Instant::now();
     let mut chl = door_challenger();
@@ -100,8 +113,8 @@ pub fn prove(prog: &Program, committed: Vec<Vec<Fa4>>) -> Option<Vec<u8>> {
         chl.observe(v);
     }
     let table = Table::new(committed.iter().cloned().map(Poly::<Fa4>::new).collect());
-    let witness = PrefixProver::<Fa4, Ea4>::new_witness(vec![table], PARAMS.first_fold);
-    let (mut layout, commitment, merkle_data) = PrefixProver::<Fa4, Ea4>::commit(&pcs.dft, &pcs.mmcs, &mut chl, witness, PARAMS.first_fold, PARAMS.start_rate);
+    let witness = PrefixProver::<Fa4, Ea4>::new_witness(vec![table], params.first_fold);
+    let (mut layout, commitment, merkle_data) = PrefixProver::<Fa4, Ea4>::commit(&pcs.dft, &pcs.mmcs, &mut chl, witness, params.first_fold, params.start_rate);
     let mut open = pcs.config.empty_proof();
     open.initial_ood_answers = (0..pcs.config.commitment_ood_samples).map(|_| layout.add_virtual_eval(&mut chl)).collect();
     let commit_ms = t0.elapsed().as_millis();
@@ -121,7 +134,7 @@ pub fn prove(prog: &Program, committed: Vec<Vec<Fa4>>) -> Option<Vec<u8>> {
     let gamma: Ea4 = chl.sample_algebra_element();
     let z: Vec<Ea4> = (0..nvars).map(|_| chl.sample_algebra_element()).collect();
     let mut all = committed;
-    all.extend(prog.fixed.iter().cloned());
+    all.extend(fixed.iter().cloned());
     let mut zc = prove_air_zerocheck(&all, &SsaGate { gamma }, &z, &mut chl);
     zc.shifted_opened = Vec::new();
     let committed_idx: Vec<usize> = (0..NCOMMIT).collect();
@@ -135,6 +148,93 @@ pub fn prove(prog: &Program, committed: Vec<Vec<Fa4>>) -> Option<Vec<u8>> {
         eprintln!("[ssa-phase] 2^{nvars} rows x {NCOMMIT} cols: commit {commit_ms} ms, bus GKR {gkr_ms} ms, zerocheck {zc_ms} ms, opening {} ms", t3.elapsed().as_millis());
     }
     postcard::to_allocvec(&SsaBundle { nvars, commitment, gkr: gproof, slot_at_x, fixed_at_x, zc, open }).ok()
+}
+
+/// ⭐⭐ SSA-DOUBLE (lane speed5-tests, 2026-12-11; user: "The point of the netsim is so we dont have to do real work on our device …
+/// lets take it all the way and make it limitless"): every proof of the aggregation layer (spans, merges, wraps, carriers) is made
+/// at THIS door, so its double here stands in for all of them on a simulator thread (`usdm_decider::sim_double::armed`).
+/// The double decides exactly the two claims the real proof makes, natively, then marks the statement:
+/// - THE GATE: `SsaGate` reads zero on EVERY row of the committed plus preprocessed columns (`air_rows_hold`, the AIR double's
+///   check) under a γ drawn from every cell (the real γ is drawn after the commitment, so a row that holds only for one γ fails);
+/// - THE BUS: `Σ leaves p/q + public_sum = 0` (with `q ≠ 0`), the fraction sum the GKR proves, at ρ, β drawn from every cell.
+/// `None` if either fails — the real prover would make a proof every verifier refuses. The mark binds the door, the parameters,
+/// the height, the public values and the program's preprocessed columns and public bus sum at a point drawn from those: the
+/// verifier recomputes it from ITS OWN `ProgramView`, so a mark made for another program, other public values or other
+/// parameters never verifies. Unarmed, a mark meets the real verifier and is refused. AI RESISTANT: (b) a test instrument; no
+/// soundness is claimed from it. Cost: the native check is O(rows × columns) field work, no commitment, no WHIR.
+const SSA_MARK_TAG: &[u8] = b"SIMDBL-SSA"; // never `MUSD…`: a chain object's magic
+
+fn ssa_double_draw(seed: &[u8], n: usize) -> Vec<Ea4> {
+    let mut xof = blake3::Hasher::new_derive_key("MUSD sim double v1: an SSA door's draws").update(seed).finalize_xof();
+    let mut f = || {
+        let mut b = [0u8; 8];
+        xof.fill(&mut b);
+        Fa4::from_u64(u64::from_le_bytes(b))
+    };
+    (0..n).map(|_| Ea4::from(f()) + Ea4::from(f()) * Ea4::from(f() + Fa4::ONE)).collect()
+}
+
+fn ssa_cells_seed(cols: &[Vec<Fa4>]) -> [u8; 32] {
+    use p3_field::PrimeField64;
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim double v1: an SSA door's cells");
+    for c in cols {
+        for x in c {
+            h.update(&x.as_canonical_u64().to_le_bytes());
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+fn ssa_double_prove(prog: &Program, committed: &[Vec<Fa4>], fixed: &[Vec<Fa4>], params: CarrierParams) -> Option<Vec<u8>> {
+    let mut all: Vec<Vec<Fa4>> = committed.to_vec();
+    all.extend(fixed.iter().cloned());
+    let seed = ssa_cells_seed(&all);
+    let d = ssa_double_draw(&seed, 3);
+    if !usdm_decider::committed_air::air_rows_hold(&all, &SsaGate { gamma: d[0] }) {
+        return None;
+    }
+    let (rho, beta) = (d[1], d[2]);
+    let (lp, lq) = bus_leaves(prog, committed, rho, beta);
+    // Σ p/q as one fraction (a/b + c/d = (ad + cb)/bd): no inversion; a zero denominator is a refusal, as the real verifier's
+    let (mut num, mut den) = (Ea4::ZERO, Ea4::ONE);
+    for (p, q) in lp.into_iter().zip(lq) {
+        if q == Ea4::ZERO {
+            return None;
+        }
+        num = num * q + p * den;
+        den *= q;
+    }
+    let public = prog.public_sum(rho, beta)?;
+    if den == Ea4::ZERO || num + public * den != Ea4::ZERO {
+        return None;
+    }
+    ssa_double_mark(prog, params)
+}
+
+fn ssa_double_mark(prog: &dyn ProgramView, params: CarrierParams) -> Option<Vec<u8>> {
+    use p3_field::{BasedVectorSpace, PrimeField64};
+    let nvars = prog.nvars();
+    let mut h = blake3::Hasher::new_derive_key("MUSD sim double v1: the statement of one SSA proof");
+    h.update(format!("{params:?}").as_bytes());
+    h.update(&(nvars as u64).to_le_bytes());
+    let public = prog.public_values();
+    h.update(&(public.len() as u64).to_le_bytes());
+    for v in &public {
+        h.update(&v.as_canonical_u64().to_le_bytes());
+    }
+    let at = ssa_double_draw(h.clone().finalize().as_bytes(), nvars + 2);
+    let mut put = |v: Ea4| {
+        for l in <Ea4 as BasedVectorSpace<Fa4>>::as_basis_coefficients_slice(&v) {
+            h.update(&l.as_canonical_u64().to_le_bytes());
+        }
+    };
+    for v in prog.fixed_at(&at[..nvars]) {
+        put(v);
+    }
+    put(prog.public_sum(at[nvars], at[nvars + 1])?);
+    let mut m = SSA_MARK_TAG.to_vec();
+    m.extend_from_slice(h.finalize().as_bytes());
+    Some(m)
 }
 
 /// What a verifier holds of the program: the native evaluation of its preprocessed columns and its public part.
@@ -163,6 +263,16 @@ impl ProgramView for Program {
 /// VERIFY an SSA proof against the program the verifier rebuilt. Fail-closed; never panics on remote bytes.
 #[must_use]
 pub fn verify(bytes: &[u8], prog: &dyn ProgramView) -> bool {
+    verify_at(bytes, prog, PARAMS)
+}
+
+/// ⭐ SOLSTICE V8-c (a) — [`verify`] under `params` (see [`prove_at`]).
+#[must_use]
+pub fn verify_at(bytes: &[u8], prog: &dyn ProgramView, params: CarrierParams) -> bool {
+    if usdm_decider::sim_double::armed() && bytes.starts_with(SSA_MARK_TAG) {
+        // ⭐ SSA-DOUBLE: a mark verifies only for the statement this verifier computes from its own view of the program
+        return ssa_double_mark(prog, params).is_some_and(|m| m.as_slice() == bytes);
+    }
     let Ok(b) = postcard::from_bytes::<SsaBundle>(bytes) else { return false };
     let nvars = prog.nvars();
     let gate = SsaGate { gamma: Ea4::ZERO };
@@ -179,8 +289,8 @@ pub fn verify(bytes: &[u8], prog: &dyn ProgramView) -> bool {
     {
         return false;
     }
-    let Some((stacked, _)) = door_whir_config((nvars, NCOMMIT), PARAMS) else { return false };
-    let pcs = door_pcs(stacked, PARAMS);
+    let Some((stacked, _)) = door_whir_config((nvars, NCOMMIT), params) else { return false };
+    let pcs = door_pcs(stacked, params);
     let mut chl = door_challenger();
     for v in prog.public_values() {
         chl.observe(v);
@@ -301,6 +411,125 @@ mod tests {
     /// verifier rebuilt from the statement alone (no values); the lies, each refused: a value read that nobody wrote, a
     /// proof checked against another program (one multiplicity off), a moved opening, a moved GKR round, a moved
     /// statement value.
+    /// ⭐ SOLSTICE V8-c (a) — a node's parameters are its kind's, never the prover's: a proof made under the door's `PARAMS`
+    /// verifies there and is REFUSED when checked under another start rate (and a proof made at that rate verifies only there).
+    /// ⭐ SSA-DOUBLE CONTRACT — the double decides exactly what the real door decides, and its mark binds the statement:
+    /// (1) on the honest trace and on every tampered trace below, the double proves iff the real proof (made and checked on this
+    /// unarmed thread) verifies; (2) a mark verifies only for its own program view, public values and parameters; (3) unarmed,
+    /// the real verifier refuses a mark. Contract for `ssa_double_prove` / `ssa_double_mark`.
+    /// TWO-PARTY-REVIEWED: both sides of each verdict are the real door's own `prove_at`/`verify_at`, unarmed.
+    #[cfg(feature = "sim-double")]
+    #[test]
+    fn ssa_double_proves_iff_the_real_door_does_and_its_mark_binds_the_statement() {
+        let b = sample_program();
+        let (rows, prog) = lay(&b).expect("lays");
+        let cols = execute(&b, &rows, &prog).expect("runs");
+        let t = cols[0].len();
+        let armed = |f: &dyn Fn() -> Option<Vec<u8>>| {
+            usdm_decider::sim_double::arm(true);
+            let r = f();
+            usdm_decider::sim_double::arm(false);
+            r
+        };
+        let mut cases = vec![cols.clone()];
+        for (c, r) in [(0usize, 0usize), (1, t / 3), (slot_col(0), 1), (slot_col(1), t / 2), (NCOMMIT - 1, t - 1)] {
+            let mut bad = cols.clone();
+            bad[c][r] += Fa4::ONE;
+            cases.push(bad);
+        }
+        for (i, case) in cases.iter().enumerate() {
+            let real = prove_at(&prog, case.clone(), PARAMS).is_some_and(|p| verify(&p, &prog));
+            let double = armed(&|| prove_at(&prog, case.clone(), PARAMS)).is_some();
+            assert_eq!(double, real, "⛔⛔⛔ case {i}: the double proved {double}, the real door {real}");
+        }
+        let mark = armed(&|| prove_at(&prog, cols.clone(), PARAMS)).expect("CALIBRATION: the honest trace marks");
+        usdm_decider::sim_double::arm(true);
+        assert!(verify(&mark, &prog), "CALIBRATION: the mark verifies for its own statement");
+        let other = CarrierParams { start_rate: PARAMS.start_rate + 1, ..PARAMS };
+        assert!(!verify_at(&mark, &prog, other), "⛔⛔⛔ a mark verified under other parameters");
+        let mut moved = prog.clone();
+        moved.public[0].1 += Fa4::ONE;
+        assert!(!verify(&mark, &moved), "⛔⛔⛔ a mark verified for other public values");
+        let mut flipped = mark.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 1;
+        assert!(!verify(&flipped, &prog), "⛔⛔⛔ a flipped mark verified");
+        usdm_decider::sim_double::arm(false);
+        assert!(!verify(&mark, &prog), "⛔⛔⛔ unarmed, the real verifier accepted a mark");
+    }
+
+    #[test]
+    fn v8c_a_proof_checked_under_other_params_is_refused() {
+        let b = sample_program();
+        let (rows, prog) = lay(&b).expect("lays");
+        let cols = execute(&b, &rows, &prog).expect("runs");
+        let other = CarrierParams { start_rate: PARAMS.start_rate + 1, ..PARAMS };
+        let at_live = prove(&prog, cols.clone()).expect("proves at PARAMS");
+        assert!(verify(&at_live, &prog), "CALIBRATION: the proof verifies under the parameters it was made under");
+        assert!(!verify_at(&at_live, &prog, other), "⛔⛔⛔ a proof made at PARAMS verified under another start rate");
+        let at_other = prove_at(&prog, cols, other).expect("proves at the other rate");
+        assert!(verify_at(&at_other, &prog, other), "CALIBRATION: the other rate's proof verifies under its own parameters");
+        assert!(!verify(&at_other, &prog), "⛔⛔⛔ a proof made at another start rate verified under PARAMS");
+    }
+
+    /// ⭐ PHONE-RAM PIN — a program's laid ROWS are its preprocessed table: they lay its dense columns exactly, `fixed_at` from
+    /// them is the dense columns' own evaluation at random points, they hold fewer bytes, and a cached (rows-only) program
+    /// verifies the proof its laid twin made.
+    /// TWO-PARTY-REVIEWED: two sides — the prover with the freshly laid (dense) program, and a verifier holding only the cached
+    /// rows, which must accept its proof and agree on every evaluation.
+    #[test]
+    fn phone_ram_a_programs_rows_are_its_table_and_a_cached_program_verifies() {
+        let b = sample_program();
+        let (rows, prog) = lay(&b).expect("lays");
+        let dense = prog.fixed().into_owned();
+        assert_eq!(prog.table.dense(prog.nvars).expect("in memory"), dense, "⛔ the rows do not lay the dense columns");
+        let dense_eval = |x: &[Ea4]| -> Vec<Ea4> {
+            let eq = crate::gkr::eq_table(x);
+            dense.iter().map(|col| col.iter().zip(&eq).map(|(v, e)| *e * *v).sum()).collect()
+        };
+        let mut s = 0x5EED_u64;
+        for _ in 0..4 {
+            let x: Vec<Ea4> = (0..prog.nvars)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    Ea4::from(Fa4::from_u64(s % 2_000_000_000)) + Ea4::GENERATOR * Ea4::from(Fa4::from_u64((s >> 20) % 1_000_003))
+                })
+                .collect();
+            assert_eq!(prog.fixed_at(&x), dense_eval(&x), "⛔ fixed_at from the rows differs from the dense evaluation");
+        }
+        let cached = prog.without_dense();
+        assert!(cached.dense.is_none() && cached.held_bytes() < dense.iter().map(Vec::len).sum::<usize>() * 4, "⛔ the rows are not smaller than the dense table");
+        let cols = execute(&b, &rows, &prog).expect("runs");
+        let bytes = prove(&prog, cols).expect("proves");
+        assert!(verify(&bytes, &cached), "⛔ a rows-only program refused its laid twin's honest proof");
+        // ⭐ PHONE-RAM SPILL: the slots in a file give the same table, the same evaluations, the same verdict; a file whose
+        // words moved is detected and checks nothing (it refuses, never admits).
+        // LOCAL-STORAGE-REQUIRED: this pin exercises `FixedRows::spilled_to` (the program-table cache file, declared there) and
+        // tampers with its file to prove a moved word refuses; the file is a temp-dir copy removed at the end.
+        // bound: one sample program's slots x 12 B in the OS temp dir for the pin's duration, removed before it returns.
+        // O1-INFINITY-REVIEWED: the file is a program table (a function of the program's shape, a protocol constant), never chain
+        // state; nothing is reconstructed from it, and its size depends on no height, block or note count.
+        let dir = std::env::temp_dir().join(format!("usdm-spill-pin-{}", std::process::id()));
+        let spilled_table = prog.table.spilled_to(&dir).expect("the spill writes and reads back");
+        assert!(spilled_table.slots.is_empty() && spilled_table.spill.is_some(), "⛔ the spill left its slots in memory");
+        let mut spilled = prog.without_dense();
+        spilled.table = std::sync::Arc::new(spilled_table);
+        assert_eq!(spilled.table.dense(prog.nvars).expect("reads back"), dense, "⛔ the spilled rows do not lay the dense columns");
+        let x: Vec<Ea4> = (0..prog.nvars).map(|i| Ea4::from(Fa4::from_u64(17 + i as u64)) + Ea4::GENERATOR).collect();
+        assert_eq!(spilled.fixed_at(&x), dense_eval(&x), "⛔ fixed_at from a spilled table differs");
+        assert!(!spilled.spill_broken() && verify(&bytes, &spilled), "⛔ a spilled program refused its laid twin's honest proof");
+        let path = spilled.table.spill.as_ref().expect("spilled").path.clone();
+        let mut raw = std::fs::read(&path).expect("the spill file");
+        raw[4] ^= 1; // one address bit of the first slot
+        std::fs::write(&path, &raw).expect("rewritten");
+        assert!(spilled.spill_broken(), "⛔ a spill file whose words moved reads as intact");
+        assert_ne!(spilled.fixed_at(&x), dense_eval(&x), "CALIBRATION: the moved word moves the evaluation");
+        assert!(!verify(&bytes, &spilled), "⛔ a moved spill word still verified the proof (it must refuse, never admit)");
+        std::fs::remove_file(&path).expect("removed");
+        assert!(spilled.fixed_at(&x).is_empty(), "⛔ an unreadable spill evaluated to a table");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn s1_an_ssa_program_proves_and_every_lie_is_refused() {
         let b = sample_program();
@@ -310,7 +539,7 @@ mod tests {
         let g = SsaGate { gamma: Ea4::ZERO };
         let oob = usdm_decider::air_zerocheck::OobLatch::new();
         for r in 0..(1usize << prog.nvars) {
-            let vals: Vec<Ea4> = cols.iter().map(|c| Ea4::from(c[r])).chain(prog.fixed.iter().map(|c| Ea4::from(c[r]))).collect();
+            let vals: Vec<Ea4> = cols.iter().map(|c| Ea4::from(c[r])).chain(prog.fixed().iter().map(|c| Ea4::from(c[r]))).collect();
             let row = usdm_decider::air_zerocheck::Row::new(&vals, &oob);
             let rs = g.residuals(&row, &|_, _| Ea4::ZERO, &[]);
             if let Some(k) = rs.iter().position(|v| *v != Ea4::ZERO) {
@@ -334,7 +563,7 @@ mod tests {
             b2
         };
         let (_, vprog) = lay(&vb).expect("lays");
-        assert_eq!(vprog.fixed, prog.fixed, "⛔ the program depends on the proof's values");
+        assert_eq!(vprog.table, prog.table, "⛔ the program depends on the proof's values");
         let t1 = std::time::Instant::now();
         assert!(verify(&bytes, &prog), "⛔ the honest SSA proof is refused");
         println!("[agg-s1] {} rows (T = 2^{}), {} public, proof {} B, prove {prove_ms} ms, verify {} ms", prog.rows, prog.nvars, prog.public.len(), bytes.len(), t1.elapsed().as_millis());
@@ -347,8 +576,8 @@ mod tests {
             let (r, sl) = (0..t)
                 .flat_map(|r| (0..NSLOT).map(move |sl| (r, sl)))
                 .find(|&(r, sl)| {
-                    let m = prog.fixed[F_MULT + sl][r];
-                    m != Fa4::ZERO && m != Fa4::NEG_ONE && loads.contains(&(p3_field::PrimeField32::as_canonical_u32(&prog.fixed[F_ADDR + sl][r])))
+                    let m = prog.fixed()[F_MULT + sl][r];
+                    m != Fa4::ZERO && m != Fa4::NEG_ONE && loads.contains(&(p3_field::PrimeField32::as_canonical_u32(&prog.fixed()[F_ADDR + sl][r])))
                 })
                 .expect("CALIBRATION: the program has a load that is read");
             let mut lcols = cols.clone();
@@ -357,11 +586,13 @@ mod tests {
             assert!(!verify(&lbytes, &prog), "⛔ LIE 1: a read of a value nobody wrote verified");
         }
         // LIE 2: another program (one multiplicity off) — the verifier's own program refuses the proof
-        let mut other = prog.clone();
-        let c = &mut other.fixed[F_MULT + 20];
-        if let Some(k) = c.iter().position(|v| *v != Fa4::ZERO && *v != Fa4::NEG_ONE) {
-            c[k] += Fa4::ONE;
-        }
+        // (⭐ PHONE-RAM: the verifier reads the program's ROWS, so the lie is made in the rows — the one source of truth)
+        let mut other = prog.without_dense();
+        let mut table = (*other.table).clone();
+        let k = table.slots.iter().position(|s| usize::from(s.tt) == 20 && s.mult != Fa4::ZERO && s.mult != Fa4::NEG_ONE).expect("CALIBRATION: slot 20 is read somewhere");
+        table.slots[k].mult += Fa4::ONE;
+        other.table = std::sync::Arc::new(table);
+        assert_ne!(other.fixed_at(&vec![Ea4::from(Fa4::from_u64(7)); prog.nvars]), prog.fixed_at(&vec![Ea4::from(Fa4::from_u64(7)); prog.nvars]), "CALIBRATION: the moved multiplicity moves the program's evaluation");
         assert!(!verify(&bytes, &other), "⛔ LIE 2: a proof verified against a program with a multiplicity moved");
         // LIE 3: a moved opening
         let mut bb: SsaBundle = postcard::from_bytes(&bytes).expect("decodes");

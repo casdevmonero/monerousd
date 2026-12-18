@@ -178,7 +178,7 @@ mod tests {
             let att = attest(&custodians, &msg);
             let outcome = k.peg.check_peg_out_confidential(
                 nf, &k.carrier, k.new_rc, k.new_mc, &rc, &pn, lc, &co, &cm,
-                &vs, &MlDsaVerifier, &att,
+                &vs, &MlDsaVerifier, &att, 0,
             );
             assert!(
                 matches!(outcome, PegOutcome::ConfidentialPublished),
@@ -225,7 +225,7 @@ mod tests {
             let att = attest(&custodians, &msg);
             let outcome = k.peg.check_peg_out_confidential(
                 nf, &k.carrier, k.new_rc, k.new_mc, &rc, &pn, lc, &co, &cm,
-                &vs, &MlDsaVerifier, &att,
+                &vs, &MlDsaVerifier, &att, 0,
             );
             assert!(
                 matches!(outcome, PegOutcome::ConfidentialPublished),

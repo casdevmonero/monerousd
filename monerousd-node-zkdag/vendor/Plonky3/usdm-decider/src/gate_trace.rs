@@ -553,17 +553,20 @@ fn digest_of(p: &[Sym], k: usize) -> [Sym; crate::poseidon2_compress::DIGEST_LAN
 }
 
 /// The note-spend class: `SpendValidityGate` with `g`'s option SHAPE (which of bond, fee, claim tag and vault clock are
-/// present), its public values as inputs in field order: out0_cm, out1_cm, nullifier, leaf_commit, then bond (4), fee
+/// present), its public values as inputs in field order: out0_cm, out1_cm, the tag (B4), leaf_commit, the epoch words (B4), then bond (4), fee
 /// (4), tag1 (8), clock (1) for each one present.
 #[must_use]
 pub fn spend_validity_program(g: &crate::whir_rec_block::SpendValidityGate, width: usize, nvars: usize) -> Option<(GateProgram, GateInputs)> {
     use crate::poseidon2_compress::DIGEST_LANES as D;
     let sc = crate::whir_rec_block::SC_LIMBS;
-    let publics = 4 * D + g.bond_amount.map_or(0, |_| sc) + g.fee_amount.map_or(0, |_| sc) + g.tag1.map_or(0, |_| D) + g.vault.map_or(0, |_| 1);
+    // ⭐⭐ SC9-FEE-COMMIT: the hidden fee's commitment (D) after the public fee's slot, before the claim tag
+    // ⭐⭐ SAT-PRIV: the payment class's publics are its fee commitment (D), the flat fee and the flat fee's limbs (SC_LIMBS)
+    let publics = 5 * D + g.bond_amount.map_or(0, |_| sc) + g.fee_amount.map_or(0, |_| sc) + g.payment.map_or(0, |_| D + 1 + sc) + g.tag1.map_or(0, |_| D) + g.vault.map_or(0, |_| 1);
     let lay = GateInputs { width, shifted: Vec::new(), nvars, publics };
     let shape = (g.bond_amount.is_some(), g.fee_amount.is_some(), g.tag1.is_some(), g.vault.is_some());
+    let hidden = g.payment.is_some();
     let prog = trace_gate(&lay, |row, _at, _x, p| {
-        let mut k = 4 * D;
+        let mut k = 5 * D;
         let mut take = |n: usize| {
             let s = &p[k..k + n];
             k += n;
@@ -571,6 +574,7 @@ pub fn spend_validity_program(g: &crate::whir_rec_block::SpendValidityGate, widt
         };
         let bond = shape.0.then(|| take(sc));
         let fee = shape.1.then(|| take(sc));
+        let fee_cm = hidden.then(|| take(D + 1 + sc));
         let tag1 = shape.2.then(|| take(D));
         let vault = shape.3.then(|| take(1)[0]);
         let sg = crate::whir_rec_block::SpendValidityGate::<Sym> {
@@ -579,8 +583,10 @@ pub fn spend_validity_program(g: &crate::whir_rec_block::SpendValidityGate, widt
             out1_cm: digest_of(p, 1),
             nullifier: digest_of(p, 2),
             leaf_commit: digest_of(p, 3),
+            epoch: digest_of(p, 4),
             bond_amount: bond.map(|v| core::array::from_fn(|i| v[i])),
             fee_amount: fee.map(|v| core::array::from_fn(|i| v[i])),
+            payment: fee_cm.map(|v| crate::whir_rec_block::PaymentClass { fee_cm: core::array::from_fn(|i| v[i]), flat: v[D], flat_limbs: core::array::from_fn(|i| v[D + 1 + i]) }),
             tag1: tag1.map(|v| core::array::from_fn(|i| v[i])),
             vault,
         };
@@ -593,7 +599,7 @@ pub fn spend_validity_program(g: &crate::whir_rec_block::SpendValidityGate, widt
 #[must_use]
 pub fn spend_validity_publics(g: &crate::whir_rec_block::SpendValidityGate) -> Vec<Ea4> {
     let mut v: Vec<Ea4> = Vec::new();
-    for d in [&g.out0_cm, &g.out1_cm, &g.nullifier, &g.leaf_commit] {
+    for d in [&g.out0_cm, &g.out1_cm, &g.nullifier, &g.leaf_commit, &g.epoch] {
         v.extend_from_slice(d);
     }
     if let Some(b) = &g.bond_amount {
@@ -601,6 +607,11 @@ pub fn spend_validity_publics(g: &crate::whir_rec_block::SpendValidityGate) -> V
     }
     if let Some(f) = &g.fee_amount {
         v.extend_from_slice(f);
+    }
+    if let Some(pc) = &g.payment {
+        v.extend_from_slice(&pc.fee_cm); // ⭐⭐ SC9-FEE-COMMIT: the commitment, then the flat fee it is welded against
+        v.push(pc.flat);
+        v.extend_from_slice(&pc.flat_limbs); // ⭐⭐ SAT-PRIV: and its limbs (every fee law exact over u64 limbs, A-F197)
     }
     if let Some(t) = &g.tag1 {
         v.extend_from_slice(t);
@@ -672,28 +683,35 @@ pub fn note_spend_statement(
     leaf_commit: crate::poseidon2_compress::Digest,
     clue_digest: crate::poseidon2_compress::Digest,
     tag1: crate::poseidon2_compress::Digest,
+    // §BR-14: the flat fee (the protocol's)
     fee: u64,
+    // ⭐⭐ SC9-FEE-COMMIT: the spend's public fee commitment (gate J: it commits `fee`, or a zero spend's 0), never a clear fee
+    fee_cm: crate::poseidon2_compress::Digest,
     clock_h: u64,
+    // ⭐ B4: the epoch the spend states
+    epoch: u64,
 ) -> Option<CarrierStatement<crate::whir_rec_block::SpendValidityGate>> {
     use crate::poseidon2_compress::DIGEST_LANES as D;
-    if leaf_commit == crate::poseidon2_compress::ZERO_DIGEST || tag1 == crate::poseidon2_compress::ZERO_DIGEST {
+    if leaf_commit == crate::poseidon2_compress::ZERO_DIGEST || tag1 == crate::poseidon2_compress::ZERO_DIGEST || fee_cm == crate::poseidon2_compress::ZERO_DIGEST {
         return None;
     }
     let f = |d: &crate::poseidon2_compress::Digest| -> [Fa4; D] { crate::whir_rec_block::to_f(d) };
     let e = |d: &[Fa4; D]| -> [Ea4; D] { core::array::from_fn(|i| d[i].into()) };
-    let (o0, o1, nfv, lc, t1) = (f(&out0_cm), f(&out1_cm), f(&nullifier), f(&leaf_commit), f(&tag1));
+    let (o0, o1, nfv, lc, t1, fc) = (f(&out0_cm), f(&out1_cm), f(&nullifier), f(&leaf_commit), f(&tag1), f(&fee_cm));
     let gate = crate::whir_rec_block::SpendValidityGate {
         leaf_commit: e(&lc),
         gamma: Ea4::ZERO,
         out0_cm: e(&o0),
         out1_cm: e(&o1),
         nullifier: e(&nfv),
+        epoch: e(&f(&crate::whir_rec_block::epoch_words(epoch))),
         bond_amount: None,
-        fee_amount: Some(crate::whir_rec_block::fee_limbs(fee)),
+        fee_amount: None,
+        payment: Some(crate::whir_rec_block::PaymentClass::new(e(&fc), fee)),
         tag1: Some(e(&t1)),
         vault: Some(crate::whir_rec_block::clock_const(clock_h)),
     };
-    let bind = crate::whir_rec_block::note_spend_public_bind(&[o0, o1], &nfv, &lc, &f(&clue_digest), &t1, clock_h);
+    let bind = crate::whir_rec_block::note_spend_public_bind(&[o0, o1], &nfv, &lc, &f(&clue_digest), &t1, clock_h, &f(&crate::whir_rec_block::epoch_words(epoch)), &fc);
     Some(CarrierStatement {
         publics: spend_validity_publics(&gate),
         gate,
@@ -731,14 +749,16 @@ pub fn cover_statement(tags: &[crate::poseidon2_compress::Digest]) -> Option<Car
 
 /// ⭐ V2 (b) PIECE 3 — the tree ledger's STEP table (`tree_ledger::TreeLedgerAir::Step`: the slot-ledger laws, the clock law,
 /// the zero digests) as a program, so a circuit evaluates it at the ledger proof's opened step row. Row-local (no next row);
-/// publics: the block's seed commitment (8 lanes), then its clock constant.
+/// publics: the block's seed commitment (8 lanes), then its clock constant, then (⭐ B4) its stated epoch's words (8 lanes).
 #[must_use]
 pub fn tree_ledger_step_program(nvars: usize) -> Option<(GateProgram, GateInputs)> {
     use crate::poseidon2_compress::DIGEST_LANES as D;
-    let lay = GateInputs { width: crate::tree_ledger::TL_STEP_COLS, shifted: Vec::new(), nvars, publics: D + 1 };
+    let lay = GateInputs { width: crate::tree_ledger::TL_STEP_COLS, shifted: Vec::new(), nvars, publics: D + 1 + D };
     let prog = trace_gate(&lay, |row, _at, _x, p| {
         let sc: [Sym; D] = core::array::from_fn(|c| p[c]);
-        crate::tree_ledger::TreeLedgerAir::step_residuals(row, &sc, p[D])
+        // ⭐ B4: then the block's stated epoch's words (8 lanes)
+        let ep: [Sym; D] = core::array::from_fn(|c| p[D + 1 + c]);
+        crate::tree_ledger::TreeLedgerAir::step_residuals(row, &sc, p[D], &ep)
     })?;
     Some((prog, lay))
 }
@@ -764,9 +784,14 @@ pub fn sponge_chain_program(c: &crate::sponge_chain_air::SpongeChainConstraint, 
 
 /// [`tree_ledger_step_program`]'s public inputs, in its order.
 #[must_use]
-pub fn tree_ledger_step_publics(seed_commit: &[Ea4; crate::poseidon2_compress::DIGEST_LANES], block_clock: Ea4) -> Vec<Ea4> {
+pub fn tree_ledger_step_publics(
+    seed_commit: &[Ea4; crate::poseidon2_compress::DIGEST_LANES],
+    block_clock: Ea4,
+    block_epoch: &[Ea4; crate::poseidon2_compress::DIGEST_LANES],
+) -> Vec<Ea4> {
     let mut v = seed_commit.to_vec();
     v.push(block_clock);
+    v.extend_from_slice(block_epoch);
     v
 }
 
@@ -845,9 +870,11 @@ mod tests {
             out0_cm: d(&mut rng),
             out1_cm: d(&mut rng),
             nullifier: d(&mut rng),
+            epoch: [Ea4::ZERO; 8], // ⭐ B4: epoch 0's words (the zero digest)
             leaf_commit: d(&mut rng),
             bond_amount: None,
             fee_amount: Some(core::array::from_fn(|_| rand_ea(&mut rng))),
+            payment: None,
             tag1: Some(d(&mut rng)),
             vault: Some(rand_ea(&mut rng)),
         };
@@ -877,13 +904,13 @@ mod tests {
         let (p, lay) = with_opaque_perms(|| cover_or_spend_program(cw, cn)).expect("the cover gate traces opaque");
         hold("cover-arm/opaque", &cg, &p, &lay, &cover_or_spend_publics(&cg), gamma);
         // 4. V2 (b): the tree ledger's step table, the gate a block's ledger proof opens
-        let (sc, bc) = (d(&mut rng), rand_ea(&mut rng));
-        let tg = crate::tree_ledger::TreeLedgerAir::Step { seed_commit: sc, block_clock: bc, gamma };
+        let (sc, bc, be) = (d(&mut rng), rand_ea(&mut rng), d(&mut rng));
+        let tg = crate::tree_ledger::TreeLedgerAir::Step { seed_commit: sc, block_clock: bc, block_epoch: be, gamma };
         let nv = crate::settlement_delta::LEDGER_ROWS.trailing_zeros() as usize;
         let (p, lay) = tree_ledger_step_program(nv).expect("the tree ledger's step gate traces");
-        hold("tree-ledger-step", &tg, &p, &lay, &tree_ledger_step_publics(&sc, bc), gamma);
+        hold("tree-ledger-step", &tg, &p, &lay, &tree_ledger_step_publics(&sc, bc, &be), gamma);
         let (p, lay) = with_opaque_perms(|| tree_ledger_step_program(nv)).expect("the step gate traces opaque");
-        hold("tree-ledger-step/opaque", &tg, &p, &lay, &tree_ledger_step_publics(&sc, bc), gamma);
+        hold("tree-ledger-step/opaque", &tg, &p, &lay, &tree_ledger_step_publics(&sc, bc, &be), gamma);
         println!("[v2-ledger] tree ledger step gate: {:?}; opaque: {} permutation block(s)", p.cost(), p.perm_blocks.len());
         // 5. V2 (b): the tree ledger's chain table (a sponge chain under the committed seed, expected fold zero). Its gate folds
         // by Horner, so the program is held by its FOLD (and a moved next-row value and a tampered op must disagree).

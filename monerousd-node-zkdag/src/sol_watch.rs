@@ -18,7 +18,7 @@
 //! BORROWED: THORChain's Bifrost observers; Solana's `finalized` commitment.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The sweep cadence: the other watchers' (8 s).
@@ -31,7 +31,8 @@ struct DepositCache {
 }
 
 fn cache() -> MutexGuard<'static, DepositCache> {
-    static CACHE: OnceLock<Mutex<DepositCache>> = OnceLock::new();
+    // ⭐ ONE CACHE PER PROCESS (lane sim-mesh, 2026-12-08): in the mesh the SIMULATED process's own (`process_ctx::PerProcess`).
+    static CACHE: crate::process_ctx::PerProcess<Mutex<DepositCache>> = crate::process_ctx::PerProcess::new();
     let m = CACHE.get_or_init(|| Mutex::new(DepositCache::default()));
     match m.lock() {
         Ok(g) => g,
@@ -59,6 +60,19 @@ pub fn watch_issued_reserve(address: &str) -> bool {
 pub fn retire_reserve_watch(address: &str) {
     if let Some(k) = key_of(address) {
         let mut c = cache();
+        c.want.remove(&k);
+        c.seen.remove(&k);
+    }
+}
+
+/// ⭐ A-F351 — retire the watch of the deposit whose replay id is `d` (`peg::deposit_id_for_reserve_address` of its account's
+/// Base58 text, the one spelling 32 bytes have and the key this cache holds) once the chain applied its sweep's release
+/// (`Node::apply_release_confirm`): its matured figure, never below what the account once showed, leaves with it, so a later
+/// request at that account is judged on what it holds now. Work: one hash per watched account (the open deposits).
+pub fn retire_deposit_id(d: &[u8; 32]) {
+    let mut c = cache();
+    let hit: Vec<String> = c.want.iter().chain(c.seen.keys()).filter(|k| crate::peg::deposit_id_for_reserve_address(k.as_str()) == *d).cloned().collect();
+    for k in hit {
         c.want.remove(&k);
         c.seen.remove(&k);
     }
@@ -92,17 +106,20 @@ pub fn sweep_now(rpc: &crate::sol::SolRpc) {
 
 /// Start the self-maintaining sweep exactly once. A node with no Solana source sweeps nothing. Idempotent.
 pub fn start_deposit_watch() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
+    // ⭐ ONE WATCHER PER PROCESS, running AS that process (lane sim-mesh, 2026-12-08; `process_ctx`).
+    static STARTED: crate::process_ctx::PerProcess<std::sync::atomic::AtomicBool> = crate::process_ctx::PerProcess::new();
+    if STARTED.get_or_init(|| std::sync::atomic::AtomicBool::new(false)).swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| loop {
+    let pctx = crate::process_ctx::ProcessCtx::capture();
+    std::thread::spawn(move || loop {
+        pctx.adopt(); // every pass runs as the process that started the watcher (idempotent; a daemon: no-op)
         if !cache().want.is_empty() {
             if let Some(rpc) = crate::sol::SolRpc::from_env() {
                 sweep_now(&rpc);
             }
         }
-        std::thread::sleep(SWEEP_EVERY);
+        crate::process_ctx::nap(SWEEP_EVERY);
     });
 }
 

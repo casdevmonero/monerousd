@@ -288,7 +288,14 @@ pub fn build_ladder(
             continue;
         };
         let note = available.remove(pos);
-        match post_order(my_ek, my_spk, note.owner, &terms) {
+        // ⭐ PERFECT-CHAIN B4: each rung states the epoch its lot note is served at (read before its half proves); a note the
+        // carrier cannot serve yet leaves the rung for the next build, as an unfunded one does
+        let (lot_nf, lot_leaf) = crate::pq_order::maker_lot_entry(&note.owner, &terms);
+        let Ok(tag_epoch) = crate::object_spend_epoch(&[(lot_nf, lot_leaf)], "order") else {
+            unfunded.push((side, index));
+            continue;
+        };
+        match post_order(my_ek, my_spk, note.owner, &terms, tag_epoch) {
             Ok(order) => posted.push(LadderRung { side, index, order, lot: note }),
             Err(OrderError::MalformedTerms) => unfunded.push((side, index)),
             // A seal or prove failure is a real fault, not a funding gap: surface it rather than

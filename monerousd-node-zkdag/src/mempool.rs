@@ -32,6 +32,7 @@ pub struct PqTx {
     pub id: Hash32,
     /// Opaque PQ confidential-spend bytes (ZK proof + confidential outputs). Verified by the ZK
     /// consensus layer (brick 6); the mempool treats it as opaque.
+    #[serde(with = "crate::block::byte_field")]
     pub blob: Vec<u8>,
     /// Serialized + verification weight.
     pub weight: u32,
@@ -49,7 +50,6 @@ pub struct PqTx {
     /// block these are recorded to the served note index on the SAME generic path as cover/coinbase notes, so
     /// the recipient can locally scan its note and the sender's change reappears. Opaque to the mempool; the
     /// spend proof (`blob`) binds their commitments. `serde(default)` keeps older gossiped txs deserializable.
-    #[serde(default)]
     /// ⭐⭐⭐ THE ACCOUNT-DA TARGETS FOR THIS TX'S OWN NOTES — CARRIED, NEVER NODE-LOCAL.
     ///
     /// ROOT CAUSE THIS FIELD EXISTS TO KILL (measured 2026-08-10, cross-device multi-send):
@@ -94,22 +94,28 @@ pub struct PqTx {
     /// DIGITAL-CASH-PRIVACY-REVIEWED: the identical sender-attached clue bytes `/submit` already accepted and
     /// gossip already relayed in clear. Moving them one hop earlier changes no observer's view: cover shape,
     /// note count and block width are untouched, and a clue distinguishes no real note from a decoy.
+    #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub note_clues: Vec<u8>,
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub account_targets: Vec<u8>,
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub output_notes: Vec<u8>,
     /// STAKE-to-earn: the 32-byte `note_cm`s of this tx's output notes that are being STAKED (the staker keeps
     /// ownership; the note is locked into the stake accumulator to earn a pro-rata share of the fee-redistribution
     /// pool). Recorded into the stake tree on graft, in addition to the normal served index. Empty for a plain
     /// transfer. `serde(default)` keeps older gossiped txs deserializable.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub stake_notes: Vec<u8>,
     /// VALIDATOR BOND: `bond_id(32 bytes) ‖ bond_amount(u64 LE, 8 bytes)` — the validator's PQ-key-hash identity
     /// and the PUBLIC weight it bonds. output0 (to the validator's OWN address) locks EXACTLY `bond_amount`
     /// (welded in the carrier via `verify_bond_validity_carrier_bytes`), so on graft the node admits `bond_id`
     /// with that weight into the validator set. Empty for a non-bond tx. `serde(default)` keeps older txs OK.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub bond_notes: Vec<u8>,
     /// TRUSTLESS NON-MEMBERSHIP WITNESSES — one per entry in `nullifiers`, self-obtained by the SPENDER (queried
     /// self-built LOCALLY on the spender's OWN node from public data — `nf` never leaves the device) and carried here. Each proves its nullifier
@@ -136,6 +142,7 @@ pub struct PqTx {
     /// CONSTANT SIZE at any chain height — measured 9,349 B flat over 24 folds — so this adds no growth axis
     /// to the wire. `serde(default)` keeps older gossiped txs deserializable.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub membership_carrier: Vec<u8>,
     /// The PUBLIC stand-in for the spent note's leaf: `note_leaf_commitment(leaf, tx_binder, blind)` (DB-363). NEVER
     /// the leaf itself — that is the value written when the note was RECEIVED, so publishing it would link this spend
@@ -152,6 +159,7 @@ pub struct PqTx {
     /// node's LIVE tip would make it unsatisfiable — the accumulator moves every block while building a spend
     /// takes seconds. `serde(default)` for wire back-compat.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub membership_tip: Vec<u8>,
     /// The frontier append ordinal the carrier folded through. Bounds the node's catch-up work to how far
     /// behind this spender is, never to chain height.
@@ -173,6 +181,7 @@ pub struct PqTx {
     /// blinded, so the bytes are the same shape whatever `k` was. `serde(default)` keeps older gossiped
     /// transactions deserializable.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub spend_or_decoy: Vec<u8>,
     /// ⭐⭐⭐ DB-223 — THE SPEND INPUT'S MEMBER-PATH CARRIER: the wallet's proof, over its own depth-64 path, that the
     /// note this spend consumes is a leaf of the spend tree under the anchor its tuple names
@@ -183,9 +192,11 @@ pub struct PqTx {
     /// leaf and no position — `leaf_commit` hides the leaf under this spend's binder, and the binder is the
     /// nullifier this transaction already publishes.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub member_carrier: Vec<u8>,
     /// ⭐ DB-223 — the carrier's public tuple in its wire form (`member_transition::write_tuple`, 128 B), empty with it.
     #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
     pub member_tuple: Vec<u8>,
     /// ⭐ THE CHAIN CLOCK THIS SPEND WAS PROVEN AGAINST, unix ms (goods spec §9.1; BORROWED: Bitcoin's `nLockTime`, judged
     /// by median-time-past as BIP113 does). A note-class spend's carrier binds it in its transcript, so the door and the
@@ -204,12 +215,68 @@ pub struct PqTx {
     /// any block or ledger.
     #[serde(default, with = "postcard::fixint::le")]
     pub clock_ms: u64,
+    /// ⭐ SOLSTICE D6′ — THE PAYMENT'S PAIR OUTPUTS: its outputs that are 65 B pair notes (`faucet::PAIR_NOTE_BYTES` each, cm ‖ enc ‖
+    /// vt — a repeat payment to a payee it holds a pair with, its own change under its self pair), concatenated; its other
+    /// outputs stay whole notes in `output_notes`. Each pair note's cm is one of the payment's proven outputs (the block door
+    /// refuses one that is not, and a block that does not lay every one in its pair lane, `consensus::pair_outputs_laid`), so
+    /// the lane holds no byte a payment or an object does not back. The leaf is the statement's output (the span fold), never
+    /// these bytes; they are what the payee opens. LAST on the wire and `serde(default)`.
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: a pair note is pseudorandom without its pair secret; which outputs are pair notes is seen
+    /// by a relay of the tx (as its note sizes are today) and never by a block's reader (the lane is cover-padded).
+    /// cons: 65 B a pair output against 1,153 B a whole note.
+    #[serde(default)]
+    #[serde(with = "crate::block::byte_field")]
+    pub pair_notes: Vec<u8>,
+    /// ⭐⭐ SOLSTICE SC9-FEE-COMMIT (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "SC9 CLASS REFINED") — a note-class spend's FEE
+    /// COMMITMENT `P([fee, 0…], fee_blind)` (`whir_rec_block::fee_commitment`), the statement value its carrier's gate J welds and
+    /// its transcript binds: a relay that changes it makes the carrier verify under no door. It states no fee: a payment's and a
+    /// producer's zero spend (fee 0, nothing in, nothing out) look alike. Zero for every tx that is no note-class spend. LAST on
+    /// the wire, `serde(default)`. FORMAT (Solstice). DIGITAL-CASH-PRIVACY-REVIEWED: a commitment under the send's fresh blind;
+    /// nobody without `lc_blind` tests a candidate fee against it.
+    #[serde(default)]
+    pub fee_cm: [u8; 32],
 }
 
 impl PqTx {
+    /// ⭐ SOLSTICE D6′ — A SEND'S OUTPUTS IN ROLE ORDER, the ONE reading of them: its whole notes (`output_notes`,
+    /// `cover::PQ_NOTE_BYTES` each) then its pair notes (`pair_notes`, `faucet::PAIR_NOTE_BYTES` each). One encoding: a send's
+    /// output 0 (the payee's) and output 1 (its change) are the first and second unit — so a payment to a new payee (a whole
+    /// note) with its change as a pair note, two pair notes, or two whole notes; never a pair output before a whole one.
+    /// `None` when either field is not a whole number of its units. Every reader of a send's output commitments goes through
+    /// it (census S-OUTPUT-UNIT, `secure.py census_output_unit`).
+    #[must_use]
+    pub fn output_units(&self) -> Option<Vec<&[u8]>> {
+        if self.output_notes.len() % crate::cover::PQ_NOTE_BYTES != 0 || self.pair_notes.len() % crate::faucet::PAIR_NOTE_BYTES != 0 {
+            return None;
+        }
+        Some(
+            self.output_notes
+                .chunks_exact(crate::cover::PQ_NOTE_BYTES)
+                .chain(self.pair_notes.chunks_exact(crate::faucet::PAIR_NOTE_BYTES))
+                .collect(),
+        )
+    }
+
+    /// Output `i`'s 32-byte front (its commitment's bytes), in [`Self::output_units`]' order.
+    #[must_use]
+    pub fn output_front(&self, i: usize) -> Option<[u8; 32]> {
+        self.output_units()?.get(i).and_then(|u| u.get(..32)).and_then(|f| <[u8; 32]>::try_from(f).ok())
+    }
+
     /// The content id a blob must hash to.
     pub fn content_id(blob: &[u8]) -> Hash32 {
         Hash32::hash(blob)
+    }
+
+    /// ⛔ A-F279 (lane eco, 2026-12-08) — THE ONE DECIDER OF A POOLED TX'S WEIGHT: its blob's measured size, never the number a
+    /// peer wrote. MEASURED (read): the gossip door decodes the whole `PqTx` (`node_runtime` `decode_exact::<PqTx>`) and the pool's
+    /// caps judged `weight` as sent, while only the RPC door measured it, so a relay stating 1 over a blob past
+    /// `MAX_TX_WEIGHT_BYTES` passed the per-tx cap and the pool's capacity sum (a bulk frame carries up to 16 MB). Every node door
+    /// a peer's tx reaches calls this first (`Node::admit_tx_shared`, `Node::admit_tree_member`, the push prefilter). A blob past
+    /// `u32::MAX` bytes weighs `u32::MAX`, past every cap. BORROWED-FROM Bitcoin: weight is computed from the serialization,
+    /// never carried. cons: one assignment per admission; the wire field stays (no format change), its value is ignored.
+    pub fn measure_weight(&mut self) {
+        self.weight = u32::try_from(self.blob.len()).unwrap_or(u32::MAX);
     }
 
     /// The anti-spam stamp work = leading-zero bits of `blake3(id || pow_stamp || network_id)`. Doubles as the
@@ -229,15 +296,36 @@ impl PqTx {
     /// endpoint on this chain and the node reconstructs it from its OWN roots, so a foreign-chain spend is
     /// refused outright rather than probabilistically. Both must hold — see the tests below.
     pub fn stamp_work(&self) -> u32 {
-        // The same 72 preimage bytes `id ‖ pow_stamp (le) ‖ network id`, laid in a stack buffer: every cover grind
-        // (255 covers × ≈ 2^8 tries per template) and every template sort comparison hashes one, and the heap buffer
-        // was ≈ 15 % of the stamp's samples (scratchpad/night/link29-sample.txt). cons: none — byte-identical preimage.
+        self.stamp_search()(self.pow_stamp)
+    }
+
+    /// Search the inclusive nonce range in order, under this transaction's
+    /// network and content ID. The prepared bytes live for this call only.
+    /// Reaching the last nonce without a match returns None without wrapping.
+    pub fn first_stamp_from(&self, start: u64, bits: u32) -> Option<u64> {
+        let mut work = self.stamp_search();
+        (start..=u64::MAX).find(|&nonce| work(nonce) >= bits)
+    }
+
+    /// Prepare the fixed fields once per local search. Each admission starts
+    /// fresh with the receiving node's own network and the received content id.
+    /// No search state persists between transactions, restarts or reorgs.
+    pub(crate) fn stamp_search(&self) -> impl FnMut(u64) -> u32 {
+        #[cfg(test)]
+        STAMP_PREPARATIONS.with(|n| n.set(n.get() + 1));
         let mut buf = [0u8; 72];
         buf[..32].copy_from_slice(self.id.as_bytes());
-        buf[32..40].copy_from_slice(&self.pow_stamp.to_le_bytes());
         buf[40..].copy_from_slice(crate::params::process_network_id().as_bytes());
-        leading_zero_bits(Hash32::hash(&buf).as_bytes())
+        move |nonce| {
+            buf[32..40].copy_from_slice(&nonce.to_le_bytes());
+            leading_zero_bits(Hash32::hash(&buf).as_bytes())
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STAMP_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Count the leading zero bits of a 32-byte digest.
@@ -324,6 +412,34 @@ pub enum MempoolError {
     NonCanonicalTag,
 }
 
+impl MempoolError {
+    /// ⛔ S-REASON-DROPPED (lane speed5-tests, 2026-12-09) — the refusal's cause as a fixed line, for a door that says its refusal
+    /// once per cause (`refusal_said::once` takes a `&'static str`). The variant only: no count, id, tag or amount. MEASURED why:
+    /// custody's slot publisher said "a slots part was not taken by this node's pool" 593 times in netsim `ui-live-coin-swaps`
+    /// (e0e8564aa) with the pool's cause dropped (`NodeHost::publish_slots` read `is_ok()`), so no BTC → SAT order was ever batched
+    /// and the log could not say why.
+    #[must_use]
+    pub fn cause(&self) -> &'static str {
+        match self {
+            Self::InvalidId => "the object's id or its nullifier row does not hold",
+            Self::TooHeavy(_) => "the object weighs more than one transaction may",
+            Self::Unmineable { .. } => "the object carries more output notes than a block holds",
+            Self::InsufficientStampWork { .. } => "the anti-spam stamp is short",
+            Self::AccountTargetsCarried => "the object carries account targets",
+            Self::AlreadyKnown => "the object is already in the pool",
+            Self::AlreadySettled => "the chain already carries the object's transition",
+            Self::DoubleSpend => "a slot's nullifier is spent by another pooled object",
+            Self::NullifierWitnessRejected => "a slot's absence wrapper is missing or does not verify",
+            Self::Full => "the pool is at its weight cap",
+            Self::InvalidProof => "the object's proof does not verify",
+            Self::StakeFormatRetired => "the object carries the retired stake format",
+            Self::MemberCarrierRequired => "a spend carries no member-path carrier",
+            Self::AnchorNotHeld => "a member-path carrier is anchored at a root this node does not hold",
+            Self::NonCanonicalTag => "a carried tag is not a canonical digest",
+        }
+    }
+}
+
 /// The weight-bounded PQ mempool.
 pub struct Mempool {
     txs: HashMap<Hash32, PqTx>,
@@ -340,6 +456,11 @@ pub struct Mempool {
     /// makes a chain unsafe to hold real money on. Node-LOCAL only: never served, never gossiped, so it adds
     /// no which-item query and no timing metadata to any observer.
     admitted_height: HashMap<Hash32, u64>,
+    /// ⛔ UX-ARRIVAL P8-PARTS (lane o1, 2026-12-01): the wall-clock ms each tx was admitted, so the node can name how long a payment waited
+    /// before a block laid it and before a peer grafted it (docs/UX-A-PLUS-DEEP-AUDIT-20261201.md: 46.5 s of run 15's 62 s P8 had no
+    /// measured part). Node-LOCAL, never served or gossiped (the same rule as `admitted_height`). O1-FOOTPRINT-REVIEWED: one entry per
+    /// POOLED id, released beside its tx in [`Mempool::remove`].
+    admitted_ms: HashMap<Hash32, u64>,
     /// The height the pool currently believes the chain is at, set by the node each block.
     current_height: u64,
     /// ⛔ WHAT A REFUSED RE-STAMP COSTS THIS NODE. See [`RestampGuard`]. Node-LOCAL only: never
@@ -430,14 +551,18 @@ pub struct TemplateReserve {
     /// and the staged justifiers'. The selection keeps every framed object's carriage inside
     /// `block::CREDIT_SET_FRAME_BUDGET − frames`, so the sealed sidecar is one width on every block.
     pub frames: usize,
+    /// ⭐ SOLSTICE V3 WIDTH D5 (p5a) — the block's PARTS (1 today): its tag budget is 256 a part, less one spend's 8 tags of room
+    /// so a wide block's last lane slice always holds its other tags (the producer lays the lane in parts, `produce.rs`).
+    /// The producer sets it from the width rule over the finality seats it holds (`Node::template_parts`), ≤ 8.
+    pub parts: usize,
 }
 
 impl TemplateReserve {
     /// Nothing reserved — a template for a block that lays no producer object.
-    pub const NONE: TemplateReserve = TemplateReserve { tags: 0, notes: 0, frames: 0 };
+    pub const NONE: TemplateReserve = TemplateReserve { tags: 0, notes: 0, frames: 0, parts: 1 };
     /// The SATOSHI mining reward (`satoshi::SatoshiRewardTx`): its own nullifier in the block's lane (`satoshi::reward_nf`)
     /// and its note in the block's payload.
-    pub const MINING_REWARD: TemplateReserve = TemplateReserve { tags: 1, notes: 1, frames: 0 };
+    pub const MINING_REWARD: TemplateReserve = TemplateReserve { tags: 1, notes: 1, frames: 0, parts: 1 };
 }
 
 impl Mempool {
@@ -455,6 +580,7 @@ impl Mempool {
             total_weight: 0,
             counter: 0,
             admitted_height: HashMap::new(),
+            admitted_ms: HashMap::new(),
             restamp_bar: HashMap::new(),
             recent_gone: (std::collections::VecDeque::new(), std::collections::HashSet::new()),
             vote_lay: (None, 1),
@@ -722,6 +848,13 @@ impl Mempool {
             }
             return r;
         }
+        self.accept_inner(tx)
+    }
+
+    /// ⭐⭐ OBJ-ROOM (row OBJ-ROOM-4) — admit a producer's own PAD (`Node::lay_pads`) through the same one door, without the
+    /// note-bearing admit line: 32 a part every template (MEASURED: 176,224 lines filled 33 MB of one rig node's log in 3.7 h while
+    /// production was refused). A refusal is still the caller's to read; nothing else differs from [`Self::accept`].
+    pub fn accept_pad(&mut self, tx: PqTx) -> Result<Hash32, MempoolError> {
         self.accept_inner(tx)
     }
 
@@ -1053,6 +1186,7 @@ impl Mempool {
         crate::budget_clock::replay_tx_trace("pool+", &id.0, None);
         self.arrival.insert(id, self.counter);
         self.admitted_height.insert(id, self.current_height);
+        self.admitted_ms.insert(id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
         self.counter += 1;
         self.txs.insert(id, tx);
         self.refresh_restamp_guard(id);
@@ -1128,7 +1262,12 @@ impl Mempool {
     }
 
     pub fn select_for_template_reserving(&self, max_weight: u64, reserve: TemplateReserve, draw: &[u8; 32]) -> Vec<Hash32> {
-        let tag_budget = crate::cover::BLOCK_FIXED_NULLIFIER_COUNT.saturating_sub(reserve.tags);
+        // ⭐ V3 WIDTH D5 (p5a): 256 tags a part; a wide template leaves one spend's room (8 tags) for its last slice's other tags
+        let tag_budget = if reserve.parts > 1 {
+            (crate::cover::BLOCK_FIXED_NULLIFIER_COUNT * reserve.parts).saturating_sub(crate::cover::SLOT_LANE_CELLS).saturating_sub(reserve.tags)
+        } else {
+            crate::cover::BLOCK_FIXED_NULLIFIER_COUNT.saturating_sub(reserve.tags)
+        };
         let note_budget = crate::cover::BLOCK_FIXED_NOTE_COUNT.saturating_sub(reserve.notes);
         // §22: the sealed credit sidecar is ONE width, so a framed object whose carriage no longer fits this block's frame
         // budget stays pooled for the next block — delayed, never dropped (DB-96's rule for the tag budget).
@@ -1244,6 +1383,18 @@ impl Mempool {
         // backpressure as the note and weight caps — so the chain keeps its cadence and drains the pool at
         // `BLOCK_FIXED_SPEND_TX_COUNT` spends per block.
         let mut tags_out: usize = 0;
+        // ⭐⭐ PRIV-1 — a SEND costs its whole slot's lane cells (`cover::SLOT_LANE_CELLS`, 8 of a part's 256) whatever its tag width:
+        // under the constant chain a send carries 2 tags, and counted by its tags a part would take 128 sends against its 32 payment
+        // slots (`tree_ssa::PART_PAYMENTS`), which the part layout refuses whole ("its spends leave the pool"). So the selection is
+        // the one it was at width 8, and the ledger's cover rows fill the cells a 2-tag spend leaves. A framed object costs its own
+        // tags, as before.
+        let lane_cost = |t: &PqTx| -> usize {
+            if !t.nullifiers.is_empty() && crate::chain_object::unframe(&t.blob).is_none() {
+                t.nullifiers.len().max(crate::cover::SLOT_LANE_CELLS)
+            } else {
+                t.nullifiers.len()
+            }
+        };
         let mut frames_out: usize = 0;
         for tx in cand {
             // Block CAPACITY = the fixed shape (crate::cover, ported from v36_shape): once the block holds
@@ -1274,7 +1425,8 @@ impl Mempool {
             if w + tx.weight as u64 > max_weight {
                 continue;
             }
-            if tags_out + tx.nullifiers.len() > tag_budget {
+            let tx_lane = lane_cost(tx);
+            if tags_out + tx_lane > tag_budget {
                 continue; // DB-96: over the block's tag budget — carried to the next block, never dropped
             }
             if tx.nullifiers.iter().any(|nf| used_nf.contains(nf)) {
@@ -1285,7 +1437,7 @@ impl Mempool {
             }
             w += tx.weight as u64;
             notes_out += tx_notes;
-            tags_out += tx.nullifiers.len();
+            tags_out += tx_lane;
             frames_out += tx_frames;
             out.push(tx.id);
         }
@@ -1332,6 +1484,19 @@ impl Mempool {
     /// BLOCKS, the unit that actually matters for "is my payment going through?".
     pub fn set_height(&mut self, h: u64) {
         self.current_height = h;
+    }
+
+    /// The pool height at which `id` was admitted (HELD-BY-NONE-INPUTS, a diagnostic read; `None` when not pooled).
+    #[must_use]
+    pub fn admitted_at(&self, id: &Hash32) -> Option<u64> {
+        self.admitted_height.get(id).copied()
+    }
+
+    /// ⛔ P8-PARTS: how long `id` has been pooled, in wall-clock ms (`None` when not pooled). A diagnostic read only.
+    #[must_use]
+    pub fn pooled_ms(&self, id: &Hash32) -> Option<u64> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        self.admitted_ms.get(id).map(|t| now.saturating_sub(*t))
     }
 
     /// The height the pool is tracking.
@@ -1428,6 +1593,7 @@ impl Mempool {
                 self.total_weight = self.total_weight.saturating_sub(tx.weight as u64);
                 self.arrival.remove(id);
                 self.admitted_height.remove(id);
+                self.admitted_ms.remove(id);
                 // Released beside the tx it shadows — this is what makes the field's bound TRUE.
                 self.restamp_bar.remove(id);
                 for nf in &tx.nullifiers {
@@ -1470,6 +1636,7 @@ mod real_first_selection_tests {
         // The payment: carries output notes, and DELIBERATELY the weakest stamp in the pool.
         let pay_blob = b"real-payment-tx".to_vec();
         let mut pay = PqTx {
+            fee_cm: [0u8; 32],
             clock_ms: 0,
             note_clues: Vec::new(),
             account_targets: Vec::new(),
@@ -1490,6 +1657,7 @@ mod real_first_selection_tests {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         // Grind a valid anti-spam stamp, exactly as a real submit does.
         let need = pool.required_stamp_bits();
@@ -1508,6 +1676,7 @@ mod real_first_selection_tests {
         for i in 0..(crate::cover::BLOCK_FIXED_TX_COUNT + 8) {
             let blob = format!("cover-{i}").into_bytes();
             let mut c = PqTx {
+                fee_cm: [0u8; 32],
                 clock_ms: 0,
                 note_clues: Vec::new(),
                 account_targets: Vec::new(),
@@ -1528,6 +1697,7 @@ mod real_first_selection_tests {
                 spend_or_decoy: Vec::new(),
                 member_carrier: Vec::new(),
                 member_tuple: Vec::new(),
+                pair_notes: Vec::new(),
             };
             let mut cs = 0u64;
             loop {
@@ -1578,12 +1748,94 @@ mod real_first_selection_tests {
 mod tests {
     use super::*;
 
+    /// S-REASON-DROPPED: every refusal names its own cause, and no two causes read alike (a door that says one line per cause
+    /// would otherwise fold two refusals into one).
+    #[test]
+    fn transaction_columns_use_bulk_bytes_without_changing_the_wire() {
+        // Count submissions to the codec instead of wall time. A byte-at-a-time
+        // Vec<u8> still produces the right bytes, but never submits a whole column.
+        #[derive(Default)]
+        struct Columns(Vec<usize>);
+        impl postcard::ser_flavors::Flavor for Columns {
+            type Output = Vec<usize>;
+            fn try_push(&mut self, _: u8) -> postcard::Result<()> { Ok(()) }
+            fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+                if bytes.len() >= 127 { self.0.push(bytes.len()); }
+                Ok(())
+            }
+            fn finalize(self) -> postcard::Result<Self::Output> { Ok(self.0) }
+        }
+        let mut tx = mk(&[17; 1153], 1153, Vec::new(), 0);
+        tx.pow_stamp = 0x0102_0304_0506_0708;
+        tx.clock_ms = 0x1020_3040_5060_7080;
+        for (i, field) in [
+            &mut tx.note_clues, &mut tx.account_targets, &mut tx.output_notes,
+            &mut tx.stake_notes, &mut tx.bond_notes, &mut tx.membership_carrier,
+            &mut tx.membership_tip, &mut tx.spend_or_decoy, &mut tx.member_carrier,
+            &mut tx.member_tuple, &mut tx.pair_notes,
+        ].into_iter().enumerate() {
+            *field = vec![i as u8; 127 + i];
+        }
+        // Postcard tuples add no separators. Spell the old sequence layout
+        // independently so encoder and decoder cannot drift in tandem.
+        let previous = postcard::to_allocvec(&(
+            (&tx.id, &tx.blob, tx.weight, &tx.nullifiers, tx.pow_stamp.to_le_bytes(),
+             &tx.note_clues, &tx.account_targets, &tx.output_notes, &tx.stake_notes,
+             &tx.bond_notes, &tx.nullifier_witnesses, &tx.nullifier_absence),
+            (&tx.membership_carrier, &tx.membership_leaf_commit, &tx.membership_tip,
+             tx.membership_folded_through, &tx.spend_or_decoy, &tx.member_carrier,
+             &tx.member_tuple, tx.clock_ms.to_le_bytes(), &tx.pair_notes, &tx.fee_cm),
+        )).unwrap();
+        assert_eq!(postcard::to_allocvec(&tx).unwrap(), previous);
+        let decoded = crate::block::decode_tx_body(&previous).unwrap();
+        assert_eq!(postcard::to_allocvec(&decoded).unwrap(), previous);
+        assert!(crate::block::decode_tx_body(&previous[..previous.len() - 1]).is_none());
+        let mut extra = previous.clone();
+        extra.push(0);
+        assert!(crate::block::decode_tx_body(&extra).is_none());
+        let mut changed = tx.clone();
+        changed.blob[5] ^= 1;
+        assert!(crate::block::decode_tx_body(&postcard::to_allocvec(&changed).unwrap()).is_none());
+        let mut json = serde_json::to_value(&tx).unwrap();
+        assert!(json["blob"].is_array());
+        let read: PqTx = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(postcard::to_allocvec(&read).unwrap(), previous);
+        json["blob"] = serde_json::Value::String("not an array".into());
+        assert!(serde_json::from_value::<PqTx>(json).is_err());
+        let sizes = postcard::serialize_with_flavor(&tx, Columns::default()).unwrap();
+        assert_eq!(sizes, [1153, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137]);
+    }
+
+    #[test]
+    fn every_pool_refusal_names_a_cause_of_its_own() {
+        let all = [
+            MempoolError::InvalidId,
+            MempoolError::TooHeavy(1),
+            MempoolError::Unmineable { got: 2, max: 1 },
+            MempoolError::InsufficientStampWork { got: 0, need: 1 },
+            MempoolError::AccountTargetsCarried,
+            MempoolError::AlreadyKnown,
+            MempoolError::AlreadySettled,
+            MempoolError::DoubleSpend,
+            MempoolError::NullifierWitnessRejected,
+            MempoolError::Full,
+            MempoolError::InvalidProof,
+            MempoolError::StakeFormatRetired,
+            MempoolError::MemberCarrierRequired,
+            MempoolError::AnchorNotHeld,
+            MempoolError::NonCanonicalTag,
+        ];
+        let causes: std::collections::HashSet<&str> = all.iter().map(MempoolError::cause).collect();
+        assert_eq!(causes.len(), all.len(), "two refusals read alike");
+        assert!(causes.iter().all(|c| !c.is_empty()));
+    }
+
     // Grind a valid anti-spam stamp for a tx with the given blob/weight/nullifiers.
     fn mk(blob: &[u8], weight: u32, nullifiers: Vec<Hash32>, need_bits: u32) -> PqTx {
         let id = PqTx::content_id(blob);
         let mut s = 0u64;
         loop {
-            let tx = PqTx {
+            let tx = PqTx { fee_cm: [0u8; 32],
                 clock_ms: 0,
                 note_clues: Vec::new(),
                 account_targets: Vec::new(),
@@ -1604,6 +1856,7 @@ mod tests {
                 spend_or_decoy: Vec::new(),
                 member_carrier: Vec::new(),
                 member_tuple: Vec::new(),
+                pair_notes: Vec::new(),
             };
             if tx.stamp_work() >= need_bits {
                 return tx;
@@ -1878,6 +2131,7 @@ mod tests {
         let id = PqTx::content_id(b"lowstamp");
         // find a stamp with LESS work than needed (need >= base >= 8, work 0 is common)
         let mut weak = PqTx {
+            fee_cm: [0u8; 32],
             clock_ms: 0,
             note_clues: Vec::new(),
             account_targets: Vec::new(),
@@ -1898,6 +2152,7 @@ mod tests {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         let mut s = 0u64;
         while weak.stamp_work() >= need {

@@ -631,6 +631,26 @@ pub fn sign(secret: &[u8; 32], digest: &[u8; 32]) -> Option<(u8, [u8; 32], [u8; 
     Some((27 + recid.to_byte(), r, s))
 }
 
+/// ⭐ SIGN A DIGEST WITH A NONCE NO EARLIER RUN USED: [`sign`]'s form (`s` in the lower half, `v` 27 or 28), its nonce RFC 6979's
+/// with 32 bytes the OS drew for this signature mixed in (RFC 6979 §3.6), so the same key over the same digest gives another
+/// signature each time and a transaction signed so has a hash no earlier run's transaction had. Ethereum takes any valid
+/// nonce, so this changes no fee, no balance a sender must hold and nothing the vault checks; a failed draw signs nothing.
+/// Used for the envelope of a send whose own receipt this node later reads as its evidence (`Tx1559::sign_fresh`): a lagging
+/// source's stale nonce would otherwise rebuild, byte for byte, a transaction an earlier run already had mined. Never for
+/// the custody set's signatures inside a vault call, which stay [`sign`]'s.
+/// `None` for a secret that is not a valid scalar, or when the OS gave no random bytes.
+#[must_use]
+pub fn sign_fresh(secret: &[u8; 32], digest: &[u8; 32]) -> Option<(u8, [u8; 32], [u8; 32])> {
+    use k256::ecdsa::hazmat::{DigestPrimitive, SignPrimitive}; // CLASSICAL-CRYPTO-EXEMPT: Ethereum's own transaction signature, the only one Ethereum carries (bridge endpoint)
+    let sk = k256::ecdsa::SigningKey::from_bytes(FieldBytes::from_slice(secret)).ok()?; // CLASSICAL-CRYPTO-EXEMPT: the sender's Ethereum signing key (bridge endpoint)
+    let mut fresh = [0u8; 32];
+    crate::oscall::os_random(&mut fresh).ok()?;
+    let (sig, recid) = sk.as_nonzero_scalar().try_sign_prehashed_rfc6979::<<k256::Secp256k1 as DigestPrimitive>::Digest>(FieldBytes::from_slice(digest), &fresh).ok()?; // CLASSICAL-CRYPTO-EXEMPT: Ethereum's own signature, nonce hedged with fresh bytes (bridge endpoint)
+    let recid = recid?;
+    let (r, s): ([u8; 32], [u8; 32]) = (sig.r().to_bytes().into(), sig.s().to_bytes().into());
+    (recid.to_byte() <= 1 && low_s(&s)).then_some((27 + recid.to_byte(), r, s))
+}
+
 /// ⭐ WHO SIGNED: the contract's `ecrecover`, with the contract's own form rules (`v` 27 or 28, `s` in the lower half).
 /// `None` for a signature the contract would refuse or that recovers no key.
 #[must_use]

@@ -65,6 +65,51 @@ pub fn wallet_name(set_id: &[u8; 32]) -> String {
     format!("usdmd-xmr-{}", crate::btc_tx::hex(&set_id[..16]))
 }
 
+/// ⭐ A-F252 — THE CUSTODY WALLET IS A FUNCTION OF THE CUSTODIAN'S OWN KEY. A custodian's Monero wallet for set `set_id` is
+/// Monero's standard deterministic wallet (`bridge::monero_wallet_from_key`) of `blake3("USDMD-XMR-CUSTODY-WALLET-v1" ‖ secret
+/// ‖ set_id)`, `secret` being this node's own bridge secret (`bridge::node_own_bridge_secret`, from its validator key file).
+/// Returns (spend secret, view secret, standard address on `net_byte`).
+/// WHY (MEASURED 2026-12-07, lane eco, lap 13d): the custody wallet was `create_wallet`'s random keys, so a custodian whose
+/// wallet folder was lost reopened with a NEW random wallet while the chain still recorded — and every node still served —
+/// the old wallet's address: a deposit paid there was seen by no wallet and never minted, and the key's coins could not
+/// be spent by anyone. Made from the node's own key, a lost wallet is made again with the same address and the same coins
+/// (BORROWED: a hardware wallet's account derived from its seed; Bitcoin Core's descriptor wallet re-derived from its xprv).
+/// One wallet per set, as before; one key file restores all of them.
+/// CLASSICAL-CRYPTO-EXEMPT / CLASSICAL-BRIDGE-ENDPOINT: Monero's own Ed25519 keys for a coin held ON MONERO (an outside chain
+/// admits only its own primitive); the derivation's hash is blake3 and nothing of the base layer touches these keys.
+#[must_use]
+pub fn custody_wallet_keys(secret: &[u8; 32], set_id: &[u8; 32], net_byte: u8) -> ([u8; 32], [u8; 32], String) {
+    let mut pre = Vec::with_capacity(27 + 64);
+    pre.extend_from_slice(b"USDMD-XMR-CUSTODY-WALLET-v1");
+    pre.extend_from_slice(secret);
+    pre.extend_from_slice(set_id);
+    crate::bridge::monero_wallet_from_key(blake3::hash(&pre).as_bytes(), net_byte)
+}
+
+/// ⭐ A-F252 — the Monero height a custody wallet made NOW scans from. A wallet for a set whose address is already recorded
+/// (the chain's key row, or this node's cache of the set's announcements) was lost and is made again from its keys: it scans
+/// Monero from its genesis, so every coin ever paid to it is found again (the cost: one full scan of Monero, once, on that
+/// repair). A wallet for a set no address is recorded for has been paid nothing yet: it scans from ten blocks under the
+/// Monero daemon's height (`DaemonRpc::from_env`), or from genesis when no daemon answers (a slower first scan, nothing missed).
+pub(crate) fn scan_from(recorded: bool) -> u64 {
+    if recorded {
+        return 0;
+    }
+    crate::xmr_rpc::DaemonRpc::from_env().and_then(|d| d.height().ok()).map_or(0, |h| h.saturating_sub(10))
+}
+
+/// ⭐ A-F252 — the Monero address already recorded for set `sid`: the chain's vault key row for that set, else this node's
+/// cache of the set's signed announcements (`Node::xmr_custody_address_for_set`). `None` for a set no address names yet.
+/// CACHE-ONLY: read from chain state and the node's announcement cache; decides only what this custodian's lane does.
+pub(crate) fn recorded_address(node: &Node, sid: &[u8; 32]) -> Option<String> {
+    node.peg()
+        .vault_keys_all()
+        .filter_map(|(_, k)| Node::vault_key_monero(k))
+        .find(|(s, _)| s == sid)
+        .map(|(_, a)| a.to_string())
+        .or_else(|| node.xmr_custody_address_for_set(sid).map(str::to_string))
+}
+
 /// k for n custodians: the tally's ≥2/3 of members, rounded up.
 pub fn threshold(n: usize) -> u32 {
     ((2 * n + 2) / 3) as u32
@@ -180,12 +225,14 @@ pub struct CustodyLane {
     /// What this custodian's current custody wallet held at the lane's last read (locked coins included) — `None`
     /// until it has been read once. CACHE-ONLY: what the merge lane reads for "coins first".
     last_balance: Option<u64>,
+    /// A-F252: whether this lane has already said that its open wallet is not the set's recorded one (said once a case).
+    said_lost: bool,
 }
 
 fn state_path() -> PathBuf {
     // DB-341: a per-node file lives in the node's state directory under the port this process SERVES — an isolated
     // node (MONEROUSD_STATE_DIR) never reads or writes the operator's live custody state.
-    crate::persist::state_dir().join(format!("xmr-custody-{}.bin", crate::persist::serving_port()))
+    crate::persist::state_dir().join(format!("xmr-custody-{}.bin", crate::persist::lane_file_tag()))
 }
 
 /// The wallet password: a function of this node's own bridge secret, never a stored string.
@@ -214,7 +261,7 @@ impl CustodyLane {
             },
             Err(_) => None,
         };
-        let wallet_dir = match std::env::var("MONEROUSD_XMR_WALLET_DIR") {
+        let wallet_dir = match crate::penv::var("MONEROUSD_XMR_WALLET_DIR") {
             Ok(d) if !d.is_empty() => Some(PathBuf::from(d)),
             _ => None,
         };
@@ -231,6 +278,7 @@ impl CustodyLane {
             said_no_rpc: false,
             fees_in_flight: 0,
             last_balance: None,
+            said_lost: false,
         }
     }
 
@@ -297,13 +345,24 @@ impl CustodyLane {
         Some((pk.to_vec(), sig))
     }
 
-    /// Opens (or creates and enables) the wallet for `sid`, then reconciles the lane's epoch with what the wallet
-    /// itself reports. A resumed epoch (from disk, or from before a wallet-rpc restart) keeps its rounds; a new set
-    /// starts a fresh one.
-    fn open_epoch(&mut self, sid: [u8; 32], members: Vec<[u8; 32]>) -> Result<(), String> {
+    /// Opens (or makes from this node's key, and enables) the wallet for `sid`, then reconciles the lane's epoch with what
+    /// the wallet itself reports. A resumed epoch (from disk, or from before a wallet-rpc restart) keeps its rounds; a new
+    /// set starts a fresh one. `recorded`: whether an address is already recorded for `sid` (a made wallet then scans
+    /// Monero from its genesis, [`scan_from`]).
+    /// ⭐ A-F252: a missing wallet is made from [`custody_wallet_keys`], never from fresh random keys, so a lost wallet folder
+    /// comes back with the same address and coins; a node with no bridge key makes none (the lane says so every poll).
+    fn open_epoch(&mut self, sid: [u8; 32], members: Vec<[u8; 32]>, recorded: bool) -> Result<(), String> {
         let rpc = self.rpc.as_ref().ok_or("no wallet-rpc")?;
         let name = wallet_name(&sid);
-        let created = rpc.open_or_create(&name, &self.password)?;
+        let keys = crate::bridge::node_own_bridge_secret().map(|secret| custody_wallet_keys(&secret, &sid, crate::bridge::xmr_net_byte()));
+        let created = rpc.open_or_restore(&name, &self.password, keys.as_ref(), || scan_from(recorded))?;
+        if created {
+            eprintln!(
+                "[xmr-custody] the custody wallet {name} was made from this node's own key ({}): it scans Monero from {}",
+                if recorded { "its address is already recorded: the wallet was lost and is made again" } else { "a new set" },
+                if recorded { "its genesis" } else { "near the daemon's height" }
+            );
+        }
         if !rpc.is_simulated() {
             // The operator's named wallet directory, else the supervised wallet's own.
             let dir = self
@@ -317,7 +376,7 @@ impl CustodyLane {
             if created || !marker.exists() {
                 rpc.close()?;
                 let enabled = enable_multisig_via_cli(&dir, &name, &self.password);
-                rpc.open_or_create(&name, &self.password)?;
+                rpc.open_or_restore(&name, &self.password, keys.as_ref(), || scan_from(recorded))?;
                 enabled?;
                 std::fs::write(&marker, b"1").map_err(|e| format!("the enabled marker: {e}"))?;
                 eprintln!("[xmr-custody] the custody wallet {name} for a {}-member set has multisig spending enabled", members.len());
@@ -435,8 +494,9 @@ impl CustodyLane {
             }
             return out;
         }
+        let recorded = recorded_address(node, &sid);
         if !self.opened || self.epoch.as_ref().map(|e| e.set_id) != Some(sid) {
-            if let Err(err) = self.open_epoch(sid, members.clone()) {
+            if let Err(err) = self.open_epoch(sid, members.clone(), recorded.is_some()) {
                 eprintln!("[xmr-custody] ⛔ could not open the custody wallet for the current set: {err}");
                 return out;
             }
@@ -449,6 +509,26 @@ impl CustodyLane {
             }
         }
         let Some(e) = self.epoch.as_ref() else { return out };
+        // ⛔ A-F252 — A WALLET THAT IS NOT THE SET'S RECORDED WALLET IS NEVER ACTED ON. A final wallet whose address differs from
+        // the one recorded for its set (a wallet made before custody wallets were derived from the node's key, then lost) holds
+        // none of the set's coins and sees none of its deposits: this custodian announces nothing for it, reads no reserve from
+        // it, and its node serves no deposit address for the set (`Node::set_xmr_custody_wallet_lost`), so no person pays an
+        // address no wallet can see. It lifts the moment the open wallet is the recorded one again.
+        let lost = e.ready && matches!((recorded.as_deref(), e.address.as_deref()), (Some(r), Some(a)) if r != a);
+        node.set_xmr_custody_wallet_lost(lost.then_some(sid));
+        if lost {
+            if !self.said_lost {
+                self.said_lost = true;
+                eprintln!(
+                    "[xmr-custody] ⛔ A-F252: this custodian's open wallet for the current set is {} but the set's recorded address is {} — \
+                     the recorded wallet is not on this machine; this node serves no Monero deposit address for the set and acts on nothing in this wallet",
+                    e.address.as_deref().unwrap_or("-"),
+                    recorded.as_deref().unwrap_or("-")
+                );
+            }
+            return out;
+        }
+        self.said_lost = false;
         // DB-122 F6 for Monero's ledger: the custody wallet's own balance (locked included — the coins exist) against Monero's
         // committed reserve, from this custodian's own opening; an unanswered wallet is not evidence of missing coins
         if e.ready {
@@ -627,5 +707,70 @@ mod tests {
         let other = [0xabu8; 32];
         assert_ne!(crate::pqauth::pubkey_id(&pk), other);
         let _ = from;
+    }
+
+    /// ⭐ A-F252 — a custody wallet is a function of the node's own key and the set, nothing else: the same key and set give
+    /// the same Monero wallet on any machine, another set or another node gives another, and the address is Monero's own
+    /// standard address on the named network.
+    #[test]
+    fn af252_the_custody_wallet_is_a_function_of_the_node_key_and_the_set() {
+        let a = custody_wallet_keys(&[1u8; 32], &[2u8; 32], 18);
+        assert_eq!(a, custody_wallet_keys(&[1u8; 32], &[2u8; 32], 18), "the same key and set make the same wallet");
+        assert_ne!(a.2, custody_wallet_keys(&[1u8; 32], &[3u8; 32], 18).2, "another set, another wallet");
+        assert_ne!(a.2, custody_wallet_keys(&[4u8; 32], &[2u8; 32], 18).2, "another node, another wallet");
+        assert_ne!(a.0, a.1, "two secrets, not one");
+        let (net, _, _) = crate::bridge::decode_monero_standard_address(&a.2).expect("a checksummed standard Monero address");
+        assert_eq!(net, 18, "on the network named");
+        let (net53, _, _) = crate::bridge::decode_monero_standard_address(&custody_wallet_keys(&[1u8; 32], &[2u8; 32], 53).2).expect("a testnet address");
+        assert_eq!(net53, 53);
+    }
+
+    /// ⭐ A-F252 — WHERE A CUSTODY WALLET MADE NOW SCANS MONERO FROM (`scan_from`): from Monero's genesis when its set already has a
+    /// recorded address (a lost wallet made again: a coin paid before the loss must be found), and from ten blocks under the daemon's
+    /// height for a set nothing records (paid nothing yet). Read against the simulated Monero every `DaemonRpc::from_env` returns
+    /// while it is installed.
+    #[test]
+    fn af252_a_custody_wallet_scans_from_genesis_only_when_its_set_has_a_recorded_address() {
+        let _serial = crate::xmr_sim::serial().lock().unwrap_or_else(|e| e.into_inner());
+        let world = crate::xmr_sim::install(crate::xmr_sim::SimMonero::new(0x5eed_2026_1207));
+        world.chain().mine(40);
+        let h = world.chain().block_count();
+        assert!(h >= 40, "PRECONDITION: the simulated Monero is {h} blocks tall");
+        assert_eq!(scan_from(true), 0, "⛔ a lost wallet made again scanned from above genesis: a coin paid before the loss is missed");
+        assert_eq!(scan_from(false), h - 10, "a new set's wallet scans from ten blocks under the daemon's height");
+        drop(world);
+    }
+
+    /// ⛔ A-F252, DECIDED BY MONERO ITSELF (a regtest monerod and Monero's own wallet-rpc, `xmr_regtest`): a custody wallet made
+    /// from the node's key holds the address the keys give; a coin is paid to it and confirmed; the wallet's files are
+    /// deleted (the folder is lost); with no key a missing wallet is an error, never a fresh random one; made again from the
+    /// same key it holds the SAME address, and after its scan from Monero's genesis the coin paid before the loss is its own.
+    /// Before A-F252 the lane's `open_or_create` made a random wallet at another address, so the coin was no wallet's
+    /// (MEASURED on real nodes, lap 13d 2026-12-07: a restored custodian served the recorded key's deposit address and its new
+    /// wallet never saw the seed buy's deposit).
+    #[test]
+    fn af252_a_lost_custody_wallet_folder_is_made_again_with_its_address_and_its_coins() {
+        let x = crate::xmr_regtest::MoneroRegtest::start("af252", 1).unwrap_or_else(|e| panic!("⛔ NO REGTEST MONERO DAEMON: {e}"));
+        let rpc = WalletRpc::at(&x.custodian_url(0)).expect("the custodian's wallet-rpc");
+        let sid = [7u8; 32];
+        let keys = custody_wallet_keys(&[9u8; 32], &sid, 18); // regtest takes mainnet's address byte
+        let name = wallet_name(&sid);
+        assert_eq!(rpc.open_or_restore(&name, "pw", Some(&keys), || 0), Ok(true), "a new custody wallet is made from the node's key");
+        assert_eq!(rpc.address().as_deref(), Ok(keys.2.as_str()), "Monero's own wallet holds the address the keys give");
+        let paid = 3_000_000_000_000u64;
+        x.send(&keys.2, paid).expect("the miner pays the custody wallet");
+        x.mine(12).expect("the payment confirms");
+        rpc.refresh().expect("the custody wallet scans");
+        assert_eq!(rpc.balance().map(|b| b.0), Ok(paid), "PRECONDITION: the custody wallet holds the coin");
+        rpc.close().expect("the wallet closes (its files are written)");
+        for ext in ["", ".keys", ".address.txt"] {
+            let _ = std::fs::remove_file(x.custodian_dirs[0].join(format!("{name}{ext}")));
+        }
+        let missing = rpc.open_or_restore(&name, "pw", None, || 0);
+        assert!(missing.as_ref().is_err_and(|e| e.contains("is not in the wallet directory")), "⛔ with no key a missing custody wallet must be an error, never a fresh random wallet: {missing:?}");
+        assert_eq!(rpc.open_or_restore(&name, "pw", Some(&keys), || 0), Ok(true), "the lost wallet is made again from the same key");
+        assert_eq!(rpc.address().as_deref(), Ok(keys.2.as_str()), "⛔ A-F252: the wallet made again is at the address the chain recorded");
+        rpc.refresh().expect("the wallet made again scans Monero from its genesis");
+        assert_eq!(rpc.balance().map(|b| b.0), Ok(paid), "⛔ A-F252: the coin paid before the folder was lost belongs to the wallet made again");
     }
 }

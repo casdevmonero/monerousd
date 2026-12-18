@@ -24,7 +24,7 @@ use crate::spend_frontier::Digest4;
 use super::*;
 
 /// A signed fee cut of the deployed contract `d` (current storage `storage_root`) to `new_fee`, built on `tree`.
-pub(crate) fn cut(
+pub fn cut(
     d: &crate::dsol_deploy_tx::DsolDeployTx,
     who: &crate::dsol_deploy_tx::fixtures::Deployer,
     tree: &crate::contract_state::ContractStateTree,

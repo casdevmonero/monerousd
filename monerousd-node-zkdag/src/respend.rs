@@ -231,7 +231,8 @@ pub enum FoldVerdict {
 /// `Some(false)` = it provably does not, `None` = undecidable on this node.
 ///
 /// An item LOSES iff one of its tags is in `S_b`, or was spent by an EARLIER item of this block (one block, one spend
-/// of a tag, first in the block's order); a single consumed tag consumes the whole item. It WAITS iff nothing decides
+/// of a tag, first in the block's order); a single consumed tag consumes the whole item. ⭐ SOLSTICE: under the switch an earlier
+/// item's tags count WHATEVER its verdict (V3 piece 1b, the shard-parallel rule). It WAITS iff nothing decides
 /// it lost and one of its tags is undecidable. Otherwise it WINS, and its tags join the block's spent-here set.
 ///
 /// The verdict is a function of `S_b` and the block's own items, so every node holding the same bodies reaches it,
@@ -256,10 +257,18 @@ pub fn decide_at_fold(items: &[Item], in_fold_point_set: impl Fn(&Tag) -> Option
                 }
             }
         });
+        // ⭐ SOLSTICE V3 piece 1b (design §9.9): under the switch a tag CONFLICTS when it is in `S_b` or occurs in an EARLIER item of
+        // this block WHATEVER that item's verdict — a function of one shard's data, so the fold splits by shard in one round. Before
+        // it, only a WINNER's tags entered `spent_here`. Stricter only (a later item sharing a tag with an earlier loser also
+        // loses): never a double spend, and no griefing (a tag in an item needs that note's own spend proof).
+        let shard_parallel = crate::params::canon_live();
         if lost {
             revoke.extend(item.outputs.iter().copied());
             losers.extend(item.tags.iter().copied());
             lost_keys.extend(item.key);
+            if shard_parallel {
+                spent_here.extend(item.tags.iter().copied());
+            }
             continue;
         }
         if undecidable {

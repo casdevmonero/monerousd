@@ -37,11 +37,27 @@ impl Node {
     /// ⛔ G1-DA: the pieces are of the RAW carried notes in the header's blob shape
     /// ([`crate::block::da_notes_commit_of`]) — never of the assembled cover record, which no header can commit.
     pub fn da_chunk_with_proof(&self, addr: u64, index: usize) -> Option<(Vec<u8>, Vec<Hash32>)> {
-        let reals = self.da_record_reals(addr)?;
-        let commit = crate::block::da_notes_commit_of(&reals.concat());
-        let chunk = commit.chunks.get(index)?.clone();
-        let proof = crate::da::inclusion_proof(&commit, index)?;
-        Some((chunk, proof))
+        // ⭐ PERFECT-CHAIN B6 — a piece is a CODEWORD POSITION of the payload's WHIR commitment (the header root) with its
+        // Merkle path, one opening (`da_whir::Holder::sample`); the path rides inside the piece, so the proof list is empty.
+        let piece = self.da_row(addr, index)?; // B6 piece 3: from the payload, else from custody
+        // ⭐ SC8b 4e stage 3b: a PART piece of a block whose header lists no part DA roots rides with the part's tuple proof (its
+        // tuple and its path to the parts root), which the sampler checks against the parts root it stored
+        Some((piece, self.part_tuple_proof(addr).unwrap_or_default()))
+    }
+
+    /// ⭐ SC8b 4e stage 3b — the tuple proof of part record `addr`'s part (`block::tuple_proof_flat` of its carried path), only when its
+    /// block's header lists no part DA roots; `None` otherwise (the sampler then holds the listed root).
+    #[must_use]
+    pub fn part_tuple_proof(&self, addr: u64) -> Option<Vec<Hash32>> {
+        let (shard, low, _) = Self::part_record_coords(addr)?;
+        let ci = self.unwrap_shard_index(low); // ⭐ U1d: the address carries the index mod 2^36
+        let seq = self.canon_index_records.iter().find(|(x, _)| *x == ci).map(|(_, s)| *s)?;
+        let id = self.block_for_record_addr(seq)?;
+        let block = self.full_block_by_id(&id)?;
+        if !block.header.solstice_part_da_roots.is_empty() {
+            return None;
+        }
+        crate::block::carried_path(&block, usize::try_from(shard).ok()?).map(crate::block::tuple_proof_flat)
     }
 
     /// ⭐⭐⭐ WHICH CHUNKS THIS NODE WILL ASK FOR — the first production caller of
@@ -88,8 +104,8 @@ impl Node {
     /// the size from somebody, and a withholder would simply say "one chunk" and answer it.
     #[must_use]
     pub fn da_record_chunk_count() -> usize {
-        let bytes = crate::cover::BLOCK_FIXED_NOTE_COUNT * crate::cover::PQ_NOTE_BYTES;
-        bytes.div_ceil(crate::da::DA_CHUNK_SIZE)
+        // ⭐ B6: the codeword positions the blob's commitment has (a constant of the fixed blob width)
+        usdm_decider::da_whir::positions(crate::block::da_nvars())
     }
 
     /// The asks this node wants on the wire at `now_ms` — one framed request per unverified piece of each record whose
@@ -156,7 +172,8 @@ impl Node {
         chunk: &[u8],
         proof: &[Hash32],
     ) -> bool {
-        crate::da::verify_chunk(root, index, chunk, proof)
+        // ⭐ B6: the piece opens position `index` of the codeword the header root commits (the path is inside it)
+        proof.is_empty() && usdm_decider::da_whir::verify_sample_at_root(&root.0, crate::block::da_nvars(), index, chunk)
     }
 
     /// ⭐ DB-244 — "IS THIS RECORD HELD?" WITHOUT BUILDING IT. Exactly `self.da_record_held(addr)` —
@@ -167,7 +184,10 @@ impl Node {
     /// runtime lock 19.4 s over 10,448 entries on n1 (~1.9 ms each) and 9.3 s on n2. Every existence-only caller
     /// routes here, so the class is closed at one site.
     pub fn da_record_held(&self, addr: u64) -> bool {
-        self.da_record_reals(addr).is_some()
+        // A direct hit is also the first arm of da_record_reals. Avoid cloning
+        // all the units for presence alone. A miss still resolves aliases,
+        // regenerates idle records and raises the usual bounded backfill want.
+        self.da_holds(addr) || self.da_record_reals(addr).is_some()
     }
 
     /// ⭐ OLD-NOTE PATH (2026-11-29; the user's wallet held 7,872 notes "pending capture" for ever): a record whose notes this node
@@ -189,25 +209,29 @@ impl Node {
     }
 
     pub fn da_record_notes(&self, addr: u64) -> Option<Vec<u8>> {
-        let reals = self.da_record_reals(addr)?;
-        let mut concat: Vec<u8> = Vec::new();
-        for n in &reals {
-            concat.extend_from_slice(n);
-        }
+        let concat = self.da_record_units(addr)?.concat();
         Some(crate::cover::assemble_fixed_note_payload(&concat, addr, &self.cover_key_of(addr)))
+    }
+
+    /// Outer None is a missing record. A held record returns an empty
+    /// selection for an out-of-range slot, never a different record.
+    pub fn da_selected_note(&self, addr: u64, slot: u64) -> Option<Vec<(u64, Vec<u8>)>> {
+        let real = self.da_record_units(addr)?.concat();
+        let note = crate::cover::fixed_note_at(&real, addr, &self.cover_key_of(addr), slot);
+        Some(note.into_iter().map(|n| (slot, n)).collect())
     }
 
     /// §20.2 — the cover key of a record this node holds (`None` = not held). Served to PEERS beside the reals (the record
     /// lane, the sidecar page, a checkpoint row); never on a wallet route, which serves the assembled units alone.
     #[must_use]
-    pub(crate) fn da_cover_key(&self, seq: u64) -> Option<crate::cover::CoverKey> {
+    pub fn da_cover_key(&self, seq: u64) -> Option<crate::cover::CoverKey> {
         self.da_mem.get(&seq).map(|row| row.3)
     }
 
     /// §20.2 — the key a record's cover is assembled under HERE: the held row's, or, for a record this node regenerates from
     /// its address alone (`regenerate_idle_record`), the one public idle key.
     #[must_use]
-    pub(crate) fn cover_key_of(&self, seq: u64) -> crate::cover::CoverKey {
+    pub fn cover_key_of(&self, seq: u64) -> crate::cover::CoverKey {
         self.da_cover_key(seq).unwrap_or_else(|| crate::cover::idle_cover_key(seq))
     }
 
@@ -223,7 +247,14 @@ impl Node {
     /// earlier readers.
     /// cons: none — the same work, split at the point where the answer stops being a coordinate
     /// question and becomes bytes. Callers that need the payload pay exactly what they paid before.
-    pub(crate) fn da_record_reals(&self, addr: u64) -> Option<Vec<Vec<u8>>> {
+    pub fn da_record_reals(&self, addr: u64) -> Option<Vec<Vec<u8>>> {
+        self.da_record_units(addr).map(std::borrow::Cow::into_owned)
+    }
+
+    // Borrow held notes for this call. Regenerated records own their bytes.
+    // No mapping or borrowed view survives a reorg, restart or join.
+    fn da_record_units(&self, addr: u64) -> Option<std::borrow::Cow<'_, [Vec<u8>]>> {
+        use std::borrow::Cow;
         // NO NODE-LOCAL SYNTHESIS. Filling a missing record from this node's own DA secret made the same
         // address answer with different bytes on every node — measured: identical 295,168-byte shape,
         // different contents, which is why the accumulators could not agree. The producer now puts the fill
@@ -263,8 +294,8 @@ impl Node {
         //
         // The round-trip check on the dense-ordinal fallback is unchanged: serving a DIFFERENT block than the
         // one asked for is worse than serving nothing, and that guard is what prevents it.
-        let reals = match self.da_load(addr) {
-            Some(r) => r,
+        let reals = match self.da_stored_units(addr) {
+            Some(r) => Cow::Borrowed(r),
             None => {
                 // ⛔ ABSENT, OR PRESENT UNDER A KEY THIS READ MISSES? Those need opposite fixes and are
                 // indistinguishable from the caller, which sees only `pending`. MEASURED 2026-08-10, the
@@ -291,7 +322,7 @@ impl Node {
                         // "hold 0" to every peer that wanted them. The ordinal is a coordinate; it is not
                         // the evidence.
                         if self.block_declares_no_notes(addr) {
-                            return Some(vec![crate::cover::public_idle_seed_note(addr).to_vec()]);
+                            return Some(Cow::Owned(vec![crate::cover::public_idle_seed_note(addr).to_vec()]));
                         }
                         return None; // absent here — the want/backfill machinery is the reporter
                     }
@@ -299,11 +330,11 @@ impl Node {
                 if self.da_addr_at_ordinal(ordinal) != Some(addr) {
                     return None; // does not round-trip — never serve a different block than the one asked for
                 }
-                match self.da_load(ordinal) {
-                    Some(r) => r,
+                match self.da_stored_units(ordinal) {
+                    Some(r) => Cow::Borrowed(r),
                     None => {
                         if let Some(regen) = self.regenerate_idle_record(addr, ordinal) {
-                            regen
+                            Cow::Owned(regen)
                         } else {
                         // ⭐ Stage-3: A KNOWN BYTE DEBT IS A NAMED WANT, not only a sampled print.
                         //
@@ -361,7 +392,6 @@ impl Node {
     /// membership needs storing, and nothing about it expires — so a witness never depends on having watched
     /// a window go by. Constant work in the fixed cover width, independent of chain height.
     pub fn da_block_leaves(&self, seq: u64) -> Option<Vec<crate::spend_frontier::Digest4>> {
-        const PQ_NOTE_BYTES: usize = 1153;
         // THE RECORD IS THE ONLY SOURCE, and there is one path for every block. Every record opens with the
         // producer's seed note, so a record that exists regenerates its full 256-leaf shape; a record this
         // node does not hold regenerates nothing — the same answer on every node, fail-closed.
@@ -373,7 +403,6 @@ impl Node {
         // a membership argument could only be checked against whichever node invented the leaves. Returning
         // nothing is the honest answer and it is identical everywhere; the by-id backfill is what closes the
         // gap for a block this node is missing.
-        let _ = PQ_NOTE_BYTES;
         // ⛔⛔⛔ READ THROUGH THE REGENERATING ACCESSOR, NOT THE RAW MAP. THIS BROKE EVERY SPEND.
         //
         // This read `self.da_load(seq)?` — the raw byte map. Once the retention rule began RELEASING
@@ -389,23 +418,41 @@ impl Node {
         // The ordinals were all present; the LEAVES were not. That is the whole signature of reading a raw
         // map when a regenerating one exists — I bounded the store and checked one of its readers.
         //
-        // `da_record_notes` is that accessor: it returns the held bytes, or regenerates an idle record from
+        // `da_record_units` is that accessor: it returns the held bytes, or regenerates an idle record from
         // its own address when the coordinates round-trip. It is NOT the node-local synthesis this
         // function's comment above rightly warns about — `regenerate_idle_record` derives from the PUBLIC
         // address and refuses unless the result folds to certified evidence (a sealed ladder root, or this
         // node's own accumulator step across the ordinal), so the answer is identical on every node and
         // fail-closed for anything that is not genuinely an idle record.
         //
-        // Feeding the assembled shape back through `block_leaves_from_notes` is a fixed point:
-        // `assemble_fixed_note_payload_det` returns its input unchanged once it is already at the fixed
-        // width, so the leaves are byte-identical to the pre-release ones.
-        // ⭐ FOLD-COVER-REDERIVE (lane livewedge, 2026-11-26, docs/UX-DEEP-AUDIT-20261126.md U22): keyed by the record's REAL
-        // notes, so a known record never rebuilds its 256-note cover to answer. MEASURED on the live origin (`sample`, 15 s):
-        // `fold_record_into_spine` → here → `da_record_notes` → `assemble_fixed_note_payload_computed` → `cover_note_det` took
-        // 2,646 samples under the runtime lock. The leaves memo below sat AFTER that assembly, so every call paid it, and the
-        // A-F118 sweep (fold.rs) asks for every provisional row's leaves on every fold step.
-        let reals = self.da_record_reals(seq)?;
-        Some(Self::block_leaves_from_reals(&reals.concat(), seq, &self.cover_key_of(seq)))
+        // Repeated membership reads can use the bounded leaf memo keyed by the complete
+        // input, address and cover key. A changed row after a rewind misses. Refusals
+        // are outside that key, so always apply them to the full assembled payload.
+        let Some(units) = self.da_record_units(seq) else {
+            return self.custody_leaves(seq);
+        };
+        let reals = units.concat();
+        let key = self.cover_key_of(seq);
+        if self.da_refused(seq).is_empty() {
+            Some(Self::block_leaves_from_reals(&reals, seq, &key))
+        } else {
+            let notes = crate::cover::assemble_fixed_note_payload(&reals, seq, &key);
+            Some(self.record_leaves(seq, &notes))
+        }
+    }
+
+    /// ⭐ B6 piece 1 — a held record's leaves under the ONE leaf rule (`leaves_of_fronts`), its refused slots read as the empty
+    /// leaf. `notes` is the record's reals or its assembled shape (the reals come first in both, so a refused slot names the
+    /// same position). The memoized path serves every honest record (no refused slot).
+    #[must_use]
+    pub fn record_leaves(&self, addr: u64, notes: &[u8]) -> Vec<crate::spend_frontier::Digest4> {
+        let key = self.cover_key_of(addr);
+        let refused = self.da_refused(addr);
+        if refused.is_empty() {
+            Self::block_leaves_from_notes(notes, addr, &key)
+        } else {
+            Self::block_leaves_from_notes_refused(notes, &key, refused)
+        }
     }
 
     /// A note's membership copath WITHIN its own block, derived from the DA layer — never from a witness the
@@ -544,13 +591,109 @@ impl Node {
             + (sub as u64).min(Self::DA_RECORDS_PER_HEIGHT - 1)
     }
 
+    /// ⭐ SOLSTICE SC8-da (docs/SOLSTICE-V3-WIDTH-DEEP-AUDIT-20261123.md "g2b READ") — SHARD j ≥ 1's RECORD at the chain's lockstep index
+    /// `canon_index` (one record a shard a block): its own address space, DENSE by index (what its custodians walk, as shard 0's
+    /// serve walks today's), disjoint from every shard-0 address (those stay `da_record_id_for_block`, < 2^58) by
+    /// [`Self::SHARD_RECORD_BIT`]. `sub` 0 the part's main record, 1 its pair record. `None` for shard 0 (use today's address), a
+    /// shard past `PARTS_CEILING` or another sub.
+    /// ⭐⭐ U1d (docs/SOLSTICE-AGGREGATE-DEEP-AUDIT-20261124.md "U1"): the layout is `SHARD_RECORD_BIT | sub·2^60 | shard·2^36 | index`
+    /// — [`Self::SHARD_ADDR_SHARD_BITS`] = 24 shard bits (the key word's, every width the shard rule can name) and
+    /// [`Self::SHARD_ADDR_INDEX_BITS`] = 36 index bits that WRAP (the index mod 2^36; ≈ 6,300 years at one record a 2.9 s block,
+    /// far past any record a DA window still serves, so two live records never share an address and no index ever stops being
+    /// addressable). Readers take the full index back with [`Self::unwrap_shard_index`]. Was 13 shard bits and a 44-bit index
+    /// that returned `None` past it. FORMAT (inside Solstice).
+    #[must_use]
+    pub fn shard_record_id(shard: u64, canon_index: u64, sub: u16) -> Option<u64> {
+        if shard == 0 || shard >= usdm_ledger::chain_timing::PARTS_CEILING || shard >= 1 << Self::SHARD_ADDR_SHARD_BITS || sub > 1 {
+            return None;
+        }
+        let index = canon_index & ((1 << Self::SHARD_ADDR_INDEX_BITS) - 1);
+        Some(Self::SHARD_RECORD_BIT | (u64::from(sub) << 60) | (shard << Self::SHARD_ADDR_INDEX_BITS) | index)
+    }
+
+    /// ⭐ U1d — the shard bits of a shard record address (the key word's 24).
+    pub const SHARD_ADDR_SHARD_BITS: u32 = usdm_decider::whir_rec_block::KEY_WORD_BITS;
+    /// ⭐ U1d — the index bits of a shard record address (the canon index mod 2^36).
+    pub const SHARD_ADDR_INDEX_BITS: u32 = 36;
+
+    /// ⭐ U1d — the full canon index a shard record address's wrapped `low` names: the one with those low bits nearest this node's
+    /// own canon index (at most 2^35 ahead of it, else the wrap below). Exact for every record a node can still be asked for.
+    #[must_use]
+    pub fn unwrap_shard_index(&self, low: u64) -> u64 {
+        Self::shard_index_near(self.canon_index, low)
+    }
+
+    /// [`Self::unwrap_shard_index`]'s arithmetic: the index with low bits `low` nearest `cur`.
+    #[must_use]
+    pub fn shard_index_near(cur: u64, low: u64) -> u64 {
+        let span = 1u64 << Self::SHARD_ADDR_INDEX_BITS;
+        let cand = (cur & !(span - 1)) | (low & (span - 1));
+        if cand > cur.saturating_add(span / 2) {
+            cand.saturating_sub(span)
+        } else if cand.saturating_add(span / 2) < cur {
+            cand.saturating_add(span)
+        } else {
+            cand
+        }
+    }
+
+    /// ⭐ SC8 R6c — the WHIR DA arity of a part's PAIR LANE (a constant of `cover::PAIR_LANE_BYTES`), what a part record's samples are
+    /// checked at.
+    #[must_use]
+    pub fn part_lane_nvars() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| usdm_decider::da_whir::encode(&vec![0u8; crate::cover::PAIR_LANE_BYTES]).0)
+    }
+
+    /// ⭐ SC8 R6c — the codeword positions a part lane commits (what a sampler draws its indices below).
+    #[must_use]
+    pub fn part_lane_chunk_count() -> usize {
+        usdm_decider::da_whir::positions(Self::part_lane_nvars())
+    }
+
+    /// ⭐ SC8-da — a part record address's `(shard, chain index, sub)`, `None` for any other address.
+    #[must_use]
+    pub fn part_record_coords(addr: u64) -> Option<(u64, u64, u16)> {
+        if addr & Self::SHARD_RECORD_BIT == 0 || addr & (1 << 62) != 0 {
+            return None;
+        }
+        // ⭐ U1d: 24 shard bits, a 36-bit WRAPPED index (the caller unwraps it with `unwrap_shard_index`)
+        if addr & (0b1 << 61 | 0b1 << 60 | ((1 << 60) - 1)) != addr {
+            return None;
+        }
+        let sub = ((addr >> 60) & 1) as u16;
+        let shard = (addr >> Self::SHARD_ADDR_INDEX_BITS) & ((1 << Self::SHARD_ADDR_SHARD_BITS) - 1);
+        let index = addr & ((1 << Self::SHARD_ADDR_INDEX_BITS) - 1);
+        (Self::shard_record_id(shard, index, sub) == Some(addr)).then_some((shard, index, sub))
+    }
+
+    /// ⭐ SC8-da — part j's PAIR LANE bytes for the part record `addr` (sub 1), from the block folded at its chain index: the payload
+    /// a sample of that record opens ([`Self::da_answer_blob`]), which a sampler checks at the lane's width against the header's part
+    /// DA root. `None` when the address is no pair part record, the index is past the ring, or the block (or its lane) is not held here.
+    #[must_use]
+    pub fn part_lane_of(&self, addr: u64) -> Option<Vec<u8>> {
+        let (shard, ci, sub) = Self::part_record_coords(addr)?;
+        if sub != 1 {
+            return None; // a part's main record has no payload of its own under the switch (its outputs ride the pair lane)
+        }
+        let seq = self.canon_index_records.iter().find(|(x, _)| *x == ci).map(|(_, s)| *s)?;
+        let id = self.block_for_record_addr(seq)?;
+        let block = self.full_block_by_id(&id)?;
+        // ⭐ SC8 g3 / R6d: the part's lane where this node's body carries it (a custodian's), never a guessed position
+        crate::block::part_pair(&block, usize::try_from(shard).ok()?).map(<[u8]>::to_vec)
+    }
+
+    /// The bit that puts a shard j ≥ 1 record's address in a range DISJOINT from every shard-0 address (`record_key × 4 + sub` <
+    /// 2^58) and from the pair ordinals (`oli::PAIR_ORDINAL_BIT` = 2^62, an ordinal range, never a record address).
+    pub const SHARD_RECORD_BIT: u64 = 1 << 61;
+
     pub fn da_record_id(canonical_height: u64, sub: u16) -> u64 {
         canonical_height * Self::DA_RECORDS_PER_HEIGHT
             + (sub as u64).min(Self::DA_RECORDS_PER_HEIGHT - 1)
     }
 
     /// The DA idle-cover secret: fresh CSPRNG per process. Never served; the cover fill stays secret-seeded.
-    pub(crate) fn da_secret_value(&self) -> [u8; 32] {
+    pub fn da_secret_value(&self) -> [u8; 32] {
         // Per-BOOT fresh CSPRNG secret — the on-disk `.da-secret` sibling file is DELETED with the rest of the
         // datadir (user 2026-07-29: no data dir or store at all). A restart drawing a fresh secret only
         // re-randomizes the served cover/PIR shapes — wallets re-derive against the node's current epoch seed —
@@ -771,7 +914,7 @@ impl Node {
         while self.da_ord_rev_mem.contains_key(&self.sidecar_cursor) {
             self.sidecar_cursor = self.sidecar_cursor.saturating_add(1);
         }
-        let certified = self.certified_record_position();
+        let certified = self.certified_backfill_position();
         if self.sidecar_cursor >= certified {
             return;
         }
@@ -908,7 +1051,7 @@ impl Node {
         }
     }
 
-    pub(crate) fn da_wanted_for_test(&self) -> (Vec<u64>, u64) {
+    pub fn da_wanted_for_test(&self) -> (Vec<u64>, u64) {
         let mut v: Vec<u64> = self.da_wanted.borrow().iter().copied().collect();
         v.sort();
         (v, self.certified_record_position())
@@ -923,7 +1066,7 @@ impl Node {
         // and a count read every released row as a hole — gate 34's "backlog 88 → 102" on a node
         // holding 315 of 316 paged rows. The cursor moves by paging (server ordinals covered) and by
         // this node's own contiguous writes, and is untouched by release.
-        self.certified_record_position().saturating_sub(self.sidecar_cursor)
+        self.certified_backfill_position().saturating_sub(self.sidecar_cursor)
     }
 
     pub(super) fn sidecar_named_hole_count(&self) -> u64 {
@@ -1128,7 +1271,7 @@ impl Node {
         None
     }
 
-    pub(crate) fn da_carriage_count(&self, note_cm: &[u8; 32]) -> usize {
+    pub fn da_carriage_count(&self, note_cm: &[u8; 32]) -> usize {
         self.da_mem
             .iter()
             .filter(|(_, row)| row.0.iter().any(|n| n.len() >= 32 && &n[..32] == note_cm))
@@ -1582,7 +1725,7 @@ impl Node {
     /// wallet's history restore. Empty = this node holds no letter bytes for the block (the anchor in the
     /// block's `letter_set` still proves what exists; the bytes refetch from a peer's page). No new store:
     /// this reads the SAME ledger row the note record already occupies (the DA stream keeps it).
-    pub(crate) fn da_letters_wire(&self, seq: u64) -> Vec<u8> {
+    pub fn da_letters_wire(&self, seq: u64) -> Vec<u8> {
         match self.da_mem.get(&seq) {
             Some(row) => row.1.clone(),
             None => Vec::new(),
@@ -1597,7 +1740,7 @@ impl Node {
     /// is not accepted (the record precedes it on every path: graft writes the record in the same act, and a
     /// backfill page applies its notes before its letters). Callers verify each blob against the block's
     /// consensus `letter_set` commitments BEFORE filling, so a forged page entry never lands.
-    pub(crate) fn da_fill_letter_column(&mut self, seq: u64, letters: &[u8]) {
+    pub fn da_fill_letter_column(&mut self, seq: u64, letters: &[u8]) {
         if letters.is_empty() {
             return;
         }
@@ -1608,7 +1751,7 @@ impl Node {
         }
     }
 
-    pub(crate) fn da_tags_wire(&self, seq: u64) -> Vec<u8> {
+    pub fn da_tags_wire(&self, seq: u64) -> Vec<u8> {
         let mut out = Vec::new();
         for (slot, k) in self.da_load_tags(seq) {
             out.push(slot);
@@ -1701,7 +1844,11 @@ impl Node {
     pub(super) fn da_load(&self, seq: u64) -> Option<Vec<Vec<u8>>> {
         // ABSENT and EMPTY are different answers (a cover-only record is EMPTY, a record this node never
         // held is ABSENT) — the map preserves that distinction exactly as the store did.
-        self.da_mem.get(&seq).map(|row| row.0.clone())
+        self.da_stored_units(seq).map(<[Vec<u8>]>::to_vec)
+    }
+
+    fn da_stored_units(&self, seq: u64) -> Option<&[Vec<u8>]> {
+        self.da_mem.get(&seq).map(|row| row.0.as_slice())
     }
 
     /// `da_load(seq).is_some()` without the copy — ABSENT vs held (an EMPTY cover-only row is HELD), the same answer.
@@ -1715,6 +1862,105 @@ impl Node {
     /// `da_load(seq).is_some_and(|r| !r.is_empty())` without the copy: a row is held AND carries notes.
     pub(super) fn da_holds_notes(&self, seq: u64) -> bool {
         self.da_mem.get(&seq).is_some_and(|row| !row.0.is_empty())
+    }
+
+    /// Rows one page of [`Self::sweep_unplaced_rows`] reads: a constant, so a sweep's work never follows the store's size.
+    pub const UNPLACED_SWEEP_ROWS: usize = 64;
+    /// Row keys below this are not block-derived record addresses (those are a 56-bit digest × `DA_RECORDS_PER_HEIGHT`): a
+    /// dense-ordinal alias or a height-derived id, a placed row under its other name (§6, two coordinate spaces in one map).
+    const ROW_ALIAS_CEILING: u64 = 1 << 40;
+
+    /// ⭐⭐ A-F161 — A RECORD ROW WITH NO ORDINAL LEAVES WITH ITS BLOCK (lane o1, 2026-11-29).
+    ///
+    /// READ why: every release of a record row is keyed by its ORDINAL (`prune_cold_ordinal_rows(cold)` looks the row up by
+    /// `da_ord_rev_mem[cold]`; `evict_orphan_row(ord, seq)` takes one). A row that never took an ordinal, or lost its claim
+    /// (`fold_record_into_spine` drops a claim the DAG's position disagrees with), is reached by no pruner, and
+    /// `Dag::prune_below_horizon` tells no record store when its block goes.
+    /// MEASURED 2026-11-29 22:26 on the two live nodes (`/ram_census`): the origin held 41,840 note rows and 34,850 tag rows
+    /// against 27,144 ordinals; the second node, whose fold stood still on its own branch, 53,104 note rows and 48,062 tag rows
+    /// (193 MB) against 23,480 ordinals. The body-side twin of this was closed on 2026-11-28 (N1, `outside_dag_since`); the rows
+    /// were not.
+    ///
+    /// THE RULE (BORROWED: Kaspa prunes a block's data with its header below the pruning point; N1's timing): a row is released
+    /// when ALL hold — it is no alias and not genesis' row; neither it nor its block's lane-0 row has an ordinal claim; the DAG
+    /// does not hold its block; no outstanding want names it; and it has been seen so across one whole `keep_depth` of the
+    /// selected tip's blue score. Its notes were never in a certified frontier (a certified record has an ordinal), so nothing
+    /// spendable leaves: a note it carried re-enters when its transaction is mined on the chain this node follows, and a record
+    /// this node later needs arrives again by page or by id, with its ordinal. The leaf-offset map is not touched: a row
+    /// with no ordinal claim has no entry there (the replay function writes it at the fold and drops it with the claim).
+    /// BY CONSTRUCTION, not per writer: the sweep reads the row maps themselves, one bounded page a call from a cursor that
+    /// wraps, so a row left behind by ANY path is reached; no writer has to remember to file it anywhere.
+    /// §9.6: (1)(2) no door: nothing enters; (3) creates no value, releases only uncertified rows; (4) n/a; (5) a constant,
+    /// `UNPLACED_SWEEP_ROWS` rows a call; (6) parity with N1 (the body rule), same timing; (7) scale: the work is a constant
+    /// a call, the timing map is bounded by one keep span's blocks; (8) (b) a node-local retention rule that admits nothing —
+    /// a peer that makes this node file rows for blocks it never holds gains one `keep_depth` of row bytes per row at most.
+    /// After a year of reorgs, restarts and joins: nothing accumulates (a restart re-times the absences); two nodes can hold
+    /// different unplaced rows, and no consensus value reads them.
+    /// cons: one page of at most 64 rows read every `DEEP_FORK_SWEEP_EVERY` fold drains; one pass over `note_target_addr` on a
+    /// sweep that releases (never on one that does not).
+    /// DIGITAL-CASH-PRIVACY-REVIEWED: logs a COUNT of rows; no address, tag, note, amount, key or owner.
+    pub(super) fn sweep_unplaced_rows(&mut self) -> usize {
+        let dag = self.relay.dag();
+        let Some(tip) = dag.selected_tip() else { return 0 };
+        let tip_score = dag.get(&tip).map_or(0, |n| n.blue_score);
+        let keep = dag.keep_depth();
+        self.sweep_unplaced_rows_at(tip_score, keep)
+    }
+
+    /// [`Self::sweep_unplaced_rows`] at an explicit tip score and keep depth (the rule over explicit state).
+    pub(super) fn sweep_unplaced_rows_at(&mut self, tip_score: u64, keep: u64) -> usize {
+        let from = self.unplaced_row_cursor;
+        let mut page: Vec<u64> = self.da_mem.range(from..).map(|(a, _)| *a).take(Self::UNPLACED_SWEEP_ROWS).collect();
+        page.extend(self.da_tags_mem.range(from..).map(|(a, _)| *a).take(Self::UNPLACED_SWEEP_ROWS));
+        page.sort_unstable();
+        page.dedup();
+        page.truncate(Self::UNPLACED_SWEEP_ROWS);
+        let wrapped = page.len() < Self::UNPLACED_SWEEP_ROWS;
+        self.unplaced_row_cursor = if wrapped { 0 } else { page.last().map_or(0, |a| a.saturating_add(1)) };
+        let genesis_row = self.relay.dag().genesis().map(|g| Self::da_record_id_for_block(&g, 0));
+        let mut gone: Vec<u64> = Vec::new();
+        for addr in page {
+            if !self.row_is_unplaced_and_unheld(addr, genesis_row) {
+                self.unplaced_row_since.remove(&addr);
+                continue;
+            }
+            let since = *self.unplaced_row_since.entry(addr).or_insert(tip_score);
+            if tip_score.saturating_sub(since) >= keep {
+                gone.push(addr);
+            }
+        }
+        for addr in &gone {
+            self.da_mem.remove(addr);
+            self.da_tags_mem.remove(addr);
+            self.da_targets_mem.remove(addr);
+            // ROW-SIBLINGS (A-F161): a released row's refused-slot list goes with it, as every ordinal release takes it
+            // (node.rs `evict_orphan_row`, `prune_cold_ordinal_rows`); kept, it outlived its row for good.
+            self.da_refused_mem.remove(addr);
+            self.unplaced_row_since.remove(addr);
+        }
+        if !gone.is_empty() {
+            let set: std::collections::HashSet<u64> = gone.iter().copied().collect();
+            self.note_target_addr.retain(|_, a| !set.contains(a));
+            eprintln!("[row-sweep] {} record row(s) with no ordinal, their block outside the DAG for a whole keep_depth: released", gone.len());
+        }
+        if wrapped {
+            // the timing map follows the rows: an entry whose row left by another path goes with it
+            let (notes, tags) = (&self.da_mem, &self.da_tags_mem);
+            self.unplaced_row_since.retain(|a, _| notes.contains_key(a) || tags.contains_key(a));
+        }
+        gone.len()
+    }
+
+    /// The release predicate of [`Self::sweep_unplaced_rows`], every clause but the timing.
+    fn row_is_unplaced_and_unheld(&self, addr: u64, genesis_row: Option<u64>) -> bool {
+        if addr < Self::ROW_ALIAS_CEILING || Some(addr) == genesis_row || self.da_ord_rev_mem.contains_key(&addr) {
+            return false;
+        }
+        let lane0 = addr - addr % Self::DA_RECORDS_PER_HEIGHT;
+        if self.da_ord_mem.contains_key(&addr) || self.da_ord_mem.contains_key(&lane0) {
+            return false;
+        }
+        self.block_for_record_addr(addr).is_none() && !self.record_is_wanted(addr)
     }
 
     /// The HIGHEST record ordinal this node can serve — the honest ceiling for a wallet's paging.
@@ -1835,7 +2081,7 @@ impl Node {
     /// holding disjoint shares. MUST-STAY-GREEN: `scratchpad/net/double_spend.py`, `pay.py`.
     /// Cost: no disk write here and no growth term, since asks only serialize for the wire. 256 rows with at most about 330 B of copath each is at most 84 KB per block, dropped with the proofs below the
     /// whole-block window, so about 64 x 84 KB = 5.4 MB at the very most. The RAM cache beside it holds pooled tags only, aged out at 32 fold steps.
-    pub(crate) fn tag_evidence_for(&self, padded: &[[u8; 32]], real: &std::collections::HashSet<[u8; 32]>) -> Vec<u8> {
+    pub fn tag_evidence_for(&self, padded: &[[u8; 32]], real: &std::collections::HashSet<[u8; 32]>) -> Vec<u8> {
         let list: Vec<Option<crate::nf_evidence::TagEvidence>> =
             padded.iter().map(|t| self.own_tag_evidence(t).or_else(|| self.nf_evidence_cache.get(t).cloned())).collect();
         let cover_bare = padded.iter().zip(&list).filter(|(t, e)| e.is_none() && !real.contains(*t)).count();
@@ -1864,7 +2110,7 @@ impl Node {
     /// Evidence for a tag this node's view holds, at the band's newest FINAL step (A-F27: the newest band step at or
     /// below `final_fold_step`, so a reorg above finality never invalidates the evidence's ordinal or root).
     /// `None` for a foreign tag, for a spent one, or when the view does not stand on that step's root.
-    pub(crate) fn own_tag_evidence(&self, t: &[u8; 32]) -> Option<crate::nf_evidence::TagEvidence> {
+    pub fn own_tag_evidence(&self, t: &[u8; 32]) -> Option<crate::nf_evidence::TagEvidence> {
         let view = self.sparse_work.as_ref()?;
         if !view.holds(t) {
             return None;
@@ -1901,12 +2147,12 @@ impl Node {
     }
 
     /// Does this node hold only part of the set?
-    pub(crate) fn nf_view_is_partial(&self) -> bool {
+    pub fn nf_view_is_partial(&self) -> bool {
         self.sparse_work.as_ref().is_some_and(crate::nf_sparse::RefSparseNf::is_partial)
     }
     /// May a template carry this tx? On a node holding the whole set, always. On a partial one, only once every tag has evidence, or
     /// the tx's spend would lose at its fold.
-    pub(crate) fn tx_evidence_ready(&self, tx: &crate::mempool::PqTx) -> bool {
+    pub fn tx_evidence_ready(&self, tx: &crate::mempool::PqTx) -> bool {
         if !self.nf_view_is_partial() {
             return true;
         }
@@ -1915,7 +2161,7 @@ impl Node {
 
     /// What this node needs from holders right now, one postcard ask each. Evidence ages out here, at half the window, so a block
     /// never carries evidence near the edge.
-    pub(crate) fn nf_asks_due(&mut self) -> Vec<Vec<u8>> {
+    pub fn nf_asks_due(&mut self) -> Vec<Vec<u8>> {
         use crate::nf_evidence::{NfAsk, EVIDENCE_WINDOW_STEPS};
         let mut out = self.nf_share_tick();
         if !self.nf_view_is_partial() {
@@ -1961,7 +2207,7 @@ impl Node {
     /// AI RESISTANT: (b) — a holder only serves tags; every shard it gives is checked against the band entry every node agrees on
     /// (`add_shard`). cons: a node with no budget keeps ~44 MB more than its share would (the live origin: 97 → 256 shards),
     /// growing 32 B with each spend; a budget caps it.
-    pub(crate) fn nf_wanted_shards(&self) -> Vec<u32> {
+    pub fn nf_wanted_shards(&self) -> Vec<u32> {
         let bits = usdm_decider::nf_sparse_air::NF_BAND_BITS;
         let all = 1u32 << bits;
         let exp_repl = std::env::var("EXP_NF_REPL").ok().and_then(|v| v.parse::<usize>().ok());
@@ -1989,12 +2235,12 @@ impl Node {
 
     /// The device's byte budget for the set, or `None` for no limit.
     fn nf_budget_bytes() -> Option<u64> {
-        std::env::var("MONEROUSD_NF_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb.saturating_mul(1 << 20))
+        crate::penv::var("MONEROUSD_NF_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb.saturating_mul(1 << 20))
     }
 
     /// ⭐ PRIVATE SHARDING §2.4, §2.5 — move this node's view toward its share, a little each tick. A node with no view stands on the
     /// band at once: it verifies everything from that moment and fetches its shards afterward. Returns what to ask holders.
-    pub(crate) fn nf_share_tick(&mut self) -> Vec<Vec<u8>> {
+    pub fn nf_share_tick(&mut self) -> Vec<Vec<u8>> {
         use crate::nf_evidence::NfAsk;
         const SHARDS_AT_ONCE: usize = 4;
         let wanted = self.nf_wanted_shards();
@@ -2040,7 +2286,7 @@ impl Node {
 
     /// A peer's ask. Answers only for what this view holds; a holder that cannot answer stays silent and the asker rotates or retries.
     /// §9.6: moves no state (`serve_fold_copaths` leaves the tree exactly as it was), bounded by the ask's tags, which are capped here.
-    pub(crate) fn nf_answer_ask(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+    pub fn nf_answer_ask(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         use crate::nf_evidence::{compact_low, NfAnswer, NfAsk};
         const ASK_TAGS_MAX: usize = 1024;
         let Ok(ask) = postcard::from_bytes::<NfAsk>(bytes) else {
@@ -2093,7 +2339,7 @@ impl Node {
 
     /// A holder's answer. Evidence is folded to the named step's root here before it is kept, so a lying holder is never carried.
     /// A served copath is judged by the proof it goes into: a bad one fails the prover, and the ask repeats.
-    pub(crate) fn nf_take_answer(&mut self, bytes: &[u8]) {
+    pub fn nf_take_answer(&mut self, bytes: &[u8]) {
         use crate::nf_evidence::{expand_low, NfAnswer};
         let Ok(answer) = postcard::from_bytes::<NfAnswer>(bytes) else {
             return;
@@ -2530,14 +2776,14 @@ impl Node {
 /// MEASURED (replica census, main bb4b7d46): `da_tags_mem` ORDER-ONLY between the two replayers at record 56131534439088564.
 /// Every reader takes a tag by its slot; the order is now a function of the tags alone.
 #[must_use]
-pub(crate) fn canonical_tag_order(mut tags: Vec<(u8, [u8; crate::oli::K_BYTES])>) -> Vec<(u8, [u8; crate::oli::K_BYTES])> {
+pub fn canonical_tag_order(mut tags: Vec<(u8, [u8; crate::oli::K_BYTES])>) -> Vec<(u8, [u8; crate::oli::K_BYTES])> {
     tags.sort();
     tags
 }
 
 /// What [`merge_slot_tag`] did to a record's tag list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TagMerge {
+pub enum TagMerge {
     Added,
     Replaced,
     Kept,
@@ -2548,7 +2794,7 @@ pub(crate) enum TagMerge {
 /// its first (the ledger's uniform filing carries a decoy for every cover slot). Three writers held two rules (the live filer
 /// replaced a real slot, the sidecar adopt and the checkpoint restore kept the first key everywhere), so a joiner held a cover
 /// key in a real slot a replayer had replaced — MEASURED (replica census, main 56be6497): `da_tags_mem` CONTENT at slot 1.
-pub(crate) fn merge_slot_tag(merged: &mut Vec<(u8, [u8; crate::oli::K_BYTES])>, slot: u8, k: [u8; crate::oli::K_BYTES], real: bool) -> TagMerge {
+pub fn merge_slot_tag(merged: &mut Vec<(u8, [u8; crate::oli::K_BYTES])>, slot: u8, k: [u8; crate::oli::K_BYTES], real: bool) -> TagMerge {
     match merged.iter_mut().find(|(s, _)| *s == slot) {
         Some(entry) if real && entry.1 != k => {
             entry.1 = k;
@@ -2559,5 +2805,545 @@ pub(crate) fn merge_slot_tag(merged: &mut Vec<(u8, [u8; crate::oli::K_BYTES])>, 
             merged.push((slot, k));
             TagMerge::Added
         }
+    }
+}
+
+/// ⭐ PERFECT-CHAIN B6 — the holders a node keeps to answer samples (one commit of a payload serves every sample of it).
+/// O1-FOOTPRINT-REVIEWED: at most DA_HOLDERS committed payloads (the newest records asked), evicted oldest first.
+#[cfg(not(test))]
+const DA_HOLDERS: usize = 4;
+/// COIN-SWAPS-PROOF-SPEED (lane speed5-tests, 2026-12-10) — TEST BUILDS ONLY (the simulator): the memo is one per PROCESS, and a
+/// simulated mesh runs every node in one process, so its nodes and each block's part lanes share these slots; at 4 they evict
+/// each other and every sample ask re-commits its payload. MEASURED (`sample` of ui-live-coin-swaps at its ceiling, 7c326e08d):
+/// `da_whir::Holder::of` was 146 of the 216 samples of `serve_due_asks`. A node's own build keeps 4 (one node a process).
+/// O1-FOOTPRINT-REVIEWED: a constant 32 holders (~3 MB each: a 2^16-row codeword and its Merkle tree), test builds only.
+#[cfg(test)]
+const DA_HOLDERS: usize = 32;
+
+/// ⭐ PERFECT-CHAIN B6 piece 2 — what a node keeps of a record it holds in CUSTODY (`Node::da_custody_mem`).
+#[derive(Clone, Debug)]
+pub struct Custody {
+    /// The record's leaf inputs: the fronts segment then the seed (`block::da_fronts_of`).
+    pub fronts: Vec<u8>,
+    /// The record's refused slots (`Node::da_refused`).
+    pub refused: Vec<u16>,
+    /// The first codeword row of the range this node keeps.
+    pub from: usize,
+    /// Each row's opening (`da_whir::Holder::sample`), rows `from .. from + rows.len()`.
+    pub rows: Vec<Vec<u8>>,
+    /// The record's cover key (node routes only, §20.2), so a reconstructing peer can write what it rebuilds.
+    pub key: crate::cover::CoverKey,
+}
+
+/// ⭐ B6 piece 4 — a reconstruction in flight (`Node::da_rebuild_mem`): the verified rows gathered so far and the next page asked.
+#[derive(Clone, Debug, Default)]
+pub struct Rebuild {
+    pub rows: std::collections::BTreeMap<usize, Vec<u8>>,
+    pub key: Option<crate::cover::CoverKey>,
+    pub next: usize,
+    pub began_ms: u64,
+}
+
+/// At most this many reconstructions in flight (each holds ≤ the codeword's rows it needs: a quarter, ≈ 5 MB).
+pub const DA_REBUILDS: usize = 2;
+/// A reconstruction that has not decoded in this long is dropped (its want stays; the next tick may begin it again).
+pub const DA_REBUILD_MS: u64 = 120_000;
+
+/// The bound on custody entries: the canonical window's records and its serve margin.
+pub const CUSTODY_RECORDS: usize = crate::canon_chain::CANON_RECENT_RECORDS + crate::canon_chain::CANON_SERVE_MARGIN;
+/// One row opening's bytes at the record's shape (values, salts and a 15-level path), MEASURED NOT YET: an upper estimate
+/// by arithmetic (16 + 8 words × 4 B + 15 × 8 × 4 B path) used only to decide custody against the payload.
+pub const CUSTODY_ROW_BYTES: usize = 24 * 4 + 15 * 32;
+
+impl Node {
+    /// ⭐ B6 piece 2 — the rows a node keeps of each record it holds in custody at `mesh` nodes: each row ≈
+    /// `NF_SHARD_REPLICATION` copies across the mesh (any quarter of the rows decodes, `da_whir::reconstruct`), so
+    /// `ceil(rows · NF_SHARD_REPLICATION / mesh)`; `None` while that is not smaller than the payload it replaces (a small
+    /// mesh keeps record replication). Falls as nodes are added: the constant-share property of plan §3's B6 row.
+    #[must_use]
+    pub fn custody_rows_for(mesh: u32) -> Option<usize> {
+        let rows = usdm_decider::da_whir::positions(crate::block::da_nvars());
+        let c = (rows * Self::NF_SHARD_REPLICATION as usize).div_ceil(mesh.max(1) as usize).max(1);
+        (c * CUSTODY_ROW_BYTES < crate::block::DA_LAID_BLOB_BYTES).then_some(c.min(rows))
+    }
+
+    /// This node's custody range of record `addr`: `c` rows from a start drawn by its own seed (private, like the record
+    /// share: no public map of who keeps what).
+    #[must_use]
+    pub fn custody_range(&self, addr: u64, c: usize) -> (usize, usize) {
+        let rows = usdm_decider::da_whir::positions(crate::block::da_nvars());
+        let mut h = blake3::Hasher::new();
+        h.update(b"MUSD-da-custody-v1");
+        h.update(&self.miner_seed);
+        h.update(&addr.to_le_bytes());
+        let d = h.finalize();
+        let start = (u64::from_le_bytes(d.as_bytes()[..8].try_into().expect("8 bytes")) % rows.max(1) as u64) as usize;
+        (start.min(rows.saturating_sub(c)), c)
+    }
+
+    /// ⭐ U1h-B7 — the parts of block record `i` (of `hk` parts, at width `k`) THIS node samples for availability: at most
+    /// [`Self::PART_SAMPLES`] parts it does not custody, drawn by its own seed and the record (private: no public map of who samples
+    /// what), never one a part of the width. BORROWED: Ethereum PeerDAS's per-node column sampling — the sample count is a constant
+    /// and the chance a withheld part goes unsampled falls with the nodes that sample, never with k. ASSUMPTION (named): nodes draw
+    /// independently; at N nodes a part is missed by every one with chance (1 − s/k)^N (s = PART_SAMPLES), e.g. ≈ e^(−N·s/k).
+    #[must_use]
+    pub fn part_sample_plan(&self, i: u64, hk: usize, k: u64) -> Vec<usize> {
+        if hk <= 1 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(Self::PART_SAMPLES);
+        let mut h = blake3::Hasher::new();
+        h.update(b"MUSD-part-sample-v1");
+        h.update(&self.miner_seed);
+        h.update(&i.to_le_bytes());
+        let mut xof = h.finalize_xof();
+        // a bounded draw: at most 4 × PART_SAMPLES tries (a node custodying most parts samples the few others it meets)
+        for _ in 0..4 * Self::PART_SAMPLES {
+            if out.len() == Self::PART_SAMPLES {
+                break;
+            }
+            let mut b = [0u8; 8];
+            xof.fill(&mut b);
+            let j = 1 + (u64::from_le_bytes(b) % (hk as u64 - 1)) as usize;
+            if !self.custodies_shard(j, k) && !out.contains(&j) {
+                out.push(j);
+            }
+        }
+        out
+    }
+
+    /// The parts a node samples a block (a constant: `part_sample_plan`).
+    pub const PART_SAMPLES: usize = 16;
+
+    /// ⭐ SOLSTICE V3 piece 2 — the tag shards THIS node custodies: `(first, count)` of `2^log_shards`, `count = ⌈S·r / mesh⌉`
+    /// consecutive shards from a start drawn by this node's own seed (private, like `custody_range`: no public map of who keeps
+    /// which tags). Every shard on a one-shard mesh.
+    #[must_use]
+    pub fn custodied_tag_shards(&self, log_shards: u32) -> (usize, usize) {
+        let s = 1usize << log_shards;
+        if s == 1 {
+            return (0, 1);
+        }
+        let mesh = self.visible_mesh_size().max(1);
+        // ⭐⭐ SC8 g5b: a node whose peering onion is known draws its run from it — PUBLIC, so every node computes every peer's
+        // custody from the directory and a part has a SUBNET to be fetched from and pushed to (BORROWED: Ethereum PeerDAS's custody
+        // by node id). A node with no onion (a test, an in-process rig) keeps the private seed draw.
+        match self.own_onion.as_deref() {
+            Some(onion) => Self::custody_run_of_onion(onion, log_shards, mesh),
+            None => {
+                let count = usdm_ledger::chain_timing::custody_run_len(s as u64, u64::from(mesh)) as usize;
+                let mut h = blake3::Hasher::new();
+                h.update(b"MUSD-tag-custody-v1");
+                h.update(&self.miner_seed);
+                h.update(&u64::from(log_shards).to_le_bytes());
+                let d = h.finalize();
+                let start = (u64::from_le_bytes(d.as_bytes()[..8].try_into().expect("8 bytes")) % s as u64) as usize;
+                (start, count)
+            }
+        }
+    }
+
+    /// ⭐⭐ SC8 g5b — the custody run `(first, count)` of `2^log_shards` of the node whose peering onion is `onion`, on a mesh of `mesh`
+    /// nodes: `count = ⌈S·r / mesh⌉` from a start drawn by the onion's normalized host (`part_fetch::onion_key`). The ONE rule a node
+    /// applies to itself and to every directory peer.
+    #[must_use]
+    pub fn custody_run_of_onion(onion: &str, log_shards: u32, mesh: u32) -> (usize, usize) {
+        let s = 1usize << log_shards;
+        if s == 1 {
+            return (0, 1);
+        }
+        let count = usdm_ledger::chain_timing::custody_run_len(s as u64, u64::from(mesh)) as usize;
+        let mut h = blake3::Hasher::new();
+        h.update(b"MUSD-tag-custody-v2");
+        h.update(crate::node::part_fetch::onion_key(onion).as_bytes());
+        h.update(&u64::from(log_shards).to_le_bytes());
+        let d = h.finalize();
+        let start = (u64::from_le_bytes(d.as_bytes()[..8].try_into().expect("8 bytes")) % s as u64) as usize;
+        (start, count)
+    }
+
+    /// ⭐ B6 piece 2 — before a cold record outside the share is released, keep its custody: the leaf inputs, the refused
+    /// slots and the range's rows, from the payload still held. No-op on a mesh that keeps replication.
+    pub fn keep_custody_before_release(&mut self, addr: u64) {
+        let Some(c) = Self::custody_rows_for(self.visible_mesh_size()) else { return };
+        let Some(reals) = self.da_record_reals(addr) else { return };
+        let Some(key) = self.da_cover_key(addr) else { return };
+        let payload = reals.concat();
+        let Some(holder) = da_holder(&crate::block::da_notes_blob(&payload)) else { return };
+        let (from, c) = self.custody_range(addr, c);
+        let rows: Vec<Vec<u8>> = (from..from + c).filter_map(|i| holder.sample(i)).collect();
+        if rows.len() != c {
+            return;
+        }
+        let entry = Custody { fronts: crate::block::da_fronts_of(&payload, &key), refused: self.da_refused(addr).to_vec(), from, rows, key };
+        if self.da_custody_mem.insert(addr, entry).is_none() {
+            self.da_custody_order.push_back(addr);
+        }
+        while self.da_custody_order.len() > CUSTODY_RECORDS {
+            if let Some(old) = self.da_custody_order.pop_front() {
+                self.da_custody_mem.remove(&old);
+            }
+        }
+    }
+
+    /// ⭐ B6 pieces 1+2 — a custody record's leaves, from its leaf inputs alone (the one rule, `leaves_of_fronts`).
+    #[must_use]
+    pub fn custody_leaves(&self, addr: u64) -> Option<Vec<crate::spend_frontier::Digest4>> {
+        let c = self.da_custody_mem.get(&addr)?;
+        let (seg, seed) = crate::block::da_fronts_parts(&c.fronts)?;
+        let fronts = crate::block::da_fronts_of_segment(seg)?;
+        Some(Self::leaves_of_fronts(&fronts, seed, &c.refused))
+    }
+
+    /// ⭐ B6 piece 3 — a codeword row this node can answer for record `addr`: from the payload it holds, else from its custody.
+    #[must_use]
+    pub fn da_row(&self, addr: u64, index: usize) -> Option<Vec<u8>> {
+        self.da_row_reader(addr)(index)
+    }
+
+    // Resolve a single immutable record per request. No sample of a present
+    // holder falls back to custody and a shard never reads custody rows.
+    fn da_row_reader(&self, addr: u64) -> impl Fn(usize) -> Option<Vec<u8>> + '_ {
+        let holder = self.da_answer_blob(addr).and_then(|blob| da_holder(&blob));
+        let custody = if holder.is_none() && addr & Self::SHARD_RECORD_BIT == 0 {
+            self.da_custody_mem.get(&addr)
+        } else {
+            None
+        };
+        move |index| {
+            if let Some(h) = &holder {
+                return h.sample(index);
+            }
+            let stored = custody?;
+            stored.rows.get(index.checked_sub(stored.from)?).cloned()
+        }
+    }
+
+    /// ⛔⛔ A-F213K (lane eco, 2026-12-08) — THE ONE BLOB A DA SAMPLE OF RECORD `addr` OPENS: a part record's pair lane
+    /// ([`Self::part_lane_of`]), else a whole record's padded notes blob (`da_notes_blob` of its reals). `None` when this node holds
+    /// neither (a record held only in custody answers from its stored rows). [`Self::da_row`] answers from it under the lock and
+    /// [`Self::da_ask_blob`] names it for the serve's off-lock pin, so the two cannot name different blobs.
+    #[must_use]
+    pub fn da_answer_blob(&self, addr: u64) -> Option<Vec<u8>> {
+        if addr & Self::SHARD_RECORD_BIT != 0 {
+            return self.part_lane_of(addr);
+        }
+        self.da_record_units(addr).map(|reals| crate::block::da_notes_blob(&reals.concat()))
+    }
+
+    /// ⛔ A-F213I/K — the blob a DA chunk ask (kind 10) or a rows ask opens ([`Self::da_answer_blob`]): what [`pin_da_holder`] builds
+    /// the serve's holder from with the runtime lock released. `None` for any other ask, and for a record held only in custody.
+    #[must_use]
+    pub fn da_ask_blob(&self, req: &[u8]) -> Option<Vec<u8>> {
+        let addr = crate::protocol::decode_da_chunk_req(req)
+            .map(|(a, _)| a)
+            .or_else(|| crate::protocol::decode_da_rows_req(req).map(|(a, _, _)| a))?;
+        self.da_answer_blob(addr)
+    }
+
+    /// ⭐ B6 piece 3 — up to `count` rows from `from` that this node can answer (the range route a reconstructing peer asks).
+    /// Bounded: at most `DA_ROWS_PAGE` rows an answer.
+    #[must_use]
+    pub fn da_rows(&self, addr: u64, from: usize, count: usize) -> Vec<(usize, Vec<u8>)> {
+        let range = from..from.saturating_add(count.min(DA_ROWS_PAGE));
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let read = self.da_row_reader(addr);
+        range.filter_map(|i| read(i).map(|r| (i, r))).collect()
+    }
+
+    /// ⭐⭐ B6 piece 4 — RECONSTRUCT record `addr`'s payload from rows gathered from any nodes (`da_whir::reconstruct`, checked
+    /// against the header root this node holds) and admit it by that root (`accept_fetched_record`). `None` unless the rows
+    /// decode to exactly the committed payload.
+    pub fn reconstruct_record(&mut self, addr: u64, rows: &[(usize, Vec<u8>)], key: Option<crate::cover::CoverKey>) -> Option<Vec<u8>> {
+        let id = self.block_for_record_addr(addr)?;
+        let root = self.relay.dag().get(&id)?.header.output_notes_root;
+        let bytes = usdm_decider::da_whir::reconstruct(&root.0, crate::block::da_nvars(), rows)?;
+        if bytes[crate::block::DA_LAID_BLOB_BYTES.min(bytes.len())..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let payload = crate::block::da_unlay(&bytes[..crate::block::DA_LAID_BLOB_BYTES])?;
+        if crate::block::da_notes_root_of(&payload) != root {
+            return None;
+        }
+        if let Some(c) = self.da_custody_mem.get(&addr) {
+            self.stage_page_refused(addr, c.refused.clone());
+        }
+        self.accept_fetched_record(addr, &payload, key.or_else(|| self.da_cover_key(addr))).then_some(payload)
+    }
+}
+
+impl Node {
+    /// The cover key this node can send beside a record's rows: the row's, else its custody's.
+    #[must_use]
+    pub fn da_rows_key(&self, addr: u64) -> Option<crate::cover::CoverKey> {
+        self.da_cover_key(addr).or_else(|| self.da_custody_mem.get(&addr).map(|c| c.key))
+    }
+
+    /// ⭐ B6 piece 4 — the range asks of every reconstruction in flight, one page each a call, beginning one for a wanted
+    /// record this node holds the block of (on a mesh in custody mode, where whole-record holders are few). A rebuild past
+    /// `DA_REBUILD_MS` is dropped. Each ask is a page of the codeword, never a which-note query.
+    pub fn da_rebuild_asks(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        self.da_rebuild_mem.retain(|_, r| now_ms.saturating_sub(r.began_ms) < DA_REBUILD_MS);
+        if Self::custody_rows_for(self.visible_mesh_size()).is_some() && self.da_rebuild_mem.len() < DA_REBUILDS {
+            let fresh: Vec<u64> = self
+                .wanted_record_ids
+                .iter()
+                .copied()
+                .filter(|a| !self.da_rebuild_mem.contains_key(a) && !self.da_record_held(*a) && self.block_for_record_addr(*a).is_some())
+                .take(DA_REBUILDS - self.da_rebuild_mem.len())
+                .collect();
+            for a in fresh {
+                self.da_rebuild_mem.insert(a, Rebuild { began_ms: now_ms, ..Rebuild::default() });
+            }
+        }
+        let rows = usdm_decider::da_whir::positions(crate::block::da_nvars());
+        let mut asks = Vec::new();
+        // ⭐ SOLSTICE V5: this node's own custody ranges, a page at a time (the rows it still lacks)
+        for (addr, (from, c, held)) in &self.da_custody_want {
+            let next = (*from..*from + *c).find(|i| !held.contains_key(i)).unwrap_or(*from);
+            let n = (*from + *c).saturating_sub(next).min(DA_ROWS_PAGE);
+            if n > 0 {
+                asks.push(crate::protocol::encode_da_rows_req(*addr, next as u32, n as u16));
+            }
+        }
+        for (addr, r) in &mut self.da_rebuild_mem {
+            asks.push(crate::protocol::encode_da_rows_req(*addr, r.next as u32, DA_ROWS_PAGE as u16));
+            r.next = (r.next + DA_ROWS_PAGE) % rows.max(1);
+        }
+        asks
+    }
+
+    /// ⭐ B6 piece 4 — take a range answer: keep each row that verifies against the header root this node holds, and once a
+    /// quarter of the rows is held, reconstruct and admit the record (`reconstruct_record`). `false` for a frame that is not
+    /// a rows answer; an answer for no rebuild in flight is dropped.
+    pub fn apply_da_rows_resp(&mut self, resp: &[u8]) -> bool {
+        let Some((addr, key, got)) = crate::protocol::decode_da_rows_resp(resp) else { return false };
+        let Some(root) = self.block_for_record_addr(addr).and_then(|id| self.relay.dag().get(&id).map(|n| n.header.output_notes_root)) else {
+            return true;
+        };
+        let nvars = crate::block::da_nvars();
+        // ⭐ SOLSTICE V5: an answer for this node's own custody range — keep each row in the range that verifies against the
+        // header root; once the whole range is held it is this node's custody of the record (rows only: the record's leaves
+        // are the span proof's, never this node's to derive)
+        if let Some((from, c, held)) = self.da_custody_want.get_mut(&addr) {
+            for (i, row) in &got {
+                if *i >= *from && *i < *from + *c && !held.contains_key(i) && usdm_decider::da_whir::verify_sample_at_root(&root.0, nvars, *i, row) {
+                    held.insert(*i, row.clone());
+                }
+            }
+            if held.len() == *c {
+                let (from, rows) = (*from, held.values().cloned().collect::<Vec<_>>());
+                self.da_custody_want.remove(&addr);
+                let entry = Custody { fronts: Vec::new(), refused: Vec::new(), from, rows, key: key.unwrap_or_default() };
+                if self.da_custody_mem.insert(addr, entry).is_none() {
+                    self.da_custody_order.push_back(addr);
+                }
+                while self.da_custody_order.len() > CUSTODY_RECORDS {
+                    if let Some(old) = self.da_custody_order.pop_front() {
+                        self.da_custody_mem.remove(&old);
+                    }
+                }
+                // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string.
+                eprintln!("[da-custody] a record's own custody range was fetched and verified by its header root (no payload)");
+            }
+            if !self.da_rebuild_mem.contains_key(&addr) {
+                return true;
+            }
+        }
+        let Some(r) = self.da_rebuild_mem.get_mut(&addr) else { return true };
+        for (i, row) in got {
+            if !r.rows.contains_key(&i) && usdm_decider::da_whir::verify_sample_at_root(&root.0, nvars, i, &row) {
+                r.rows.insert(i, row);
+            }
+        }
+        if r.key.is_none() {
+            r.key = key;
+        }
+        let quarter = usdm_decider::da_whir::rows_needed(nvars);
+        if r.rows.len() >= quarter {
+            let rows: Vec<(usize, Vec<u8>)> = r.rows.iter().map(|(i, v)| (*i, v.clone())).collect();
+            let key = r.key;
+            if self.reconstruct_record(addr, &rows, key).is_some() {
+                eprintln!("[da-rebuild] a record was RECONSTRUCTED from a quarter of its codeword rows and admitted by its header root"); // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed string.
+                self.da_rebuild_mem.remove(&addr);
+                self.wanted_record_ids.remove(&addr);
+            }
+        }
+        true
+    }
+}
+
+/// The most rows one range answer carries (a page: 512 rows ≈ 295 KB at the record's shape).
+pub const DA_ROWS_PAGE: usize = 512;
+
+fn da_holder_memo() -> &'static std::sync::Mutex<std::collections::VecDeque<([u8; 32], std::sync::Arc<usdm_decider::da_whir::Holder>)>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<([u8; 32], std::sync::Arc<usdm_decider::da_whir::Holder>)>>> = std::sync::OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+thread_local! {
+    /// ⛔ A-F213I — the codeword holder [`pin_da_holder`] built with the runtime lock released for the ask THIS thread serves next,
+    /// read by [`da_holder`] before its memo (which holds only [`DA_HOLDERS`], so a busy serve could evict it meanwhile); cleared
+    /// when its [`DaHolderPin`] drops. Keyed by blake3 of the blob, so it answers only for those exact bytes.
+    static DA_HOLDER_PIN: std::cell::RefCell<Option<([u8; 32], std::sync::Arc<usdm_decider::da_whir::Holder>)>> = std::cell::RefCell::new(None);
+    /// ⛔ A-F213I — how many holders THIS thread built (`Holder::of`): the pin's test reads it. It decides nothing.
+    static DA_HOLDER_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// ⛔ A-F213I — a holder pinned for this thread's next serve; the pin is cleared when this drops.
+pub struct DaHolderPin(());
+
+impl Drop for DaHolderPin {
+    fn drop(&mut self) {
+        DA_HOLDER_PIN.with(|p| p.borrow_mut().take());
+    }
+}
+
+/// ⛔ A-F213I (lane eco, 2026-12-07) — A RECORD'S CODEWORD HOLDER, BUILT BEFORE THE SERVE TAKES THE RUNTIME LOCK. A DA chunk ask
+/// (kind 10) and a rows ask are answered from `da_whir::Holder::of` over the record's padded blob (the WHIR codeword and its
+/// Merkle tree), and the bulk serve held the runtime lock across that build. MEASURED (lap 18m, fd18 84d67f13c, 2026-12-07):
+/// `[bulk-serve-slow] a kind-10 ask held the rt lock` 262 to 890 ms on both nodes, and 3,985 ms on node 0 inside the check, which
+/// failed the A-F213 census on it. The bulk serve now reads the record's reals under one short hold
+/// ([`Node::da_ask_blob`]), builds the holder here with no lock, and pins it for this thread; [`da_holder`] reads the pin first.
+/// SOUND: the pin answers only for the blob whose blake3 it holds; the serve still re-reads the record under the lock and derives
+/// the same blob, so a record changed meanwhile builds its own holder, as before. COST: none added (the same build, moved).
+/// ⛔ A-F213K (lane eco, 2026-12-08): `blob` is what [`Node::da_ask_blob`] names, a part's pair lane as well as a record's padded
+/// notes blob. Before, a part record's ask was named no blob, so its serve committed the whole lane under the lock on every index
+/// asked (`da_whir::sample`, no memo). MEASURED (lap 19t, fd20 8c6ebf3d0, 2-shard rig, 2026-12-08): kind-10 asks held the runtime
+/// lock 20,506 ms in 26 holds over 250 ms on node 0 and 10,440 ms in 17 on node 1 during one check, up to 2,645 ms each, and failed
+/// the A-F213 census on `asset` and `stake`.
+#[must_use]
+pub fn pin_da_holder(blob: &[u8]) -> Option<DaHolderPin> {
+    let h = da_holder(blob)?;
+    DA_HOLDER_PIN.with(|p| *p.borrow_mut() = Some((*blake3::hash(blob).as_bytes(), h)));
+    Some(DaHolderPin(()))
+}
+
+/// ⛔ A-F213K (lane eco, 2026-12-08) — CODEWORD POSITION `index` OF A COMMITTED DA `blob` (a part's pair lane), opened from the holder
+/// memo or this thread's pin ([`da_holder`]): every ask of one blob shares ONE commit, and a serve whose blob was pinned before the
+/// lock builds none under it. Byte-identical to `da_whir::sample(blob, index)`, which committed the blob again on every ask.
+/// COST: none added; the commits per lane fall from one an ask to one (the memo holds [`DA_HOLDERS`] = 4 holders).
+#[must_use]
+pub fn da_sample_of(blob: &[u8], index: usize) -> Option<Vec<u8>> {
+    da_holder(blob)?.sample(index)
+}
+
+/// ⛔ A-F213I — the holders this thread has built so far.
+#[must_use]
+pub fn da_holder_builds_on_this_thread() -> u64 {
+    DA_HOLDER_BUILDS.with(std::cell::Cell::get)
+}
+
+/// ⛔ A-F213I — TEST BUILDS ONLY: empty the holder memo, so a pin sees which thread builds a holder.
+#[cfg(test)]
+pub fn da_holder_memo_clear_for_test() {
+    da_holder_memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
+fn da_holder(blob: &[u8]) -> Option<std::sync::Arc<usdm_decider::da_whir::Holder>> {
+    let m = da_holder_memo();
+    let key = *blake3::hash(blob).as_bytes();
+    if let Some(h) = DA_HOLDER_PIN.with(|p| p.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, h)| h.clone())) {
+        return Some(h);
+    }
+    if let Some(h) = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, h)| h.clone()) {
+        return Some(h);
+    }
+    DA_HOLDER_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+    let h = std::sync::Arc::new(usdm_decider::da_whir::Holder::of(blob)?);
+    let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.push_back((key, h.clone()));
+    while g.len() > DA_HOLDERS {
+        g.pop_front();
+    }
+    Some(h)
+}
+
+#[cfg(test)]
+mod af213k_part_lane_tests {
+    /// ⛔ A-F213K (lane eco, 2026-12-08) — A PART LANE'S SAMPLE ASKS SHARE ONE COMMIT, AND A LANE THE SERVE PINNED BEFORE THE LOCK
+    /// BUILDS NONE UNDER IT. A part record's ask is opened by `da_sample_of` over its pair lane (what `Node::da_answer_blob` names for
+    /// it): two positions of one lane build ONE holder on this thread and answer exactly `da_whir::sample`'s bytes, a position past
+    /// the codeword is not answered, and once the lane is pinned (the serve's off-lock step, `pin_da_holder`) and the shared memo
+    /// emptied, an ask builds NONE on this thread. Meter: per thread (`da_holder_builds_on_this_thread`).
+    /// RED FIRST: `da_sample_of` committing the lane itself on every ask (`da_whir::sample`, the shape before A-F213K) builds no holder
+    /// of the memo, so the one-commit count reads 0.
+    /// CROSS-NODE-REVIEWED: a part lane's bytes and the codeword a custodian serves its samplers from; the sampler's check of each answer
+    /// against the header's part DA root is `da_whir::verify_sample_at_root`, unchanged, and the answers here are its own bytes.
+    #[test]
+    fn af213k_a_part_lanes_sample_asks_share_one_commit_and_a_pinned_lane_builds_none() {
+        let lane: Vec<u8> = (0..crate::cover::PAIR_LANE_BYTES).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8).collect();
+        let positions = crate::node::Node::part_lane_chunk_count();
+        assert!(positions > 9, "PRECONDITION: a part lane commits more than 9 positions ({positions})");
+        super::da_holder_memo_clear_for_test();
+        let b0 = super::da_holder_builds_on_this_thread();
+        let (s3, s9) = (super::da_sample_of(&lane, 3), super::da_sample_of(&lane, 9));
+        assert_eq!(super::da_holder_builds_on_this_thread() - b0, 1, "⛔ A-F213K: two asks of one part lane did not share one commit");
+        assert!(s3.is_some() && s9.is_some(), "PRECONDITION: the lane answers positions 3 and 9");
+        assert_eq!(s3, usdm_decider::da_whir::sample(&lane, 3), "⛔ the shared commit answered other bytes than the lane's own at 3");
+        assert_eq!(s9, usdm_decider::da_whir::sample(&lane, 9), "⛔ the shared commit answered other bytes than the lane's own at 9");
+        assert!(super::da_sample_of(&lane, positions).is_none(), "⛔ a position past the lane's codeword was answered");
+        super::da_holder_memo_clear_for_test();
+        let pin = super::pin_da_holder(&lane).expect("the lane commits");
+        super::da_holder_memo_clear_for_test();
+        let b1 = super::da_holder_builds_on_this_thread();
+        assert_eq!(super::da_sample_of(&lane, 3), s3, "⛔ the pinned lane answered other bytes");
+        assert_eq!(super::da_holder_builds_on_this_thread(), b1, "⛔ A-F213K: a pinned lane's ask committed it again on the serving thread");
+        // the pin answers only for its own bytes: a lane with one byte changed builds its own holder and opens to its own codeword
+        let mut other = lane.clone();
+        other[0] ^= 1;
+        assert_eq!(super::da_sample_of(&other, 3), usdm_decider::da_whir::sample(&other, 3), "⛔ another lane was answered from the pin");
+        assert_eq!(super::da_holder_builds_on_this_thread(), b1 + 1, "⛔ another lane's ask did not build its own holder");
+        drop(pin);
+    }
+}
+
+#[cfg(test)]
+mod b6_custody_tests {
+    use crate::hash::Hash32;
+    use crate::node::Node;
+
+    /// ⭐ B6 pieces 2+3 — a record released into custody on a large mesh keeps exactly the leaves its payload gave (from its
+    /// fronts alone) and answers each row of its range with the holder's own opening, and no row outside it; on a small mesh
+    /// nothing is kept (record replication), and custody shrinks as the mesh grows.
+    #[test]
+    fn b6_p2_custody_keeps_the_leaves_and_its_rows_without_the_payload() {
+        assert!(Node::custody_rows_for(4).is_none(), "⛔ a small mesh replaced its records with custody");
+        let (c1k, c3k) = (Node::custody_rows_for(1_000).expect("custody at 1,000"), Node::custody_rows_for(3_000).expect("custody at 3,000"));
+        assert!(c3k < c1k, "⛔ custody did not shrink as nodes were added ({c1k} → {c3k})");
+        let mut node = Node::new(crate::node::tests::genesis_block()).unwrap();
+        node.mesh_size_override_for_test = Some(1_000);
+        let id = Hash32::hash(b"b6-custody-block");
+        let payload: Vec<u8> = (0..5 * crate::cover::PQ_NOTE_BYTES).map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8).collect();
+        let addr = node.record_note_payload_for(Some(id), 7, &payload, Some(crate::cover::TEST_COVER_KEY));
+        let leaves = node.da_block_leaves(addr).expect("the held record's leaves");
+        let assembled = node.da_record_notes(addr).expect("held payload");
+        assert_eq!(leaves, node.record_leaves(addr, &assembled));
+        assert_eq!(node.da_block_leaves(addr).as_ref(), Some(&leaves));
+        node.da_refused_mem.insert(addr, vec![1]);
+        let masked = node.da_block_leaves(addr).expect("held payload with a refused slot");
+        assert_eq!(masked, node.record_leaves(addr, &assembled));
+        assert_ne!(masked[1], leaves[1]);
+        node.da_refused_mem.remove(&addr);
+        assert_eq!(node.da_block_leaves(addr).as_ref(), Some(&leaves));
+        let holder = usdm_decider::da_whir::Holder::of(&crate::block::da_notes_blob(&payload)).expect("a holder");
+        assert!(matches!(node.da_record_units(addr), Some(std::borrow::Cow::Borrowed(_))));
+        assert_eq!(node.da_record_reals(addr).unwrap().concat(), payload);
+        let page = node.da_rows(addr, 3, 4);
+        assert_eq!(page.len(), 4);
+        for (i, row) in page {
+            assert_eq!(Some(row), holder.sample(i));
+        }
+        assert!(node.da_rows(addr, usize::MAX, 4).is_empty());
+        node.keep_custody_before_release(addr);
+        node.da_mem.remove(&addr);
+        assert_eq!(node.custody_leaves(addr), Some(leaves), "⛔ custody's leaves are not the payload's");
+        let (from, c) = node.custody_range(addr, c1k);
+        assert_eq!(node.da_rows(addr, from + c - 1, 2), vec![(from + c - 1, holder.sample(from + c - 1).unwrap())]);
+        assert_eq!(node.da_row(addr, from), holder.sample(from), "⛔ the custody's first row is not the holder's");
+        assert_eq!(node.da_row(addr, from + c - 1), holder.sample(from + c - 1), "⛔ the custody's last row is not the holder's");
+        assert!(node.da_row(addr, from + c).is_none(), "⛔ custody answered a row it does not keep");
     }
 }

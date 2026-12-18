@@ -215,8 +215,14 @@ pub fn custody_leaf_with_slots(slot_keys: &[[u8; 32]], k: u32) -> Option<Custody
     if slot_keys.is_empty() || k == 0 || k as usize > slot_keys.len() {
         return None;
     }
+    // Weight repeats the same immutable key in adjacent slots. Its curve
+    // membership is identical for the whole run. Keep every slot in the script.
+    let mut previous = None;
     for key in slot_keys {
-        lift_x(key)?; // a slot key that is not on the curve can never sign — refuse the whole leaf
+        if previous != Some(key) {
+            lift_x(key)?;
+            previous = Some(key);
+        }
     }
     let mut script: Vec<u8> = Vec::with_capacity(slot_keys.len() * 34 + 4);
     for (i, key) in slot_keys.iter().enumerate() {
@@ -1005,6 +1011,29 @@ mod tests {
     }
 
     #[test]
+    fn weighted_key_runs_keep_every_slot_and_refuse_an_invalid_run() {
+        let a = xonly_pubkey(&secret(1)).expect("first");
+        let b = xonly_pubkey(&secret(2)).expect("second");
+        let keys = [a, a, b, b, a];
+        let leaf = custody_leaf_with_slots(&keys, 4).expect("valid keys");
+        assert_eq!(leaf.slot_keys, keys);
+        let mut expected = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            expected.push(0x20);
+            expected.extend_from_slice(key);
+            expected.push(if i == 0 { OP_CHECKSIG } else { OP_CHECKSIGADD });
+        }
+        expected.extend([OP_1 + 3, OP_NUMEQUAL]);
+        assert_eq!(leaf.script, expected);
+        assert_eq!(leaf.leaf_hash, leaf_hash_of(&expected));
+        for i in 0..keys.len() {
+            let mut bad = keys;
+            bad[i] = [0xff; 32];
+            assert!(custody_leaf_with_slots(&bad, 4).is_none());
+        }
+    }
+
+    #[test]
     fn the_leaf_is_order_independent_and_its_witness_puts_slot_zero_on_top() {
         let keys: Vec<[u8; 32]> = (1..=3u8).map(|i| xonly_pubkey(&secret(i)).expect("key")).collect();
         let a = custody_leaf(&[(keys[0], 1), (keys[1], 1), (keys[2], 1)]).expect("leaf");
@@ -1100,7 +1129,7 @@ mod tests {
         /// `-daemonwait` returns only once the node is initialised and serving RPC (or exits non-zero), so the
         /// readiness verdict is Bitcoin Core's own — no polling budget stands between us and it.
         fn start() -> Regtest {
-            let bin_dir = match std::env::var("MONEROUSD_BITCOIN_BIN_DIR") {
+            let bin_dir = match crate::penv::var("MONEROUSD_BITCOIN_BIN_DIR") {
                 Ok(d) if !d.is_empty() => d,
                 _ => "/opt/homebrew/bin".to_string(),
             };
@@ -1145,7 +1174,7 @@ mod tests {
 
     #[test]
     fn regtest_oracle_bitcoin_core_accepts_a_two_of_three_custody_payout_and_refuses_one_of_three() {
-        if std::env::var("MONEROUSD_BTC_REGTEST_TEST").ok().as_deref() != Some("1") {
+        if crate::penv::var("MONEROUSD_BTC_REGTEST_TEST").ok().as_deref() != Some("1") {
             return; // opt-in: needs a local Bitcoin Core
         }
         let rt = Regtest::start();

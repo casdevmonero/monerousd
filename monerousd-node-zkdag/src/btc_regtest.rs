@@ -24,7 +24,7 @@ impl RegtestCore {
     /// Starts Core on a PID-derived RPC port, creates the wallet `w`, mines 101 blocks so the first subsidy
     /// (100 confirmations) is spendable: the wallet holds 50 BTC.
     pub fn start(tag: &str) -> Result<RegtestCore, String> {
-        let bin_dir = match std::env::var("MONEROUSD_BITCOIN_BIN_DIR") {
+        let bin_dir = match crate::penv::var("MONEROUSD_BITCOIN_BIN_DIR") {
             Ok(d) if !d.is_empty() => d,
             _ => "/opt/homebrew/bin".to_string(),
         };

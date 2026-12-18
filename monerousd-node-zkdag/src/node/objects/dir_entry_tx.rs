@@ -37,9 +37,13 @@ pub fn apply_chain_dir_entry(node: &mut crate::node::Node, blob: &[u8]) -> DirEn
         return DirEntryApply::Refused("the payload is not a paid directory entry");
     };
     if let Some(why) = node.dir_entry_refusal(&t, crate::respend::MemberDoor::Fold) {
+        // ERRORS ARE LEGIBLE: the fold's verdict, a fixed reason and the kind only. DIGITAL-CASH-PRIVACY-REVIEWED: nothing else.
+        eprintln!("[dir-entry] ⛔ refused at the fold (kind {}): {why}", t.entry.kind);
         return DirEntryApply::Refused(why);
     }
     let written = node.apply_dir_entry_at_fold(&t.entry);
+    // DIGITAL-CASH-PRIVACY-REVIEWED: the kind and whether the directory wrote it; the entry is public directory data, unprinted.
+    eprintln!("[dir-entry] folded (kind {}): {}", t.entry.kind, if written { "written" } else { "paid, not written (the name is another owner's, or it changes nothing)" });
     if written && !t.art.is_empty() {
         // the picture the entry names, kept by its digest (the decode held: these bytes hash to `entry.pic`)
         let _ = node.keep_dir_pic(&t.art);
@@ -56,7 +60,7 @@ pub fn apply_chain_dir_entry(node: &mut crate::node::Node, blob: &[u8]) -> DirEn
 /// TEST — lay the USDm note that `entry`'s fee witness (`tag`) spends on `a`, graft it on every peer, and fold it past the
 /// fold depth on every party. Returns the timestamp to continue from.
 #[cfg(test)]
-pub(crate) fn fund_dir_fee_note_for_test(
+pub fn fund_dir_fee_note_for_test(
     a: &mut crate::node::Node,
     peers: &mut [&mut crate::node::Node],
     entry: &DirEntry,
@@ -81,13 +85,13 @@ pub(crate) fn fund_dir_fee_note_for_test(
 /// price into [`dir_burn_cm`], out1 = change, the network fee welded), the one-step membership from `a`'s record, the
 /// change output and a change clue. The funding `tag` names must be laid and folded on `a` first.
 #[cfg(test)]
-pub(crate) fn paid_dir_entry_for_test(a: &crate::node::Node, entry: DirEntry, tag: u64) -> DirEntryTx {
+pub fn paid_dir_entry_for_test(a: &crate::node::Node, entry: DirEntry, tag: u64) -> DirEntryTx {
     let wire = entry.to_wire();
     let price = dir_entry_fee_atomic(wire.len());
     let w = dir_fee_witness_for_test(&entry, tag);
     let (_funded, cm) = crate::node::tests::note_of_witness_for_test(&w);
     let (carrier, cms, nf, lc) =
-        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price).expect("the fee burn proves");
+        usdm_decider::whir_rec_block::prove_bond_validity_carrier_with_commit_bytes(&w, price, 0).expect("the fee burn proves");
     assert_eq!(cms[0], dir_burn_cm(&dir_entry_id(&wire), price), "CALIBRATION: the burn destroys exactly this entry's price");
     let spent = usdm_decider::whir_rec_block::spend_input_leaf(&w).expect("a well-formed witness");
     let (membership_carrier, membership_tip) =
@@ -108,7 +112,7 @@ pub(crate) fn paid_dir_entry_for_test(a: &crate::node::Node, entry: DirEntry, ta
             membership_carrier,
             membership_tip,
             change_note,
-            change_clue,
+            change_clue, tag_epoch: 0,
         },
         art: Vec::new(),
     }

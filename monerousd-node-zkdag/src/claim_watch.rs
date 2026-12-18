@@ -89,7 +89,7 @@ pub fn note_block(block: &crate::block::Block) {
     if !waiting() {
         return;
     }
-    let Some(rows) = block.note_transition.as_ref().and_then(crate::member_transition::stated_spend_rows) else {
+    let Some(rows) = crate::member_transition::block_stated_rows(block) else {
         return;
     };
     note_rows(rows.into_iter().map(|r| (r.nullifier, r.tag1)));

@@ -22,6 +22,9 @@ fn party_with_genesis(commit: Vec<u8>) -> Node {
         wide_objects: Vec::new(),
         tx_bodies: Vec::new(),
         agg_tables: Vec::new(),
+        solstice_object_items: Vec::new(),
+        solstice_payouts: Vec::new(),
+        pair_notes: Vec::new(),
         note_commitments: Vec::new(),
         header: crate::block::genesis_header_for_network(&p.genesis_parity_commit),
         tx_ids: vec![],
@@ -39,6 +42,12 @@ fn party_with_genesis(commit: Vec<u8>) -> Node {
         nullifier_proof: crate::block::NfBlockProof::default(),
         cover_transition: None,
         member_transition: None,
+        da_bundle: Vec::new(),
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
+        solstice_ledgers: Vec::new(),
     };
     Node::with_params(g, p).expect("a party with this genesis builds")
 }
@@ -51,6 +60,9 @@ fn party() -> Node {
         wide_objects: Vec::new(),
         tx_bodies: Vec::new(),
         agg_tables: Vec::new(),
+        solstice_object_items: Vec::new(),
+        solstice_payouts: Vec::new(),
+        pair_notes: Vec::new(),
         note_commitments: Vec::new(),
         header: crate::block::genesis_header_for_network(&p.genesis_parity_commit),
         tx_ids: vec![],
@@ -68,6 +80,12 @@ fn party() -> Node {
         nullifier_proof: crate::block::NfBlockProof::default(),
         cover_transition: None,
         member_transition: None,
+        da_bundle: Vec::new(),
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
+        solstice_ledgers: Vec::new(),
     };
     Node::with_params(g, p).expect("a testnet party builds")
 }
@@ -1357,7 +1375,7 @@ fn a_rogue_producers_injected_chunk_credits_nothing_on_a_peer_holding_the_carrie
     {
         blk.output_notes.extend_from_slice(&naked);
     }
-    blk.header.output_notes_root = crate::block::da_notes_root_of(&blk.output_notes);
+    blk.seal_output_notes();
     assert!(
         blk.output_notes
             .chunks(crate::cover::PQ_NOTE_BYTES)

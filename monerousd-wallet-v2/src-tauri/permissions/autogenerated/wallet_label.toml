@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-label"
+description = "Enables the wallet_label command without any pre-configured scope."
+commands.allow = ["wallet_label"]
+
+[[permission]]
+identifier = "deny-wallet-label"
+description = "Denies the wallet_label command without any pre-configured scope."
+commands.deny = ["wallet_label"]

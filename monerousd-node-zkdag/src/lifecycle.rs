@@ -29,7 +29,7 @@ use std::process::Command;
 pub const LAUNCHD_LABEL: &str = "org.monerousd.node";
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
+    PathBuf::from(crate::penv::var("HOME").unwrap_or_else(|_| ".".to_string()))
 }
 
 /// The DISABLED sentinel: the supervised node is administratively stopped iff this file EXISTS. `stop`
@@ -85,24 +85,35 @@ fn gui_uid() -> Option<String> {
     }
 }
 
-/// PIDs of the running supervised node (`usdmd-node serve` / `serve --supervised`) — NEVER `serve-sites`
-/// (different token) and never a broad match. Exact-PID handling only, per the no-broad-pkill cardinal.
+/// PIDs of THIS supervised node — never every serving node on the machine. ⛔ 2026-11-23: this was a `pgrep -f` over every serving
+/// node, so one `stop` of the launchd origin SIGTERMed a lane's 2-node rig and two testnet-gate nodes mid-check (its doc said
+/// "never a broad match"; the match was every node). Now: the launchd job's own PID (read BEFORE the bootout), else the process
+/// listening on this node's RPC port (`MONEROUSD_RPC_PORT`, default 27780). Exact PIDs only, per the no-broad-pkill cardinal.
 fn running_serve_pids() -> Vec<u32> {
-    // ERE: `serve` followed by end-of-line or whitespace excludes `serve-sites` (followed by `-`).
-    let out = match Command::new("pgrep")
-        .arg("-f")
-        .arg(r"usdmd-node serve($|[[:space:]])")
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
     let me = std::process::id();
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .filter_map(|s| s.parse::<u32>().ok())
-        .filter(|&pid| pid != me)
-        .collect()
+    let mut out: Vec<u32> = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(uid) = gui_uid() {
+        if let Ok(o) = Command::new("launchctl").args(["print", &format!("gui/{uid}/{LAUNCHD_LABEL}")]).output() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if let Some(v) = line.trim().strip_prefix("pid = ") {
+                    if let Ok(p) = v.trim().parse::<u32>() {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let port = crate::penv::var("MONEROUSD_RPC_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(27780);
+        if let Ok(o) = Command::new("lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"]).output() {
+            out.extend(String::from_utf8_lossy(&o.stdout).split_whitespace().filter_map(|s| s.parse::<u32>().ok()));
+        }
+    }
+    out.retain(|&pid| pid != me);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Graceful SIGTERM to one exact PID (lets arti flush its onion state — a SIGKILL/broad-pkill dirties the
@@ -125,6 +136,7 @@ pub fn stop() -> i32 {
         );
         return 1;
     }
+    let pids = running_serve_pids(); // ⛔ read BEFORE the bootout: the launchd job's PID is gone once it is unloaded
     #[cfg(target_os = "macos")]
     if let Some(uid) = gui_uid() {
         // Unload the job so the keepalive cannot respawn it (idempotent; ignore "not loaded").
@@ -132,7 +144,6 @@ pub fn stop() -> i32 {
             .args(["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
             .status();
     }
-    let pids = running_serve_pids();
     for pid in &pids {
         sigterm(*pid);
     }

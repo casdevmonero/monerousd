@@ -37,6 +37,9 @@ pub struct PoolDepositHeader {
     pub sd: Digest4,
     /// The pool's committed USDm total after the deposit.
     pub new_t: Digest4,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this spend states (its `nullifier` is the spent note's tag for it); named apart from
+    /// the pool's own `epoch`.
+    pub tag_epoch: u64,
 }
 
 /// The decoded object.
@@ -107,7 +110,8 @@ pub fn decode(payload: &[u8]) -> Option<PoolDepositDecoded> {
     {
         return None;
     }
-    if deposit_carrier.is_empty() || snapshot_carrier.is_empty() || transition_carrier.is_empty() || membership_carrier.is_empty() {
+    // NAMES-CANON-REST (2026-11-29): under the constant chain the member leg is empty by construction (the wrapper is the proof)
+    if deposit_carrier.is_empty() || snapshot_carrier.is_empty() || transition_carrier.is_empty() || (membership_carrier.is_empty() && !crate::params::canon_live()) {
         return None;
     }
     if h.leaf_commit == usdm_decider::poseidon2_compress::zero_digest()
@@ -145,6 +149,7 @@ pub fn deposit_statement(h: &PoolDepositHeader) -> Option<usdm_decider::whir_rec
         sd: h.sd,
         asset_id: h.asset_id,
         epoch: h.epoch,
+        tag_epoch: h.tag_epoch,
     })
 }
 
@@ -202,6 +207,9 @@ pub struct PoolWithdrawHeader {
     /// source pairs every node reads from its OWN ledger (`PegLedger::receipt_bridge_words`).
     pub pb: Digest4,
     pub sb: Digest4,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this spend states (its `nullifier` is the spent note's tag for it); named apart from
+    /// the pool's own `epoch`.
+    pub tag_epoch: u64,
 }
 
 /// The decoded withdrawal.
@@ -278,7 +286,8 @@ pub fn decode_withdraw(payload: &[u8]) -> Option<PoolWithdrawDecoded> {
     if owner_clues.len() != 1 || owner_clues[0].is_empty() || owner_clues[0].len() > crate::peg_in_tx::OWNER_CLUE_MAX {
         return None;
     }
-    if receipt_carrier.is_empty() || bridge_carrier.is_empty() || withdraw_carrier.is_empty() || transition_carrier.is_empty() || membership_carrier.is_empty() {
+    // NAMES-CANON-REST (2026-11-29): under the constant chain the member leg is empty by construction (the wrapper is the proof)
+    if receipt_carrier.is_empty() || bridge_carrier.is_empty() || withdraw_carrier.is_empty() || transition_carrier.is_empty() || (membership_carrier.is_empty() && !crate::params::canon_live()) {
         return None;
     }
     if h.leaf_commit == usdm_decider::poseidon2_compress::zero_digest()
@@ -315,6 +324,7 @@ pub fn receipt_statement(h: &PoolWithdrawHeader) -> Option<usdm_decider::whir_re
         sd: h.sd,
         asset_id: h.asset_id,
         epoch: h.epoch,
+        tag_epoch: h.tag_epoch,
     })
 }
 

@@ -91,7 +91,7 @@ impl VaultMerge {
     #[must_use]
     pub fn as_pq_tx(&self, stamp_bits: u32) -> crate::mempool::PqTx {
         let blob = self.wire();
-        let mut tx = crate::mempool::PqTx {
+        let mut tx = crate::mempool::PqTx { fee_cm: [0u8; 32],
             clock_ms: 0,
             id: crate::mempool::PqTx::content_id(&blob),
             weight: blob.len() as u32,
@@ -112,6 +112,7 @@ impl VaultMerge {
             spend_or_decoy: Vec::new(),
             member_carrier: Vec::new(),
             member_tuple: Vec::new(),
+            pair_notes: Vec::new(),
         };
         let mut s = 0u64;
         loop {

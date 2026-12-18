@@ -170,7 +170,7 @@ mod pins {
         // The STRONG arm, exactly as the door calls it: two recorded output commitments, the recorded
         // nullifier, the blinded membership cross-bind and the filing digest (no root and no depth since gate D
         // was deleted, 2026-09-30).
-        let strong_arm = usdm_decider::verify_spend_validity_carrier_bytes(&secretless, usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]), usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]), usdm_decider::poseidon2_compress::lanes_of(&[13, 14, 15, 16]), usdm_decider::poseidon2_compress::lanes_of(&[17, 18, 19, 20]), usdm_decider::poseidon2_compress::lanes_of(&[21, 22, 23, 24]), usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC);
+        let strong_arm = usdm_decider::verify_spend_validity_carrier_bytes(&secretless, usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]), usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]), usdm_decider::poseidon2_compress::lanes_of(&[13, 14, 15, 16]), usdm_decider::poseidon2_compress::lanes_of(&[17, 18, 19, 20]), usdm_decider::poseidon2_compress::lanes_of(&[21, 22, 23, 24]), usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, usdm_decider::poseidon2_compress::lanes_of(&[0xFEE, 1, 2, 3]), 0);
 
         println!(
             "[C-14] one secretless carrier: strong arm (spend-validity, welds anchor+outputs+nf) \
@@ -234,7 +234,7 @@ mod pins {
             crate::note_transition::prove_unfiled_spend(&witness).expect("a sound spend proves");
 
         // It IS sound: its own verifier accepts it against the public values it welded.
-        let own_verifier = usdm_decider::verify_spend_validity_carrier_bytes(&sound_carrier, out_cms[0], out_cms[1], nf, commit, filing_d, usdm_decider::whir_rec_block::spend_tag1(&witness), usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC);
+        let own_verifier = usdm_decider::verify_spend_validity_carrier_bytes(&sound_carrier, out_cms[0], out_cms[1], nf, commit, filing_d, usdm_decider::whir_rec_block::spend_tag1(&witness), usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, usdm_decider::poseidon2_compress::lanes_of(&[0xFEE, 1, 2, 3]), 0);
         assert!(
             own_verifier,
             "the spend-validity carrier must verify under its own gate, or this pin compares nothing"
@@ -496,7 +496,7 @@ mod pins {
             let door = send_door_admits(&decoded);
             // The arm the `/submit_pq_tx` door ACTUALLY asks since the C-14 closure — same shape-declared
             // verifier underneath, so the same class of attacker-chosen count decides the same indices.
-            let spend_arm = usdm_decider::verify_spend_validity_carrier_bytes(&decoded, usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]), usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]), usdm_decider::poseidon2_compress::lanes_of(&[13, 14, 15, 16]), usdm_decider::poseidon2_compress::lanes_of(&[17, 18, 19, 20]), usdm_decider::poseidon2_compress::lanes_of(&[21, 22, 23, 24]), usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC);
+            let spend_arm = usdm_decider::verify_spend_validity_carrier_bytes(&decoded, usdm_decider::poseidon2_compress::lanes_of(&[5, 6, 7, 8]), usdm_decider::poseidon2_compress::lanes_of(&[9, 10, 11, 12]), usdm_decider::poseidon2_compress::lanes_of(&[13, 14, 15, 16]), usdm_decider::poseidon2_compress::lanes_of(&[17, 18, 19, 20]), usdm_decider::poseidon2_compress::lanes_of(&[21, 22, 23, 24]), usdm_decider::poseidon2_compress::lanes_of(&[25, 26, 27, 28]), usdm_decider::whir_rec_block::PROTOCOL_FEE_ATOMIC, usdm_decider::poseidon2_compress::lanes_of(&[0xFEE, 1, 2, 3]), 0);
             println!(
                 "[C-18] '{name}' -> conservation={direct} spend-validity={spend_arm} gossip \
                  door={door} (all returned, none unwound)"

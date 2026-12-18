@@ -392,13 +392,16 @@ pub fn digest_from_bytes(b: &[u8; 32]) -> Option<Digest> {
         return None;
     }
     let p = u64::from(KoalaBear::ORDER_U32);
+    // Lane i starts at bit 32*i - i. Its low i bits come from the previous
+    // word and the rest from this word. Widen before shifting so the first
+    // right shift by 32 is defined. The wire rule above stays independent.
+    const _: () = assert!(DIGEST_LANES == 8);
     let mut out = [0u64; DIGEST_LANES];
-    for (lane, slot) in out.iter_mut().enumerate() {
-        let mut v = 0u64;
-        for bit in 0..31 {
-            let idx = lane * 31 + bit;
-            v |= u64::from((b[idx >> 3] >> (idx & 7)) & 1) << bit;
-        }
+    let mut prev = 0u64;
+    for (lane, (slot, bytes)) in out.iter_mut().zip(b.chunks_exact(4)).enumerate() {
+        let word = u64::from(u32::from_le_bytes(bytes.try_into().ok()?));
+        let v = ((prev >> (32 - lane)) | (word << lane)) & 0x7fff_ffff;
+        prev = word;
         if v >= p {
             return None; // 31 bits reach 2³¹−1 while p = 2³¹−2²⁴+1: the top 2²⁴−1 values name no limb
         }
@@ -453,6 +456,44 @@ fn digest_to_bytes_per_bit(d: &Digest) -> [u8; 32] {
 #[cfg(test)]
 mod digest_bytes_native_tests {
     use super::*;
+
+    #[test]
+    fn word_decode_matches_bit_positions_and_refusals() {
+        let reference = |bytes: &[u8; 32]| -> Option<Digest> {
+            if bytes[31] & 0x80 != 0 {
+                return None;
+            }
+            let mut out = [0u64; DIGEST_LANES];
+            for (lane, limb) in out.iter_mut().enumerate() {
+                for bit in 0..31 {
+                    let idx = lane * 31 + bit;
+                    *limb |= u64::from((bytes[idx / 8] >> (idx % 8)) & 1) << bit;
+                }
+                if *limb >= u64::from(KoalaBear::ORDER_U32) {
+                    return None;
+                }
+            }
+            Some(out)
+        };
+        for bit in 0..256 {
+            let mut bytes = [0u8; 32];
+            bytes[bit / 8] = 1 << (bit % 8);
+            assert_eq!(digest_from_bytes(&bytes), reference(&bytes));
+        }
+        let mut state = 0xa813_4062_0abc_217du64;
+        for _ in 0..4096 {
+            let mut bytes = [0u8; 32];
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            bytes[31] = 0;
+            assert_eq!(digest_from_bytes(&bytes), reference(&bytes));
+        }
+        assert!(digest_from_bytes(&[0xff; 32]).is_none());
+    }
 
     /// ⭐ PERF EQUALITY (lane stable 2026-11-01) — the packed form writes the bytes the per-bit form sets, on every limb
     /// shape: zero, one, p − 1, the 31-bit ceiling, a value ≥ p (reduced), and pseudo-random digests. A planted limb change

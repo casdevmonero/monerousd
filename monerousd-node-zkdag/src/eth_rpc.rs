@@ -76,7 +76,7 @@ pub struct Receipt {
 }
 
 /// `0x`-prefixed hex of bytes.
-fn hex0x(b: &[u8]) -> String {
+pub fn hex0x(b: &[u8]) -> String {
     let mut s = String::with_capacity(2 + b.len() * 2);
     s.push_str("0x");
     for x in b {
@@ -104,6 +104,34 @@ fn quantity_of(v: &Value) -> Option<u128> {
     u128::from_str_radix(h, 16).ok()
 }
 
+/// ⭐ A-F334 v3 — ONE PAYOUT AS ETHEREUM'S LOGS RECORD IT: the contract that emitted it, its block, the recipient and the wei (the
+/// vault's `Paid`: sent; `SetAside`: kept in `owed` for the recipient, which only it can `collect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayoutLog {
+    pub contract: Address,
+    pub block: u64,
+    pub to: Address,
+    pub wei: u128,
+}
+
+/// One `eth_getLogs` entry as a [`PayoutLog`] of payout `id`: one of the vault's two payout events (`topics`), the id its first
+/// indexed word, the recipient its second, the wei its one data word; `None` for a removed log or any other shape.
+fn payout_log(l: &Value, id: &[u8; 32], topics: &[[u8; 32]; 2]) -> Option<PayoutLog> {
+    if l.get("removed").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let t: Vec<Vec<u8>> = l.get("topics")?.as_array()?.iter().map(data_of).collect::<Option<_>>()?;
+    let (t0, t1, t2) = (t.first()?, t.get(1)?, t.get(2)?);
+    if t.len() != 3 || !topics.iter().any(|x| x.as_slice() == t0.as_slice()) || t1.as_slice() != id.as_slice() || t2.len() != 32 || t2[..12].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let contract: Address = data_of(l.get("address")?)?.try_into().ok()?;
+    let block = u64::try_from(quantity_of(l.get("blockNumber")?)?).ok()?;
+    let to: Address = t2[12..].try_into().ok()?;
+    let wei = word_as_u128(&data_of(l.get("data")?)?)?;
+    Some(PayoutLog { contract, block, to, wei })
+}
+
 /// One ABI word of a call's answer as a number; `None` unless the answer is exactly that one word and it fits.
 fn word_as_u128(ret: &[u8]) -> Option<u128> {
     if ret.len() != 32 || ret[..16].iter().any(|b| *b != 0) {
@@ -126,7 +154,7 @@ impl EthRpc {
     /// custodies no ether. A clearnet host is refused.
     #[must_use]
     pub fn from_env() -> Option<EthRpc> {
-        let url = std::env::var("MONEROUSD_ETH_RPC_URL").ok().filter(|u| !u.trim().is_empty())?;
+        let url = crate::penv::var("MONEROUSD_ETH_RPC_URL").ok().filter(|u| !u.trim().is_empty())?;
         let at = EthRpc::at(&url);
         if at.is_none() {
             // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed sentence to this node's own log; the URL is the operator's own setting.
@@ -189,6 +217,12 @@ impl EthRpc {
         self.quantity("eth_getBalance", json!([hex0x(who), "latest"]))
     }
 
+    /// A wallet can lower its available amount for an outgoing payment the
+    /// source already sees. Never use pending credit to authorize a deposit.
+    pub fn balance_pending(&self, who: &Address) -> Result<u128, String> {
+        self.quantity("eth_getBalance", json!([hex0x(who), "pending"]))
+    }
+
     /// The Keccak-256 of the code at `who` at the finalized block (`keccak("")` for an address with none): what a
     /// custodian compares with the vault's known runtime code before it trusts a word the contract says.
     pub fn code_hash_finalized(&self, who: &Address) -> Result<[u8; 32], String> {
@@ -223,6 +257,67 @@ impl EthRpc {
         }
     }
 
+    /// ⭐ A-F319 — READINGS PINNED TO ONE BLOCK NUMBER (a block already final, `finalized_block`): a solvency verdict compares the
+    /// vault's ether, what it set aside and its deposits as ONE Ethereum state, never readings the finalized tag took
+    /// at different heights between calls.
+    pub fn balance_at(&self, who: &Address, block: u64) -> Result<u128, String> {
+        self.quantity("eth_getBalance", json!([hex0x(who), format!("0x{block:x}")]))
+    }
+
+    /// A read-only call at block `block` (see [`EthRpc::balance_at`]).
+    pub fn call_at(&self, to: &Address, data: &[u8], block: u64) -> Result<Vec<u8>, String> {
+        data_of(&self.call("eth_call", json!([{ "to": hex0x(to), "data": hex0x(data) }, format!("0x{block:x}")]))?)
+            .ok_or_else(|| "eth_call: the answer is not data".to_string())
+    }
+
+    /// `owedTotal()` at block `block`: ether the vault set aside for recipients it could not pay, not the vault's to spend.
+    pub fn owed_total_at(&self, vault: &Address, block: u64) -> Result<u128, String> {
+        word_as_u128(&self.call_at(vault, &view_call("owedTotal()", None), block)?).ok_or_else(|| "owedTotal(): the answer is not a number that fits".to_string())
+    }
+
+    /// `paid(id)` at block `block`: whether the vault had paid payout `id` (sent, or set aside in `owedTotal`) by then.
+    pub fn paid_at(&self, vault: &Address, id: &[u8; 32], block: u64) -> Result<bool, String> {
+        match word_as_u128(&self.call_at(vault, &view_call("paid(bytes32)", Some(id)), block)?) {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err("paid(bytes32): the answer is not a boolean".to_string()),
+        }
+    }
+
+    /// The Keccak-256 of the code at `who` at block `block` (see [`EthRpc::code_hash_finalized`]).
+    pub fn code_hash_at(&self, who: &Address, block: u64) -> Result<[u8; 32], String> {
+        let code = data_of(&self.call("eth_getCode", json!([hex0x(who), format!("0x{block:x}")]))?).ok_or("eth_getCode: the answer is not data")?;
+        Ok(keccak(&code))
+    }
+
+    /// ⭐ A-F334 v3 (Codex REVIEW 591a30908bc35995) — EVERY `Paid` OR `SetAside` LOG OF PAYOUT ID `id` IN BLOCKS `from..=to`, by ANY
+    /// contract (the caller checks each emitter's code at its block): what finds a payment whose paying contract this node does not
+    /// know. A log the answer marks removed, or one whose shape is not the vault's event, is no payment and is left out.
+    /// CACHE-ONLY: a read of this node's own Ethereum source; each caller decides only what THIS custodian signs or keeps.
+    pub fn payout_logs(&self, id: &[u8; 32], from: u64, to: u64) -> Result<Vec<PayoutLog>, String> {
+        self.logs_of(id, from, to, [keccak(b"Paid(bytes32,address,uint256)"), keccak(b"SetAside(bytes32,address,uint256)")])
+    }
+
+    /// ⭐ A-F359 — every `Paid` log (ether SENT, never `SetAside`) of payout id `id` in blocks `from..=to`, by any contract: what
+    /// finds a rebalance part paid to the receiving vault's contract, which cannot collect an amount set aside for it.
+    /// CACHE-ONLY: a read of this node's own Ethereum source; it decides only whether THIS custodian signs the take.
+    pub fn sent_logs(&self, id: &[u8; 32], from: u64, to: u64) -> Result<Vec<PayoutLog>, String> {
+        let paid = keccak(b"Paid(bytes32,address,uint256)");
+        self.logs_of(id, from, to, [paid, paid])
+    }
+
+    /// The logs of payout id `id` in blocks `from..=to` whose event is one of `topics`, each as a [`PayoutLog`].
+    /// CACHE-ONLY: a read of this node's own Ethereum source.
+    fn logs_of(&self, id: &[u8; 32], from: u64, to: u64, topics: [[u8; 32]; 2]) -> Result<Vec<PayoutLog>, String> {
+        let answer = self.call(
+            "eth_getLogs",
+            json!([{ "fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": [[hex0x(&topics[0]), hex0x(&topics[1])], hex0x(id)] }]),
+        )?;
+        let logs = answer.as_array().ok_or("eth_getLogs: the answer is not a list")?;
+        Ok(logs.iter().filter_map(|l| payout_log(l, id, &topics)).collect())
+    }
+
+
     /// The fee Ethereum asks now: `(base fee per gas of the newest block, a tip per gas the node suggests)`, in wei.
     pub fn fees(&self) -> Result<(u128, u128), String> {
         let b = self.call("eth_getBlockByNumber", json!(["latest", false]))?;
@@ -233,6 +328,12 @@ impl EthRpc {
     /// The next nonce of `who`, counting what it has already sent that is not mined yet.
     pub fn nonce_pending(&self, who: &Address) -> Result<u64, String> {
         u64::try_from(self.quantity("eth_getTransactionCount", json!([hex0x(who), "pending"]))?).map_err(|_| "eth_getTransactionCount: out of range".to_string())
+    }
+
+    /// ⭐ A-F341 v16 — how many nonces of `who` the finalized block has used: a transaction of its at a lower nonce that is not
+    /// mined by then never will be.
+    pub fn nonce_finalized(&self, who: &Address) -> Result<u64, String> {
+        u64::try_from(self.quantity("eth_getTransactionCount", json!([hex0x(who), "finalized"]))?).map_err(|_| "eth_getTransactionCount: out of range".to_string())
     }
 
     /// The gas a call would use now, by the node's own estimate (a call that would revert is `Err`: it is never sent).

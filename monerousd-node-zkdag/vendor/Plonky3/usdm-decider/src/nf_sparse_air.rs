@@ -3208,7 +3208,38 @@ pub fn verify_nf_absence_chain(
 /// destroy ([[cover_privacy_not_public_function]]).
 pub fn cover_tag_native(secret: Digest, slot: u64) -> Digest {
     let (dk, dm) = cover_decoy_inputs(secret, slot);
-    poseidon_pair_native(dk, dm)
+    // ⛔ SOUND-SPENDGATE-FREE-PERM: a decoy is published in a real tag's form, so it folds like one (`fold_tag_lanes`)
+    crate::whir_rec_block::fold_tag_lanes(poseidon_pair_native(dk, dm))
+}
+
+/// ⭐ SOLSTICE V3 piece 1b — A PAYMENT'S PUBLISHED TAG LIST, the one spelling every list builder uses (the wallet's
+/// `aligned_padded_tags_of`, the node's fixtures): the `reals` first (row 0 the nullifier tag, row 1 the claim tag), then the
+/// decoys `cover_tag_native(bound, slot)` to `width`, each published in the PAYMENT'S BUCKET — row 0's lane 0 (a list with no
+/// real, a test fixture's cover-only list, takes its slot-0 decoy's own lane 0). The cover proof refuses any other lane 0 from
+/// row 2 on. Only single-input payments are admitted (`Node::send_verdict` refuses a multi-input spend), so rows 2.. are
+/// always decoys and one bucket holds the whole payment.
+#[must_use]
+pub fn cover_tags_in_bucket(reals: &[Digest], bound: Digest, width: usize) -> Vec<Digest> {
+    let mut out = reals.to_vec();
+    if out.is_empty() && width > 0 {
+        out.push(cover_tag_native(bound, 0));
+    }
+    let lane0 = out.first().map_or(0, |t| t[0]);
+    while out.len() < width {
+        let slot = out.len() as u64;
+        out.push(cover_tag_in_bucket(bound, slot, lane0));
+    }
+    out
+}
+
+/// ⭐ SOLSTICE V3 piece 1b — a decoy AS PUBLISHED: [`cover_tag_native`]'s lanes 1.. under the payment's bucket `lane0` (its
+/// nullifier tag's lane 0, `β · 2^BUCKET_SHIFT`). The cover proof holds every row from 2 on to that lane 0, so a payment's eight
+/// tags share one bucket (one shard). The ONE spelling a wallet, a node fixture and the door use for a published decoy.
+#[must_use]
+pub fn cover_tag_in_bucket(secret: Digest, slot: u64, lane0: u64) -> Digest {
+    let mut t = cover_tag_native(secret, slot);
+    t[0] = lane0;
+    t
 }
 
 /// A decoy's two Poseidon INPUTS, derived per-slot from the tx's cover secret.
@@ -3220,9 +3251,17 @@ pub fn cover_tag_native(secret: Digest, slot: u64) -> Digest {
 /// strictly monotonic, i.e. an observer could read off how many notes moved. Deriving both inputs per-slot makes
 /// a decoy row structurally indistinguishable from a real one. ([[feedback_digital_cash_pillar]])
 pub fn cover_decoy_inputs(secret: Digest, slot: u64) -> (Digest, Digest) {
+    let (da, db) = cover_decoy_domains(slot);
+    (poseidon_pair_native(secret, da), poseidon_pair_native(secret, db))
+}
+
+/// ⭐⭐ SOLSTICE SC9-PADS-TIE — the two public right-hand inputs of a decoy's derivation at `slot` ([`cover_decoy_inputs`]'s one
+/// spelling): the tie's in-circuit decoy check compresses the bound with exactly these constants.
+#[must_use]
+pub fn cover_decoy_domains(slot: u64) -> (Digest, Digest) {
     (
-        poseidon_pair_native(secret, crate::poseidon2_compress::lanes_of(&[kred(slot), kred(COVER_TAG_DOMAIN)])),
-        poseidon_pair_native(secret, crate::poseidon2_compress::lanes_of(&[kred(slot), kred(COVER_TAG_DOMAIN ^ 1)])),
+        crate::poseidon2_compress::lanes_of(&[kred(slot), kred(COVER_TAG_DOMAIN)]),
+        crate::poseidon2_compress::lanes_of(&[kred(slot), kred(COVER_TAG_DOMAIN ^ 1)]),
     )
 }
 
@@ -3371,7 +3410,14 @@ const CR_DK: usize = CR_TAG + DIGEST_LANES;
 const CR_DM: usize = CR_DK + DIGEST_LANES;
 /// The tag-set chain accumulator entering and leaving this row: `CIN -> Poseidon(CIN, TAG) -> COUT`.
 const CR_CIN: usize = CR_DM + DIGEST_LANES;
-const CR_COUT: usize = CR_CIN + DIGEST_LANES;
+/// ⭐ SOLSTICE V3 piece 1b — THE PAYMENT'S BUCKET, one cell held constant down the trace (a next-row link through the chained
+/// door, like the tag chain's `CIN`): row 0's published lane 0 (the spend gate's bucket), which every row from 2 on publishes as
+/// its own lane 0, so all of a payment's tags sit in one bucket — one shard (docs/SOLSTICE-VISA-THROUGHPUT-DESIGN-20261123.md
+/// §9.9, build step 2). ⛔ It sits RIGHT AFTER `CIN` (2026-11-24): a chained door's next-row columns must be ONE run (the tree
+/// leaf's in-circuit chained door refuses another shape, "a chained door's next-row columns are not one run"), and at the end of
+/// the row it split the run, so no payment could be proven as a tree leaf (measured-logs/v8f_merge_fanin-20261124.log:494).
+const CR_BKT: usize = CR_CIN + DIGEST_LANES;
+const CR_COUT: usize = CR_BKT + 1;
 const CR_P2: usize = CR_COUT + DIGEST_LANES;
 const CR_DKB: usize = CR_P2 + crate::pow_pq_air::P2_COLS;
 const CR_DMB: usize = CR_DKB + crate::pow_pq_air::P2_COLS;
@@ -3387,7 +3433,13 @@ pub const CR_COLS: usize = CR_CH + crate::pow_pq_air::P2_COLS;
 /// The cover arm's shifted columns (its chain input), for a program's next-row inputs.
 #[must_use]
 pub fn cover_shifted_cols() -> Vec<usize> {
-    (CR_CIN..CR_CIN + DIGEST_LANES).collect()
+    // ⛔ THE ONE LIST (2026-11-24): the gate's own `shifted_cols` returns this, and the tree's tracer and in-circuit door read it.
+    // MEASURED why: V3 piece 1b (20ecc38f) added the bucket cell's next-row link to the gate's list alone, so the tracer met an
+    // unshifted next-row read and refused the cover program (`gate_trace::cover_or_spend_program` → None): no payment could be
+    // proven as a tree leaf (measured-logs/v8f_merge_fanin-20261124.log:491, "the cover gate does not trace").
+    let mut cols: Vec<usize> = (CR_CIN..CR_CIN + DIGEST_LANES).collect();
+    cols.push(CR_BKT); // ⭐ V3 piece 1b: the bucket cell's next-row link
+    cols
 }
 
 /// The cover arm's committed shape for a `tags`-wide set on its blinded chained door: `(columns, variables)`, the
@@ -3424,6 +3476,13 @@ fn is_last_row<Ea4: crate::gate_trace::GateAlg>(x: &[Ea4]) -> Ea4 {
     x[1..].iter().fold(Ea4::ONE, |a, b| a * *b)
 }
 
+/// `1` exactly on real row `k` (the low bits MSB first, as [`row_slot`] reads them), `0` on every other. Degree `nvars-1`.
+fn is_row<Ea4: crate::gate_trace::GateAlg>(x: &[Ea4], k: usize) -> Ea4 {
+    let low = &x[1..];
+    let n = low.len();
+    low.iter().enumerate().fold(Ea4::ONE, |a, (i, b)| if (k >> (n - 1 - i)) & 1 == 1 { a * *b } else { a * (Ea4::ONE - *b) })
+}
+
 impl crate::air_zerocheck::AirConstraint for CoverOrSpendGate {
     fn degree(&self, _nvars: usize) -> usize {
         // ⛔ EMBEDS A PERMUTATION: a gate declaring less than the permutation's degree truncates the
@@ -3447,7 +3506,7 @@ impl crate::air_zerocheck::AirConstraint for CoverOrSpendGate {
         false
     }
     fn shifted_cols(&self) -> Option<Vec<usize>> {
-        Some((CR_CIN..CR_CIN + DIGEST_LANES).collect())
+        Some(cover_shifted_cols()) // the one list (see `cover_shifted_cols`)
     }
     fn residuals(
         &self,
@@ -3520,12 +3579,42 @@ impl<Ea4: crate::gate_trace::GateAlg> CoverOrSpendGate<Ea4> {
         // duplicate `sk`/`leaf` on a real row and `dk`/`dm` on a decoy row, and a duplicated column
         // compresses, so proof size would track the real-input count K.
         crate::pow_pq_air::push_perm_residuals(local, CR_P2, &mut rs);
+        // ⭐ PERFECT-CHAIN B4 layer 7 (lane speed5-b4, 2026-11-23; real-node rig red: every send refused "could not prove the
+        // constant-width tag set"): ROW 0 IS THE SPEND'S EPOCH TAG, PUBLISHED IN ITS NOTE'S BUCKET — lane 0 is `β · 2^11`, not
+        // the compression's lane 0, so on row 0 lane 0 is the SPEND GATE's (it welds slot 0 and proves the bucket from the
+        // note's opening, `push_bucket`) and this row proves lanes 1.. only. Every other row is bound on all four lanes.
+        // SOUND: no send is admitted on this carrier alone (`Node::send_verdict`: `spend || multi`, both welding slot 0 to a
+        // gate that proves `τ_e` from a member note), so a forged slot-0 row moves nothing; privacy unchanged (slot 0's
+        // position is already public, PERFECT-CHAIN-B4-EVOLVING-TAGS audit layer 2 §3).
+        // ⭐⭐ SOLSTICE V3 piece 1b (§9.9 build step 2): ROW 1 IS THE PAYMENT'S CLAIM TAG, which the SPEND GATE binds in every lane
+        // (gate H: lane 0 the spent note's bucket, lanes 1.. the claim's — a hash, or a delivery claim's key and vault hash, which
+        // no Poseidon pair yields, so a delivery could never prove its row 1 here: read 2026-11-23, `lib.rs` `claim_pair`);
+        // `Node::spend_tuple_of` welds `tag1` to the list's slot 1, and only a send with a verified spend carrier is admitted
+        // (`Node::send_verdict`: multi-input refused, a cover-only list admits nothing; bonds and objects are not sends). So row 1
+        // is the spend gate's alone, and row 0 proves lanes 1.. (its lane 0 the spend gate's). Every row from 2 on (the decoys and any further real row) publishes the
+        // PAYMENT'S BUCKET in lane 0 — the cell `CR_BKT`, set from row 0's lane 0 and held constant down the trace — and proves
+        // lanes 1.. from its witness: all of a payment's tags share one bucket, one shard. A decoy's identity is its 7 derived
+        // lanes (217 bits), its lane 0 the bucket's. SOUND: no send is admitted on this carrier alone (see slot 0 above).
+        let first0 = is_first_row(x);
+        let second = is_row(x, 1);
         for c in 0..DIGEST_LANES {
             let ain = s * sk(c) + (one - s) * dk(c);
             let bin = s * leaf(c) + (one - s) * dm(c);
             rs.push(local[CR_P2 + c] - ain);
             rs.push(local[CR_P2 + DIGEST_LANES + c] - bin);
-            rs.push(tag(c) - local[CR_P2 + crate::pow_pq_air::PERM_OUT + c]);
+            // ⛔ SOUND-SPENDGATE-FREE-PERM: lane 1 is the compression's lanes 1 + 0 (`whir_rec_block::fold_tag_lanes`), so every output
+            // lane of the block is read by this weld
+            let out = if c == 1 {
+                tag(1) - local[CR_P2 + crate::pow_pq_air::PERM_OUT + 1] - local[CR_P2 + crate::pow_pq_air::PERM_OUT]
+            } else {
+                tag(c) - local[CR_P2 + crate::pow_pq_air::PERM_OUT + c]
+            };
+            rs.push(if c == 0 { (one - first0 - second) * (tag(0) - local[CR_BKT]) } else { (one - second) * out });
+        }
+        {
+            let last = is_last_row(x);
+            rs.push(first0 * (local[CR_BKT] - tag(0))); // the bucket is row 0's published lane 0
+            rs.push((one - last) * (at(CR_BKT, x) - local[CR_BKT])); // and the same cell on every row
         }
         // ⭐⭐⭐ THE TAG-SET CHAIN, one step per row: `COUT = Poseidon(CIN, TAG)`.
         // ⛔ WAS one weld per tag to a PUBLIC constant (`tag(c) - self.tags[j][c]`), which is why the
@@ -3610,6 +3699,18 @@ pub fn cover_or_spend_rows(
     tags: &[Digest],
     witnesses: &[TagWitness],
 ) -> Option<Vec<Vec<Fa4>>> {
+    cover_or_spend_rows_with(bound, tags, witnesses, &|slot| slot <= 1)
+}
+
+/// [`cover_or_spend_rows`] under a stated rule for which rows' lane 0 is NOT held to the payment's bucket (row 0's lane 0) —
+/// production's is rows 0 and 1 (the spend gate binds both); a pin's lying prover states a wider one, and the gate must refuse
+/// its carrier. Lanes 1.. are always the witness's.
+pub(crate) fn cover_or_spend_rows_with(
+    bound: Digest,
+    tags: &[Digest],
+    witnesses: &[TagWitness],
+    lane0_free: &dyn Fn(usize) -> bool,
+) -> Option<Vec<Vec<Fa4>>> {
     if tags.is_empty() || witnesses.len() != tags.len() || !tags.len().is_power_of_two() {
         // ⛔ FAIL-CLOSED ON A NON-POWER-OF-TWO WIDTH. The row index IS the slot and the boundary masks
         // are products over the point's low bits, so a trace whose height is not a power of two would
@@ -3642,7 +3743,11 @@ pub fn cover_or_spend_rows(
             }
         };
         let (a, b) = if s == 1 { (sk, leaf) } else { (dk, dm) };
-        if poseidon_pair_native(a, b) != *tag {
+        // ⭐ B4 layer 7 / V3 piece 1b: lanes 1.. are the compression's; lane 0 is the payment's bucket (row 0's) from row 2 on
+        // ⛔ SOUND-SPENDGATE-FREE-PERM: folded, never truncated (`whir_rec_block::fold_tag_lanes`, the weld below)
+        let out = crate::whir_rec_block::fold_tag_lanes(poseidon_pair_native(a, b));
+        // (row 1 is the spend gate's in every lane: never derived here)
+        if (slot != 1 && out[1..] != tag[1..]) || (!lane0_free(slot) && tag[0] != tags[0][0]) {
             return None; // the claimed tag is not what its witness derives — refuse rather than emit unsoundness
         }
         let next_acc = poseidon_pair_native(chain_acc, *tag);
@@ -3656,6 +3761,7 @@ pub fn cover_or_spend_rows(
             row[CR_CIN + c] = Fa4::from_u64(kred(chain_acc[c]));
             row[CR_COUT + c] = Fa4::from_u64(kred(next_acc[c]));
         }
+        row[CR_BKT] = Fa4::from_u64(kred(tags[0][0])); // ⭐ V3 piece 1b: the payment's bucket, on every row
         // The tag is ONE permutation over the SELECTED pair; the gate selects inline into these cells.
         crate::pow_pq_air::lay_perm_row_flat(&mut row, CR_P2, crate::pow_pq_air::pair_state(&a, &b));
         // The chain step, and both decoy derivations, laid on EVERY row — that is what keeps the trace
@@ -5193,6 +5299,10 @@ mod cover_tag_tests {
                 wit.push(TagWitness::Decoy);
             }
         }
+        // ⭐ V3 piece 1b: every row from 2 on publishes the payment's bucket (row 0's lane 0); lanes 1.. are the witness's
+        for j in 2..tags.len() {
+            tags[j][0] = tags[0][0];
+        }
         let rows = super::cover_or_spend_rows(bound, &tags, &wit).expect("the rows lay");
         assert_eq!(rows.len(), w, "one row per tag");
         let gamma = Ea4::from(Fa4::from_u64(0x9E37_79B9));
@@ -5301,6 +5411,105 @@ mod cover_tag_tests {
         assert!(!accepted, "⛔⛔⛔ a moved next-row value passed the chained door at the cover arm: the shift bind does not bind it");
     }
 
+    /// ⭐ B4 layer 7 (lane speed5-b4, 2026-11-23; the real-node rig refused every send: "could not prove the constant-width tag
+    /// set") + ⭐ SOLSTICE V3 piece 1b (§9.9 build step 2). Slot 0 is the spend's epoch tag in its note's BUCKET and slot 1 its
+    /// claim tag in the same bucket: the cover proves their lanes 1.. and leaves lane 0 to the spend gate. Every row from 2 on
+    /// publishes THE PAYMENT'S BUCKET (row 0's lane 0) and proves lanes 1.. from its witness. LYING PROVERS (well-formed
+    /// carriers, false in one place): (a) a decoy published in ANOTHER bucket (a payment spread over two shards) and (b) a decoy
+    /// whose lanes 1.. its witness does not derive — both refused. CALIBRATION: the honest list proves and verifies, and the
+    /// liar's trace lays.
+    #[test]
+    fn b4_l7_the_cover_proves_a_bucketed_slot_0_and_binds_every_other_lane() {
+        let bound = crate::poseidon2_compress::lanes_of(&[11u64, 12, 13, 14]);
+        let nf = crate::poseidon2_compress::lanes_of(&[501u64, 502, 503, 504]);
+        let seed = crate::poseidon2_compress::lanes_of(&[0x1abc_d123u64, 9, 9, 9]); // ⭐ U1g': the note's seed sets its key word
+        let e = 3u64;
+        let tau = crate::whir_rec_block::epoch_tag_keyed(&nf, e, &seed);
+        let (ta, tb) = crate::whir_rec_block::epoch_tag_last_pair(&nf, e);
+        let (ck, cl) = (crate::poseidon2_compress::lanes_of(&[61u64, 62, 63, 64]), crate::poseidon2_compress::lanes_of(&[71u64, 72, 73, 74]));
+        let claim = crate::whir_rec_block::keyed_tag(&poseidon_pair_native(ck, cl), &seed);
+        let tags = cover_tags_in_bucket(&[tau, claim], bound, 8);
+        let mut wit = vec![TagWitness::RealSpend { key: ta, leaf: tb }, TagWitness::RealSpend { key: ck, leaf: cl }];
+        wit.extend((2..8).map(|_| TagWitness::Decoy));
+        assert_ne!(tau, crate::whir_rec_block::epoch_tag(&nf, e), "CALIBRATION: the published tag differs from τ in lane 0");
+        assert!(tags[2..].iter().all(|t| t[0] == tau[0]), "CALIBRATION: the list's decoys sit in the payment's bucket");
+        let p = prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("⛔ the honest list (one bucket) must prove");
+        assert!(verify_spend_or_decoy_bytes(&p, &tags), "⛔ the honest cover must verify");
+        let liar_verifies = |lie: &[Digest]| -> bool {
+            let rows = super::cover_or_spend_rows_with(bound, lie, &wit, &|_| true).expect("CALIBRATION: the liar lays its trace");
+            let cols: Vec<Vec<Fa4>> = (0..CR_COLS).map(|c| rows.iter().map(|r| r[c]).collect()).collect();
+            let td = cover_tag_digest_ea(lie);
+            let bytes = crate::committed_air::prove_air_blinded_chained_bytes(cols, move |g: Ea4| CoverOrSpendGate { gamma: g, tag_digest: td }, &cover_tag_statement_bind(lie));
+            bytes.as_ref().is_some_and(|b| verify_spend_or_decoy_bytes(b, lie))
+        };
+        assert!(liar_verifies(&tags), "CALIBRATION: the liar's own path proves and verifies the honest list");
+        // (a) a decoy in another bucket
+        let mut lie = tags.clone();
+        lie[5][0] = (tau[0] + (1 << crate::whir_rec_block::BUCKET_SHIFT)) % 0x7f00_0001;
+        assert!(prove_spend_or_decoy_bytes(bound, &lie, &wit).is_none(), "⛔ the honest prover must refuse a decoy outside the bucket");
+        assert!(!liar_verifies(&lie), "⛔⛔⛔ a cover carrier with a decoy in another bucket verified: a payment spread over two shards");
+        // (b) a decoy's lanes 1.. not its witness's
+        let mut lie = tags.clone();
+        lie[3][2] = (lie[3][2] + 1) % 0x7f00_0001;
+        assert!(cover_or_spend_rows_with(bound, &lie, &wit, &|_| true).is_none(), "⛔ the prover laid a decoy its witness does not derive");
+        eprintln!("[b4-l7-cover] honest {} B verifies; a decoy in another bucket and an underived decoy lane: refused", p.len());
+    }
+
+    /// ⛔ THE COVER GATE TRACES WITH ITS OWN SHIFTED COLUMNS (2026-11-24): the tree's leaf program is the trace of this gate, so a
+    /// next-row read missing from `cover_shifted_cols` refuses every leaf. The gate's list is the helper's, and the program traces
+    /// at the laid shape of a production tag set.
+    #[test]
+    fn the_cover_gate_traces_with_its_one_shifted_column_list() {
+        let g = CoverOrSpendGate { gamma: crate::hiding_decider::Ea4::ZERO, tag_digest: [crate::hiding_decider::Ea4::ZERO; DIGEST_LANES] };
+        assert_eq!(crate::air_zerocheck::AirConstraint::shifted_cols(&g), Some(cover_shifted_cols()), "⛔ two lists of the cover gate's shifted columns");
+        let sh = cover_shifted_cols();
+        assert!(sh.windows(2).all(|w| w[1] == w[0] + 1), "⛔ the cover gate's next-row columns are not one run (the chained door's shape)");
+        let tags: Vec<Digest> = (0..crate::settlement_delta::COVER_TAGS_PER_TUPLE).map(|j| crate::poseidon2_compress::lanes_of(&[9_000 + j as u64, 1, 2, 3])).collect();
+        let cv = crate::gate_trace::cover_statement(&tags).expect("the cover door states a production tag set");
+        assert!(
+            crate::gate_trace::cover_or_spend_program(cv.laid_shape.1, cv.laid_shape.0 + 1).is_some(),
+            "⛔⛔⛔ the cover gate does not trace: no payment can be proven as a tree leaf"
+        );
+    }
+
+    /// ⭐ SOLSTICE V6c — the reach model's design input `cover_verify_ms`: the payee's node verifies a tap payment's cover
+    /// (spend-or-decoy) proof on its P8 path; one honest 1-real / 7-decoy proof at the production width, verified 9 times (the
+    /// median printed), and refused with one tag moved.
+    #[test]
+    fn v6c_the_cover_proof_verify_is_measured() {
+        let bound = crate::poseidon2_compress::lanes_of(&[7u64, 8, 9, 10]);
+        let w = 8usize;
+        let mut tags = Vec::with_capacity(w);
+        let mut wit = Vec::with_capacity(w);
+        for j in 0..w {
+            if j == 0 {
+                let sk = crate::poseidon2_compress::lanes_of(&[100, 2, 3, 4]);
+                let leaf = crate::poseidon2_compress::lanes_of(&[200, 5, 6, 7]);
+                tags.push(poseidon_pair_native(sk, leaf));
+                wit.push(TagWitness::RealSpend { key: sk, leaf });
+            } else {
+                tags.push(cover_tag_native(bound, j as u64));
+                wit.push(TagWitness::Decoy);
+            }
+        }
+        for j in 2..tags.len() {
+            tags[j][0] = tags[0][0];
+        }
+        let p = prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("the cover proves");
+        let mut ms: Vec<u128> = (0..9)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                assert!(verify_spend_or_decoy_bytes(&p, &tags), "⛔ an honest cover proof is refused");
+                t.elapsed().as_micros()
+            })
+            .collect();
+        ms.sort_unstable();
+        let mut lie = tags.clone();
+        lie[3][2] = (lie[3][2] + 1) % 0x7f00_0001;
+        assert!(!verify_spend_or_decoy_bytes(&p, &lie), "⛔⛔⛔ a cover proof verified with a tag moved");
+        eprintln!("[v6c-cover] cover_verify_us {} bytes {}", ms[4], p.len());
+    }
+
     #[test]
     fn spend_or_decoy_is_sound_and_hides_the_real_input_count() {
         let bound = crate::poseidon2_compress::lanes_of(&[7u64, 8, 9, 10]);
@@ -5322,6 +5531,10 @@ mod cover_tag_tests {
                     tags.push(cover_tag_native(bound, slots[j]));
                     wit.push(TagWitness::Decoy);
                 }
+            }
+            // ⭐ V3 piece 1b: every row from 2 on publishes the payment's bucket (row 0's lane 0)
+            for j in 2..tags.len() {
+                tags[j][0] = tags[0][0];
             }
             (tags, wit)
         };

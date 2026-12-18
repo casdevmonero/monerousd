@@ -32,7 +32,10 @@ use crate::verify_whir::{CarrierWhirConfig, CarrierWhirProof};
 /// `init_weight(b, coords)` returns the initial constraint's weight at the folding point (`coords` in sampling order).
 pub trait WhirSsa {
     #[allow(clippy::too_many_arguments)]
-    fn emit(&mut self, b: &mut Builder, ch: &mut Chal, cfg: &CarrierWhirConfig, proof: Option<&CarrierWhirProof>, root: [Addr; RATE], claim: Ext, init_weight: &mut dyn FnMut(&mut Builder, &[Ext]) -> Ext) -> Result<(), String>;
+    /// `root` is the first tree's root (already observed, from its cap); `root_caps` that tree's cap levels, native (level 0 the cap:
+    /// one digest at `cap_height` 0), for its queries' upper siblings; `cap_height` every tree's cap (`CarrierParams::cap_height`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit(&mut self, b: &mut Builder, ch: &mut Chal, cfg: &CarrierWhirConfig, proof: Option<&CarrierWhirProof>, root: [Addr; RATE], root_caps: &[Vec<[Fa4; RATE]>], cap_height: usize, claim: Ext, init_weight: &mut dyn FnMut(&mut Builder, &[Ext]) -> Ext) -> Result<(), String>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +60,8 @@ pub struct CarrierDoor {
 
 /// What the door's proof supplies, or zeros of its shapes.
 struct Data {
-    root: [Fa4; RATE],
+    /// ⭐ LEAF-CAP: the commitment's cap (2^c digests; one at cap height 0)
+    cap: Vec<[Fa4; RATE]>,
     ood: Vec<Ea4>,
     rounds: Vec<Vec<Ea4>>,
     opened: Vec<Ea4>,
@@ -72,7 +76,7 @@ fn parse(door: &CarrierDoor, n_ood: usize, bytes: Option<&[u8]>) -> Result<Data,
     let l = door.next_cols.len();
     let Some(bytes) = bytes else {
         return Ok(Data {
-            root: [Fa4::ZERO; RATE],
+            cap: vec![[Fa4::ZERO; RATE]; 1 << door.params.cap_height],
             ood: vec![Ea4::ZERO; n_ood],
             rounds: vec![vec![Ea4::ZERO; door.round_len]; n],
             opened: vec![Ea4::ZERO; w],
@@ -82,9 +86,11 @@ fn parse(door: &CarrierDoor, n_ood: usize, bytes: Option<&[u8]>) -> Result<Data,
             open: None,
         });
     };
-    let root_of = |c: &<usdm_decider::hiding_decider::Mmcs16 as p3_commit::Mmcs<Fa4>>::Commitment| -> Result<[Fa4; RATE], String> {
+    // ⭐ LEAF-CAP: exactly the door's 2^c digests (its params' cap height), never a cap of another height
+    let want = 1usize << door.params.cap_height;
+    let root_of = |c: &<usdm_decider::hiding_decider::Mmcs16 as p3_commit::Mmcs<Fa4>>::Commitment| -> Result<Vec<[Fa4; RATE]>, String> {
         let cap: &[[Fa4; RATE]] = c.as_ref();
-        (cap.len() == 1).then(|| cap[0]).ok_or_else(|| "a commitment cap of more than one root".to_string())
+        (cap.len() == want).then(|| cap.to_vec()).ok_or_else(|| format!("a commitment cap of {} digests where the door lays {want}", cap.len()))
     };
     let d = match door.kind {
         DoorKind::Committed => {
@@ -92,14 +98,14 @@ fn parse(door: &CarrierDoor, n_ood: usize, bytes: Option<&[u8]>) -> Result<Data,
             if b.shape != door.shape || !b.zc.shifted_opened.is_empty() || !b.open.hvzk_mask_commits.is_empty() {
                 return Err("the carrier is not this door's shape".into());
             }
-            Data { root: root_of(&b.commitment)?, ood: b.open.initial_ood_answers.clone(), rounds: b.zc.round_evals, opened: b.zc.opened, next: Vec::new(), bind_rounds: Vec::new(), bind_opened: Vec::new(), open: Some(b.open) }
+            Data { cap: root_of(&b.commitment)?, ood: b.open.initial_ood_answers.clone(), rounds: b.zc.round_evals, opened: b.zc.opened, next: Vec::new(), bind_rounds: Vec::new(), bind_opened: Vec::new(), open: Some(b.open) }
         }
         DoorKind::Chained => {
             let b: ChainedAirBundle = postcard::from_bytes(bytes).map_err(|e| format!("the carrier does not decode: {e}"))?;
             if b.shape != door.shape || !b.zc.shifted_opened.is_empty() || !b.open.hvzk_mask_commits.is_empty() {
                 return Err("the carrier is not this door's shape".into());
             }
-            Data { root: root_of(&b.commitment)?, ood: b.open.initial_ood_answers.clone(), rounds: b.zc.round_evals, opened: b.zc.opened, next: b.next, bind_rounds: b.bind_rounds, bind_opened: b.bind_opened, open: Some(b.open) }
+            Data { cap: root_of(&b.commitment)?, ood: b.open.initial_ood_answers.clone(), rounds: b.zc.round_evals, opened: b.zc.opened, next: b.next, bind_rounds: b.bind_rounds, bind_opened: b.bind_opened, open: Some(b.open) }
         }
     };
     if d.ood.len() != n_ood || d.rounds.len() != n || d.rounds.iter().any(|h| h.len() != door.round_len) || d.opened.len() != w || d.next.len() != l || d.bind_opened.len() != l || d.bind_rounds.iter().any(|h| h.len() != 3) || (door.kind == DoorKind::Chained && d.bind_rounds.len() != n) {
@@ -264,9 +270,8 @@ pub fn emit_carrier_door(b: &mut Builder, door: &CarrierDoor, bind: &[Addr], gat
     b.phase = format!("door {:?}: zerocheck", door.kind);
     let mut ch = Chal::new();
     ch.observe_all(b, bind);
-    let root_v = b.load(&data.root);
-    let root: [Addr; RATE] = root_v[..].try_into().map_err(|_| "eight root words")?;
-    ch.observe_all(b, &root);
+    // ⭐ LEAF-CAP: the cap observed digest by digest and hashed to the root here (one digest at cap height 0: today's load)
+    let (root, root_caps) = crate::verify_whir_ssa::observe_cap(b, &mut ch, &data.cap);
     let mut oods: Vec<(Ext, Ext)> = Vec::new();
     for e in &data.ood {
         let y = ch.sample_ext(b);
@@ -384,7 +389,7 @@ pub fn emit_carrier_door(b: &mut Builder, door: &CarrierDoor, bind: &[Addr], gat
         b.mul_add(anc, osum, wsum)
     };
     b.phase = format!("door {:?}: whir", door.kind);
-    whir.emit(b, &mut ch, &cfg, data.open.as_ref(), root, claimed, &mut init)?;
+    whir.emit(b, &mut ch, &cfg, data.open.as_ref(), root, &root_caps, door.params.cap_height, claimed, &mut init)?;
     Ok(DoorOut { r, gamma })
 }
 
@@ -445,7 +450,7 @@ mod tests {
         let vb = build(&t, None).expect("the statement-only program builds");
         let (rows, prog) = crate::ssa::lay(&b).expect("lays");
         let (_, vprog) = crate::ssa::lay(&vb).expect("lays");
-        assert_eq!(prog.fixed, vprog.fixed, "⛔ the program depends on the proof's values");
+        assert_eq!(prog.table, vprog.table, "⛔ the program depends on the proof's values");
         let ops = b.ops.len();
         let alu = b.ops.iter().filter(|o| matches!(o, crate::ssa::Op::Alu(_))).count();
         let perms = b.ops.iter().filter(|o| matches!(o, crate::ssa::Op::Perm { .. } | crate::ssa::Op::Comp { .. })).count();

@@ -19,6 +19,15 @@ pub fn keypair() -> (Vec<u8>, Vec<u8>) {
     (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
 }
 
+/// A fresh recipient for one cover. Borrow both native outputs only during
+/// encoding. No key or ciphertext is cached, and the throwaway secret key
+/// never needs a second copy on the heap.
+pub(crate) fn with_throwaway_encapsulation<T>(encode: impl FnOnce(&[u8], &[u8]) -> T) -> T {
+    let (pk, _sk) = mlkem768::keypair();
+    let (ss, ct) = mlkem768::encapsulate(&pk);
+    encode(ss.as_bytes(), ct.as_bytes())
+}
+
 /// The fixed ML-KEM-768 ciphertext length in bytes — used to frame a per-hop KEM ciphertext inside a
 /// Sphinx mix layer ([`crate::mix`]).
 pub fn ciphertext_len() -> usize {

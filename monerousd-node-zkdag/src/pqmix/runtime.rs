@@ -133,7 +133,7 @@ pub const LEARNED_OUTSIDE: NodeId = *b"relay faces learned outside mix!";
 static RUNNING: std::sync::OnceLock<Weak<Shared>> = std::sync::OnceLock::new();
 
 /// The running mix, if this process started one.
-pub(crate) fn running() -> Option<Arc<Shared>> {
+pub fn running() -> Option<Arc<Shared>> {
     RUNNING.get().and_then(Weak::upgrade)
 }
 
@@ -187,6 +187,8 @@ struct Keys {
 enum Action {
     Send(NodeId, Vec<u8>),
     Deliver(Vec<u8>),
+    /// LF-6: a reply on a SURB this node built (its id and the still-sealed body).
+    SurbBack([u8; 32], Vec<u8>),
 }
 
 struct Delayed {
@@ -263,6 +265,141 @@ struct Assembling {
     last_ms: u64,
 }
 
+// ⭐⭐ LF-6 — HIDDEN SERVICE ADDRESSES (lane o1, 2026-12-02; docs/MONEROUSD-NATIVE-NETWORK-SPEC-20261107.md §3, open as O3 since 11-15;
+// docs/LOCK-FINAL-DEEP-AUDIT-20261202.md LF-6). User 2026-12-02: "our chain should preform just as well if not better on our own mixnet
+// because we dont have the limitations of tor." A node is reached BY NAME on this network with no IP findable: its hidden address A is a
+// hash of an ML-DSA service key it keeps (`mix-service.key`), never its relay face or hop id. A keeps a stock of single-use reply blocks
+// (`packet::build_surb`) at SERVICE_INTROS intro relays, registered over mixed routes and authenticated by A's signature, so an intro
+// learns A and never A's first hop; a first hop learns an IP and never A. An asker mixes its request, sealed to A's KEM key with its OWN
+// SURB for the answer, to one of A's intros; the intro attaches it to one of A's SURBs; A answers from the serve slot the Tor lane answers
+// from (`bulk_answer`) through the asker's SURB. Nobody on either path holds both ends.
+// SCALE (each a constant): a SURB is `packet::SURB_LEN` (≈ 3.5 KB); a service keeps SURB_STOCK at each of SERVICE_INTROS intros
+// (≈ 28 KB held at the intros) and re-registers once an epoch; an intro holds at most INTRO_SERVICES_MAX services × (2 × SURB_STOCK
+// SURBs + INTRO_PARKED_MAX parked asks); this node keeps at most SURBS_OUT_MAX SURB key sets. One ask costs three mixed packets (to the
+// intro, to the service, back) and one refill packet.
+// AI RESISTANT: (a) every SURB, seal and registration is checked by a MAC or an ML-DSA signature (a forged one is refused, a reused SURB
+// is refused at its first hop's replay set); (b) every store above is bounded and a flood costs the flooder its packets.
+// NEW DOOR (§9.6): (1) the link puzzle and record work admit every hop; (2) a registration's ML-DSA signature, a SURB's MAC, a seal's
+// MAC; (3) no value moves here; (4) a reused SURB is refused by the hops' replay sets and this node forgets a SURB id once used; (5) the
+// bounds above; (6) parity with the Tor lane's aimed ask: the same serve slot answers, nothing is skipped; (7) the scale line above;
+// (8) a lying intro can only drop asks (the asker re-asks through the other intro), never read or forge one.
+const K_INTRO_KEY: u8 = 5;
+const K_INTRO_SURB: u8 = 6;
+const K_TO_SERVICE: u8 = 7;
+const K_SERVICE_ASK: u8 = 8;
+const K_SERVICE_PAGE: u8 = 9;
+/// Intro relays a service keeps. Two: an asker whose intro is gone has the other at once, and the service re-picks a gone one within
+/// a tick (5 s); a third would add half again to every service's upkeep for a failure the re-pick already covers.
+pub const SERVICE_INTROS: usize = 2;
+/// SURBs a service keeps at each intro. Each ask served refills one at once.
+const SURB_STOCK: usize = 4;
+const INTRO_SERVICES_MAX: usize = 256;
+const INTRO_PARKED_MAX: usize = 8;
+const SURBS_OUT_MAX: usize = 1024;
+const READY_MAX: usize = 256;
+/// A SURB is sent to a newly registered intro only this long after its key, so the key is held there first.
+const INTRO_SURB_AFTER_MS: u64 = 4_000;
+/// How long an asker keeps the keys of the SURB its answer comes back on.
+const SERVICE_ANSWER_LIFE_MS: u64 = 120_000;
+/// The most request bytes one service ask carries: one packet holds the service address, the seal, the asker's SURB and the request.
+pub const SERVICE_REQ_MAX: usize = INNER - INNER_HDR - 32 - packet::SEAL_OVERHEAD - packet::SURB_LEN;
+/// The most answer bytes one SURB carries back.
+pub const SERVICE_PAGE_MAX: usize = INNER - INNER_HDR;
+
+/// The hidden address of a service key.
+#[must_use]
+pub fn service_addr(dsa_pk: &[u8]) -> [u8; 32] {
+    blake3::derive_key("monerousd mix v1 service address", dsa_pk)
+}
+
+/// What a service signs to register at one intro for one epoch: the intro it names, its address, the epoch, and the hash of the
+/// session key its SURBs are MACed under.
+fn intro_statement(intro: &NodeId, addr: &[u8; 32], epoch: u64, session: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(160);
+    m.extend_from_slice(b"monerousd mix v1 intro registration");
+    m.extend_from_slice(intro);
+    m.extend_from_slice(addr);
+    m.extend_from_slice(&epoch.to_le_bytes());
+    m.extend_from_slice(blake3::hash(session).as_bytes());
+    m
+}
+
+fn surb_mac(session: &[u8; 32], addr: &[u8; 32], surb: &[u8]) -> blake3::Hash {
+    let mut h = blake3::Hasher::new_keyed(session);
+    h.update(b"surb");
+    h.update(addr);
+    h.update(surb);
+    h.finalize()
+}
+
+/// LF-6: this node's own hidden service.
+struct ServiceSelf {
+    addr: [u8; 32],
+    dsa_pk: Vec<u8>,
+    dsa_sk: Zeroizing<Vec<u8>>,
+    kem_pk: Vec<u8>,
+    kem_sk: KemSecret,
+    intros: Vec<IntroOut>,
+    /// Moves whenever what an asker needs (the KEM key, the intro list) changes, so the node re-announces it.
+    generation: u64,
+}
+
+struct IntroOut {
+    id: NodeId,
+    session: [u8; 32],
+    epoch: u64,
+    registered_ms: u64,
+    /// SURBs this node believes the intro holds for it.
+    out: usize,
+}
+
+/// LF-6 at an intro: one service it holds SURBs for.
+struct IntroHeld {
+    session: [u8; 32],
+    epoch: u64,
+    surbs: VecDeque<packet::Surb>,
+    parked: VecDeque<Vec<u8>>,
+    last_ms: u64,
+}
+
+enum SurbPurpose {
+    /// A SURB this service gave the intro `NodeId` under its registration `session`: an ask comes back on it. (The session keeps a
+    /// past epoch's leftover SURBs from counting against a new registration's stock at the same intro.)
+    Intro(NodeId, [u8; 32]),
+    /// A SURB an ask of this node carried: its answer comes back on it.
+    Answer,
+}
+
+struct SurbOut {
+    keys: packet::SurbKeys,
+    purpose: SurbPurpose,
+    made_ms: u64,
+}
+
+/// The service identity on disk: `pk_len (2) ‖ pk ‖ sk`. Kept across restarts so the address an asker holds stays valid.
+/// cons: none — one key file written once at first start, 2 + 1,952 + 4,032 = 5,986 bytes, f(fixed constants): never rewritten, never grows.
+fn load_or_mint_service_key(dir: &std::path::Path) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+    let path = dir.join("mix-service.key");
+    // O1-INFINITY-REVIEWED: one ML-DSA-65 key file of a fixed 5,986 bytes (a key, never chain state or authority); no term in height or count.
+    if let Ok(b) = std::fs::read(&path) {
+        if b.len() > 2 {
+            let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+            if b.len() > 2 + n {
+                return (b[2..2 + n].to_vec(), Zeroizing::new(b[2 + n..].to_vec()));
+            }
+        }
+        // DIGITAL-CASH-PRIVACY-REVIEWED: a fixed phrase; no key, address or path.
+        eprintln!("[mix-service] the service key file did not parse: a new service identity is minted");
+    }
+    let (pk, sk) = crate::pqauth::ml_dsa_keypair();
+    let mut out = Vec::with_capacity(2 + pk.len() + sk.len());
+    out.extend_from_slice(&(pk.len() as u16).to_le_bytes());
+    out.extend_from_slice(&pk);
+    out.extend_from_slice(&sk);
+    record::save_secret(&path, &out, "the service identity");
+    (pk, Zeroizing::new(sk))
+}
+
 /// Fixed-size counters, written to one status file. They name no peer, address, note, amount, key or owner.
 #[derive(Default)]
 pub struct Counters {
@@ -298,6 +435,15 @@ pub struct Counters {
     pub hops_registered: AtomicU64,
     pub hops_refused: AtomicU64,
     pub hop_forwarded: AtomicU64,
+    /// LF-6: asks this node sent to a service; asks it served as a service; answers that came back; asks it forwarded or parked
+    /// as an intro; registrations and SURBs it refused as an intro; SURB replies it could not open.
+    pub service_asks_sent: AtomicU64,
+    pub service_asks_served: AtomicU64,
+    pub service_answers_back: AtomicU64,
+    pub intro_forwarded: AtomicU64,
+    pub intro_parked: AtomicU64,
+    pub intro_refused: AtomicU64,
+    pub surb_refused: AtomicU64,
 }
 
 pub struct Config {
@@ -330,7 +476,7 @@ pub struct Shared {
     seeds_dialing: Mutex<HashSet<CarrierAddr>>,
     seeds_linked: Mutex<HashMap<CarrierAddr, NodeId>>,
     pub cells_in: Mutex<VecDeque<Vec<u8>>>,
-    pub(crate) inbox: Arc<BulkInbox>,
+    pub inbox: Arc<BulkInbox>,
     asks: Mutex<HashMap<[u8; 16], Ask>>,
     pseudonyms: Mutex<HashMap<[u8; 16], (NodeId, u64)>>,
     assembling: Mutex<HashMap<[u8; 16], Assembling>>,
@@ -355,6 +501,12 @@ pub struct Shared {
     handshakes_pending: AtomicUsize,
     handle: tokio::runtime::Handle,
     active_pps: f64,
+    /// LF-6: this node's hidden service; the services it is an intro for; the SURBs it has out; packets already built (a SURB's
+    /// reply), sent in the pump's next real slot like any message.
+    svc: Mutex<ServiceSelf>,
+    intro_held: Mutex<HashMap<[u8; 32], IntroHeld>>,
+    surbs_out: Mutex<HashMap<[u8; 32], SurbOut>>,
+    out_ready: Mutex<VecDeque<(NodeId, Vec<u8>)>>,
 }
 
 fn frame_inner(kind: u8, data: &[u8]) -> Vec<u8> {
@@ -453,6 +605,7 @@ impl Shared {
             seq: now_ms() / 1000,
             pow_nonce: self.id.pow_nonce,
             epoch_nonce,
+            prove: crate::node_runtime::offered_prove_threads(),
         };
         record::encode_signed(&r, &self.id.dsa_sk).map(|raw| {
             lock(&self.view).admit(r, raw.clone(), now_ms(), now_ms(), self.id.id);
@@ -679,6 +832,13 @@ impl Shared {
     /// One slot of the pump: the next real message, else cover. A real message is never sent ahead of its slot and no slot
     /// goes empty, so the sending rate says nothing about the load.
     fn emit_one(&self, turn: bool, mean_delay: f64) {
+        // LF-6: a packet already built (a reply on someone's SURB) takes this slot like any real message, so the rate says nothing.
+        let ready = lock(&self.out_ready).pop_front();
+        if let Some((first, pkt)) = ready {
+            self.counters.sent_real.fetch_add(1, Ordering::Relaxed);
+            self.send_packet(first, pkt);
+            return;
+        }
         let now = now_ms();
         let epoch = epoch_now(now);
         let next = self.take_next(turn);
@@ -975,6 +1135,7 @@ impl Shared {
                 seq: now_ms() / 1000,
                 pow_nonce: h.ident.pow_nonce,
                 epoch_nonce: h.rent.1,
+                prove: 0, // a relay hop proves nothing here
             };
             let Some(raw) = record::encode_signed(&r, &h.ident.dsa_sk) else { return };
             let Some(proof) = crate::pqauth::ml_dsa_sign(&hop_statement(&binding, &h.ident.id, epoch), &h.ident.dsa_sk) else { return };
@@ -1036,6 +1197,13 @@ impl Shared {
                 None
             }
         }
+    }
+
+    /// ⭐⭐ FIN-ASK-INBOX — an inbound link that reached this node over its onion mix port (`carrier::ONION_MIX_PORT`), answered as a
+    /// relay face answers one (`respond_link`: the same handshake, puzzle and caps).
+    pub fn accept_link(self: &Arc<Self>, stream: BoxStream) {
+        let me = self.clone();
+        self.handle.spawn(async move { me.respond_link(stream).await });
     }
 
     async fn respond_link(self: Arc<Self>, mut stream: BoxStream) {
@@ -1279,6 +1447,11 @@ impl Shared {
                 self.schedule(delay_ms, Action::Deliver(inner));
                 true
             }
+            Ok(Peeled::Surb { id, delay_ms, body }) => {
+                self.counters.delivered.fetch_add(1, Ordering::Relaxed);
+                self.schedule(delay_ms, Action::SurbBack(id, body));
+                true
+            }
             Err(e) => {
                 let c = match e {
                     Refused::BadMac => &self.counters.bad_mac,
@@ -1316,6 +1489,7 @@ impl Shared {
             match item.action {
                 Action::Send(next, p) => self.send_packet(next, p),
                 Action::Deliver(inner) => self.handle_inner(&inner),
+                Action::SurbBack(id, body) => self.surb_back(&id, &body),
             }
         }
     }
@@ -1337,6 +1511,11 @@ impl Shared {
                 self.take_cell(data[1..].to_vec());
             }
             K_ASK if data.len() > ASK_HDR => self.handle_ask_frag(data),
+            // LF-6 at an intro: a service's registration, a SURB for its stock, an ask for it. (A service's ask and an answer come
+            // back only on this node's own SURBs, `surb_back`: delivered any other way they are dropped here.)
+            K_INTRO_KEY => self.intro_take_key(data),
+            K_INTRO_SURB => self.intro_take_surb(data),
+            K_TO_SERVICE => self.intro_forward(data),
             K_REPLY if data.len() > 16 => {
                 let mut rid = [0u8; 16];
                 rid.copy_from_slice(&data[..16]);
@@ -1497,10 +1676,15 @@ impl Shared {
         let mut rng = lock(&self.rng);
         let host = match host {
             Some(h) => h,
-            None => match lock(&self.view).random_other(epoch, &mut rng) {
-                Some(h) => h,
-                None => return false,
-            },
+            None => {
+                let view = lock(&self.view);
+                // ⭐⭐ LEAF-TO-PROVER (design §9.24): a push carrying its payer's leaf goes to a prover drawn by its offered threads
+                let prover = if req.first() == Some(&crate::arti_transport::BULK_REQ_KIND_TX_PUSH_LEAF) { view.weighted_prover(epoch, &mut rng) } else { None };
+                match prover.or_else(|| view.random_other(epoch, &mut rng)) {
+                    Some(h) => h,
+                    None => return false,
+                }
+            }
         };
         // The neighbour that takes the reply. Not the host while another is linked: the host would know its asker.
         // Only a neighbour the view can route to: a peer that dialled in is linked under a throwaway id with no record, so a reply
@@ -1722,7 +1906,7 @@ impl Shared {
         let mut out: Vec<String> = Vec::with_capacity(max);
         own.chain(held.into_iter().map(|(_, c)| c)).filter_map(|c| match c {
             CarrierAddr::Relay(a) => Some(format!("relay:{a}")),
-            CarrierAddr::Unix(_) | CarrierAddr::Via(_) => None,
+            CarrierAddr::Unix(_) | CarrierAddr::Via(_) | CarrierAddr::Onion(_) => None, // a first contact ships a relay address only
         })
         .for_each(|line| {
             if out.len() < max && !out.contains(&line) {
@@ -1852,6 +2036,404 @@ impl Shared {
     }
 }
 
+// ⭐⭐ LF-6 — the hidden service, its intros and its asks (see the block comment at `K_INTRO_KEY`).
+impl Shared {
+    /// A packet already built goes out in the pump's next real slot. Bounded: past READY_MAX the oldest is dropped and counted.
+    fn push_ready(&self, first: NodeId, pkt: Vec<u8>) {
+        let mut q = lock(&self.out_ready);
+        if q.len() >= READY_MAX {
+            q.pop_front();
+            self.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+        }
+        q.push_back((first, pkt));
+    }
+
+    /// Every id this node answers to: its long-term id, and its hop id while it is a hop.
+    fn my_ids(&self) -> (NodeId, Option<NodeId>) {
+        (self.id.id, lock(&self.hop).as_ref().map(|h| h.ident.id))
+    }
+
+    fn store_surb_out(&self, id: [u8; 32], keys: packet::SurbKeys, purpose: SurbPurpose, now: u64) {
+        let mut s = lock(&self.surbs_out);
+        if s.len() >= SURBS_OUT_MAX {
+            if let Some(oldest) = s.iter().min_by_key(|(_, o)| o.made_ms).map(|(k, _)| *k) {
+                s.remove(&oldest);
+            }
+        }
+        s.insert(id, SurbOut { keys, purpose, made_ms: now });
+    }
+
+    /// A SURB whose route ends at this node (its own routable id: its relay face or its hop), its keys kept under `purpose`.
+    /// `None` while this node has no way back to it yet.
+    fn mint_surb_for_self(&self, purpose: SurbPurpose) -> Option<packet::Surb> {
+        let me = self.loop_dest()?;
+        let now = now_ms();
+        let mean = mean_delay_ms(self.rate());
+        let mut rng = lock(&self.rng);
+        let route = lock(&self.view).route(&me, now, mean, &mut rng)?;
+        let id = rng.bytes32();
+        let (surb, keys) = packet::build_surb(&route, &id, &mut rng)?;
+        drop(rng);
+        self.store_surb_out(id, keys, purpose, now);
+        Some(surb)
+    }
+
+    /// `n` fresh SURBs for this service's stock at `intro`, each MACed under that intro's session.
+    fn refill_intro(&self, intro: NodeId, n: usize) {
+        let (addr, session) = {
+            let s = lock(&self.svc);
+            match s.intros.iter().find(|i| i.id == intro) {
+                Some(i) => (s.addr, i.session),
+                None => return,
+            }
+        };
+        let mut sent = 0usize;
+        for _ in 0..n {
+            let Some(surb) = self.mint_surb_for_self(SurbPurpose::Intro(intro, session)) else { break };
+            let bytes = surb.to_bytes();
+            let mac = surb_mac(&session, &addr, &bytes);
+            let mut data = Vec::with_capacity(64 + bytes.len());
+            data.extend_from_slice(&addr);
+            data.extend_from_slice(mac.as_bytes());
+            data.extend_from_slice(&bytes);
+            lock(&self.out_bulk).push_back((intro, frame_inner(K_INTRO_SURB, &data)));
+            sent += 1;
+        }
+        if let Some(i) = lock(&self.svc).intros.iter_mut().find(|i| i.id == intro) {
+            i.out += sent;
+        }
+    }
+
+    /// Once a tick: drop intros that left the view or the epoch, pick new ones to SERVICE_INTROS (never this node, its hop id or
+    /// its gateway, which sees its IP), register each with a signed key, and keep each stock at SURB_STOCK.
+    fn tick_service(&self) {
+        let now = now_ms();
+        let epoch = epoch_now(now);
+        if self.loop_dest().is_none() {
+            return; // no way back to this node yet: no SURB can end here
+        }
+        // SURB keys past their life: an answer's after SERVICE_ANSWER_LIFE_MS; a stock SURB after two epochs (its hops' keys are gone)
+        let expired: Vec<(NodeId, [u8; 32])> = {
+            let mut s = lock(&self.surbs_out);
+            let mut gone = Vec::new();
+            s.retain(|_, o| {
+                let life = match o.purpose {
+                    SurbPurpose::Answer => SERVICE_ANSWER_LIFE_MS,
+                    SurbPurpose::Intro(..) => 2 * record::EPOCH_SECS * 1000,
+                };
+                let keep = now.saturating_sub(o.made_ms) < life;
+                if let (false, SurbPurpose::Intro(i, session)) = (keep, &o.purpose) {
+                    gone.push((*i, *session));
+                }
+                keep
+            });
+            gone
+        };
+        let gateway = lock(&self.hop).as_ref().map(|h| h.gateway);
+        let (own, own_hop) = self.my_ids();
+        // lock order: the service's lock is never held while the view's is taken, nor the other way round
+        let current: Vec<NodeId> = lock(&self.svc).intros.iter().map(|i| i.id).collect();
+        let (candidates, live): (Vec<NodeId>, HashSet<NodeId>) = {
+            let v = lock(&self.view);
+            let c: Vec<NodeId> = v.fanout(epoch, SERVICE_INTROS + 2).into_iter().filter(|i| *i != own && Some(*i) != own_hop && Some(*i) != gateway).collect();
+            let l = current.into_iter().filter(|i| v.get(i).is_some()).collect();
+            (c, l)
+        };
+        let mut register: Vec<(NodeId, [u8; 32])> = Vec::new();
+        let mut refill: Vec<(NodeId, usize)> = Vec::new();
+        {
+            let fresh_session = {
+                let mut rng = lock(&self.rng);
+                (0..SERVICE_INTROS).map(|_| rng.bytes32()).collect::<Vec<_>>()
+            };
+            let mut s = lock(&self.svc);
+            for (i, session) in &expired {
+                if let Some(x) = s.intros.iter_mut().find(|x| x.id == *i && x.session == *session) {
+                    x.out = x.out.saturating_sub(1);
+                }
+            }
+            let before: Vec<NodeId> = s.intros.iter().map(|i| i.id).collect();
+            s.intros.retain(|i| i.epoch == epoch && live.contains(&i.id) && Some(i.id) != gateway);
+            for (k, c) in candidates.iter().enumerate() {
+                if s.intros.len() >= SERVICE_INTROS {
+                    break;
+                }
+                if s.intros.iter().any(|i| i.id == *c) {
+                    continue;
+                }
+                let session = fresh_session[k % fresh_session.len()];
+                s.intros.push(IntroOut { id: *c, session, epoch, registered_ms: now, out: 0 });
+                register.push((*c, session));
+            }
+            let after: Vec<NodeId> = s.intros.iter().map(|i| i.id).collect();
+            if before != after {
+                s.generation += 1;
+            }
+            for i in &s.intros {
+                if now.saturating_sub(i.registered_ms) >= INTRO_SURB_AFTER_MS && i.out < SURB_STOCK {
+                    refill.push((i.id, SURB_STOCK - i.out));
+                }
+            }
+        }
+        for (intro, session) in register {
+            let (addr, pk, sig) = {
+                let s = lock(&self.svc);
+                let sig = crate::pqauth::ml_dsa_sign(&intro_statement(&intro, &s.addr, epoch, &session), &s.dsa_sk);
+                (s.addr, s.dsa_pk.clone(), sig)
+            };
+            let Some(sig) = sig else { continue };
+            let mut data = Vec::with_capacity(106 + pk.len() + sig.len());
+            data.extend_from_slice(&addr);
+            data.extend_from_slice(&epoch.to_le_bytes());
+            data.extend_from_slice(&session);
+            data.extend_from_slice(&intro);
+            data.extend_from_slice(&(pk.len() as u16).to_le_bytes());
+            data.extend_from_slice(&pk);
+            data.extend_from_slice(&sig);
+            lock(&self.out_bulk).push_back((intro, frame_inner(K_INTRO_KEY, &data)));
+        }
+        for (intro, n) in refill {
+            self.refill_intro(intro, n);
+        }
+    }
+
+    /// At an intro: a service's registration for this epoch. Refused (and counted) unless it names one of this node's own ids,
+    /// its address is the hash of the key it carries, its epoch is this one or a neighbour, and its signature verifies.
+    fn intro_take_key(&self, data: &[u8]) {
+        let refuse = || {
+            self.counters.intro_refused.fetch_add(1, Ordering::Relaxed);
+        };
+        if data.len() < 106 {
+            return refuse();
+        }
+        let take32 = |at: usize| -> [u8; 32] {
+            let mut x = [0u8; 32];
+            x.copy_from_slice(&data[at..at + 32]);
+            x
+        };
+        let addr = take32(0);
+        let epoch = u64::from_le_bytes([data[32], data[33], data[34], data[35], data[36], data[37], data[38], data[39]]);
+        let session = take32(40);
+        let intro = take32(72);
+        let n = u16::from_le_bytes([data[104], data[105]]) as usize;
+        if data.len() <= 106 + n {
+            return refuse();
+        }
+        let (pk, sig) = (&data[106..106 + n], &data[106 + n..]);
+        let (own, own_hop) = self.my_ids();
+        let now_epoch = epoch_now(now_ms());
+        if (intro != own && Some(intro) != own_hop)
+            || service_addr(pk) != addr
+            || epoch + 1 < now_epoch
+            || epoch > now_epoch + 1
+            || !crate::pqauth::ml_dsa_verify(&intro_statement(&intro, &addr, epoch, &session), pk, sig)
+        {
+            return refuse();
+        }
+        let mut held = lock(&self.intro_held);
+        if !held.contains_key(&addr) && held.len() >= INTRO_SERVICES_MAX {
+            if let Some(oldest) = held.iter().min_by_key(|(_, h)| h.last_ms).map(|(k, _)| *k) {
+                held.remove(&oldest);
+            }
+        }
+        let now = now_ms();
+        let e = held.entry(addr).or_insert_with(|| IntroHeld { session, epoch, surbs: VecDeque::new(), parked: VecDeque::new(), last_ms: now });
+        if e.session != session {
+            // a new session (a new epoch, or the service restarted): its old SURBs are dead; asks parked for it stay
+            e.session = session;
+            e.epoch = epoch;
+            e.surbs.clear();
+        }
+        e.last_ms = now;
+    }
+
+    /// At an intro: one SURB for a registered service's stock, MACed under its session. Parked asks for it leave at once.
+    fn intro_take_surb(&self, data: &[u8]) {
+        if data.len() != 64 + packet::SURB_LEN {
+            self.counters.intro_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut addr = [0u8; 32];
+        addr.copy_from_slice(&data[..32]);
+        let (mac, surb_bytes) = (&data[32..64], &data[64..]);
+        let mut held = lock(&self.intro_held);
+        let Some(h) = held.get_mut(&addr) else {
+            self.counters.intro_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        // `blake3::Hash` compares in constant time
+        let Ok(mac) = <[u8; 32]>::try_from(mac) else { return };
+        if surb_mac(&h.session, &addr, surb_bytes) != mac {
+            self.counters.intro_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(surb) = packet::Surb::from_bytes(surb_bytes) else { return };
+        if h.surbs.len() >= 2 * SURB_STOCK {
+            h.surbs.pop_front();
+        }
+        h.surbs.push_back(surb);
+        h.last_ms = now_ms();
+        while !h.surbs.is_empty() {
+            let Some(sealed) = h.parked.pop_front() else { break };
+            self.intro_deliver(h, &sealed);
+        }
+    }
+
+    /// At an intro: an ask for a service it holds, attached to one of the service's SURBs; parked (bounded) while the stock is dry.
+    fn intro_forward(&self, data: &[u8]) {
+        if data.len() <= 32 {
+            return;
+        }
+        let mut addr = [0u8; 32];
+        addr.copy_from_slice(&data[..32]);
+        let sealed = &data[32..];
+        let mut held = lock(&self.intro_held);
+        let Some(h) = held.get_mut(&addr) else {
+            self.counters.intro_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if !self.intro_deliver(h, sealed) {
+            if h.parked.len() >= INTRO_PARKED_MAX {
+                h.parked.pop_front();
+                self.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+            }
+            h.parked.push_back(sealed.to_vec());
+            self.counters.intro_parked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn intro_deliver(&self, h: &mut IntroHeld, sealed: &[u8]) -> bool {
+        let Some(surb) = h.surbs.pop_front() else { return false };
+        let inner = frame_inner(K_SERVICE_ASK, sealed);
+        let pkt = {
+            let mut rng = lock(&self.rng);
+            packet::surb_use(&surb, &inner, &mut rng)
+        };
+        if let Some(p) = pkt {
+            self.push_ready(surb.first, p);
+            self.counters.intro_forwarded.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// A reply on one of this node's own SURBs: an ask for its service (an intro's SURB) or an answer to its own ask. The SURB id
+    /// is forgotten here, so a second packet on it is refused.
+    fn surb_back(&self, id: &[u8; 32], body: &[u8]) {
+        let Some(out) = lock(&self.surbs_out).remove(id) else {
+            self.counters.surb_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(inner) = packet::surb_open(&out.keys, body) else {
+            self.counters.surb_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        match (read_inner(&inner), &out.purpose) {
+            (Some((K_SERVICE_ASK, sealed)), SurbPurpose::Intro(intro, session)) => self.service_take_ask(*intro, session, sealed),
+            (Some((K_SERVICE_PAGE, page)), SurbPurpose::Answer) => {
+                self.counters.service_answers_back.fetch_add(1, Ordering::Relaxed);
+                if !page.is_empty() {
+                    let _ = self.inbox.deposit(page.to_vec(), None);
+                }
+            }
+            _ => {
+                self.counters.surb_refused.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The service's side: one stock SURB at `intro` was spent (refilled at once), the ask is unsealed and answered from the
+    /// serve slot the Tor lane answers from, back through the asker's own SURB.
+    fn service_take_ask(&self, intro: NodeId, session: &[u8; 32], sealed: &[u8]) {
+        let current = {
+            let mut s = lock(&self.svc);
+            match s.intros.iter_mut().find(|i| i.id == intro && i.session == *session) {
+                Some(i) => {
+                    i.out = i.out.saturating_sub(1);
+                    true
+                }
+                None => false,
+            }
+        };
+        if current {
+            self.refill_intro(intro, 1);
+        }
+        let plain = packet::unseal(&lock(&self.svc).kem_sk, sealed);
+        let Some(plain) = plain else {
+            self.counters.surb_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if plain.len() <= packet::SURB_LEN {
+            return;
+        }
+        let Some(answer) = packet::Surb::from_bytes(&plain[..packet::SURB_LEN]) else { return };
+        let req = plain[packet::SURB_LEN..].to_vec();
+        let Ok(permit) = self.serves.clone().try_acquire_owned() else {
+            self.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let me = self.arc();
+        self.handle.spawn(async move {
+            let _permit = permit;
+            let page = crate::arti_transport::bulk_answer(&req, &me.serve).await;
+            me.counters.service_asks_served.fetch_add(1, Ordering::Relaxed);
+            // a page one SURB cannot carry goes back EMPTY (counted), so the asker hears at once and asks another way: never a cut page
+            let page = if page.len() > SERVICE_PAGE_MAX {
+                me.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            } else {
+                page
+            };
+            let inner = frame_inner(K_SERVICE_PAGE, &page);
+            let pkt = {
+                let mut rng = lock(&me.rng);
+                packet::surb_use(&answer, &inner, &mut rng)
+            };
+            if let Some(p) = pkt {
+                me.push_ready(answer.first, p);
+            }
+        });
+    }
+
+    /// ⭐⭐ LF-6 — ASK A HIDDEN SERVICE BY ITS ADDRESS: `req` (at most SERVICE_REQ_MAX bytes) sealed to the service's KEM key with this
+    /// node's own SURB for the answer, mixed to one of its intros. The answer page lands in this layer's inbox like any bulk page.
+    /// False when the service is unknown, none of its intros is in this node's view, or no way back to this node exists yet, so the
+    /// caller's other paths run.
+    pub fn service_ask(&self, addr: &[u8; 32], req: &[u8]) -> bool {
+        if req.is_empty() || req.len() > SERVICE_REQ_MAX {
+            return false;
+        }
+        let Some((kem_pk, intros)) = super::service_of(addr) else { return false };
+        let live: Vec<NodeId> = {
+            let v = lock(&self.view);
+            intros.iter().copied().filter(|i| v.get(i).is_some()).collect()
+        };
+        if live.is_empty() {
+            return false;
+        }
+        let Some(surb) = self.mint_surb_for_self(SurbPurpose::Answer) else { return false };
+        let intro = {
+            let mut rng = lock(&self.rng);
+            live[rng.below(live.len())]
+        };
+        let mut plain = surb.to_bytes();
+        plain.extend_from_slice(req);
+        let Some(sealed) = packet::seal(&kem_pk, &plain) else { return false };
+        let mut data = Vec::with_capacity(32 + sealed.len());
+        data.extend_from_slice(addr);
+        data.extend_from_slice(&sealed);
+        lock(&self.out_bulk).push_front((intro, frame_inner(K_TO_SERVICE, &data)));
+        self.counters.service_asks_sent.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// What an asker needs to reach this node's service: its address, its KEM key, its intros, and the generation they belong to
+    /// (the node re-announces when it moves).
+    pub fn service_announcement(&self) -> ([u8; 32], Vec<u8>, Vec<NodeId>, u64) {
+        let s = lock(&self.svc);
+        (s.addr, s.kem_pk.clone(), s.intros.iter().map(|i| i.id).collect(), s.generation)
+    }
+}
+
 async fn pump(s: Arc<Shared>) {
     let mut turn = false;
     loop {
@@ -1953,6 +2535,10 @@ async fn maintain(s: Arc<Shared>) {
             s.clone().tick_hop().await;
         }
         if tick % 5 == 0 && super::network_choice() != super::NetworkChoice::TorOnly {
+            // LF-6: this node's hidden service keeps its intros and their SURB stock.
+            s.tick_service();
+        }
+        if tick % 5 == 0 && super::network_choice() != super::NetworkChoice::TorOnly {
             // First contact, and again whenever a seed's neighbour is gone.
             let linked: HashSet<NodeId> = lock(&s.links).keys().copied().collect();
             let own = s.own_carriers();
@@ -2007,6 +2593,23 @@ async fn maintain(s: Arc<Shared>) {
             last_log = std::time::Instant::now();
             // DIGITAL-CASH-PRIVACY-REVIEWED: counts of this node's own transport. Names no peer, address, note, amount, key or owner.
             eprintln!("[mix] {}", s.status_json());
+            // LF-6: the hidden service's counts.
+            // DIGITAL-CASH-PRIVACY-REVIEWED: counts of this node's own transport; no address, key, relay id, peer or ask content.
+            let c = &s.counters;
+            let (intros, stock) = {
+                let v = lock(&s.svc);
+                (v.intros.len(), v.intros.iter().map(|i| i.out).sum::<usize>())
+            };
+            eprintln!(
+                "[mix-service] {intros} intro(s), {stock} SURB(s) out; asks sent {}, answers back {}, served {}; as an intro: forwarded {}, parked {}, refused {}; SURB replies refused {}",
+                c.service_asks_sent.load(Ordering::Relaxed),
+                c.service_answers_back.load(Ordering::Relaxed),
+                c.service_asks_served.load(Ordering::Relaxed),
+                c.intro_forwarded.load(Ordering::Relaxed),
+                c.intro_parked.load(Ordering::Relaxed),
+                c.intro_refused.load(Ordering::Relaxed),
+                c.surb_refused.load(Ordering::Relaxed)
+            );
         }
     }
 }
@@ -2027,6 +2630,10 @@ pub fn spawn(cfg: Config) -> std::io::Result<Arc<Shared>> {
         _ => None,
     };
     let handle = rt.handle().clone();
+    // LF-6: the service key is kept across restarts (its address stays the one peers hold); its KEM key is this run's own, in RAM only
+    let (svc_pk, svc_sk) = load_or_mint_service_key(&cfg.state_dir);
+    let (svc_kem_pk, svc_kem_sk) = packet::kem_keypair();
+    let svc = ServiceSelf { addr: service_addr(&svc_pk), dsa_pk: svc_pk, dsa_sk: svc_sk, kem_pk: svc_kem_pk, kem_sk: svc_kem_sk, intros: Vec::new(), generation: 1 };
     let shared = Arc::new_cyclic(|me: &Weak<Shared>| Shared {
         me: me.clone(),
         id,
@@ -2067,6 +2674,10 @@ pub fn spawn(cfg: Config) -> std::io::Result<Arc<Shared>> {
         handshakes_pending: AtomicUsize::new(0),
         handle,
         active_pps: ACTIVE_PPS,
+        svc: Mutex::new(svc),
+        intro_held: Mutex::new(HashMap::new()),
+        surbs_out: Mutex::new(HashMap::new()),
+        out_ready: Mutex::new(VecDeque::new()),
     });
     shared.load_records();
     shared.publish_own();
@@ -2193,6 +2804,7 @@ mod tests {
                 seq: now_ms() / 1000,
                 pow_nonce: b.id.pow_nonce,
                 epoch_nonce: lock(&b.epoch_nonce).1,
+                prove: 0,
             };
             record::encode_signed(&r, &b.id.dsa_sk).expect("B signs")
         };
@@ -2299,6 +2911,183 @@ mod tests {
             record::encode_signed(&other, &hp.as_ref().expect("H's hop").ident.dsa_sk).expect("signs")
         };
         assert!(g.check_hop_record(&other_raw).is_none(), "⛔ a record naming another gateway passed G's door");
+    }
+
+    // TWO-PARTY-REVIEWED: three independent mix runtimes (each its own state folder, identities, tokio runtime and sockets) cross real
+    // TCP on this machine; every assertion is what one OBSERVES of another (the intro holds the service's SURBs; the asker's inbox
+    // holds the page the SERVICE's serve slot built). Between real node processes this is `fin-lock` on a NET_OWN rig.
+    // ROOT-LAYER: `service_ask`, the intro doors and `surb_back` are the one path an aimed ask takes on our network; no reader patched.
+    // MUST-STAY-GREEN: the O5 pin above (hops register, relay, loop) and the packet pins (SURB, seal).
+    // LONG: three runtimes must link, mint hop identities (2^24 work each), register at their gateway and gossip records before any
+    // route to a hop exists — the O5 pin's own bring-up, measured up to minutes on this machine.
+    /// ⭐⭐ LF-6 — A HIDDEN SERVICE IS ASKED BY ITS ADDRESS AND ANSWERS, AND NO DOOR TAKES A FORGERY (lane o1, 2026-12-02; user: "our chain
+    /// should preform just as well if not better on our own mixnet because we dont have the limitations of tor").
+    /// G opens a relay face; H and S are hops through G. S's service picks its intro (never itself or its gateway G: that is H),
+    /// registers by signature and stocks SURBs there. G asks S's service by address: the ask, sealed to S, goes to H; H attaches it to
+    /// one of S's SURBs; S answers from its serve slot through G's own SURB. Then each door refuses a forgery: a registration signed by
+    /// another key, a SURB under a wrong MAC, and a second reply on a SURB already used.
+    #[test]
+    fn lf6_a_hidden_service_is_asked_by_its_address_through_its_intro_and_every_forged_door_is_refused() {
+        let tmp = |n: &str| {
+            let d = std::env::temp_dir().join(format!("o1-lf6-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            d
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port").local_addr().expect("its address").port();
+        let face = CarrierAddr::parse(&format!("relay:127.0.0.1:{port}")).expect("a relay address");
+        let start = |dir: PathBuf, relay_face: Option<CarrierAddr>, seeds: Vec<CarrierAddr>, serve: BulkServeSlot| {
+            spawn(Config { state_dir: dir, seeds, unix_listen: None, relay_face, serve, primary_up: Box::new(|| true) }).expect("a mix runtime starts")
+        };
+        let s_serve: BulkServeSlot = BulkServeSlot::default();
+        *s_serve.lock().expect("the slot") = Some(std::sync::Arc::new(|req: &[u8], _| {
+            let mut page = b"LF6-PAGE:".to_vec();
+            page.extend_from_slice(req);
+            page
+        }));
+        let g = start(tmp("g"), Some(face.clone()), Vec::new(), BulkServeSlot::default());
+        let h = start(tmp("h"), None, vec![face.clone()], BulkServeSlot::default());
+        let s = start(tmp("s"), None, vec![face], s_serve);
+        let (s_addr, s_kem, _, _) = s.service_announcement();
+        let hop_of = |x: &Shared| lock(&x.hop).as_ref().and_then(|p| p.registered.map(|_| p.ident.id));
+        // 1. S's service registers at an intro that is neither S nor its gateway, and the intro holds its SURBs
+        let t0 = std::time::Instant::now();
+        let intro = loop {
+            let (_, _, intros, _) = s.service_announcement();
+            let stocked = intros.iter().find(|i| {
+                let holder = if hop_of(&h) == Some(**i) { Some(&h) } else if g.id.id == **i { Some(&g) } else { None };
+                holder.is_some_and(|x| lock(&x.intro_held).get(&s_addr).is_some_and(|e| !e.surbs.is_empty()))
+            });
+            if let Some(i) = stocked {
+                break *i;
+            }
+            assert!(
+                t0.elapsed().as_secs() < 500,
+                "⛔ LF-6: S's service never stocked an intro in 500 s: intros {:?}, hops {:?}/{:?}\nG {}\nH {}\nS {}",
+                intros.len(),
+                hop_of(&h).is_some(),
+                hop_of(&s).is_some(),
+                g.status_json(),
+                h.status_json(),
+                s.status_json()
+            );
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        };
+        assert_ne!(Some(intro), hop_of(&s), "⛔ a service chose itself as its intro");
+        assert_ne!(intro, g.id.id, "⛔ a service chose its own gateway (which sees its IP) as its intro");
+        assert!(s_addr != s.id.id && Some(s_addr) != hop_of(&s), "⛔ a hidden service address is one of the node's mix ids");
+        // 2. G asks S's service by its address; the page S's serve slot builds lands in G's inbox
+        super::super::note_service(s_addr, s_kem, vec![intro]);
+        let t1 = std::time::Instant::now();
+        let mut asked = 0u32;
+        let page = 'found: loop {
+            if asked == 0 || t1.elapsed().as_secs() > u64::from(asked) * 20 {
+                assert!(g.service_ask(&s_addr, b"\x2ea lock ask"), "⛔ the ask did not leave G");
+                asked += 1;
+            }
+            for p in g.inbox.drain_all() {
+                if p.starts_with(b"LF6-PAGE:") {
+                    break 'found p;
+                }
+            }
+            assert!(
+                t1.elapsed().as_secs() < 180,
+                "⛔ LF-6: no answer from S's service in 180 s ({asked} ask(s)); intro forwarded {}, parked {}, refused {}; S served {}, SURB refused {}; G answers back {}",
+                h.counters.intro_forwarded.load(Ordering::Relaxed),
+                h.counters.intro_parked.load(Ordering::Relaxed),
+                h.counters.intro_refused.load(Ordering::Relaxed),
+                s.counters.service_asks_served.load(Ordering::Relaxed),
+                s.counters.surb_refused.load(Ordering::Relaxed),
+                g.counters.service_answers_back.load(Ordering::Relaxed)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        assert_eq!(page, b"LF6-PAGE:\x2ea lock ask".to_vec(), "the asker holds exactly the page the service built for its ask");
+        println!("[lf6] the hidden service answered {:.1} s after the first ask ({asked} ask(s))", t1.elapsed().as_secs_f64());
+        assert!(s.counters.service_asks_served.load(Ordering::Relaxed) >= 1);
+        // 3. The doors refuse forgeries. The intro's holder:
+        let holder: &Shared = if hop_of(&h) == Some(intro) { &h } else { &g };
+        let refused = || holder.counters.intro_refused.load(Ordering::Relaxed);
+        // (a) a registration for S's address signed by ANOTHER key (G's mix identity key) is refused, and S's session does not move
+        let session_before = lock(&holder.intro_held).get(&s_addr).map(|e| e.session);
+        let epoch = epoch_now(now_ms());
+        let forged_session = [9u8; 32];
+        let sig = crate::pqauth::ml_dsa_sign(&intro_statement(&intro, &s_addr, epoch, &forged_session), &g.id.dsa_sk).expect("signs");
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&s_addr);
+        forged.extend_from_slice(&epoch.to_le_bytes());
+        forged.extend_from_slice(&forged_session);
+        forged.extend_from_slice(&intro);
+        forged.extend_from_slice(&(s.svc.lock().unwrap().dsa_pk.len() as u16).to_le_bytes());
+        forged.extend_from_slice(&s.svc.lock().unwrap().dsa_pk); // S's PUBLIC key, with a signature it never made
+        forged.extend_from_slice(&sig);
+        let before = refused();
+        holder.intro_take_key(&forged);
+        assert_eq!(refused(), before + 1, "⛔ a registration signed by another key was accepted");
+        assert_eq!(lock(&holder.intro_held).get(&s_addr).map(|e| e.session), session_before, "⛔ a refused registration moved the service's session");
+        // (b) a SURB under a wrong MAC is refused and the stock does not grow
+        let stock_before = lock(&holder.intro_held).get(&s_addr).map_or(0, |e| e.surbs.len());
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&s_addr);
+        bad.extend_from_slice(&[0u8; 32]);
+        bad.extend_from_slice(&vec![0u8; packet::SURB_LEN]);
+        let before = refused();
+        holder.intro_take_surb(&bad);
+        assert_eq!(refused(), before + 1, "⛔ a SURB under a wrong MAC was accepted");
+        assert_eq!(lock(&holder.intro_held).get(&s_addr).map_or(0, |e| e.surbs.len()), stock_before, "⛔ a refused SURB joined the stock");
+        // (c) a reply on a SURB id this node no longer holds (used, or never minted) is refused
+        let before = g.counters.surb_refused.load(Ordering::Relaxed);
+        g.surb_back(&[0xabu8; 32], &vec![0u8; packet::BODY]);
+        assert_eq!(g.counters.surb_refused.load(Ordering::Relaxed), before + 1, "⛔ a reply on an unknown SURB id was taken");
+    }
+
+    /// ⭐⭐ FIN-ASK-INBOX — a link that reaches this node over its onion mix port meets the relay face's own handshake: a link whose
+    /// bytes are not the handshake is counted failed and never installed, whether it is handed to this mix directly
+    /// (`accept_link`) or through the port's door (`accept_onion_link`, to the process's running mix).
+    /// TWO-PARTY-REVIEWED: the other side is a stream that writes bytes which are no handshake; an honest link's crossing is the
+    /// relay-faces test above and the rig's `mix_cut.py`.
+    /// LOCAL-STORAGE-REQUIRED: a mix runtime keeps its identity in its own state folder; this test's is a temp folder it removes.
+    /// bound: one runtime's identity file, a few KB, removed at the test's end.
+    /// ROOT-LAYER: a test only, no production line changes; it reads the verdict where `respond_link` produces it (the counter and
+    /// the link table it writes).
+    /// MUST-STAY-GREEN: this module's relay-faces and hidden-node tests, which cross honest links through the same handshake.
+    #[test]
+    fn a_link_from_the_onion_mix_port_that_fails_its_handshake_is_counted_and_never_installed() {
+        let d = std::env::temp_dir().join(format!("fin-ask-inbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let s = spawn(Config { state_dir: d.clone(), seeds: Vec::new(), unix_listen: None, relay_face: None, serve: BulkServeSlot::default(), primary_up: Box::new(|| true) })
+            .expect("a mix runtime starts");
+        let failed = |m: &Arc<Shared>| m.counters.handshakes_failed.load(Ordering::Relaxed);
+        // one link whose far side writes 4 KB that are no handshake, then hangs up
+        let garbage = |m: &Arc<Shared>| -> BoxStream {
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            m.handle.spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = far.write_all(&[0x5a; 4096]).await;
+                let _ = far.shutdown().await;
+            });
+            Box::new(near)
+        };
+        const HANDSHAKE_WAIT_SECS: u64 = 20;
+        let wait_past = |m: &Arc<Shared>, n: u64| {
+            let t0 = std::time::Instant::now();
+            while failed(m) <= n && t0.elapsed() < std::time::Duration::from_secs(HANDSHAKE_WAIT_SECS) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            failed(m) > n
+        };
+        let links = lock(&s.links).len();
+        let before = failed(&s);
+        s.accept_link(garbage(&s));
+        assert!(wait_past(&s, before), "⛔ a link that is no handshake was not counted failed");
+        assert_eq!(lock(&s.links).len(), links, "⛔ a link that failed its handshake was installed");
+        // the port's door hands the link to the process's running mix (the first one spawned, while it lives)
+        if let Some(r) = super::running() {
+            // (its link table is not compared: other tests' runtimes may link to it honestly meanwhile)
+            let before = failed(&r);
+            super::super::accept_onion_link(garbage(&r));
+            assert!(wait_past(&r, before), "⛔ a link through the onion port's door was not held to the handshake");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

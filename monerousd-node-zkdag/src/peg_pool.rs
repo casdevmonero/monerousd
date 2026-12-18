@@ -119,18 +119,56 @@ pub fn coin_denoms(coin: u32) -> &'static [u64] {
     crate::bridge_assets::by_coin_ledger(crate::peg::ledger_asset(coin)).map_or(&[], |c| &c.coin_denoms[..])
 }
 
+// Visit each used denomination once, largest first. The wallet needs the
+// next burn and a count on every poll, even for a long-running payout.
+// No plan or cursor is stored here. Reopening derives the same remainder.
+fn coin_denom_runs(coin: u32, mut left: u64, mut visit: impl FnMut(u64, u64)) -> u64 {
+    let steps = coin_denoms(coin);
+    if steps.contains(&0) { return left; }
+    for &step in steps.iter().rev() {
+        let count = left / step;
+        if count > 0 {
+            visit(step, count);
+            left %= step;
+        }
+    }
+    left
+}
+
+/// Next burn, number of standard pieces, and unburnable balance in coin atoms.
+#[must_use]
+pub fn coin_payout_summary(coin: u32, amount: u64) -> (Option<u64>, u64, u64) {
+    let (mut next, mut pieces) = (None, 0u64);
+    let retained = coin_denom_runs(coin, amount, |step, count| {
+        if next.is_none() { next = Some(step); }
+        // Each piece consumes at least one unit of the original amount.
+        pieces += count;
+    });
+    (next, pieces, retained)
+}
+
 /// Split a coin amount into rungs, largest first; the remainder below the smallest stays a coin note.
 #[must_use]
 pub fn split_to_coin_denoms(coin: u32, amount: u64) -> (Vec<u64>, u64) {
     let mut legs = Vec::new();
-    let mut left = amount;
-    for d in coin_denoms(coin).iter().rev() {
-        while left >= *d {
-            legs.push(*d);
-            left -= *d;
+    let retained = coin_denom_runs(coin, amount, |step, count| {
+        for _ in 0..count { legs.push(step); }
+    });
+    (legs, retained)
+}
+
+#[test]
+fn coin_payout_progress_matches_all_issued_pieces() {
+    for row in crate::bridge_assets::COINS {
+        let coin = row.coin_ledger;
+        let min = row.coin_denoms[0];
+        for amount in [0, 1, min - 1, min, 5 * min + 1, row.coin_denoms[5] + min] {
+            let (legs, left) = split_to_coin_denoms(coin, amount);
+            assert_eq!(coin_payout_summary(coin, amount), (legs.first().copied(), legs.len() as u64, left));
+            assert_eq!(legs.iter().sum::<u64>() + left, amount);
+            assert!(left < min);
         }
     }
-    (legs, left)
 }
 
 /// Split a USDm amount into cash-out rungs, largest first; the remainder below $10 stays USDm (a private balance, §3.2).

@@ -234,6 +234,8 @@ pub struct OrderWire {
     /// DB-273 §19.6 L3: the maker's payout owner clue travels with the order (see `RestingOrder::payout_clue`).
     /// O1-FOOTPRINT-REVIEWED: bounded by `peg_in_tx::OWNER_CLUE_MAX` at the book door.
     pub payout_clue: Vec<u8>,
+    /// ⭐ PERFECT-CHAIN B4 — the epoch the maker's half states (the order is fillable in it).
+    pub tag_epoch: u64,
 }
 
 impl OrderWire {
@@ -247,6 +249,7 @@ impl OrderWire {
             nullifier: o.maker.nullifier,
             leaf_commit: o.maker.leaf_commit,
             payout_cm: o.maker.payout_cm,
+            tag_epoch: o.maker.tag_epoch,
             maker_bytes: o.maker_bytes.clone(),
             payout_note: o.payout_note.clone(),
             // ⛔⛔⛔ DB-401 — THE MAKER'S MEMBERSHIP BIND TRAVELS WITH THE ORDER, on BOTH lanes this one shape feeds (the
@@ -280,6 +283,7 @@ impl OrderWire {
                 nullifier: self.nullifier,
                 leaf_commit: self.leaf_commit,
                 payout_cm: self.payout_cm,
+                tag_epoch: self.tag_epoch,
             },
             maker_bytes: self.maker_bytes,
             payout_note: self.payout_note,
@@ -401,9 +405,14 @@ impl OrderBook {
         // (5) Bounded work — carrier ≤ ORDER_FILL_MEMBERSHIP_CARRIER_MAX, tip exactly the one-step width, ≤ LEVEL_SLOTS per
         // (pair, level). (6) Parity — `/post_order`'s parse demands a non-empty carrier and a one-step tip; this door now
         // runs that check (plus the upper bound the route left to its body limit) for the gossip and block lanes too.
-        if order.membership_carrier.is_empty()
-            || order.membership_carrier.len() > crate::order_fill_tx::ORDER_FILL_MEMBERSHIP_CARRIER_MAX
-            || !crate::member_transition::membership_endpoint_len_ok(order.membership_tip.len())
+        // ⛔ NAMES-CANON-DEX (2026-11-27): under the constant chain an order carries no member leg (its maker's leg is a wrapper,
+        // held beside the book for takers, judged at the fill's pool and fold); the bound then admits an EMPTY bind only, never a
+        // malformed one.
+        let empty_ok = crate::params::canon_live() && order.membership_carrier.is_empty() && order.membership_tip.is_empty();
+        if !empty_ok
+            && (order.membership_carrier.is_empty()
+                || order.membership_carrier.len() > crate::order_fill_tx::ORDER_FILL_MEMBERSHIP_CARRIER_MAX
+                || !crate::member_transition::membership_endpoint_len_ok(order.membership_tip.len()))
         {
             return Err(PostRefusal::MissingMembershipBind);
         }
@@ -604,7 +613,7 @@ mod tests {
                 &MakerHalfWitness {
                     owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[9_100, 9_101, 9_102, 9_103])),
                     payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[9_110, 9_111, 9_112, 9_113]),
-                    lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                    lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
                 },
                 &t,
             )
@@ -665,7 +674,7 @@ mod tests {
             &MakerHalfWitness {
                 owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[seed, seed + 1, seed + 2, seed + 3])),
                 payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[seed + 10, seed + 11, seed + 12, seed + 13]),
-                lc_blind: crate::spend_frontier::TEST_LC_BLIND,
+                lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0,
             },
             &t,
         )
@@ -1030,7 +1039,7 @@ mod book_produces_a_submittable_fill_tests {
     fn what_the_book_serves_is_enough_to_build_the_payload_settlement_demands() {
         let t = terms();
         let payout_sk = usdm_decider::poseidon2_compress::lanes_of(&[10, 11, 12, 13]);
-        let w = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: payout_sk, lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+        let w = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: payout_sk, lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
         let (bytes, maker) = prove_order_maker_half(&w, &t).expect("maker half proves");
 
         // The maker seals their OWN payout note and posts it with the order.
@@ -1066,7 +1075,7 @@ mod book_produces_a_submittable_fill_tests {
     #[test]
     fn a_note_that_does_not_open_to_its_own_commitment_is_detectable_in_the_book() {
         let t = terms();
-        let w = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[10, 11, 12, 13]), lc_blind: crate::spend_frontier::TEST_LC_BLIND };
+        let w = MakerHalfWitness { owner: usdm_decider::whir_rec_block::NoteOwner::from_test_key(usdm_decider::poseidon2_compress::lanes_of(&[1, 2, 3, 4])), payout_opening: usdm_decider::poseidon2_compress::lanes_of(&[10, 11, 12, 13]), lc_blind: crate::spend_frontier::TEST_LC_BLIND, tag_epoch: 0, };
         let (bytes, maker) = prove_order_maker_half(&w, &t).unwrap();
         let mut wrong = vec![0u8; 1153];
         wrong[..32].copy_from_slice(&[0xAB; 32]); // not the payout commitment

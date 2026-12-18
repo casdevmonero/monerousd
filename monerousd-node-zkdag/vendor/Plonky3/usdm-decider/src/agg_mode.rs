@@ -194,7 +194,7 @@ mod tests {
         let dirs: Vec<bool> = (0..MEMBER_PATH_DEPTH).map(|i| ((salt ^ 0x5A3C_96E1) >> (i % 32)) & 1 == 1).collect();
         let (m, t) = prove_member_path_carrier(d(salt + 1), &siblings, &dirs, d(salt + 2), d(salt + 3), d(salt + 4)).expect("member proves");
         let bound = crate::poseidon2_compress::lanes_of(&[salt + 7, 8, 9, 10]);
-        let tags: Vec<_> = (0..8u64).map(|s| crate::nf_sparse_air::cover_tag_native(bound, s)).collect();
+        let tags = crate::nf_sparse_air::cover_tags_in_bucket(&[], bound, 8); // ⭐ V3 piece 1b: one bucket a list
         let wit = vec![crate::nf_sparse_air::TagWitness::Decoy; 8];
         let s = crate::nf_sparse_air::prove_spend_or_decoy_bytes(bound, &tags, &wit).expect("spend_or_decoy proves");
         let msib: Vec<_> = (0..32u64).map(|i| crate::poseidon2_compress::lanes_of(&[salt + i * 4 + 1, i * 4 + 2, i * 4 + 3, i * 4 + 4])).collect();
@@ -220,7 +220,7 @@ mod tests {
         Payment {
             carriers: vec![sp, m, s, c],
             verify: vec![
-                Box::new(move |b: &[u8]| verify_note_spend_bytes(b, cms[0], cms[1], nf, lc, cd, tag1, PROTOCOL_FEE_ATOMIC, 1)),
+                Box::new(move |b: &[u8]| verify_note_spend_bytes(b, cms[0], cms[1], nf, lc, cd, tag1, PROTOCOL_FEE_ATOMIC, crate::whir_rec_block::fee_commitment(PROTOCOL_FEE_ATOMIC, &sw.lc_blind), 1, 0)),
                 Box::new(move |b: &[u8]| verify_member_path_carrier(b, &t)),
                 Box::new(move |b: &[u8]| crate::nf_sparse_air::verify_spend_or_decoy_bytes(b, &tags)),
                 Box::new(move |b: &[u8]| crate::whir_rec_block::verify_membership_carrier_bytes(b, root, 32)),

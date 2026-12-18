@@ -77,6 +77,7 @@ use serde::{Deserialize, Serialize};
 pub const LIGHT_COMMIT_PARAMS: CarrierParams = CarrierParams {
     rate_growth: 1,
     max_fold_grind: crate::committed_air::ONE_WORD_GRIND_CEILING,
+    cap_height: 0,
     fold_grind_per_fold: true,
     regime: p3_whir::parameters::SecurityAssumption::JohnsonBoundWide,
     ..CarrierParams::LIVE
@@ -406,6 +407,44 @@ impl LightCommitProver {
     /// ragged, empty or over-wide table.
     #[must_use]
     pub fn commit(tables: Vec<Vec<Vec<Fa4>>>, chl: &mut Chl) -> Option<Self> {
+        Self::commit_salted(tables, chl, None)
+    }
+
+    /// ⭐ PERFECT-CHAIN B6 — [`Self::commit`] under PUBLIC salts drawn from `salt_seed`: the data-availability round
+    /// (`da_whir`), whose commitment must be a function of the payload alone so any holder recomputes it and answers a
+    /// sample. A money-path round never calls this (its salts are private, `pcs_with`).
+    #[must_use]
+    pub fn commit_public(tables: Vec<Vec<Vec<Fa4>>>, chl: &mut Chl, salt_seed: u64) -> Option<Self> {
+        Self::commit_salted(tables, chl, Some(salt_seed))
+    }
+
+    /// The round's commitment (B6: the data root's source).
+    #[must_use]
+    pub fn commitment(&self) -> &<Mmcs16 as Mmcs<Fa4>>::Commitment {
+        &self.commitment
+    }
+
+    /// ⭐ B6 — codeword position `index` with its Merkle path (a holder's sample answer); `None` past the codeword.
+    #[must_use]
+    pub fn open_position(&self, index: usize) -> Option<p3_commit::BatchOpening<Fa4, Mmcs16>> {
+        (index < self.pcs.mmcs.get_max_height(&self.merkle)).then(|| self.pcs.mmcs.open_batch(index, &self.merkle))
+    }
+
+    /// ⭐ B6 — the committed matrices' dimensions and the number of sample positions (the tallest matrix's height).
+    #[must_use]
+    pub fn position_dims(&self) -> (Vec<p3_matrix::Dimensions>, usize) {
+        let dims: Vec<p3_matrix::Dimensions> = self
+            .pcs
+            .mmcs
+            .get_matrices(&self.merkle)
+            .iter()
+            .map(|m| p3_matrix::Dimensions { width: p3_matrix::Matrix::width(*m), height: p3_matrix::Matrix::height(*m) })
+            .collect();
+        let positions = dims.iter().map(|d| d.height).max().unwrap_or(0);
+        (dims, positions)
+    }
+
+    fn commit_salted(tables: Vec<Vec<Vec<Fa4>>>, chl: &mut Chl, salt_seed: Option<u64>) -> Option<Self> {
         if tables.is_empty() {
             return None;
         }
@@ -430,7 +469,10 @@ impl LightCommitProver {
             return None; // A-F57: past the PCS's two-adicity a configuration asserts; refused here instead
         }
         let params = light_params(stacked);
-        let pcs = pcs_with(stacked, params);
+        let pcs = match salt_seed {
+            None => pcs_with(stacked, params),
+            Some(seed) => crate::committed_air::pcs_with_salts(stacked, params, <rand::rngs::SmallRng as rand::SeedableRng>::seed_from_u64(seed)),
+        };
         let (mut layout, commitment, merkle) =
             PrefixProver::<Fa4, Ea4>::commit(&pcs.dft, &pcs.mmcs, chl, witness, params.first_fold, params.start_rate);
         let mut open = pcs.config.empty_proof();
@@ -498,6 +540,28 @@ impl<'a> LightCommitVerifier<'a> {
             lv.add_virtual_eval(eval, chl);
         }
         Some(Self { lv, pcs, round, nvars: shapes.iter().map(|&(nv, _)| nv).collect() })
+    }
+
+    /// ⭐ PERFECT-CHAIN B6 — a codeword position of a round over `shapes` opens against `commitment` (a sampler's check; the
+    /// round's PCS derived exactly as [`Self::begin`] derives it). `false` on any shape the round could not have.
+    #[must_use]
+    pub fn verify_position(
+        shapes: &[(usize, usize)],
+        commitment: &<Mmcs16 as Mmcs<Fa4>>::Commitment,
+        dims: &[p3_matrix::Dimensions],
+        index: usize,
+        opening: &p3_commit::BatchOpening<Fa4, Mmcs16>,
+    ) -> bool {
+        if shapes.is_empty() || shapes.iter().any(|&(nv, w)| w == 0 || nv > LIGHT_MAX_NVARS) {
+            return false;
+        }
+        let table_shapes: Vec<TableShape> = shapes.iter().map(|&(nv, w)| TableShape::new(stacked_arity(nv), w)).collect();
+        let lv = LayoutVerifier::<Fa4, Ea4>::new(&table_shapes, PrefixProver::<Fa4, Ea4>::strategy());
+        if !light_arity_admissible(lv.num_variables()) {
+            return false;
+        }
+        let pcs = pcs_with(lv.num_variables(), light_params(lv.num_variables()));
+        pcs.mmcs.verify_batch(commitment, dims, index, opening.into()).is_ok()
     }
 
     /// Record the claim `cols of table t at point = vals` (the table's own arity); absorbs `vals`.

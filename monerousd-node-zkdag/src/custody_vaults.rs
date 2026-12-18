@@ -306,6 +306,63 @@ pub fn forfeit(bonds: &[u128]) -> u128 {
     by_count.min(by_weight)
 }
 
+/// ⭐ THE FOUNDER-FREE VAULT — WHO MAKES A VAULT HEAVY (A-F224; docs/ONE-BOND-LAUNCH-DEEP-AUDIT-20261206.md §4; user
+/// 2026-12-06: "the origin node or orginating bond going down or beig unseated should have zero effect on the chains
+/// functionality when we have other nodes … As long as all of the bridge protections are still there we are good").
+/// The member, by its position in `bonds`, that carries MORE than a third of its vault's bond weight while the vault has
+/// two members or more. Every two-thirds weight quorum includes it — Bitcoin's bond-weighted slots, the Ether contract, the
+/// SOL and ZEC FROST keys and the chain's own ledger door (`PegLedger::signer_ids_suffice`) all count two thirds of bond —
+/// so while it is dark nothing under the vault's key moves. On a one-bond launch it is the founding seat until the other
+/// seats carry two thirds of the bond. The heaviest when two carry past a third, the first position among equals (callers
+/// pass members sorted by id: the lowest id). `None` for a vault of one (it IS the vault: nobody else bonded anything that
+/// could hold coins without it) and while no member carries past a third.
+/// cons: one pass over at most `VAULT_MAX` bonds.
+#[must_use]
+pub fn heavy_member(bonds: &[u128]) -> Option<usize> {
+    if bonds.len() < 2 {
+        return None;
+    }
+    let total = bonds.iter().fold(0u128, |a, x| a.saturating_add(*x));
+    let (at, most) = bonds.iter().enumerate().fold((0usize, 0u128), |(bi, bw), (i, w)| if *w > bw { (i, *w) } else { (bi, bw) });
+    (most.saturating_mul(3) > total).then_some(at)
+}
+
+/// THE FOUNDER-FREE TWIN of a vault: its members without the heavy one ([`heavy_member`]), each with its bond, in the order
+/// given. The twin holds the share of the vault's coins that the OTHERS' bonds cover ([`cover`] of the twin's bonds) under a
+/// key the others sign alone, so a dark heavy member holds only what nobody else bonded enough to cover — and nothing once
+/// the others carry two thirds (then no member is heavy and there is no twin). `None` while the vault has no heavy member.
+/// WHY EVERY BRIDGE PROTECTION HOLDS (each a pin below): any set that can sign the VAULT's key includes the heavy member
+/// (the others carry under two thirds), so the vault's own cap is unchanged; any set that can sign the TWIN's key forfeits
+/// at least four thirds of what the twin may hold (the same `cover` rule as every vault); no weight is capped (A-F111's
+/// refusal stands: the heavy member keeps its full weight in the vault's key).
+#[must_use]
+pub fn twin_members<T: Clone>(members: &[T], bonds: &[u128]) -> Option<(Vec<T>, Vec<u128>)> {
+    if members.len() != bonds.len() {
+        return None;
+    }
+    let heavy = heavy_member(bonds)?;
+    let keep = |i: &usize| *i != heavy;
+    Some(((0..members.len()).filter(keep).map(|i| members[i].clone()).collect(), (0..bonds.len()).filter(keep).map(|i| bonds[i]).collect()))
+}
+
+/// The index a seated vault's founder-free twin carries — its ledgers' composite id (`peg::vault_ledger`), its key record
+/// and its quorum at the ledger door. Far above every seated index (2^22 seated vaults is 67 million custodians at sixteen
+/// a vault) and inside the 23 bits a ledger id carries (`peg::VAULT_INDEX_MAX`, pinned in `node::vault_pins`), so a twin's
+/// ledgers are never a seated vault's and no encoding changes.
+pub const TWIN_BASE: u32 = 1 << 22;
+
+/// The twin index of seated vault `vault` — `None` for an index that is itself past the seated range.
+#[must_use]
+pub fn twin_index(vault: u32) -> Option<u32> {
+    (vault < TWIN_BASE).then(|| TWIN_BASE + vault)
+}
+
+/// The seated vault whose twin carries index `index` — `None` for a seated index (and for any index past the twins').
+#[must_use]
+pub fn twin_parent(index: u32) -> Option<u32> {
+    (TWIN_BASE..2 * TWIN_BASE).contains(&index).then(|| index - TWIN_BASE)
+}
+
 /// Which vaults a change of the bonded set retired and formed, by id: the custody lanes re-form exactly the formed
 /// ones (a new wallet, the retired one's coins moved to it) and leave the others alone.
 #[must_use]
@@ -804,5 +861,82 @@ mod tests {
             assert!(xs.len() == pairs.len() && ys.len() == pairs.len(), "⛔ round {round}: a seat was drawn twice");
             assert!(xs.iter().all(|s| a.contains(s)) && ys.iter().all(|s| b.contains(s)), "⛔ round {round}: a seat outside its own vault's occupied seats was drawn");
         }
+    }
+
+    /// ⭐ A-F224 — THE FOUNDER-FREE TWIN, AS THE USER'S LAUNCH RUNS IT: one founding bond of 100,000 SAT (in SAT base units),
+    /// then bonds that grow. Day one has no twin (the founder IS the vault); the first bond, however small, makes the founder
+    /// heavy and the twin the joiner; the twin disappears exactly when the others carry two thirds of the bond.
+    #[test]
+    fn twin_a_launch_has_no_twin_on_day_one_one_after_the_first_bond_and_none_once_the_others_carry_two_thirds() {
+        const F: u128 = 100_000 * 100_000_000;
+        assert_eq!(heavy_member(&[F]), None, "day one: the founder IS the vault — no twin, nobody else bonded anything");
+        assert_eq!(heavy_member(&[]), None);
+        assert_eq!(heavy_member(&[F, 3_000_000]), Some(0), "the first bond (0.03 SAT) makes the founder heavy");
+        assert_eq!(twin_members(&["f", "n1"], &[F, 3_000_000]), Some((vec!["n1"], vec![3_000_000])));
+        assert_eq!(heavy_member(&[3_000_000, F, 5]), Some(1), "the heavy member is found wherever its id sorts");
+        assert_eq!(heavy_member(&[F, F]), Some(0), "of two equal halves each is past a third: the first position (lowest id)");
+        assert_eq!(heavy_member(&[40, 40, 20]), Some(0), "two past a third: the first of the heaviest");
+        assert_eq!(heavy_member(&[F, F - 1, F - 1]), Some(0), "just past a third");
+        assert_eq!(heavy_member(&[F, F, F]), None, "exactly a third each: nobody is in every two-thirds set");
+        assert_eq!(heavy_member(&[F, 2 * F]), Some(1));
+        assert_eq!(heavy_member(&[F, 2 * F - 1, 1]), Some(1), "the others' heaviest can be heavy in turn");
+        assert_eq!(heavy_member(&[F, F, 1]), Some(0));
+        // the founder stops being heavy exactly when the others carry two thirds (two others of F each: a third apiece)
+        assert_eq!(heavy_member(&[F, F, F - 1]), Some(0), "others one unit short of two thirds: the founder is heavy");
+        assert_eq!(heavy_member(&[F, F + 1, F]), Some(1), "CALIBRATION: one unit more and the founder is no longer the heavy one");
+        assert_eq!(twin_members(&[1, 2], &[5]), None, "a members list and a bonds list of different lengths name no twin");
+        assert_eq!(twin_members(&[1, 2, 3], &[F, F, F]), None, "no heavy member: no twin");
+    }
+
+    /// ⭐ A-F224 — EVERY BRIDGE PROTECTION HOLDS WITH A TWIN, over every vault of one to five members with bonds from 0 to 6:
+    /// (1) any set that can sign the vault's key (two thirds of its weight) holds the heavy member; (2) the twin's own cap is
+    /// the same `cover` rule, so the cheapest set that signs it forfeits at least four thirds of what it may hold; (3) a twin
+    /// never holds the heavy member and keeps every other; (4) no member past a third goes unnamed.
+    #[test]
+    fn twin_every_vault_up_to_five_members_keeps_the_heavy_member_in_every_full_signing_set_and_the_twin_under_its_own_cover() {
+        let mut seen = 0u32;
+        for n in 1..=5usize {
+            let mut b = vec![0u128; n];
+            loop {
+                let total: u128 = b.iter().sum();
+                if let Some(h) = heavy_member(&b) {
+                    seen += 1;
+                    let others = total - b[h];
+                    assert!(others * 3 < total * 2, "⛔ {b:?}: the others alone carry two thirds, yet member {h} was called heavy");
+                    let ids: Vec<usize> = (0..n).collect();
+                    let (tm, tb) = twin_members(&ids, &b).expect("a heavy vault has a twin");
+                    assert!(!tm.contains(&h) && tm.len() == n - 1, "⛔ {b:?}: the twin {tm:?} holds the heavy member {h} or lost another");
+                    assert!(forfeit(&tb) * 3 >= cover(&tb) * 4, "⛔ {tb:?}: the twin's cheapest signers forfeit less than four thirds of its cap");
+                } else {
+                    assert!(n < 2 || b.iter().all(|w| w * 3 <= total), "⛔ {b:?}: a member past a third was not called heavy");
+                }
+                let mut k = 0;
+                while k < n {
+                    b[k] += 1;
+                    if b[k] <= 6 {
+                        break;
+                    }
+                    b[k] = 0;
+                    k += 1;
+                }
+                if k == n {
+                    break;
+                }
+            }
+        }
+        assert!(seen > 1_000, "CALIBRATION: the walk met heavy vaults ({seen})");
+    }
+
+    /// ⭐ A-F224 — a twin's index is never a seated vault's, round-trips, and fits the 23 bits a ledger id carries.
+    #[test]
+    fn twin_index_is_disjoint_from_every_seated_index_and_round_trips() {
+        for v in [0u32, 1, 15, 16, 4_096, TWIN_BASE - 1] {
+            let t = twin_index(v).expect("a seated index has a twin index");
+            assert!(t >= TWIN_BASE && t < (1 << 23), "⛔ the twin of {v} ({t}) is outside the twins' range");
+            assert_eq!(twin_parent(t), Some(v));
+            assert_eq!(twin_parent(v), None, "a seated index is no twin");
+        }
+        assert_eq!(twin_index(TWIN_BASE), None, "a twin has no twin");
+        assert_eq!(twin_parent(2 * TWIN_BASE), None, "past the twins' range is nothing");
     }
 }

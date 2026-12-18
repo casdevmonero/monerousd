@@ -174,6 +174,195 @@ pub fn build(route: &[Hop], inner: &[u8], rng: &mut Rng) -> Option<Vec<u8>> {
     if route.len() != HOPS || inner.len() > INNER {
         return None;
     }
+    let mut tail = [0u8; ROUTE - 4];
+    rng.fill(&mut tail);
+    let (header, keys) = build_header(route, CMD_DELIVER, &tail)?;
+    // The body: zero tag, the message, random fill; layered so every hop strips one wide-block layer.
+    let mut body = vec![0u8; BODY];
+    body[ZERO_TAG..ZERO_TAG + inner.len()].copy_from_slice(inner);
+    rng.fill(&mut body[ZERO_TAG + inner.len()..]);
+    for k in keys.iter().rev() {
+        lioness_encrypt(&k.body, &mut body);
+    }
+    let mut pkt = header;
+    pkt.extend_from_slice(&body);
+    Some(pkt)
+}
+
+/// ⭐⭐ LF-6 — A SINGLE-USE REPLY BLOCK (SURB). BORROWED: Sphinx §4 (Danezis & Goldberg 2009), Katzenpost's SURBs.
+/// The RECEIVER builds a header for a route that ends at itself (its own record's id and KEM key last), with the last route
+/// command [`CMD_SURB`] naming `id`; it hands [`Surb`] to whoever will answer it and keeps [`SurbKeys`]. The holder attaches a
+/// body with [`surb_use`] and gives the packet to `Surb::first`. Every hop peels it exactly as any packet ([`peel`]): its bytes,
+/// size and processing are the same, so no hop can tell a reply from a forward packet. The receiver's own peel answers
+/// [`Peeled::Surb`] and [`surb_open`] undoes the layers and checks the zero tag.
+/// WHAT IT HIDES: the holder learns the first hop only; the first hop learns the holder only; nobody on the route holds both
+/// ends. WHAT PROTECTS IT (AI RESISTANT a): a tampered header fails the next hop's MAC; a tampered body fails the receiver's
+/// zero tag; a second use of one SURB is refused at its first hop by that hop's replay set (the same KEM ciphertext gives the
+/// same replay tag), and the receiver forgets `id` once used. SCALE: [`SURB_LEN`] bytes a SURB (constant); the receiver keeps
+/// `HOPS + 1` keys a SURB it has out. Its life is the hops' KEM keys': current or previous epoch ([`peel`]), ≤ 2 epochs.
+pub const CMD_SURB: u8 = 2;
+
+/// What a SURB's holder carries: the first hop, the header, and the key it seals its body under. `first ‖ k0 ‖ header`.
+pub struct Surb {
+    pub first: NodeId,
+    pub k0: [u8; 32],
+    pub header: Vec<u8>,
+}
+
+/// The wire length of a [`Surb`]: 32 + 32 + [`HEADER`].
+pub const SURB_LEN: usize = 32 + 32 + HEADER;
+
+impl Surb {
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SURB_LEN);
+        out.extend_from_slice(&self.first);
+        out.extend_from_slice(&self.k0);
+        out.extend_from_slice(&self.header);
+        out
+    }
+    /// Structure only: exactly [`SURB_LEN`] bytes. A forged header is refused by the first honest hop's MAC, never here.
+    #[must_use]
+    pub fn from_bytes(b: &[u8]) -> Option<Surb> {
+        if b.len() != SURB_LEN {
+            return None;
+        }
+        let mut first = [0u8; 32];
+        first.copy_from_slice(&b[..32]);
+        let mut k0 = [0u8; 32];
+        k0.copy_from_slice(&b[32..64]);
+        Some(Surb { first, k0, header: b[64..].to_vec() })
+    }
+}
+
+/// What the receiver keeps for one SURB it handed out: the hops' body keys and the holder's key. Wiped on drop.
+pub struct SurbKeys {
+    body: [[u8; 32]; HOPS],
+    k0: [u8; 32],
+}
+
+impl Drop for SurbKeys {
+    fn drop(&mut self) {
+        for k in &mut self.body {
+            k.zeroize();
+        }
+        self.k0.zeroize();
+    }
+}
+
+/// Builds a SURB for `route` (its last hop is the receiver itself), naming `id` at the last hop. `None` if a key is malformed
+/// or the route is not exactly [`HOPS`] long.
+pub fn build_surb(route: &[Hop], id: &[u8; 32], rng: &mut Rng) -> Option<(Surb, SurbKeys)> {
+    if route.len() != HOPS {
+        return None;
+    }
+    let (header, keys) = build_header(route, CMD_SURB, id)?;
+    let mut body = [[0u8; 32]; HOPS];
+    for (b, k) in body.iter_mut().zip(keys.iter()) {
+        *b = k.body;
+    }
+    let k0 = rng.bytes32();
+    Some((Surb { first: route[0].id, k0, header }, SurbKeys { body, k0 }))
+}
+
+/// The holder's side: `inner` sealed under the SURB's own key, behind its header. The packet goes to `surb.first`.
+pub fn surb_use(surb: &Surb, inner: &[u8], rng: &mut Rng) -> Option<Vec<u8>> {
+    if inner.len() > INNER || surb.header.len() != HEADER {
+        return None;
+    }
+    let mut body = vec![0u8; BODY];
+    body[ZERO_TAG..ZERO_TAG + inner.len()].copy_from_slice(inner);
+    rng.fill(&mut body[ZERO_TAG + inner.len()..]);
+    lioness_encrypt(&surb.k0, &mut body);
+    let mut pkt = surb.header.clone();
+    pkt.extend_from_slice(&body);
+    Some(pkt)
+}
+
+/// The receiver's side, on the body its own [`peel`] gave as [`Peeled::Surb`]: the layers every hop stripped are put back
+/// (each hop DECRYPTED its layer, so the receiver ENCRYPTS them back, last hop's first), then the holder's layer comes off and
+/// the zero tag decides. `None` for a body any hop or the holder tampered with.
+#[must_use]
+pub fn surb_open(keys: &SurbKeys, body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() != BODY {
+        return None;
+    }
+    let mut b = body.to_vec();
+    for k in keys.body.iter().rev() {
+        lioness_encrypt(k, &mut b);
+    }
+    lioness_decrypt(&keys.k0, &mut b);
+    if b[..ZERO_TAG].iter().any(|x| *x != 0) {
+        return None;
+    }
+    Some(b[ZERO_TAG..].to_vec())
+}
+
+/// The bytes [`seal`] adds to what it seals: an ML-KEM-768 ciphertext and a MAC.
+pub const SEAL_OVERHEAD: usize = KEM_CT + MAC;
+
+fn seal_keys(ss: &[u8], ct: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let mut h = blake3::Hasher::new_derive_key("monerousd mix v1 service seal");
+    h.update(ss);
+    h.update(ct);
+    let mut out = [0u8; 64];
+    h.finalize_xof().fill(&mut out);
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    a.copy_from_slice(&out[..32]);
+    b.copy_from_slice(&out[32..]);
+    out.zeroize();
+    (a, b)
+}
+
+/// ⭐⭐ LF-6 — seals `plain` to a hidden service's ML-KEM-768 key (KEM-DEM: a fresh encapsulation, a blake3 stream, a keyed
+/// blake3 MAC over ciphertext and KEM ciphertext): `ct ‖ mac ‖ cipher`. An intro relay that carries it learns nothing of what
+/// it carries. `None` for a malformed key.
+pub fn seal(pk: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
+    let pk = mlkem768::PublicKey::from_bytes(pk).ok()?;
+    let (ss, ct) = mlkem768::encapsulate(&pk);
+    let ct = ct.as_bytes().to_vec();
+    let (mut stream, mut mac) = seal_keys(ss.as_bytes(), &ct);
+    wipe_shared_secret(ss);
+    let mut cipher = plain.to_vec();
+    xor_stream(&stream, &mut cipher);
+    let tag = header_mac(&mac, &ct, &cipher);
+    stream.zeroize();
+    mac.zeroize();
+    let mut out = Vec::with_capacity(SEAL_OVERHEAD + cipher.len());
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(&cipher);
+    Some(out)
+}
+
+/// The service's side of [`seal`]. `None` for bytes sealed to another key or changed on the way (the MAC decides; ML-KEM's
+/// implicit rejection gives a wrong ciphertext a random secret, so a forgery fails here and nowhere later).
+#[must_use]
+pub fn unseal(sk: &KemSecret, sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() < SEAL_OVERHEAD {
+        return None;
+    }
+    let (ct_bytes, rest) = sealed.split_at(KEM_CT);
+    let (tag, cipher) = rest.split_at(MAC);
+    let ct = mlkem768::Ciphertext::from_bytes(ct_bytes).ok()?;
+    let ss = mlkem768::decapsulate(&ct, &sk.0);
+    let (mut stream, mut mac) = seal_keys(ss.as_bytes(), ct_bytes);
+    wipe_shared_secret(ss);
+    let ok = header_mac(&mac, ct_bytes, cipher) == *<&[u8; 32]>::try_from(tag).ok()?;
+    mac.zeroize();
+    if !ok {
+        stream.zeroize();
+        return None;
+    }
+    let mut plain = cipher.to_vec();
+    xor_stream(&stream, &mut plain);
+    stream.zeroize();
+    Some(plain)
+}
+
+/// The header of a route: every hop's KEM ciphertext, routing slot and MAC; `last_cmd` and `last_tail` (32 bytes) fill the last
+/// hop's route. Returns the header bytes and each hop's keys (the caller layers the body).
+fn build_header(route: &[Hop], last_cmd: u8, last_tail: &[u8; ROUTE - 4]) -> Option<(Vec<u8>, Vec<HopKeys>)> {
     let mut cts: Vec<Vec<u8>> = Vec::with_capacity(HOPS);
     let mut keys: Vec<HopKeys> = Vec::with_capacity(HOPS);
     for hop in route {
@@ -197,9 +386,9 @@ pub fn build(route: &[Hop], inner: &[u8], rng: &mut Rng) -> Option<Vec<u8>> {
     }
     // The last hop: its route is plain under its own stream, then the filler. Its slot after the route is never read.
     let mut last_route = [0u8; ROUTE];
-    last_route[0] = CMD_DELIVER;
+    last_route[0] = last_cmd;
     last_route[1..4].copy_from_slice(&route[HOPS - 1].delay_ms.min(DELAY_MAX_MS).to_le_bytes()[..3]);
-    rng.fill(&mut last_route[4..]);
+    last_route[4..].copy_from_slice(last_tail);
     let mut beta = vec![0u8; BETA];
     beta[..ROUTE].copy_from_slice(&last_route);
     let mut ks = vec![0u8; BETA + SLOT];
@@ -222,19 +411,11 @@ pub fn build(route: &[Hop], inner: &[u8], rng: &mut Rng) -> Option<Vec<u8>> {
         beta = plain;
         gamma = *header_mac(&keys[i].mac, &cts[i], &beta).as_bytes();
     }
-    // The body: zero tag, the message, random fill; layered so every hop strips one wide-block layer.
-    let mut body = vec![0u8; BODY];
-    body[ZERO_TAG..ZERO_TAG + inner.len()].copy_from_slice(inner);
-    rng.fill(&mut body[ZERO_TAG + inner.len()..]);
-    for k in keys.iter().rev() {
-        lioness_encrypt(&k.body, &mut body);
-    }
-    let mut pkt = Vec::with_capacity(PACKET);
-    pkt.extend_from_slice(&cts[0]);
-    pkt.extend_from_slice(&gamma);
-    pkt.extend_from_slice(&beta);
-    pkt.extend_from_slice(&body);
-    Some(pkt)
+    let mut header = Vec::with_capacity(PACKET);
+    header.extend_from_slice(&cts[0]);
+    header.extend_from_slice(&gamma);
+    header.extend_from_slice(&beta);
+    Some((header, keys))
 }
 
 /// What a hop does with a packet after peeling one layer.
@@ -243,6 +424,8 @@ pub enum Peeled {
     Forward { next: NodeId, delay_ms: u32, packet: Vec<u8> },
     /// `inner` is [`INNER`] bytes long: the message followed by the sender's random fill. Framing it is the caller's job.
     Deliver { delay_ms: u32, inner: Vec<u8> },
+    /// LF-6: a reply through a SURB this node built under `id`. `body` is still sealed: [`surb_open`] with that SURB's keys.
+    Surb { id: [u8; 32], delay_ms: u32, body: Vec<u8> },
 }
 
 /// Why a packet was refused. A packet refused here goes nowhere, and nothing about it is sent back.
@@ -300,6 +483,12 @@ pub fn peel<R: ReplaySet>(packet: &[u8], held: &mut [HopKey<'_, R>]) -> Result<P
                     return Err(Refused::Tagged);
                 }
                 Ok(Peeled::Deliver { delay_ms, inner: body[ZERO_TAG..].to_vec() })
+            }
+            // LF-6: a reply to a SURB this node built; its keys (by `id`) open the body, and their zero tag decides ([`surb_open`])
+            CMD_SURB => {
+                let mut id = [0u8; 32];
+                id.copy_from_slice(&ext[4..ROUTE]);
+                Ok(Peeled::Surb { id, delay_ms, body })
             }
             CMD_FORWARD => {
                 let mut next = [0u8; 32];
@@ -375,9 +564,133 @@ mod tests {
                     assert_eq!(delay_ms, 7);
                     return Ok(inner);
                 }
+                Peeled::Surb { .. } => panic!("a forward packet peeled as a SURB reply"),
             }
         }
         panic!("the route ended with no delivery");
+    }
+
+    /// LF-6: a SURB's reply walked through every hop; the last hop (the SURB's builder) answers `Peeled::Surb`.
+    fn carry_surb(ns: &mut [Node], mut pkt: Vec<u8>) -> Result<([u8; 32], Vec<u8>), Refused> {
+        for i in 0..HOPS {
+            assert_eq!(pkt.len(), PACKET, "a SURB reply keeps one size at every hop");
+            match peel(&pkt, &mut at(&mut ns[i]))? {
+                Peeled::Forward { next, packet, .. } => {
+                    assert_eq!(next, ns[i + 1].id, "hop {i} forwards a SURB reply to the hop its builder chose");
+                    pkt = packet;
+                }
+                Peeled::Surb { id, body, .. } => {
+                    assert_eq!(i, HOPS - 1, "only the SURB's builder opens it");
+                    return Ok((id, body));
+                }
+                Peeled::Deliver { .. } => panic!("a SURB reply peeled as an ordinary delivery"),
+            }
+        }
+        panic!("the SURB reply never reached its builder");
+    }
+
+    #[test]
+    fn lf6_a_surb_carries_a_reply_to_its_builder_and_every_hop_peels_it_as_any_packet() {
+        let mut ns = nodes(HOPS);
+        let mut rng = Rng::new();
+        let id = rng.bytes32();
+        let (surb, keys) = build_surb(&route(&ns), &id, &mut rng).unwrap();
+        assert_eq!(surb.first, ns[0].id, "the holder hands the reply to the route's first hop");
+        let wire = surb.to_bytes();
+        assert_eq!(wire.len(), SURB_LEN);
+        let held = Surb::from_bytes(&wire).unwrap();
+        let pkt = surb_use(&held, b"the member's lock", &mut rng).unwrap();
+        assert_eq!(pkt.len(), PACKET, "a SURB reply is one ordinary packet");
+        let (got_id, body) = carry_surb(&mut ns, pkt).unwrap();
+        assert_eq!(got_id, id, "the builder learns which SURB came back");
+        let inner = surb_open(&keys, &body).expect("the builder opens its own reply");
+        assert_eq!(&inner[..17], b"the member's lock");
+        assert_eq!(inner.len(), INNER);
+    }
+
+    #[test]
+    fn lf6_a_surb_reply_tampered_at_any_hop_is_refused_by_its_builder() {
+        for tagger in 0..HOPS - 1 {
+            let mut ns = nodes(HOPS);
+            let mut rng = Rng::new();
+            let (surb, keys) = build_surb(&route(&ns), &rng.bytes32(), &mut rng).unwrap();
+            let mut pkt = surb_use(&surb, b"answer", &mut rng).unwrap();
+            for n in ns.iter_mut().take(tagger + 1) {
+                let Peeled::Forward { packet, .. } = peel(&pkt, &mut at(n)).unwrap() else { panic!() };
+                pkt = packet;
+            }
+            pkt[HEADER + 77] ^= 1; // a tagging relay flips one body bit
+            let mut rest = ns.split_off(tagger + 1);
+            let mut body = None;
+            for n in rest.iter_mut() {
+                match peel(&pkt, &mut at(n)).unwrap() {
+                    Peeled::Forward { packet, .. } => pkt = packet,
+                    Peeled::Surb { body: b, .. } => body = Some(b),
+                    Peeled::Deliver { .. } => panic!(),
+                }
+            }
+            assert!(surb_open(&keys, &body.unwrap()).is_none(), "a body tagged after hop {tagger} must fail the builder's zero tag");
+        }
+        // CALIBRATION: the same walk with nothing flipped opens.
+        let mut ns = nodes(HOPS);
+        let mut rng = Rng::new();
+        let (surb, keys) = build_surb(&route(&ns), &rng.bytes32(), &mut rng).unwrap();
+        let (_, body) = carry_surb(&mut ns, surb_use(&surb, b"answer", &mut rng).unwrap()).unwrap();
+        assert!(surb_open(&keys, &body).is_some());
+    }
+
+    #[test]
+    fn lf6_a_surb_used_twice_is_refused_at_its_first_hop() {
+        let mut ns = nodes(HOPS);
+        let mut rng = Rng::new();
+        let (surb, _keys) = build_surb(&route(&ns), &rng.bytes32(), &mut rng).unwrap();
+        let one = surb_use(&surb, b"first answer", &mut rng).unwrap();
+        let two = surb_use(&surb, b"second answer", &mut rng).unwrap();
+        assert!(peel(&one, &mut at(&mut ns[0])).is_ok(), "CALIBRATION: the first use crosses");
+        assert_eq!(peel(&two, &mut at(&mut ns[0])).unwrap_err(), Refused::Replay, "a reused SURB names the same KEM ciphertext");
+    }
+
+    #[test]
+    fn lf6_a_forged_surb_header_and_another_surbs_keys_are_refused() {
+        let mut ns = nodes(HOPS);
+        let mut rng = Rng::new();
+        let (mut surb, keys) = build_surb(&route(&ns), &rng.bytes32(), &mut rng).unwrap();
+        let (other, other_keys) = build_surb(&route(&ns), &rng.bytes32(), &mut rng).unwrap();
+        // another SURB's keys cannot open this one's reply
+        let (_, body) = carry_surb(&mut ns, surb_use(&other, b"x", &mut rng).unwrap()).unwrap();
+        assert!(surb_open(&keys, &body).is_none(), "one SURB's keys opened another's reply");
+        assert!(surb_open(&other_keys, &body).is_some(), "CALIBRATION: its own keys open it");
+        // a holder that rewrites the header is refused by the first honest hop (the same hops, keys and replay sets)
+        let clean = surb.header.clone();
+        surb.header[KEM_CT + 3] ^= 1;
+        assert!(Surb::from_bytes(&surb.to_bytes()).is_some(), "the structure parses; the MAC decides");
+        let pkt = surb_use(&surb, b"x", &mut rng).unwrap();
+        assert_eq!(peel(&pkt, &mut at(&mut ns[0])).unwrap_err(), Refused::BadMac);
+        surb.header = clean;
+        let pkt = surb_use(&surb, b"x", &mut rng).unwrap();
+        assert!(peel(&pkt, &mut at(&mut ns[0])).is_ok(), "CALIBRATION: the unforged header crosses the same hop");
+        assert!(Surb::from_bytes(&[0u8; SURB_LEN - 1]).is_none());
+        assert!(surb_use(&other, &vec![0u8; INNER + 1], &mut rng).is_none());
+    }
+
+    #[test]
+    fn lf6_a_sealed_ask_opens_only_under_its_services_key_and_refuses_a_changed_byte() {
+        let (pk, sk) = kem_keypair();
+        let (_, other) = kem_keypair();
+        let sealed = seal(&pk, b"a lock ask for one statement").unwrap();
+        assert_eq!(sealed.len(), SEAL_OVERHEAD + 28);
+        assert_eq!(unseal(&sk, &sealed).as_deref(), Some(&b"a lock ask for one statement"[..]), "CALIBRATION: its own key opens it");
+        assert!(unseal(&other, &sealed).is_none(), "another service's key opened a sealed ask");
+        for at in [0, KEM_CT - 1, KEM_CT, KEM_CT + MAC - 1, KEM_CT + MAC, sealed.len() - 1] {
+            let mut t = sealed.clone();
+            t[at] ^= 1;
+            assert!(unseal(&sk, &t).is_none(), "a sealed ask changed at byte {at} opened");
+        }
+        assert!(unseal(&sk, &sealed[..SEAL_OVERHEAD - 1]).is_none());
+        assert!(seal(&pk[..KEM_PK - 1], b"x").is_none(), "a malformed key seals nothing");
+        let a = seal(&pk, b"same").unwrap();
+        let b = seal(&pk, b"same").unwrap();
+        assert_ne!(a, b, "two seals of one ask must not match: an intro could link them");
     }
 
     #[test]

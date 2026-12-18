@@ -89,6 +89,9 @@ pub struct SatDelegationTx {
     /// validator's rate): `(0, 0)` for a kind that pays none; the fold pays only what the chain's own record of that validator
     /// weighs the yield to.
     pub uptime: (u64, u64),
+    /// ⭐ PERFECT-CHAIN B4 — the epoch this object's spend states: its nullifier field is the spent note's tag for it, its
+    /// carrier is verified at it, and the leg's wrapper evidence must state the same (`Node::canon_absence_refusal`).
+    pub tag_epoch: u64,
 }
 
 fn tag_of(domain: &[u8], parts: &[&[u8]]) -> [u64; 3] {
@@ -154,7 +157,9 @@ impl SatDelegationTx {
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<SatDelegationTx> {
         let t: SatDelegationTx = crate::chain_object::decode_exact(bytes)?;
-        if t.amount == 0 || t.burn_carrier.is_empty() || t.mint_carrier.is_empty() || t.membership_carrier.is_empty() || t.membership_tip.is_empty() {
+        // ⛔ NAMES-CANON (2026-11-27): the member leg only before the constant chain; under the switch the burned note's leg is its
+        // absence wrapper (`chain_object::object_tag_roles` SatDelegation is a leg, judged at the pool and the fold)
+        if t.amount == 0 || !crate::asset_tx::fee_carriers_present(&t.burn_carrier, &t.membership_carrier, &t.membership_tip) || t.mint_carrier.is_empty() {
             return None;
         }
         let max = crate::peg_in_tx::OWNER_CLUE_MAX;
@@ -256,7 +261,7 @@ impl SatDelegationTx {
             }),
         };
         yield_ok
-            && usdm_decider::whir_rec_block::verify_asset_bond_validity_carrier_bytes(&self.burn_carrier, out0, change, nf, lc, self.amount, tag_in)
+            && usdm_decider::whir_rec_block::verify_asset_bond_validity_carrier_bytes(&self.burn_carrier, out0, change, nf, lc, self.amount, tag_in, self.tag_epoch)
             && usdm_decider::whir_rec_block::verify_asset_mint_validity_bytes(&self.mint_carrier, minted, self.amount, tag_out)
     }
 }

@@ -5617,6 +5617,7 @@ dependencies = [
  "arti-client",
  "blake3",
  "curve25519-dalek",
+ "data-encoding",
  "fips203",
  "futures",
  "k256",

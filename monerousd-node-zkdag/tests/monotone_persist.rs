@@ -31,6 +31,9 @@ fn a_lighter_snapshot_can_never_overwrite_the_tall_checkpoint() {
             wide_objects: Vec::new(),
             tx_bodies: Vec::new(),
             agg_tables: Vec::new(),
+            solstice_object_items: Vec::new(),
+            solstice_payouts: Vec::new(),
+            pair_notes: Vec::new(),
             note_commitments: Vec::new(),
         header: usdmd_node::block::genesis_header(),
         tx_ids: vec![],
@@ -49,6 +52,12 @@ fn a_lighter_snapshot_can_never_overwrite_the_tall_checkpoint() {
         nullifier_proof: usdmd_node::block::NfBlockProof::default(),
         cover_transition: None,
         member_transition: None,
+        da_bundle: Vec::new(),
+        da_fronts: Vec::new(),
+        held_parts: Vec::new(),
+        part_paths: Vec::new(),
+        part_ties: Vec::new(),
+        solstice_ledgers: Vec::new(),
     };
     let mut node = usdmd_node::node::Node::new(genesis).unwrap();
     let mut note = vec![0u8; 1153];

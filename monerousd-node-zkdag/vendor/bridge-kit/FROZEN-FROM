@@ -1,0 +1,4 @@
+bridge b7ecbb4ad9598d91f715d5c301363c8e36db5e80 (lane/eco-upgrade-o1, the Solstice bridge release); the live release db84ec5fa carries the same canon_carrier_core.rs
+# sha256 of each file copied verbatim (checked equal to the bridge commit's blob). lib.rs's canon_chain module copies b7ecbb4ad canon_chain.rs:211-262, 274-278, 307-330
+# (tag_lanes, to_lanes, of_lanes, digest_bytes, digest_of_bytes, genesis, end_aux, RECORD_*, whole_chunks, record)
+ec02711fa33cf432729b8eaf75eba425d08d2e13f233dc60dae39bb3c2807412  src/canon_carrier_core.rs

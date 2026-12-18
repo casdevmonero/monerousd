@@ -126,7 +126,8 @@ impl SweepAuth {
             return None;
         }
         match b[0] {
-            0 => Some(None),
+            // flag 2 is a Monero deposit's way back (`RefundLeg`, read by `open_refund`): this leg carries no sweep
+            0 | 2 => Some(None),
             1 => Some(Some(SweepAuth {
                 depositor_x: b[1..33].try_into().ok()?,
                 txid: b[33..65].try_into().ok()?,
@@ -138,6 +139,175 @@ impl SweepAuth {
             _ => None,
         }
     }
+}
+
+/// The longest refund destination a leg carries: the sweep slot less its flag, the swap secret, the length byte and the
+/// amount. Monero's addresses are 95 (standard, subaddress) or 106 (integrated) characters.
+pub const REFUND_TO_MAX: usize = SWEEP_AUTH_BYTES - 1 - 32 - 1 - 8;
+
+/// ⭐ A-F244 — A MONERO DEPOSIT'S WAY BACK, sealed to each custodian in the leg's sweep slot (flag 2; a Monero leg never
+/// carries a Bitcoin sweep, so the envelope keeps its one length and a node that predates it opens no refund and books
+/// nothing). It names the depositor's swap secret `s`, the destination the coin goes back to, and how many atomic units
+/// come back. A custodian books it only when `refund_bound_blind(s, refund_to)` is the leg's own `d_blind`: the deposit
+/// address is a function of `d_blind` (`xmr_custody::payment_id`, DB-123), so the address the person paid COMMITS to the
+/// destination, and a proposer that re-seals a leg with its own destination changes the blind, the address, and books
+/// nothing (docs/XMR-DEPOSIT-RECLAIM-DEEP-AUDIT-20261207.md §5c: Bitcoin's refund key in the deposit script, ported).
+/// Protected by (a) the hash binding every custodian recomputes and (c) a threshold of custodians each paying only what
+/// its own wallet saw arrive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefundLeg {
+    pub s: [u8; 32],
+    pub refund_to: String,
+    pub release_atomic: u64,
+}
+
+impl RefundLeg {
+    /// `None` for a destination longer than [`REFUND_TO_MAX`] (fail-closed, never a truncated address).
+    fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        let a = self.refund_to.as_bytes();
+        if a.is_empty() || a.len() > REFUND_TO_MAX {
+            return None;
+        }
+        out.push(2);
+        out.extend_from_slice(&self.s);
+        out.push(a.len() as u8);
+        out.extend_from_slice(a);
+        out.resize(out.len() + (REFUND_TO_MAX - a.len()), 0);
+        out.extend_from_slice(&self.release_atomic.to_le_bytes());
+        Some(())
+    }
+
+    /// The refund in a slot, `None` when the slot holds none (flag 0 or 1) or is malformed.
+    fn decode(b: &[u8]) -> Option<RefundLeg> {
+        if b.len() < SWEEP_AUTH_BYTES || b[0] != 2 {
+            return None;
+        }
+        let alen = b[33] as usize;
+        if alen == 0 || alen > REFUND_TO_MAX {
+            return None;
+        }
+        let refund_to = String::from_utf8(b[34..34 + alen].to_vec()).ok()?;
+        let aoff = 34 + REFUND_TO_MAX;
+        Some(RefundLeg {
+            s: b[1..33].try_into().ok()?,
+            refund_to,
+            release_atomic: u64::from_le_bytes(b[aoff..aoff + 8].try_into().ok()?),
+        })
+    }
+}
+
+/// The leg's one extra slot as a request staged it for a deposit address (`Node::stage_deposit_sweep` /
+/// `Node::stage_deposit_refund`): a Bitcoin deposit's sweep authorization (§BR-2) or a Monero deposit's way back (A-F244) —
+/// never both, so staging one for an address replaces the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegSlot {
+    Sweep(SweepAuth),
+    Refund(RefundLeg),
+}
+
+/// ⭐ A-F244 — a Monero deposit's release key as this custodian's own leg left it at the deposit's apply, for the Monero lane:
+/// a refund (`release_atomic` > 0, to `refund_to`) it pays once, or a mint's key (0, no destination) it confirms empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositKeyEvent {
+    pub key: [u8; 32],
+    pub release_atomic: u64,
+    pub refund_to: String,
+    pub burn_height: u64,
+}
+
+/// ⭐ A-F244 — A RECLAIM REQUEST'S OWN ID. A Monero deposit's mint request is filed at once under the deposit id `D` (DB-93),
+/// and every node's request slot keeps the first body it saw at an id; the reclaim therefore travels under its own opaque id
+/// `R = H(D, s)` (as a debt unit's request names its own id that binds its base deposit, §BR-4), and every custodian maps it
+/// back: it reads `D` from the sealed reserve address and `s` from the sealed refund, and proposes the zero mint under `D`
+/// itself, so the chain's one set of deposit ids lets ONE of the deposit's mint and its reclaim apply, never both. `s` is in
+/// the hash so no one without the sealed secret can match `R` to the public `D` (a reclaim is not a public mark on a
+/// deposit). A relay sees an id no object ever names (as for any refused request), and the object it then sees is `D`'s, the
+/// id the mint request named: a reclaim's object reads as that deposit's mint.
+#[must_use]
+pub fn reclaim_request_id(deposit_id: &[u8; 32], s: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/xmr-deposit/reclaim-request/v1");
+    h.update(deposit_id);
+    h.update(s);
+    *h.finalize().as_bytes()
+}
+
+/// ⭐ A-F244 — the deposit id a mint request acts under: its own id for a mint (DB-93: the function of the sealed reserve
+/// address, checked by the caller), the deposit's own id `D` for a reclaim whose public id is `reclaim_request_id(D, s)`;
+/// `None` for a reclaim whose public id is not its deposit's.
+#[must_use]
+pub fn request_deposit_id(req_id: &[u8; 32], base_id: &[u8; 32], secret: &RequestSecret) -> Option<[u8; 32]> {
+    match &secret.refund {
+        None => Some(*req_id),
+        Some(r) if reclaim_request_id(base_id, &r.s) == *req_id => Some(*base_id),
+        Some(_) => None,
+    }
+}
+
+/// ⭐ A-F244 §5c — THE BLIND OF A MONERO DEPOSIT WHOSE COIN CAN COME BACK: a function of the depositor's secret and the
+/// destination a refund pays, so the deposit address (a function of the blind) commits to that destination. The wallet
+/// makes a new Monero deposit's blind with it; a custodian recomputes it from a refund leg and books nothing when it
+/// differs.
+#[must_use]
+pub fn refund_bound_blind(s: &[u8; 32], refund_to: &str) -> Digest4 {
+    let mut h = blake3::Hasher::new_derive_key("MUSD/xmr-deposit/refund-bind/v1");
+    h.update(s);
+    h.update(&(refund_to.len() as u64).to_le_bytes());
+    h.update(refund_to.as_bytes());
+    crate::spend_frontier::cm_bytes_to_leaf(h.finalize().as_bytes())
+}
+
+/// ⭐ A-F244 — WHAT A CUSTODIAN REFUSES ABOUT A LEG'S WAY BACK, before it signs or books anything (one pure rule, read by the
+/// attest door and by the booking at apply). A leg is a RECLAIM when it mints zero against a zero deposit value; it must
+/// then carry a refund, and a minting leg must carry none (never a mint AND a refund of one deposit). A refund is refused
+/// unless: its blind is the leg's own (`refund_bound_blind`, §5c: the address commits to the destination); the deposit and
+/// the destination are both Monero addresses (a Bitcoin deposit comes back by its own refund leaf, §BR-2); it returns
+/// something; and it returns no more than `seen_atomic`, what THIS custodian's own Monero wallet saw arrive for the deposit
+/// (the payout takes Monero's fee out of the output, `xmr_rpc::transfer_multisig`). `None` = no refusal.
+#[must_use]
+pub fn reclaim_leg_refusal(delta: &PegInDelta, refund: Option<&RefundLeg>, seen_atomic: u128) -> Option<&'static str> {
+    let reclaim = delta.mint == 0 && delta.deposit_value == 0;
+    let monero = |a: &str| crate::bridge_assets::by_address(a).address_kind == crate::bridge_assets::AddressKind::Monero;
+    match (reclaim, refund) {
+        (false, None) => None,
+        (false, Some(_)) => Some("a leg that mints carries a refund: one deposit is minted or comes back, never both"),
+        (true, None) => Some("a zero mint carries no refund: it would consume the deposit and return nothing"),
+        (true, Some(r)) => {
+            if refund_bound_blind(&r.s, &r.refund_to) != delta.d_blind {
+                Some("the refund's destination is not the one the deposit address commits to (A-F244 §5c)")
+            } else if !monero(&delta.reserve_address) || !monero(&r.refund_to) {
+                Some("only a Monero deposit comes back through a refund leg, to a Monero address")
+            } else if delta.sweep.is_some() {
+                Some("a refund leg carries no sweep")
+            } else if r.release_atomic == 0 {
+                Some("the refund returns nothing")
+            } else if u128::from(r.release_atomic) > seen_atomic {
+                Some("the refund returns more than this custodian's own wallet saw arrive for the deposit")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// ⭐ A-F244 — THE SIGNING FORM of [`reclaim_leg_refusal`]: a signer also refuses a refund that returns LESS than its own wallet
+/// saw arrive. The deposit's address binds only WHERE the refund goes (`refund_bound_blind`), never how much, so without this a
+/// proposer could re-seal the leg with a smaller amount, every signer would sign it (it is ≤ what each saw), the deposit's release
+/// key would be spent, and the rest would stay in the reserve with no way back — a theft by one party (pillar 6). With it the
+/// whole deposit comes back: the proposer states what its own watcher saw (`custodian_act_on_request`), and each signer signs
+/// only that exact amount, so an under- or over-paid deposit returns everything that arrived (the person's wallet never has to
+/// know it). The BOOKING at apply keeps the `≤` form: a payment that lands after the quorum signed must never make an honest
+/// custodian book nothing for a release the chain already authorized. A transient disagreement (one custodian's wallet a block
+/// behind another's) is a refusal now and a signature at the lane's next gather.
+/// AI RESISTANT: (c) a threshold of bonded custodians, each signing only what its own node derived (its own wallet's reading).
+/// SCALE: O(1) per signer per leg.
+#[must_use]
+pub fn reclaim_sign_refusal(delta: &PegInDelta, refund: Option<&RefundLeg>, seen_atomic: u128) -> Option<&'static str> {
+    reclaim_leg_refusal(delta, refund, seen_atomic).or(match refund {
+        Some(r) if u128::from(r.release_atomic) < seen_atomic => {
+            Some("the refund returns less than this custodian's own wallet saw arrive: the whole deposit comes back")
+        }
+        _ => None,
+    })
 }
 
 /// What only the custodians learn: the transition this proposal asks them to attest.
@@ -250,11 +420,20 @@ fn tag_of(ss: &[u8], body: &[u8]) -> [u8; PEG_ATTEST_TAG_BYTES] {
 /// Seal the delta to ONE custodian's ML-KEM-768 encapsulation key: `ct ‖ tag ‖ body`, constant length.
 /// `None` for a malformed key or an over-long address (fail-closed, never a truncated address).
 pub fn seal_delta_to(custodian_ek: &[u8], d: &PegInDelta) -> Option<Vec<u8>> {
+    seal_leg(custodian_ek, d, None)
+}
+
+/// ⭐ A-F244 — seal a leg that carries a Monero deposit's way back ([`RefundLeg`]) in its sweep slot: same length as every
+/// other leg. `None` for a leg that also carries a Bitcoin sweep (one slot, one use) or an over-long destination.
+pub fn seal_delta_with_refund(custodian_ek: &[u8], d: &PegInDelta, refund: &RefundLeg) -> Option<Vec<u8>> {
+    seal_leg(custodian_ek, d, Some(refund))
+}
+
+fn seal_leg(custodian_ek: &[u8], d: &PegInDelta, refund: Option<&RefundLeg>) -> Option<Vec<u8>> {
     let addr = d.reserve_address.as_bytes();
-    if addr.len() > PEG_ATTEST_ADDRESS_MAX {
+    if addr.len() > PEG_ATTEST_ADDRESS_MAX || (refund.is_some() && d.sweep.is_some()) {
         return None;
     }
-    let (ss, ct) = crate::pqkem::encapsulate(custodian_ek)?;
     let mut body = Vec::with_capacity(PEG_ATTEST_BODY_BYTES);
     body.extend_from_slice(&d.deposit_value.to_le_bytes());
     body.extend_from_slice(&d.mint.to_le_bytes());
@@ -263,8 +442,12 @@ pub fn seal_delta_to(custodian_ek: &[u8], d: &PegInDelta) -> Option<Vec<u8>> {
     body.resize(16 + 16 + 1 + PEG_ATTEST_ADDRESS_MAX, 0);
     body.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(&d.d_blind));
     body.extend_from_slice(&d.pay_after.to_le_bytes());
-    SweepAuth::encode_opt(d.sweep.as_ref(), &mut body);
+    match refund {
+        Some(r) => r.encode(&mut body)?,
+        None => SweepAuth::encode_opt(d.sweep.as_ref(), &mut body),
+    }
     body.resize(PEG_ATTEST_BODY_BYTES, 0);
+    let (ss, ct) = crate::pqkem::encapsulate(custodian_ek)?;
     let ks = keystream(&stream_key(&ss), &ct);
     for (b, k) in body.iter_mut().zip(ks.iter()) {
         *b ^= k;
@@ -280,19 +463,7 @@ pub fn seal_delta_to(custodian_ek: &[u8], d: &PegInDelta) -> Option<Vec<u8>> {
 /// Open an envelope with this custodian's decapsulation key. `None` when it is not ours (ML-KEM implicit
 /// rejection yields a different secret, so the tag separates "mine" from "not mine") or malformed.
 pub fn open_delta(custodian_dk: &[u8], blob: &[u8]) -> Option<PegInDelta> {
-    if blob.len() != sealed_len() {
-        return None;
-    }
-    let ct_len = crate::pqkem::ciphertext_len();
-    let ct = &blob[..ct_len];
-    let tag = &blob[ct_len..ct_len + PEG_ATTEST_TAG_BYTES];
-    let sealed_body = &blob[ct_len + PEG_ATTEST_TAG_BYTES..];
-    let ss = crate::pqkem::decapsulate(ct, custodian_dk)?;
-    if tag_of(&ss, sealed_body) != tag {
-        return None;
-    }
-    let ks = keystream(&stream_key(&ss), ct);
-    let body: Vec<u8> = sealed_body.iter().zip(ks.iter()).map(|(b, k)| b ^ k).collect();
+    let body = open_body(custodian_dk, blob)?;
     let mut dv = [0u8; 16];
     dv.copy_from_slice(&body[..16]);
     let mut mv = [0u8; 16];
@@ -315,6 +486,32 @@ pub fn open_delta(custodian_dk: &[u8], blob: &[u8]) -> Option<PegInDelta> {
         pay_after,
         sweep,
     })
+}
+
+/// The one decrypt of a leg: the body under this custodian's key, `None` when the envelope is not ours or malformed.
+fn open_body(custodian_dk: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.len() != sealed_len() {
+        return None;
+    }
+    let ct_len = crate::pqkem::ciphertext_len();
+    let ct = &blob[..ct_len];
+    let tag = &blob[ct_len..ct_len + PEG_ATTEST_TAG_BYTES];
+    let sealed_body = &blob[ct_len + PEG_ATTEST_TAG_BYTES..];
+    let ss = crate::pqkem::decapsulate(ct, custodian_dk)?;
+    if tag_of(&ss, sealed_body) != tag {
+        return None;
+    }
+    let ks = keystream(&stream_key(&ss), ct);
+    Some(sealed_body.iter().zip(ks.iter()).map(|(b, k)| b ^ k).collect())
+}
+
+/// ⭐ A-F244 — the way back a leg carries for a Monero deposit, opened with this custodian's key: `None` when the leg is
+/// not ours, is malformed, or carries none (every mint's leg). What it names is judged by the caller against the leg's own
+/// `d_blind` ([`refund_bound_blind`]) and this custodian's own wallet before anything is booked.
+pub fn open_refund(custodian_dk: &[u8], blob: &[u8]) -> Option<RefundLeg> {
+    let body = open_body(custodian_dk, blob)?;
+    let slot = 16 + 16 + 1 + PEG_ATTEST_ADDRESS_MAX + crate::spend_frontier::DIGEST_LANE_BYTES + 8;
+    RefundLeg::decode(&body[slot..])
 }
 
 impl PegInProposal {
@@ -449,6 +646,9 @@ pub struct PegOutProposal {
     /// past it, so no door reads a wider tip.
     pub membership_tip: Vec<u8>,
     pub leaf_commit: Digest4,
+    /// ⛔ B4 (2026-11-22) — the epoch the burned note's tag (`usdm_nullifier`) is computed in: the burn carrier binds
+    /// it, so every custodian verifies the carrier at THIS epoch, never its own (a fold behind would split them).
+    pub tag_epoch: u64,
     /// ⭐ DB-273 §19.3 L2 — the change note's owner digest (`peg_out_tx::change_owner_of`), signed in the v4 statement.
     pub change_owner: [u8; 32],
     /// DB-113: the same admission stamp [`PegRequest`] carries — see [`PegInProposal::stamp`].
@@ -805,6 +1005,7 @@ pub const PEG_REQUEST_OWNER_CLUE_MAX: usize = crate::peg_in_tx::OWNER_CLUE_MAX;
 /// cons: none — 608 B SMALLER per custodian envelope than the (bucket 32 + len 2 + ek 1,184) it replaces.
 pub const PEG_REQUEST_BODY_BYTES: usize =
     16 + 16 + 1 + PEG_ATTEST_ADDRESS_MAX + 2 + PEG_REQUEST_OWNER_CLUE_MAX + crate::spend_frontier::DIGEST_LANE_BYTES + 8 // §BR-1: + pay_after
+        + 32 // ⭐ MINT-CLAIM: + the mint's slot tag (zero on a redeem)
         + SWEEP_AUTH_BYTES; // §BR-2: + the co-signed deposit's sweep authorization
 
 #[must_use]
@@ -830,8 +1031,16 @@ pub struct RequestSecret {
     /// §BR-1: on a redeem, the earliest chain height the piece may be paid at (the wallet's privacy-delay draw); zero
     /// on a mint.
     pub pay_after: u64,
+    /// ⭐⭐ MINT-CLAIM (A-F216): on a mint (peg-in / wrapped), the slot tag the credited note's object carries and the
+    /// recipient commits to (`peg::peg_in_recipient` v3): `N_d` when the requesting install claims device slot `d` by this
+    /// mint, a random canonical digest otherwise; zero on a redeem.
+    pub slot_tag: [u8; 32],
     /// §BR-2: on a Bitcoin mint request, the depositor's sweep authorization; `None` otherwise.
     pub sweep: Option<SweepAuth>,
+    /// ⭐ A-F244: on a Monero deposit's RECLAIM (a zero mint of a zero deposit value), the way back the depositor asks for — it
+    /// rides the sweep's slot (one slot: a sweep or a refund, never both), and the proposer seals it into every custodian's
+    /// leg (`seal_delta_with_refund`); `None` otherwise.
+    pub refund: Option<RefundLeg>,
 }
 
 fn request_stream_key(ss: &[u8]) -> [u8; 32] {
@@ -883,7 +1092,12 @@ pub fn seal_request_to(custodian_ek: &[u8], s: &RequestSecret) -> Option<Vec<u8>
     body.resize(16 + 16 + 1 + PEG_ATTEST_ADDRESS_MAX + 2 + PEG_REQUEST_OWNER_CLUE_MAX, 0);
     body.extend_from_slice(&crate::spend_frontier::digest_to_lane_bytes(&s.d_blind));
     body.extend_from_slice(&s.pay_after.to_le_bytes());
-    SweepAuth::encode_opt(s.sweep.as_ref(), &mut body);
+    body.extend_from_slice(&s.slot_tag);
+    match (&s.refund, &s.sweep) {
+        (Some(_), Some(_)) => return None, // one slot: a sweep or a refund, never both
+        (Some(r), None) => r.encode(&mut body)?,
+        (None, sweep) => SweepAuth::encode_opt(sweep.as_ref(), &mut body),
+    }
     body.resize(PEG_REQUEST_BODY_BYTES, 0);
     let ks = request_keystream(&request_stream_key(&ss), &ct);
     for (b, k) in body.iter_mut().zip(ks.iter()) {
@@ -933,10 +1147,17 @@ pub fn open_request(custodian_dk: &[u8], blob: &[u8]) -> Option<RequestSecret> {
     let d_blind = crate::spend_frontier::digest_from_lane_bytes(&body[boff..boff + crate::spend_frontier::DIGEST_LANE_BYTES])?;
     let poff = boff + crate::spend_frontier::DIGEST_LANE_BYTES;
     let pay_after = u64::from_le_bytes(body[poff..poff + 8].try_into().ok()?);
-    let sweep = SweepAuth::decode_opt(&body[poff + 8..])?;
+    let slot_tag: [u8; 32] = body[poff + 8..poff + 40].try_into().ok()?;
+    let sweep = SweepAuth::decode_opt(&body[poff + 40..])?;
+    let refund = RefundLeg::decode(&body[poff + 40..]);
+    if body[poff + 40] == 2 && refund.is_none() {
+        return None; // a malformed way back is refused whole, never read as no refund
+    }
     Some(RequestSecret {
         sweep,
+        refund,
         pay_after,
+        slot_tag,
         value_a: u128::from_le_bytes(a),
         value_b: u128::from_le_bytes(b),
         address,
@@ -971,6 +1192,9 @@ pub struct PegRequest {
     /// O1-FOOTPRINT-REVIEWED: bounded by PEG_ATTEST_TIP_MAX (`decode` refuses wider)
     pub membership_tip: Vec<u8>,
     pub leaf_commit: Digest4,
+    /// ⛔ B4 (2026-11-22) — the epoch a redeem's / stake's burn tag is computed in (the spend STATES it; its burn carrier
+    /// binds it, so a custodian verifies at this epoch and never at its own). Zero on a mint (it spends no note).
+    pub tag_epoch: u64,
     /// One sealed [`RequestSecret`] per bonded custodian, keyed by custodian id.
     /// O1-FOOTPRINT-REVIEWED: bounded by PEG_ATTEST_SEALED_MAX envelopes of request_sealed_len() each (`decode` refuses wider)
     pub sealed: Vec<([u8; 32], Vec<u8>)>,
@@ -1026,6 +1250,7 @@ impl PegRequest {
         for x in self.delta_commit {
             h.update(&x.to_le_bytes());
         }
+        h.update(&self.tag_epoch.to_le_bytes());
         for (id, blob) in &self.sealed {
             h.update(id);
             h.update(blake3::hash(blob).as_bytes());
@@ -1101,9 +1326,13 @@ impl PegRequest {
         if (wants_ticket && !ticketed) || (!wants_ticket && !unticketed) {
             return None;
         }
-        if matches!(r.kind, PEG_REQUEST_OUT | PEG_REQUEST_STAKE) && r.membership_carrier.is_empty() {
-            return None; // a redeem must name the note it burns: its membership cross-bind (Z1: the
-                         // burn itself is the nullifier `id`, proven at the pool door like every spend)
+        // a redeem must name the note it burns: before the switch its membership cross-bind (Z1: the burn itself is the nullifier
+        // `id`, proven at the pool door like every spend). ⛔ A-F188 (lane o1, 2026-12-01): under the constant chain a spend carries
+        // NO member leg (`membership_bind_for` is empty; NAMES-CANON-PEG: the proposal and every attestation verify the burned
+        // note's leg by its held wrapper, `Node::canon_leg_holds`), and this decode was the one member-leg site with no switch
+        // branch. MEASURED (Solstice btc-bridge lap, 7e05aabfb): every claim refused "PEG_REQUEST_NOT_ONE_ENCODING", no burn booked.
+        if matches!(r.kind, PEG_REQUEST_OUT | PEG_REQUEST_STAKE) && r.membership_carrier.is_empty() && !crate::params::canon_live() {
+            return None;
         }
         // ⛔ THE LEDGER A REQUEST NAMES (lane defi, 2026-11-01): a bridge deposit, a redeem and a stake name asset 0 (the
         // deposit's ledger is its sealed address's chain, the cash-out's its sealed kind — §19.5b keeps both out of public view);
@@ -1165,6 +1394,10 @@ pub struct PegRequestSlot {
     /// like the slot): a restart loses it and the wallet's next repeat sets it again.
     /// DIGITAL-CASH-PRIVACY-REVIEWED: the node's own wallet's secret, held where the door already held it; never sent.
     pub own_secret: Option<RequestSecret>,
+    /// ⛔ A-F353 — the vault the door sealed this node's own request to (`Node::request_vault`), set with `own_secret`, so the re-seal
+    /// asks the same vault's members after the vault count or a twin's turn moves the blind's routing. VOLATILE like the slot: the
+    /// wallet's next repeat names the vault its address was cut under again (`deposit_vault`).
+    pub own_vault: Option<u32>,
 }
 
 /// ⭐ A-F78 — the custodian ids a slot remembers (ids past it are no longer relay-worthy: the bound a hostile stream of made-up
@@ -1220,6 +1453,7 @@ mod tests {
             membership_carrier: vec![2u8; 16],
             membership_tip: vec![3u8; 96],
             leaf_commit: zero,
+            tag_epoch: 0,
             change_owner: [4u8; 32],
             stamp: 0,
             ticket: crate::peg_out_tx::ticket_parts_for_test().0,
@@ -1265,6 +1499,134 @@ mod tests {
             ..delta()
         };
         assert!(seal_delta_to(&ek, &too_long).is_none(), "over-long address refused, never truncated");
+    }
+
+    /// ⭐ A-F244 — a refund leg: one envelope length, opens for its custodian only, the delta beside it still opens (with no
+    /// sweep), a mint's leg carries no refund, a leg cannot carry a sweep and a refund, an over-long destination is refused
+    /// and never truncated, a flipped byte opens nothing.
+    #[test]
+    fn af244_a_refund_leg_rides_the_sweep_slot_and_opens_only_for_its_custodian() {
+        let (ek, dk) = crate::pqkem::keypair();
+        let (_ek2, dk2) = crate::pqkem::keypair();
+        let r = RefundLeg { s: [0x51; 32], refund_to: "8".repeat(95), release_atomic: 1_234_567_890 };
+        let zero = PegInDelta { deposit_value: 0, mint: 0, d_blind: refund_bound_blind(&r.s, &r.refund_to), ..delta() };
+        let blob = seal_delta_with_refund(&ek, &zero, &r).expect("seals");
+        assert_eq!(blob.len(), seal_delta_to(&ek, &delta()).expect("seals").len(), "one envelope length, refund or not");
+        assert_eq!(open_refund(&dk, &blob), Some(r.clone()));
+        assert_eq!(open_delta(&dk, &blob), Some(zero.clone()), "the delta beside a refund opens, with no sweep");
+        assert_eq!(open_refund(&dk2, &blob), None, "a foreign custodian learns nothing");
+        assert_eq!(open_refund(&dk, &seal_delta_to(&ek, &delta()).expect("seals")), None, "a mint's leg carries no refund");
+        let integrated = RefundLeg { refund_to: "4".repeat(106), ..r.clone() };
+        assert_eq!(open_refund(&dk, &seal_delta_with_refund(&ek, &zero, &integrated).expect("106 chars seal")), Some(integrated));
+        let too_long = RefundLeg { refund_to: "x".repeat(REFUND_TO_MAX + 1), ..r.clone() };
+        assert!(seal_delta_with_refund(&ek, &zero, &too_long).is_none(), "over-long destination refused, never truncated");
+        let empty = RefundLeg { refund_to: String::new(), ..r.clone() };
+        assert!(seal_delta_with_refund(&ek, &zero, &empty).is_none(), "no destination, no refund");
+        let auth = SweepAuth { depositor_x: [1; 32], txid: [2; 32], vout: 0, value_sats: 9, fee_sats: 1, sig: [3; 64] };
+        let both = PegInDelta { sweep: Some(auth), ..zero.clone() };
+        assert!(seal_delta_with_refund(&ek, &both, &r).is_none(), "one slot: a sweep or a refund, never both");
+        for at in [0usize, crate::pqkem::ciphertext_len(), blob.len() - 1] {
+            let mut t = blob.clone();
+            t[at] ^= 1;
+            assert_eq!(open_refund(&dk, &t), None, "tamper at {at} must not open");
+        }
+    }
+
+    /// A real Monero address (network byte, two keys, Keccak checksum), so the rule reads it as the coin row does.
+    fn xmr_addr(seed: u8) -> String {
+        use sha3::Digest;
+        let mut payload = vec![18u8];
+        payload.extend_from_slice(&[seed; 64]);
+        let check = sha3::Keccak256::digest(&payload);
+        payload.extend_from_slice(&check[..4]);
+        crate::bridge::cn_base58_encode(&payload)
+    }
+
+    /// ⭐ A-F244 — the custodian's refusals of a leg's way back, each seen RED, and the one honest reclaim seen green: a
+    /// mint with a refund; a zero mint with none; another destination than the address commits to (a proposer's re-seal);
+    /// a Bitcoin deposit; a refund of nothing; a refund past what this custodian's own wallet saw. A plain mint passes.
+    /// TWO-PARTY-REVIEWED: this is ONE custodian's own judgment over a leg it already opened, a pure function of those bytes and
+    /// its own wallet's count; the crossing (a wallet seals under one key, a custodian opens under its own) is pinned by
+    /// `af244_a_refund_leg_rides_the_sweep_slot_and_opens_only_for_its_custodian`, and the two installs and two nodes by
+    /// `net:ui-live-xmr-exit` (its last step).
+    #[test]
+    fn af244_the_reclaim_leg_rule_refuses_every_lie_and_passes_the_honest_refund() {
+        let s = [0x51; 32];
+        let (deposit, home, thief) = (xmr_addr(1), xmr_addr(2), xmr_addr(3));
+        assert!(crate::bridge::is_monero_address(&deposit) && crate::bridge::is_monero_address(&home), "PRECONDITION: real Monero addresses");
+        let zero = PegInDelta { deposit_value: 0, mint: 0, reserve_address: deposit.clone(), d_blind: refund_bound_blind(&s, &home), pay_after: 0, sweep: None };
+        let honest = RefundLeg { s, refund_to: home.clone(), release_atomic: 40_000_000_000 };
+        let seen = 40_000_000_000u128;
+        assert_eq!(reclaim_leg_refusal(&zero, Some(&honest), seen), None, "CALIBRATION: the honest refund of what arrived passes");
+        assert_eq!(reclaim_leg_refusal(&delta(), None, 0), None, "CALIBRATION: a mint with no refund is not this rule's");
+        assert!(reclaim_leg_refusal(&delta(), Some(&honest), seen).is_some(), "⛔ a mint AND a refund of one deposit");
+        assert!(reclaim_leg_refusal(&zero, None, seen).is_some(), "⛔ a zero mint that returns nothing");
+        let stolen = RefundLeg { refund_to: thief, ..honest.clone() };
+        assert!(reclaim_leg_refusal(&zero, Some(&stolen), seen).is_some(), "⛔ a proposer re-sealed the leg with its own destination");
+        let btc = PegInDelta { reserve_address: delta().reserve_address, ..zero.clone() };
+        assert!(reclaim_leg_refusal(&btc, Some(&honest), seen).is_some(), "⛔ a Bitcoin deposit through the Monero refund");
+        let nothing = RefundLeg { release_atomic: 0, ..honest.clone() };
+        assert!(reclaim_leg_refusal(&zero, Some(&nothing), seen).is_some(), "⛔ a refund of nothing");
+        assert!(reclaim_leg_refusal(&zero, Some(&honest), seen - 1).is_some(), "⛔ a refund past what this custodian's wallet saw");
+        assert!(reclaim_leg_refusal(&zero, Some(&honest), 0).is_some(), "⛔ a refund of a deposit this custodian never saw");
+        // the SIGNING form: the exact amount that arrived, never less (a proposer's re-seal with a smaller amount keeps the rest)
+        assert_eq!(reclaim_sign_refusal(&zero, Some(&honest), seen), None, "CALIBRATION: a signer signs the whole deposit back");
+        assert_eq!(reclaim_sign_refusal(&delta(), None, 0), None, "CALIBRATION: a plain mint is not the refund rule's");
+        assert!(reclaim_leg_refusal(&zero, Some(&honest), seen + 1).is_none(), "PRECONDITION: the booking form takes a later payment");
+        assert!(reclaim_sign_refusal(&zero, Some(&honest), seen + 1).is_some(), "⛔ a proposer re-sealed the leg with less than arrived");
+        let skimmed = RefundLeg { release_atomic: 1, ..honest.clone() };
+        assert!(reclaim_sign_refusal(&zero, Some(&skimmed), seen).is_some(), "⛔ one piconero back of a whole deposit");
+        assert!(reclaim_sign_refusal(&zero, Some(&honest), seen - 1).is_some(), "⛔ the signing form keeps every refusal of the booking form");
+    }
+
+    /// ⭐ A-F244 §5c — the blind binds the destination: another destination or another secret gives another blind (so another
+    /// deposit address), and the same pair always gives the same one.
+    #[test]
+    fn af244_the_refund_bound_blind_commits_to_its_destination() {
+        let s = [0x51; 32];
+        let a = "8".repeat(95);
+        let b = format!("{}9", "8".repeat(94));
+        assert_eq!(refund_bound_blind(&s, &a), refund_bound_blind(&s, &a));
+        assert_ne!(refund_bound_blind(&s, &a), refund_bound_blind(&s, &b), "a substituted destination changes the blind");
+        assert_ne!(refund_bound_blind(&s, &a), refund_bound_blind(&[0x52; 32], &a), "another secret changes the blind");
+        assert_ne!(refund_bound_blind(&s, "ab"), refund_bound_blind(&s, "a"), "the length is bound");
+    }
+
+    /// ⭐ A-F244 — a RECLAIM REQUEST: its secret seals and opens with its way back in the one slot (never beside a sweep; a
+    /// malformed way back refuses the whole envelope); its public id maps back to its deposit only through the sealed secret
+    /// (`request_deposit_id`), and that id is no function of the deposit id alone (no one without `s` can match it).
+    /// TWO-PARTY-REVIEWED: the codec's two sides are the requester's door and the custodian holding the decapsulation key; the
+    /// crossing between two nodes is the reclaim's real-node check (ui-live-xmr-exit).
+    #[test]
+    fn af244_a_reclaim_request_carries_its_way_back_and_maps_to_its_deposit_only_by_its_secret() {
+        let (ek, dk) = crate::pqkem::keypair();
+        let refund = RefundLeg { s: [0x5a; 32], refund_to: "8".repeat(95), release_atomic: 4_000_000 };
+        let secret = RequestSecret {
+            value_a: 0,
+            value_b: 0,
+            address: "4".repeat(95),
+            owner_clue: vec![7u8; 16],
+            d_blind: refund_bound_blind(&refund.s, &refund.refund_to),
+            pay_after: 0,
+            slot_tag: [0u8; 32],
+            sweep: None,
+            refund: Some(refund.clone()),
+        };
+        let blob = seal_request_to(&ek, &secret).expect("a reclaim seals");
+        assert_eq!(blob.len(), request_sealed_len(), "one envelope length, reclaim or not");
+        assert_eq!(open_request(&dk, &blob), Some(secret.clone()), "⛔ the way back did not survive the request envelope");
+        let plain = RequestSecret { refund: None, ..secret.clone() };
+        assert_eq!(open_request(&dk, &seal_request_to(&ek, &plain).expect("seals")).and_then(|s| s.refund), None, "a mint carries no way back");
+        let sweep = SweepAuth { depositor_x: [1; 32], txid: [2; 32], vout: 0, value_sats: 1, fee_sats: 1, sig: [3; 64] };
+        assert!(seal_request_to(&ek, &RequestSecret { sweep: Some(sweep), ..secret.clone() }).is_none(), "one slot: a sweep or a refund");
+        let base = [0x77u8; 32];
+        let r_id = reclaim_request_id(&base, &refund.s);
+        assert_ne!(r_id, base, "a reclaim never travels under its deposit's id");
+        assert_ne!(r_id, reclaim_request_id(&base, &[0x5b; 32]), "the id needs the depositor's secret");
+        assert_eq!(request_deposit_id(&r_id, &base, &secret), Some(base), "a reclaim acts under its deposit's own id");
+        assert_eq!(request_deposit_id(&base, &base, &secret), None, "⛔ a reclaim under the deposit's own public id");
+        assert_eq!(request_deposit_id(&[0x01; 32], &base, &secret), None, "⛔ a reclaim under another deposit's id");
+        assert_eq!(request_deposit_id(&base, &base, &plain), Some(base), "a mint acts under its own id");
     }
 
     /// A flipped byte anywhere in the envelope is refused — the tag binds the body under the shared secret.
@@ -1316,5 +1678,47 @@ mod tests {
         let mut hollow = a.clone();
         hollow.sig.clear();
         assert!(PegInAttestation::decode(&hollow.wire()).is_none());
+    }
+
+    /// ⛔ A-F188 (lane o1, 2026-12-01): under the constant chain a redeem request carries no member leg and still decodes (its burned
+    /// note's leg is verified by its held wrapper at the proposal and every attestation, NAMES-CANON-PEG); before the switch the same
+    /// request names no note and is refused, and one with its leg decodes. RED before the fix: the decode refused every leg-less redeem
+    /// whatever the switch (Solstice btc-bridge lap, 7e05aabfb: the seller's only piece "failed:the node refused the claim:
+    /// BAD_REQUEST:PEG_REQUEST_NOT_ONE_ENCODING", no burn booked).
+    /// TWO-PARTY-REVIEWED: one decode of the request's wire bytes, the function the requester's node and every relaying node and
+    /// custodian run alike; the two-node proof is the btc-bridge lap (the claim reaches the other node's custodian, the BTC arrives).
+    #[test]
+    fn a_f188_a_redeem_request_without_a_member_leg_decodes_under_the_switch_and_only_there() {
+        let zero = usdm_decider::poseidon2_compress::zero_digest();
+        let req = PegRequest {
+            kind: PEG_REQUEST_OUT,
+            asset_id: crate::peg::NATIVE_PEG_ASSET_ID,
+            id: [7u8; 32],
+            recipient: [8u8; 32],
+            note_payload: vec![1u8; 64],
+            carrier: vec![1u8; 64],
+            out0_cm: zero,
+            out1_cm: zero,
+            delta_commit: zero,
+            membership_carrier: Vec::new(),
+            membership_tip: Vec::new(),
+            leaf_commit: zero,
+            tag_epoch: 0,
+            sealed: vec![([2u8; 32], vec![0u8; request_sealed_len()])],
+            stamp: 0,
+            ticket: vec![0u8; crate::cashout_ticket::TICKET_BYTES],
+            epoch_ct: vec![0u8; crate::epoch_key::CT_BYTES],
+            unit: None,
+        };
+        let with_leg = PegRequest { membership_carrier: vec![2u8; 16], membership_tip: vec![3u8; 96], ..req.clone() };
+        crate::params::set_canon_live_for_test(Some(true));
+        let under = PegRequest::decode(&req.wire());
+        crate::params::set_canon_live_for_test(Some(false));
+        let before = PegRequest::decode(&req.wire());
+        let before_with_leg = PegRequest::decode(&with_leg.wire());
+        crate::params::set_canon_live_for_test(None);
+        assert_eq!(under.as_ref(), Some(&req), "⛔ A-F188: under the switch a redeem with no member leg is refused at decode");
+        assert!(before.is_none(), "before the switch a redeem with no member leg names no note");
+        assert_eq!(before_with_leg.as_ref(), Some(&with_leg), "before the switch a redeem with its leg decodes");
     }
 }

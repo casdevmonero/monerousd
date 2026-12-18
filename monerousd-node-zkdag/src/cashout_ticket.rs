@@ -114,17 +114,38 @@ pub fn fresh_entropy(len: usize) -> Option<Vec<u8>> {
 
 /// The leg's destination-kind marker for a ticketed peg-out (the leg names no address; this is all a custodian needs to
 /// price the release: a Monero piece releases the burn, a Bitcoin piece the chain's priced ladder unit).
+/// Every request-slot kind begins so; a slot that does and that no row names is refused by every reader, never read as an address.
+pub const KIND_PREFIX: &str = "ticket:";
 pub const KIND_BTC: &str = "ticket:btc";
 pub const KIND_XMR: &str = "ticket:xmr";
 /// ⭐ §18.14 — a coin note's burn: it pays atom for atom from its own coin ledger, never a dollar's worth from a bridge ledger.
 pub const KIND_COIN_BTC: &str = "ticket:coin:btc";
 pub const KIND_COIN_XMR: &str = "ticket:coin:xmr";
+/// ⭐ B3: an ether coin note's burn (from the Solstice upgrade).
+pub const KIND_COIN_ETH: &str = "ticket:coin:eth";
+/// ⭐ B4-ROW: a SOL coin note's burn (from the Solstice upgrade).
+pub const KIND_COIN_SOL: &str = "ticket:coin:sol";
+/// ⭐ B5-ROW: a ZEC coin note's burn (from the Solstice upgrade).
+pub const KIND_COIN_ZEC: &str = "ticket:coin:zec";
 
-/// ⭐ §BR-9a step (c) — the request envelope's address slot for a redeem: the destination KIND marker alone (no address: the
+/// ⭐ USDM-ANY-COIN: a USDm cash-out owed in Ether, SOL or Zcash — paid from that coin's own USDm ledger, priced at its mark.
+pub const KIND_ETH: &str = "ticket:eth";
+pub const KIND_SOL: &str = "ticket:sol";
+pub const KIND_ZEC: &str = "ticket:zec";
+
+/// ⭐ §BR-9a step (c) — the request envelope's address slot for a USDm redeem: the destination KIND marker alone (no address: the
 /// address is in the ticket; no key share: the ticket key is encapsulated once to the epoch key, `epoch_release::seal_ticket`).
+/// USDM-ANY-COIN: the coin's own row names it (`usdm_kind`), so a cash-out owed in Ether is priced on, and paid from, Ether's
+/// ledger — never Bitcoin's (Codex's REFUTE 2026-12-13: the two-way `monero` flag sealed every non-Monero burn as `ticket:btc`).
 #[must_use]
-pub fn request_slot(monero: bool) -> String {
-    (if monero { KIND_XMR } else { KIND_BTC }).to_string()
+pub fn request_slot(row: &crate::bridge_assets::BridgeCoin) -> String {
+    row.usdm_kind.to_string()
+}
+
+/// The USDm ledger a request slot pays from, if it is a USDm burn's (the table decides: the row whose `usdm_kind` it is).
+#[must_use]
+pub fn usdm_ledger_of(slot: &str) -> Option<u32> {
+    crate::bridge_assets::COINS.iter().find(|c| c.usdm_kind == slot).and_then(|c| c.psm_ledger)
 }
 
 /// The coin ledger a request slot burns from, if it is a coin note's burn.
@@ -137,12 +158,31 @@ pub fn coin_ledger_of(slot: &str) -> Option<u32> {
 /// The reader paired with [`request_slot`]: is the piece owed in Monero?
 #[must_use]
 pub fn parse_request_slot(slot: &str) -> Option<bool> {
-    match slot {
-        KIND_BTC => Some(false),
-        KIND_XMR => Some(true),
-        // a coin note's kind is its row's (the table decides): owed in Monero only for Monero's row
-        _ => crate::bridge_assets::COINS.iter().find(|c| c.coin_kind == slot).map(|c| c.address_kind == crate::bridge_assets::AddressKind::Monero),
+    // a USDm kind (one with a USDm ledger) or a coin note's kind is its row's (the table decides): owed in Monero only for
+    // Monero's row
+    crate::bridge_assets::COINS
+        .iter()
+        .find(|c| (c.psm_ledger.is_some() && c.usdm_kind == slot) || c.coin_kind == slot)
+        .map(|c| c.address_kind == crate::bridge_assets::AddressKind::Monero)
+}
+
+/// ⭐ THE SEALED SLOT OF A CASH-OUT TO `redeem_to` — the one door that turns a destination into the kind every custodian's
+/// envelope carries (`/peg_out_ticket`), so a destination is refused here exactly as `/peg_out` refuses it, before a ticket is
+/// sealed or a burn is proven (Codex REVIEW of 0e4cb43a3: an unrecognized destination is refused at every boundary, never read
+/// as the native row and priced on Bitcoin's ledger).
+/// Payable by `bridge::redeem_dest` (this node's networks); its coin is the table's (`bridge_assets::by_address`, the row
+/// `/peg_out` and `peg::PegLedger::peg_out_asset_for` read); a coin note's burn seals its coin kind, a USDm burn its row's USDm
+/// kind, refused for a coin held only as a coin. Every slot it answers reads back through [`parse_request_slot`].
+pub fn slot_for_destination(redeem_to: &str, coin_burn: bool) -> Result<String, &'static str> {
+    crate::bridge::redeem_dest(redeem_to)?;
+    let row = crate::bridge_assets::by_address(redeem_to);
+    if coin_burn {
+        return Ok(row.coin_kind.to_string());
     }
+    if row.psm_ledger.is_none() {
+        return Err("NO_USDM_LEDGER"); // B3-ROW: a USDm cash-out to a coin held only as a coin
+    }
+    Ok(request_slot(row))
 }
 
 /// ⭐ §BR-9a step (c) — what the ticketed commitment binds in place of the per-ticket share commitments: the hash of the ONE
@@ -334,8 +374,21 @@ mod tests {
         assert_eq!(open_ticketed(&k_other, &ticket, &ct_commits(&ct_other), &tc), None, "⛔ a swapped ciphertext kept the ticket open");
         let other = seal(&key, b"tb1qthethief", 77, &blind).expect("seals").to_vec();
         assert_eq!(open_ticketed(&key, &other, &ct_commits(&ct), &tc), None, "⛔ a swapped ticket opened the ticketed commitment");
-        assert_eq!((parse_request_slot(&request_slot(true)), parse_request_slot(&request_slot(false))), (Some(true), Some(false)));
+        // USDM-ANY-COIN: every USDm row seals its own kind, which reads back as its own ledger and its own coin (Codex REFUTE
+        // 2026-12-13: a two-way `monero` flag sealed Ether's, SOL's and Zcash's USDm burns as `ticket:btc`)
+        let mut kinds = std::collections::BTreeSet::new();
+        for row in crate::bridge_assets::COINS.iter().filter(|c| c.psm_ledger.is_some()) {
+            let slot = request_slot(row);
+            assert!(kinds.insert(slot.clone()), "⛔ two USDm rows seal one kind: {slot}");
+            assert_eq!(usdm_ledger_of(&slot), row.psm_ledger, "⛔ {}'s USDm kind reads another ledger", row.ticker);
+            assert_eq!(crate::peg::PegLedger::peg_out_asset_for(&slot), row.psm_ledger, "⛔ {}'s USDm kind is priced on another ledger", row.ticker);
+            assert_eq!(parse_request_slot(&slot), Some(row.address_kind == crate::bridge_assets::AddressKind::Monero), "⛔ {}'s kind owed in the wrong coin", row.ticker);
+            assert_eq!(coin_ledger_of(&slot), None, "⛔ {}'s USDm kind read as a coin note's burn", row.ticker);
+        }
+        assert_eq!(kinds.len(), 5, "BTC, XMR, ETH, SOL and ZEC each mint USDm");
+        assert_eq!(usdm_ledger_of(KIND_ETH), Some(crate::peg::ETH_PEG_ASSET_ID), "⛔ a USDm cash-out owed in Ether is not Ether's ledger");
         assert!(parse_request_slot("ticket:btc|share:1:00").is_none() && parse_request_slot("").is_none(), "bad slots refused");
+        assert_eq!(usdm_ledger_of("ticket:doge"), None, "an unknown kind names no ledger");
     }
 
 }

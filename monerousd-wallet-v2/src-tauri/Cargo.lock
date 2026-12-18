@@ -374,6 +374,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bech32"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
+
+[[package]]
 name = "bincode"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,6 +479,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake2b_simd"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
+dependencies = [
+ "arrayvec",
+ "constant_time_eq",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -516,6 +532,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "bls12_381"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7bc6d6292be3a19e6379786dac800f551e5865a5bb51ebbe3064ab80433f403"
+dependencies = [
+ "ff",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
+name = "bridge-carry-v76"
+version = "0.1.0"
+dependencies = [
+ "p3-field-v76",
+ "usdm-agg-v76",
+ "usdm-decider-v76",
+]
+
+[[package]]
+name = "bridge-kit-v76"
+version = "0.1.0"
+dependencies = [
+ "p3-field-v76",
+ "postcard",
+ "serde",
+ "usdm-agg-v76",
+ "usdm-decider-v76",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -542,6 +589,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
 dependencies = [
+ "sha2",
  "tinyvec",
 ]
 
@@ -890,6 +938,12 @@ dependencies = [
  "core-foundation",
  "libc",
 ]
+
+[[package]]
+name = "corez"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4df6f98652d30167eaeea34d77b730e07c8caba6df17bd4551842b9b8da01deb"
 
 [[package]]
 name = "cpufeatures"
@@ -1694,6 +1748,15 @@ dependencies = [
  "concurrent-queue",
  "parking",
  "pin-project-lite",
+]
+
+[[package]]
+name = "f4jumble"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cae5503f6dc8629246d7e9b3450d3712e5be20f2ed7f9fb6b67212a4f315adc"
+dependencies = [
+ "blake2b_simd",
 ]
 
 [[package]]
@@ -3031,6 +3094,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "jubjub"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8499f7a74008aafbecb2a2e608a3e13e4dd3e84df198b604451efe93f2de6e61"
+dependencies = [
+ "bitvec",
+ "bls12_381",
+ "ff",
+ "group",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "k12"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3285,6 +3362,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "memuse"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d97bbf43eb4f088f8ca469930cde17fa036207c9a5e02ccc5107c4e8b17c964"
+
+[[package]]
 name = "merlin"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3332,12 +3415,13 @@ dependencies = [
 
 [[package]]
 name = "monerousd-wallet-v2"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arti-client",
  "bip39",
  "blake3",
  "block2",
+ "bridge-kit-v76",
  "dirs 5.0.1",
  "dispatch2",
  "fips203",
@@ -3479,6 +3563,12 @@ name = "nonany"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b8866ec53810a9a4b3d434a29801e78c707430a9ae11c2db4b8b62bb9675a0"
+
+[[package]]
+name = "nonempty"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "549e471b99ccaf2f89101bec68f4d244457d5a95a9c3d0672e9564124397741d"
 
 [[package]]
 name = "notify"
@@ -3952,6 +4042,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-air-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "tracing",
+]
+
+[[package]]
 name = "p3-batch-stark"
 version = "0.5.1"
 dependencies = [
@@ -3970,6 +4069,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-batch-stark-v76"
+version = "0.5.1"
+dependencies = [
+ "hashbrown 0.17.1",
+ "p3-air-v76",
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-field-v76",
+ "p3-lookup-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-uni-stark-v76",
+ "p3-util-v76",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "p3-challenger"
 version = "0.5.1"
 dependencies = [
@@ -3978,6 +4095,19 @@ dependencies = [
  "p3-monty-31",
  "p3-symmetric",
  "p3-util",
+ "rayon",
+ "tracing",
+]
+
+[[package]]
+name = "p3-challenger-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-field-v76",
+ "p3-maybe-rayon-v76",
+ "p3-monty-31-v76",
+ "p3-symmetric-v76",
+ "p3-util-v76",
  "rayon",
  "tracing",
 ]
@@ -3997,6 +4127,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-commit-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-challenger-v76",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-multilinear-util-v76",
+ "p3-util-v76",
+ "serde",
+]
+
+[[package]]
 name = "p3-dft"
 version = "0.5.1"
 dependencies = [
@@ -4011,6 +4155,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-dft-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-util-v76",
+ "rayon",
+ "spin 0.11.0",
+ "tracing",
+]
+
+[[package]]
 name = "p3-field"
 version = "0.5.1"
 dependencies = [
@@ -4018,6 +4176,20 @@ dependencies = [
  "num-bigint",
  "p3-maybe-rayon",
  "p3-util",
+ "paste",
+ "rand 0.10.2",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "p3-field-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "num-bigint",
+ "p3-maybe-rayon-v76",
+ "p3-util-v76",
  "paste",
  "rand 0.10.2",
  "serde",
@@ -4044,6 +4216,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-fri-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-util-v76",
+ "rand 0.10.2",
+ "serde",
+ "spin 0.11.0",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "p3-koala-bear"
 version = "0.5.1"
 dependencies = [
@@ -4054,6 +4245,20 @@ dependencies = [
  "p3-poseidon1",
  "p3-poseidon2",
  "p3-symmetric",
+ "rand 0.10.2",
+]
+
+[[package]]
+name = "p3-koala-bear-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-challenger-v76",
+ "p3-field-v76",
+ "p3-mds-v76",
+ "p3-monty-31-v76",
+ "p3-poseidon1-v76",
+ "p3-poseidon2-v76",
+ "p3-symmetric-v76",
  "rand 0.10.2",
 ]
 
@@ -4072,6 +4277,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-lookup-v76"
+version = "0.5.1"
+dependencies = [
+ "hashbrown 0.17.1",
+ "p3-air-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-uni-stark-v76",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "p3-matrix"
 version = "0.5.1"
 dependencies = [
@@ -4085,7 +4304,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-matrix-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-field-v76",
+ "p3-maybe-rayon-v76",
+ "p3-util-v76",
+ "rand 0.10.2",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "p3-maybe-rayon"
+version = "0.5.1"
+
+[[package]]
+name = "p3-maybe-rayon-v76"
 version = "0.5.1"
 
 [[package]]
@@ -4100,6 +4336,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-mds-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-symmetric-v76",
+ "p3-util-v76",
+ "rand 0.10.2",
+]
+
+[[package]]
 name = "p3-merkle-tree"
 version = "0.5.1"
 dependencies = [
@@ -4110,6 +4357,25 @@ dependencies = [
  "p3-maybe-rayon",
  "p3-symmetric",
  "p3-util",
+ "rand 0.10.2",
+ "rayon",
+ "serde",
+ "spin 0.11.0",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "p3-merkle-tree-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-commit-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-symmetric-v76",
+ "p3-util-v76",
  "rand 0.10.2",
  "rayon",
  "serde",
@@ -4141,6 +4407,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-monty-31-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "num-bigint",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-mds-v76",
+ "p3-poseidon1-v76",
+ "p3-poseidon2-v76",
+ "p3-symmetric-v76",
+ "p3-util-v76",
+ "paste",
+ "rand 0.10.2",
+ "serde",
+ "spin 0.11.0",
+ "tracing",
+]
+
+[[package]]
 name = "p3-multilinear-util"
 version = "0.5.1"
 dependencies = [
@@ -4155,12 +4443,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-multilinear-util-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-util-v76",
+ "rand 0.10.2",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "p3-poseidon1"
 version = "0.5.1"
 dependencies = [
  "p3-field",
  "p3-mds",
  "p3-symmetric",
+ "rand 0.10.2",
+]
+
+[[package]]
+name = "p3-poseidon1-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-field-v76",
+ "p3-mds-v76",
+ "p3-symmetric-v76",
  "rand 0.10.2",
 ]
 
@@ -4189,6 +4501,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-poseidon2-air-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-air-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-poseidon2-v76",
+ "rand 0.10.2",
+ "tracing",
+]
+
+[[package]]
+name = "p3-poseidon2-v76"
+version = "0.5.1"
+dependencies = [
+ "p3-field-v76",
+ "p3-mds-v76",
+ "p3-symmetric-v76",
+ "p3-util-v76",
+ "rand 0.10.2",
+]
+
+[[package]]
 name = "p3-sumcheck"
 version = "0.5.1"
 dependencies = [
@@ -4211,12 +4547,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-sumcheck-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-multilinear-util-v76",
+ "p3-util-v76",
+ "p3-zk-codes-v76",
+ "rand 0.10.2",
+ "rayon",
+ "serde",
+ "spin 0.11.0",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "p3-symmetric"
 version = "0.5.1"
 dependencies = [
  "itertools",
  "p3-field",
  "p3-util",
+ "serde",
+]
+
+[[package]]
+name = "p3-symmetric-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-field-v76",
+ "p3-util-v76",
  "serde",
 ]
 
@@ -4240,7 +4608,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-uni-stark-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "libm",
+ "p3-air-v76",
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-field-v76",
+ "p3-fri-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-util-v76",
+ "serde",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "p3-util"
+version = "0.5.1"
+dependencies = [
+ "serde",
+ "transpose",
+]
+
+[[package]]
+name = "p3-util-v76"
 version = "0.5.1"
 dependencies = [
  "serde",
@@ -4274,6 +4669,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-whir-v76"
+version = "0.5.1"
+dependencies = [
+ "hashbrown 0.17.1",
+ "itertools",
+ "libm",
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-maybe-rayon-v76",
+ "p3-merkle-tree-v76",
+ "p3-multilinear-util-v76",
+ "p3-sumcheck-v76",
+ "p3-symmetric-v76",
+ "p3-util-v76",
+ "p3-zk-codes-v76",
+ "rand 0.10.2",
+ "rayon",
+ "serde",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "p3-zk-codes"
 version = "0.5.1"
 dependencies = [
@@ -4282,6 +4703,18 @@ dependencies = [
  "p3-field",
  "p3-matrix",
  "p3-util",
+ "rand 0.10.2",
+]
+
+[[package]]
+name = "p3-zk-codes-v76"
+version = "0.5.1"
+dependencies = [
+ "itertools",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-matrix-v76",
+ "p3-util-v76",
  "rand 0.10.2",
 ]
 
@@ -4363,6 +4796,19 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pasta_curves"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3437083215c505e867eea5478371feba43d7689d6d15ec0a209eb46fb0d4cda6"
+dependencies = [
+ "ff",
+ "group",
+ "rand 0.8.6",
+ "static_assertions",
+ "subtle",
 ]
 
 [[package]]
@@ -4871,6 +5317,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d92195228612ac8eed47adbc2ed0f04e513a4ccb98175b6f2bd04d963b533655"
 dependencies = [
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "reddsa"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4784b85c8bfd17b36b86e664e6e504ecdb586001086ee23749e4a633bbb84832"
+dependencies = [
+ "blake2b_simd",
+ "byteorder",
+ "frost-rerandomized",
+ "group",
+ "hex",
+ "jubjub",
+ "pasta_curves",
+ "rand_core 0.6.4",
+ "serde",
+ "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]
@@ -6340,6 +6805,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
@@ -7953,10 +8429,13 @@ dependencies = [
  "base64 0.22.1",
  "log",
  "once_cell",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "socks",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -7988,20 +8467,47 @@ dependencies = [
 name = "usdm-agg"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "p3-air",
  "p3-challenger",
  "p3-commit",
  "p3-field",
+ "p3-fri",
  "p3-koala-bear",
+ "p3-matrix",
+ "p3-merkle-tree",
  "p3-multilinear-util",
  "p3-poseidon2",
  "p3-poseidon2-air",
  "p3-sumcheck",
  "p3-symmetric",
+ "p3-uni-stark",
  "p3-whir",
  "postcard",
  "rand 0.10.2",
+ "rayon",
  "serde",
  "usdm-decider",
+]
+
+[[package]]
+name = "usdm-agg-v76"
+version = "0.1.0"
+dependencies = [
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-field-v76",
+ "p3-koala-bear-v76",
+ "p3-multilinear-util-v76",
+ "p3-poseidon2-air-v76",
+ "p3-poseidon2-v76",
+ "p3-sumcheck-v76",
+ "p3-symmetric-v76",
+ "p3-whir-v76",
+ "postcard",
+ "rand 0.10.2",
+ "serde",
+ "usdm-decider-v76",
 ]
 
 [[package]]
@@ -8034,7 +8540,84 @@ dependencies = [
 ]
 
 [[package]]
+name = "usdm-decider-v76"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cc",
+ "libc",
+ "p3-air-v76",
+ "p3-batch-stark-v76",
+ "p3-challenger-v76",
+ "p3-commit-v76",
+ "p3-dft-v76",
+ "p3-field-v76",
+ "p3-koala-bear-v76",
+ "p3-lookup-v76",
+ "p3-matrix-v76",
+ "p3-merkle-tree-v76",
+ "p3-multilinear-util-v76",
+ "p3-poseidon2-air-v76",
+ "p3-poseidon2-v76",
+ "p3-sumcheck-v76",
+ "p3-symmetric-v76",
+ "p3-whir-v76",
+ "postcard",
+ "rand 0.10.2",
+ "rayon",
+ "serde",
+]
+
+[[package]]
+name = "usdm-k5"
+version = "0.1.0"
+dependencies = [
+ "p3-field",
+ "p3-koala-bear",
+ "p3-poseidon2",
+ "sha3",
+]
+
+[[package]]
 name = "usdm-ledger"
+version = "0.1.0"
+dependencies = [
+ "bitcoin_hashes",
+ "blake3",
+ "bs58",
+ "curve25519-dalek",
+ "fips203",
+ "getrandom 0.2.17",
+ "k256",
+ "libc",
+ "memory-stats",
+ "nix",
+ "p3-field",
+ "p3-koala-bear",
+ "p3-symmetric",
+ "postcard",
+ "pqcrypto-mldsa",
+ "pqcrypto-mlkem",
+ "pqcrypto-traits",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "sha3",
+ "signal-hook",
+ "thiserror 1.0.69",
+ "tikv-jemalloc-ctl",
+ "ureq",
+ "usdm-decider",
+ "usdm-k5",
+ "usdm-ledger-base",
+ "zcash_address",
+ "zcash_protocol",
+ "zeroize",
+]
+
+[[package]]
+name = "usdm-ledger-base"
 version = "0.1.0"
 dependencies = [
  "bitcoin_hashes",
@@ -8059,19 +8642,22 @@ dependencies = [
  "sha3",
  "signal-hook",
  "thiserror 1.0.69",
+ "tikv-jemalloc-ctl",
  "ureq",
  "usdm-decider",
  "zeroize",
 ]
 
 [[package]]
-name = "usdmd-node"
+name = "usdm-node-core"
 version = "0.1.0"
 dependencies = [
  "arti-client",
  "base64 0.22.1",
  "bitcoin_hashes",
  "blake3",
+ "bridge-carry-v76",
+ "bridge-kit-v76",
  "bs58",
  "curve25519-dalek",
  "ed25519-dalek",
@@ -8092,6 +8678,63 @@ dependencies = [
  "pqcrypto-mldsa",
  "pqcrypto-mlkem",
  "pqcrypto-traits",
+ "reddsa",
+ "rustls",
+ "safelog",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2",
+ "sha3",
+ "signal-hook",
+ "socket2 0.5.10",
+ "thiserror 1.0.69",
+ "tokio",
+ "tor-cell",
+ "tor-hsservice",
+ "tor-proto",
+ "tor-rtcompat",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+ "usdm-agg",
+ "usdm-decider",
+ "usdm-ledger",
+ "zcash_address",
+ "zcash_protocol",
+ "zeroize",
+]
+
+[[package]]
+name = "usdmd-node"
+version = "0.1.0"
+dependencies = [
+ "arti-client",
+ "base64 0.22.1",
+ "bitcoin_hashes",
+ "blake3",
+ "bs58",
+ "curve25519-dalek",
+ "data-encoding",
+ "ed25519-dalek",
+ "fips203",
+ "frost-ed25519",
+ "frost-rerandomized",
+ "futures",
+ "getrandom 0.2.17",
+ "k256",
+ "libc",
+ "libsqlite3-sys",
+ "memory-stats",
+ "nix",
+ "p3-field",
+ "p3-koala-bear",
+ "p3-symmetric",
+ "postcard",
+ "pqcrypto-mldsa",
+ "pqcrypto-mlkem",
+ "pqcrypto-traits",
+ "reddsa",
  "rustls",
  "safelog",
  "serde",
@@ -8101,6 +8744,7 @@ dependencies = [
  "signal-hook",
  "socket2 0.5.10",
  "thiserror 1.0.69",
+ "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
  "tor-cell",
@@ -8113,6 +8757,9 @@ dependencies = [
  "usdm-agg",
  "usdm-decider",
  "usdm-ledger",
+ "usdm-node-core",
+ "zcash_address",
+ "zcash_protocol",
  "zeroize",
 ]
 
@@ -9177,6 +9824,44 @@ dependencies = [
  "quote",
  "syn 2.0.118",
  "synstructure",
+]
+
+[[package]]
+name = "zcash_address"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "372023d82d978ab3f27b8e9f7f9b56fc61f3c9cc2b72ec2f8e3bbb278497e474"
+dependencies = [
+ "bech32",
+ "bs58",
+ "corez",
+ "f4jumble",
+ "zcash_encoding",
+ "zcash_protocol",
+]
+
+[[package]]
+name = "zcash_encoding"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5296e1755890ada7684e80cd75963b55f361aa895ebe1a0763eb534dc504bc9"
+dependencies = [
+ "corez",
+ "hex",
+ "nonempty",
+]
+
+[[package]]
+name = "zcash_protocol"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "266da226b6be42545b9fc299f1def9f5e525764845b8afa874f167155de943ba"
+dependencies = [
+ "corez",
+ "document-features",
+ "hex",
+ "memuse",
+ "zcash_encoding",
 ]
 
 [[package]]
